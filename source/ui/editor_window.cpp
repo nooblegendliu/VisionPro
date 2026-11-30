@@ -277,6 +277,9 @@ void EditorWindow::create_actions()
         add_workspace_tool(tools_->selected_type(), view_->mapToScene(view_->viewport()->rect().center()));
     });
     connect(tools_, &WorkspaceToolbox::toolActivated, add_tool_, &QAction::trigger);
+    connect(tools_, &WorkspaceToolbox::selectionChanged, this, [this] {
+        add_tool_->setEnabled(tools_->isEnabled() && !tools_->selected_type().isEmpty());
+    });
     add_group_ = action(graph, tr("添加工具组…"), "addGroup", [this] {
         if (const auto name = ask_name(this, tr("新建工具组"), tr("工具组"))) {
             scene_->add_group(*name, view_->mapToScene(view_->viewport()->rect().center()));
@@ -317,10 +320,18 @@ void EditorWindow::create_actions()
     flush_archive_ = action(utilities, tr("完成存图队列写入"), "flushImageArchive", [this] { run_controller_->flush_archive(); });
     action(utilities, tr("存图大数据解压…"), "imagePackageTool", [this] { open_image_packages(this); });
     auto& view = *menuBar()->addMenu(tr("视图(&V)"));
-    auto* developer_tools = view.addAction(tr("显示模拟工具"));
+    auto* developer_tools = view.addAction(tr("开发工具目录"));
     developer_tools->setObjectName(QStringLiteral("showDeveloperTools"));
     developer_tools->setCheckable(true);
     connect(developer_tools, &QAction::toggled, tools_, &WorkspaceToolbox::set_developer_tools);
+    connect(tools_, &WorkspaceToolbox::developerToolsChanged, developer_tools, &QAction::setChecked);
+    if (layout_settings_) {
+        const auto key = QStringLiteral("workspace/catalogView");
+        developer_tools->setChecked(layout_settings_->value(key).toString() == QStringLiteral("developer"));
+        connect(developer_tools, &QAction::toggled, this, [this, key](bool enabled) {
+            layout_settings_->setValue(key, enabled ? QStringLiteral("developer") : QStringLiteral("standard"));
+        });
+    }
     show_history_ = view.addAction(tr("显示结果面板"));
     show_history_->setObjectName(QStringLiteral("showResultPanel"));
     show_history_->setCheckable(true);
@@ -548,7 +559,6 @@ void EditorWindow::create_docks()
         sizes[0] = left;
         columns->setSizes(sizes);
     });
-    connect(tools_, &WorkspaceToolbox::selectionChanged, this, &EditorWindow::refresh_actions);
     connect(columns, &QSplitter::splitterMoved, tools_, [this, columns] {
         if (tools_->docked()) { tools_->set_drawer_width(columns->sizes().front()); }
     });

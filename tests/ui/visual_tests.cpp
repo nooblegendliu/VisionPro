@@ -668,6 +668,9 @@ void VisualTests::fits_newly_bound_calibration_file()
     auto* search = window.findChild<QLineEdit*>(QStringLiteral("toolSearch"));
     auto* tools = window.findChild<QWidget*>(QStringLiteral("toolList"));
     QVERIFY(search && tools);
+    auto* developer = window.findChild<QAction*>(QStringLiteral("showDeveloperTools"));
+    QVERIFY(developer);
+    developer->setChecked(true);
     search->setText(QStringLiteral("visionpro.calibration.fit"));
     const auto tiles = tools->findChildren<QAbstractButton*>();
     const auto tile = std::ranges::find_if(tiles, [&](const auto* button) {

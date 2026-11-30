@@ -364,6 +364,14 @@ void InspectorTests::configures_image_output_and_selects_upstream_marks()
         return static_cast<QPushButton*>(nullptr);
     };
     QTRY_VERIFY(style_button());
+    const auto undo_index = canvas.undoStack().index();
+    const auto cancel = exercise_dialog(inspector, *style_button(), {[](QDialog& dialog) {
+        dialog.findChild<QSpinBox*>("layerOpacity")->setValue(12);
+        return dialog.findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Cancel);
+    }});
+    QVERIFY2(cancel.isEmpty(), qPrintable(cancel));
+    QCOMPARE(canvas.undoStack().index(), undo_index);
+    QVERIFY(target_node()->display_styles.empty());
     QTimer::singleShot(0,[] {
         if (auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget())) {
             dialog->findChild<QLineEdit*>("layerOkColor")->setText("#00ff00");
@@ -605,6 +613,28 @@ void InspectorTests::configures_binarization_methods_and_default_roi()
     QVERIFY(mask_layer && mask_layer->isVisible());
     mask_layer->click();
     QTRY_VERIFY(display() && !display()->mask.visible);
+    QCoreApplication::processEvents();
+    const auto mask_style = [&] { return inspector.findChild<QPushButton*>("thresholdMask.style"); };
+    QTRY_VERIFY(mask_style() && mask_style()->isVisible());
+    const auto original = display()->mask.style;
+    const auto undo_index = canvas.undoStack().index();
+    const auto edit_opacity = [](QDialogButtonBox::StandardButton action) {
+        return [action](QDialog& dialog) -> QPushButton* {
+            if (dialog.findChild<QSpinBox*>("layerThickness")->isVisible()) { return nullptr; }
+            dialog.findChild<QSpinBox*>("layerOpacity")->setValue(17);
+            return dialog.findChild<QDialogButtonBox*>()->button(action);
+        };
+    };
+    const auto cancel = exercise_dialog(inspector, *mask_style(), {edit_opacity(QDialogButtonBox::Cancel)});
+    QVERIFY2(cancel.isEmpty(), qPrintable(cancel));
+    QCOMPARE(canvas.undoStack().index(), undo_index);
+    QVERIFY(display()->mask.style == original);
+    const auto accept = exercise_dialog(inspector, *mask_style(), {edit_opacity(QDialogButtonBox::Ok)});
+    QVERIFY2(accept.isEmpty(), qPrintable(accept));
+    QCOMPARE(display()->mask.style.opacity, 17);
+    QCOMPARE(display()->mask.style.thickness, original.thickness);
+    canvas.undoStack().undo();
+    QVERIFY(display()->mask.style == original);
     QCoreApplication::processEvents();
     auto* text = inspector.findChild<QLineEdit*>("thresholdCaption");
     QVERIFY(text && text->isVisible());

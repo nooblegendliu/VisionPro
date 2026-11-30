@@ -11,8 +11,6 @@ class QVBoxLayout;
 class QWidget;
 
 namespace visionpro::ui {
-std::optional<core::DisplayItemStyle> choose_display_style(QWidget* parent, const core::DisplayItemStyle& initial,
-    bool line_width = true);
 std::set<core::NodeId> preceding_nodes(const workflow::Workflow& flow, core::NodeId target,
     const std::set<core::ControlLinkId>* arrived = nullptr);
 struct OutputEditorActions {

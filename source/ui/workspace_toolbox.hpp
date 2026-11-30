@@ -11,6 +11,7 @@
 #include <vector>
 
 class QButtonGroup;
+class QComboBox;
 class QFrame;
 class QGridLayout;
 class QLabel;
@@ -38,17 +39,23 @@ public:
 
 signals:
     void selectionChanged();
+    void developerToolsChanged(bool enabled);
     void toolActivated();
     void toolDropped(const QObject* source, QPoint global_position);
     void drawerChanged(bool docked);
 
 private:
     bool eventFilter(QObject* watched, QEvent* event) override;
+    struct Tile {
+        QToolButton* button;
+        // Structural nodes appear in both catalog views.
+        std::optional<core::ToolMaturity> maturity;
+    };
     struct Section {
         QToolButton* header;
         QLabel* label;
         QGridLayout* grid;
-        std::vector<QToolButton*> tiles;
+        std::vector<Tile> tiles;
     };
     void update_sections();
     void position_drawer();
@@ -59,7 +66,7 @@ private:
     QToolButton* pin_{};
     QPointer<QWidget> slot_;
     int drawer_width_{294};
-    bool developer_tools_{};
+    QComboBox* catalog_view_;
     QLineEdit* search_;
     QLabel* empty_;
     std::optional<std::size_t> category_;

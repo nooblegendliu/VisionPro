@@ -2,6 +2,20 @@
 
 ## 1. 当前阶段
 
+2026-11-30 的节点目录回归使用 Windows x64、MSVC 19.51、Ninja、Release 和 `BUILD_TESTING=ON`。桌面构建启用了 Qt 6.11.1、QtNodes 3.0.16、OpenCV 4.14.0-pre 和 MVS。两个无 GUI 配置均关闭 MVS，分别启用和关闭 OpenCV。三个配置的 190、165、138 项 CTest 均已验证通过。通信和 FTP 用例使用本机回环服务及测试凭据，受限环境中的失败项在正常用户环境单独复测。[分配置结果、样例像素及设备边界](acceptance/node-design-foundation.md)
+
+在已初始化的 x64 MSVC Developer PowerShell 中，使用已有桌面和基础构建目录。新配置无 GUI 的视觉构建时，`$env:OpenCV_DIR` 指向已验证安装包的 CMake 目录。
+
+```powershell
+cmake -S . -B out/build/node-design-cv -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_TRY_COMPILE_CONFIGURATION=Release -DBUILD_TESTING=ON -DVISIONPRO_WITH_GUI=OFF -DVISIONPRO_WITH_OPENCV=ON -DVISIONPRO_WITH_MVS=OFF "-DOpenCV_DIR=$env:OpenCV_DIR"
+foreach ($dir in 'out/build/s67-gui','out/build/node-design-cv','out/build/s67-headless') {
+    cmake --build $dir --config Release
+    if ($LASTEXITCODE -ne 0) { throw "构建失败 $dir" }
+    ctest --test-dir $dir -C Release --output-on-failure --no-tests=error
+    if ($LASTEXITCODE -ne 0) { throw "测试失败 $dir" }
+}
+```
+
 图像二值化的三节点样例自带 19 × 9 的 Mono8 PNG，图中有三段灰度和两个局部亮暗点。图像源读取本地样图，示例将低／高阈值设为 50／150，输出图像节点订阅 `binary` 并写入方案内的 `results`。在桌面版打开方案后按 F5，或在 OpenCV 运行库已加入 PATH 的终端用相同配置运行 CLI。专项测试在临时目录运行五种方式，还覆盖以本轮上游图像为 ROI、屏蔽区继承和关闭掩膜发布，并重新打开保存的 BMP 逐像素核对。[示例方案](../samples/image-binarization/solution.json) · [验收用例](../tests/app/image_binarization_tests.py)
 
 ```powershell

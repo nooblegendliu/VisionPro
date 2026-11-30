@@ -64,6 +64,7 @@ add_test(NAME tools.roi_runtime COMMAND visionpro_roi_runtime_tests)
 add_executable(visionpro_threshold_tests threshold_tests.cpp)
 target_link_libraries(visionpro_threshold_tests PRIVATE visionpro_vision_tools visionpro_infrastructure visionpro_build_options)
 add_test(NAME tools.threshold COMMAND visionpro_threshold_tests)
+add_test(NAME tools.threshold_geometry COMMAND visionpro_threshold_tests geometry)
 
 add_executable(visionpro_image_output_tests image_output_tests.cpp)
 target_link_libraries(visionpro_image_output_tests PRIVATE visionpro_vision_tools visionpro_workflow visionpro_infrastructure opencv_imgcodecs visionpro_build_options)
@@ -79,7 +80,7 @@ target_link_libraries(visionpro_judgement_tests PRIVATE visionpro_vision_tools v
 add_test(NAME tools.judgement COMMAND visionpro_judgement_tests)
 
 set_tests_properties(tools.opencv_release_smoke tools.vision_contracts tools.planar_calibration tools.image_bridge tools.image_read
-    tools.roi tools.mask tools.roi_runtime tools.threshold tools.blob tools.judgement tools.template_and_color tools.class_map PROPERTIES
+    tools.roi tools.mask tools.roi_runtime tools.threshold tools.threshold_geometry tools.blob tools.judgement tools.template_and_color tools.class_map PROPERTIES
     ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:opencv_core>"
     TIMEOUT 30
 )

@@ -45,7 +45,12 @@ template<class T> T take(Result<T> result)
     return std::get<T>(std::move(result));
 }
 
-ToolRegistry registry() { return take(ToolRegistry::create(tools::simulation_registrations())); }
+ToolRegistry registry()
+{
+    auto registrations = tools::simulation_registrations();
+    for (auto& tool : registrations) { tool.descriptor.catalog.maturity = ToolMaturity::Demo; }
+    return take(ToolRegistry::create(registrations));
+}
 
 ControlScene& scene(EditorWindow& window)
 {
@@ -219,6 +224,17 @@ void EditorTests::toolbox_search_add_and_compact_view()
     const auto count = initial.workflows.front().nodes.size();
     QTest::mouseClick(adder, Qt::LeftButton);
     QCOMPARE(toolbox->selected_type(), search->text());
+    auto* catalog_view = window.findChild<QComboBox*>(QStringLiteral("toolCatalogView"));
+    QVERIFY(catalog_view);
+    catalog_view->setCurrentText(QStringLiteral("标准"));
+    QVERIFY(!action(window, "showDeveloperTools").isChecked() && visible().isEmpty());
+    QVERIFY(toolbox->selected_type().isEmpty() && !action(window, "addTool").isEnabled());
+    payload.setData(format, search->text().toUtf8());
+    QVERIFY(!toolbox->accepts_drag(adder, &payload));
+    action(window, "addTool").trigger();
+    QCOMPARE(window.draft().workflows.front().nodes.size(), count);
+    catalog_view->setCurrentText(QStringLiteral("开发"));
+    QVERIFY(action(window, "showDeveloperTools").isChecked() && toolbox->selected_type().isEmpty());
     QTest::mouseDClick(adder, Qt::LeftButton);
     QTRY_COMPARE(window.draft().workflows.front().nodes.size(), count + 1);
     QCOMPARE(std::get<ToolConfiguration>(window.draft().workflows.front().nodes.back().configuration).type.text(),

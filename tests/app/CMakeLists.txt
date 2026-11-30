@@ -1,3 +1,14 @@
+add_executable(visionpro_tool_catalog_tests tool_catalog_tests.cpp)
+target_link_libraries(visionpro_tool_catalog_tests PRIVATE visionpro_app_tools visionpro_workflow visionpro_build_options)
+add_test(NAME app.tool_catalog COMMAND visionpro_tool_catalog_tests)
+if(VISIONPRO_WITH_OPENCV)
+    target_compile_definitions(visionpro_tool_catalog_tests PRIVATE VISIONPRO_WITH_OPENCV
+        VISIONPRO_BINARIZATION_SAMPLE="${PROJECT_SOURCE_DIR}/samples/image-binarization")
+    target_link_libraries(visionpro_tool_catalog_tests PRIVATE visionpro_infrastructure)
+    set_tests_properties(app.tool_catalog PROPERTIES
+        ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:opencv_core>")
+endif()
+
 add_executable(visionpro_cli_tests cli_tests.cpp)
 target_compile_definitions(visionpro_cli_tests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX
     VISIONPRO_CALCULATION_SAMPLE="${PROJECT_SOURCE_DIR}/samples/s6-calculation/solution.json"

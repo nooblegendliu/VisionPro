@@ -45,6 +45,7 @@
 #include <QScreen>
 #include <QSet>
 #include <QSettings>
+#include <QSignalSpy>
 #include <QSplitter>
 #include <QStyleHints>
 #include <QTabBar>
@@ -154,7 +155,7 @@ void verify_workspace_heading_contrast(EditorWindow& window)
     int categories = 0;
     for (auto* button : window.findChildren<QToolButton*>()) {
         const auto category = button->property("toolCategory").toString();
-        if (category != QStringLiteral("图像采集") && category != QStringLiteral("测量")) { continue; }
+        if (category != QStringLiteral("图像采集") && category != QStringLiteral("图像处理")) { continue; }
         QVERIFY(!button->isChecked());
         verify_text(*button, 3, button->height() - button->fontMetrics().height() - 2, category);
         ++categories;
@@ -547,6 +548,35 @@ void WorkspaceTests::toolbox_category_grid_and_search()
     QVERIFY(drawer->isHidden() && rail->isVisible());
     QCOMPARE(toolbox->width(), rail->width());
 
+    const auto visible_types = [toolbox] {
+        QSet<QString> types;
+        for (auto* button : toolbox->findChildren<QToolButton*>()) {
+            const auto id = button->property("toolType").toString();
+            if (button->isVisible() && !id.isEmpty()) { types.insert(id); }
+        }
+        return types;
+    };
+    auto* catalog_view = control<QComboBox>(window, "toolCatalogView");
+    QCOMPARE(catalog_view->currentText(), QStringLiteral("标准"));
+    search_button->click();
+    QSet<QString> standard{QStringLiteral("@group"), QStringLiteral("@loop"), QStringLiteral("visionpro.image.source"),
+        QStringLiteral("visionpro.image.output"), QStringLiteral("visionpro.image.threshold")};
+    QCOMPARE(visible_types(), standard);
+    for (auto* header : toolbox->findChildren<QToolButton*>()) {
+        if (header->property("toolCategory").toString() == QStringLiteral("逻辑工具")) {
+            QCOMPARE(header->toolTip(), QStringLiteral("逻辑工具（2 个节点）"));
+        }
+    }
+    search->setText(QStringLiteral("visionpro.image.blob"));
+    QVERIFY(visible_types().isEmpty());
+    catalog_view->setCurrentText(QStringLiteral("开发"));
+    QCOMPARE(visible_types(), QSet<QString>{QStringLiteral("visionpro.image.blob")});
+    search->clear();
+    QSet<QString> registered{QStringLiteral("@group"), QStringLiteral("@loop")};
+    for (const auto& descriptor : registry.descriptors()) { registered.insert(QString::fromUtf8(descriptor.id.text())); }
+    QCOMPARE(visible_types(), registered);
+    search_button->click();
+
     QList<QToolButton*> headers;
     for (auto* button : toolbox->findChildren<QToolButton*>()) {
         if (button->property("toolCategory").isValid() && button->isVisible()) { headers.append(button); }
@@ -610,12 +640,14 @@ void WorkspaceTests::toolbox_category_grid_and_search()
         const auto id = button->property("toolType").toString();
         if (id.isEmpty()) { continue; }
         QVERIFY(!button->text().isEmpty() && !button->icon().isNull());
+        QVERIFY(!button->accessibleDescription().isEmpty() && button->toolTip().contains(button->accessibleDescription()));
+        if (id == QStringLiteral("visionpro.image.blob")) { QCOMPARE(button->accessibleDescription(), QStringLiteral("实验节点")); }
+        if (id == QStringLiteral("visionpro.sim.add")) { QCOMPARE(button->accessibleDescription(), QStringLiteral("演示／测试节点")); }
+        if (id == QStringLiteral("@loop")) { QCOMPARE(button->accessibleDescription(), QStringLiteral("结构节点")); }
         QVERIFY(!offered.contains(id));
         offered.insert(id);
         tiles.append(button);
     }
-    QSet<QString> registered{QStringLiteral("@group"), QStringLiteral("@loop")};
-    for (const auto& descriptor : registry.descriptors()) { registered.insert(QString::fromUtf8(descriptor.id.text())); }
     QCOMPARE(offered, registered);
 
     search->setText(QStringLiteral("识别"));
@@ -717,6 +749,10 @@ void WorkspaceTests::remembers_and_resets_workspace_layout()
         auto* splitter = control<QSplitter>(first, "workspaceSplitter");
         const int rail_width = splitter->sizes().front();
         control<QToolButton>(first, "searchToolbox")->click();
+        auto* catalog = control<QComboBox>(first, "toolCatalogView");
+        QCOMPARE(catalog->currentText(), QStringLiteral("标准"));
+        catalog->setCurrentText(QStringLiteral("开发"));
+        QVERIFY(control<QAction>(first, "showDeveloperTools")->isChecked());
         QCOMPARE(splitter->sizes().front(), rail_width);
         control<QToolButton>(first, "pinToolDrawer")->click();
         QVERIFY(splitter->sizes().front() > rail_width);
@@ -731,6 +767,9 @@ void WorkspaceTests::remembers_and_resets_workspace_layout()
         reopened.show();
         QVERIFY(QTest::qWaitForWindowExposed(&reopened));
         QCOMPARE(reopened.size(), stored_size);
+        QCOMPARE(control<QComboBox>(reopened, "toolCatalogView")->currentText(), QStringLiteral("开发"));
+        control<QAction>(reopened, "showDeveloperTools")->setChecked(false);
+        QCOMPARE(control<QComboBox>(reopened, "toolCatalogView")->currentText(), QStringLiteral("标准"));
         auto* splitter = control<QSplitter>(reopened, "workspaceSplitter");
         QCOMPARE(splitter->sizes().front(), pinned_width);
         QVERIFY(control<QToolButton>(reopened, "pinToolDrawer")->isChecked());
@@ -1016,6 +1055,18 @@ void WorkspaceTests::five_lane_selection_and_history()
     const auto undo_position = scene.undoStack().index();
     const auto revision = window.draft().revision;
     const auto stats_text = stats->text();
+    QSignalSpy publications(controller, &RunController::snapshot_published);
+    auto* catalog_action = control<QAction>(window, "showDeveloperTools");
+    QVERIFY(!catalog_action->isChecked());
+    for (bool developer : {true, false}) {
+        catalog_action->setChecked(developer);
+        QVERIFY(!follow->isChecked() && history->selected_run() && history->selected_run()->identity() == first.identity());
+        QVERIFY(history->selected_invocation() == selected_call && scene.selected_nodes() == selected_nodes);
+        QCOMPARE(scene.undoStack().index(), undo_position);
+        QVERIFY(!window.isWindowModified() && window.draft().revision == revision);
+        QCOMPARE(controller->runs().size(), 2u);
+        QCOMPARE(publications.count(), 0);
+    }
     auto* displayed_view = image->findChild<ImageView*>();
     QVERIFY(displayed_view);
     const auto image_layers = [&] {

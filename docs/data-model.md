@@ -419,6 +419,8 @@ RunRequest 至少包含目标身份、配置修订/快照选择、类型化输�
 
 ### 4.2 S2.2 值系统与工具元数据实现
 
+`ToolDescriptor::catalog.maturity` 由应用装配时设置，供新建工具视图读取。描述符特化保留该值。方案序列化和执行契约比较均忽略成熟度。二值化的布局显示设置仍保存在 `threshold_display`，输出图像的前项样式仍保存在节点的 `display_styles`。点、线、圆、位姿、ROI 及结果缺失的接入约定见[节点公共契约](design/node-common-contract.md)。
+
 [value.hpp](../include/visionpro/core/value.hpp) 提供不可变 `DataType`、互不转换的 `ConfigValue` 和
 `DataValue`。S2.2 加入 Bool、Int64、有限 Float64、UTF-8 String、原始 Binary、Enum、
 Record、List 和 Optional；S2.3 的领域载荷见 §4.3。

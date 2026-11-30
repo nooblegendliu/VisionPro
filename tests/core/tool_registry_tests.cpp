@@ -171,6 +171,16 @@ void tool_registry()
     take(registry.validate(sync));
     take(registry.validate(async));
 
+    check(sync.catalog.maturity == ToolMaturity::Experimental,
+        "An unclassified descriptor defaults to experimental.");
+    for (const auto maturity : {ToolMaturity::Production, ToolMaturity::Experimental, ToolMaturity::Legacy, ToolMaturity::Demo}) {
+        check(is_tool_discoverable(maturity, ToolCatalogView::Standard) == (maturity == ToolMaturity::Production)
+            && is_tool_discoverable(maturity, ToolCatalogView::Developer), "Discovery follows the selected catalog view.");
+        auto reclassified = sync;
+        reclassified.catalog.maturity = maturity;
+        take(registry.validate(reclassified));
+    }
+
     auto subscribable = fixtures.registrations;
     subscribable[0].descriptor.inputs.front().binding.allowed_sources.push_back(BindingSourceKind::RunOutput);
     const auto fixed_index_registry = take(ToolRegistry::create(subscribable));
@@ -223,6 +233,7 @@ void tool_registry()
 
     changed = sync;
     changed.display_name = "Renamed tool";
+    changed.catalog.maturity = ToolMaturity::Production;
     changed.parameters[0].display_name = "Renamed parameter";
     const auto first = configure(sync, node, 4);
     const auto second = configure(changed, other, 7);

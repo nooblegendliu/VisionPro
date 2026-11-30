@@ -1,5 +1,5 @@
 #include "threshold_display_settings.hpp"
-#include "image_output_settings.hpp"
+#include "display_style_editor.hpp"
 
 #include <QCheckBox>
 #include <QFormLayout>

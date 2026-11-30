@@ -7,6 +7,7 @@
 
 #include <QApplication>
 #include <QButtonGroup>
+#include <QComboBox>
 #include <QDragEnterEvent>
 #include <QGridLayout>
 #include <QKeyEvent>
@@ -30,6 +31,17 @@ namespace {
 
 const QString mime_type = QStringLiteral("application/x-visionpro-tool-type");
 constexpr int columns = 3;
+
+QString maturity_label(core::ToolMaturity maturity)
+{
+    switch (maturity) {
+    case core::ToolMaturity::Production: return QObject::tr("正式节点");
+    case core::ToolMaturity::Experimental: return QObject::tr("实验节点");
+    case core::ToolMaturity::Legacy: return QObject::tr("兼容节点");
+    case core::ToolMaturity::Demo: return QObject::tr("演示／测试节点");
+    }
+    return {};
+}
 
 QString category_style()
 {
@@ -186,7 +198,7 @@ WorkspaceToolbox::WorkspaceToolbox(const core::ToolRegistry& registry, QWidget* 
     search_button_->setIcon(workspace_icon(WorkspaceIcon::Search));
     search_button_->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
     search_button_->setText(tr("搜索"));
-    search_button_->setToolTip(tr("搜索全部节点"));
+    search_button_->setToolTip(tr("搜索当前目录中的节点"));
     search_button_->setAccessibleName(search_button_->toolTip());
     search_button_->setFocusPolicy(Qt::StrongFocus);
     search_button_->installEventFilter(this);
@@ -224,6 +236,14 @@ WorkspaceToolbox::WorkspaceToolbox(const core::ToolRegistry& registry, QWidget* 
     auto* search_row = new QHBoxLayout;
     search_row->setSpacing(workspace_size::small_gap);
     search_row->addWidget(search_, 1);
+    catalog_view_ = new QComboBox(drawer_);
+    catalog_view_->setObjectName(QStringLiteral("toolCatalogView"));
+    catalog_view_->setAccessibleName(tr("工具目录视图"));
+    catalog_view_->setToolTip(tr("选择标准或开发工具目录"));
+    catalog_view_->addItem(tr("标准"), false);
+    catalog_view_->addItem(tr("开发"), true);
+    catalog_view_->installEventFilter(this);
+    search_row->addWidget(catalog_view_);
     pin_ = new QToolButton(drawer_);
     pin_->setObjectName(QStringLiteral("pinToolDrawer"));
     pin_->setText(tr("固定"));
@@ -297,7 +317,7 @@ WorkspaceToolbox::WorkspaceToolbox(const core::ToolRegistry& registry, QWidget* 
         update_sections();
         if (browsing_all_) { search_->setFocus(Qt::ShortcutFocusReason); }
     });
-    const auto add = [this](std::string_view type, const QString& original) {
+    const auto add = [this](std::string_view type, const QString& original, std::optional<core::ToolMaturity> maturity) {
         const auto entry = toolbox_entry(type, original);
         auto& section = sections_.at(static_cast<size_t>(entry.category));
         auto* tile = new ToolTile(section.grid->parentWidget());
@@ -305,26 +325,30 @@ WorkspaceToolbox::WorkspaceToolbox(const core::ToolRegistry& registry, QWidget* 
         const auto id = QString::fromUtf8(type);
         tile->setText(entry.name);
         tile->setAccessibleName(entry.name);
+        const auto status = maturity ? maturity_label(*maturity) : tr("结构节点");
+        tile->setAccessibleDescription(status);
         tile->setIcon(entry.icon);
         tile->setProperty("toolType", id);
-        QStringList tip{entry.name};
+        QStringList tip{entry.name, status};
         if (!original.isEmpty() && original != entry.name) { tip << original; }
         tip << id;
         tile->setToolTip(tip.join(u'\n'));
         selection_->addButton(tile);
         const int index = static_cast<int>(section.tiles.size());
         section.grid->addWidget(tile, index / columns, index % columns);
-        section.tiles.push_back(tile);
+        section.tiles.push_back({tile, maturity});
         connect(tile, &ToolTile::activated, this, &WorkspaceToolbox::toolActivated);
         connect(tile, &ToolTile::dropped, this, [this, tile](QPoint position) { emit toolDropped(tile, position); });
     };
     for (const auto& tool : registry.descriptors()) {
-        const auto type = tool.id.text();
-        if (type == "visionpro.image.read_file" || type == "visionpro.camera.acquire" || type == "visionpro.camera.frame") { continue; }
-        add(type, QString::fromStdString(tool.display_name));
+        add(tool.id.text(), QString::fromStdString(tool.display_name), tool.catalog.maturity);
     }
-    add("@group", {});
-    add("@loop", {});
+    add("@group", {}, std::nullopt);
+    add("@loop", {}, std::nullopt);
+    connect(catalog_view_, &QComboBox::currentIndexChanged, this, [this] {
+        update_sections();
+        emit developerToolsChanged(catalog_view_->currentData().toBool());
+    });
     update_sections();
     connect(selection_, &QButtonGroup::buttonToggled, this, [this](QAbstractButton*, bool checked) {
         if (checked) { emit selectionChanged(); }
@@ -368,7 +392,7 @@ bool WorkspaceToolbox::eventFilter(QObject* watched, QEvent* event)
             if (const auto* tile = qobject_cast<ToolTile*>(watched); tile && tile->is_dragging()) {
                 return false;
             }
-            auto* focus = category_ ? sections_[*category_].header : search_button_;
+            auto* focus = category_ && !sections_[*category_].header->isHidden() ? sections_[*category_].header : search_button_;
             category_.reset();
             browsing_all_ = false;
             const QSignalBlocker block(search_);
@@ -424,14 +448,14 @@ void WorkspaceToolbox::set_drawer_width(int width) { drawer_width_ = std::max(24
 
 void WorkspaceToolbox::set_developer_tools(bool visible)
 {
-    developer_tools_ = visible;
-    update_sections();
+    catalog_view_->setCurrentIndex(catalog_view_->findData(visible));
 }
 
 void WorkspaceToolbox::update_sections()
 {
     const auto term = search_->text().trimmed();
     const bool searching = !term.isEmpty();
+    const auto view = catalog_view_->currentData().toBool() ? core::ToolCatalogView::Developer : core::ToolCatalogView::Standard;
     const bool open = searching || browsing_all_ || category_.has_value();
     bool found = false;
     for (std::size_t i = 0; i < sections_.size(); ++i) {
@@ -440,10 +464,15 @@ void WorkspaceToolbox::update_sections()
         const bool by_name = section.header->text().contains(term, Qt::CaseInsensitive);
         section.header->setChecked(selected);
         int shown = 0;
-        bool available = false;
-        for (auto* tile : section.tiles) {
-            const bool offered = developer_tools_ || !tile->property("toolType").toString().startsWith(QStringLiteral("visionpro.sim."));
-            available |= offered;
+        int offered_count = 0;
+        for (const auto& [tile, maturity] : section.tiles) {
+            const bool offered = !maturity || core::is_tool_discoverable(*maturity, view);
+            if (!offered && tile->isChecked()) {
+                selection_->setExclusive(false);
+                tile->setChecked(false);
+                selection_->setExclusive(true);
+            }
+            if (offered) { ++offered_count; }
             const bool visible = offered && (by_name || tile->toolTip().contains(term, Qt::CaseInsensitive));
             section.grid->removeWidget(tile);
             tile->setVisible(visible);
@@ -452,8 +481,9 @@ void WorkspaceToolbox::update_sections()
                 ++shown;
             }
         }
-        section.header->setVisible(available);
-        const bool show_section = available && (searching || browsing_all_ ? shown > 0 : selected);
+        section.header->setToolTip(tr("%1（%2 个节点）").arg(section.header->text()).arg(offered_count));
+        section.header->setVisible(offered_count > 0);
+        const bool show_section = offered_count > 0 && (searching || browsing_all_ ? shown > 0 : selected);
         section.label->setVisible(show_section);
         section.grid->parentWidget()->setVisible(show_section && shown > 0);
         found |= show_section && shown > 0;

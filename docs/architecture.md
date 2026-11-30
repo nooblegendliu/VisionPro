@@ -135,6 +135,10 @@ S2 的结果访问结构以方案会话为边界，按 InvocationKey 寻址；�
 
 ### 2.2 S3.1 工具装配与计划
 
+`make_tool_registry()` 在装配时为本构建的每个工具描述符标记产品成熟度。方案加载、快照、实例工厂、订阅候选及前项渲染均可访问完整注册表。工具箱用无 Qt 的 `is_tool_discoverable` 筛选新建入口，Group 和 Loop 由编辑器按结构节点创建。切换目录只更新工具抽屉、插入动作和工作台偏好。[应用装配](../source/app/tool_catalog.cpp) · [工具箱](../source/ui/workspace_toolbox.cpp)
+
+二值化的结果显示页和输出图像的前项设置共用 `choose_display_style`。对话框只产生本次确认的样式值，所属编辑器负责撤销与写入草稿，预览与无界面成图各自使用原有渲染后端。[样式编辑组件](../source/ui/display_style_editor.cpp) · [公共能力与契约](design/node-common-contract.md)
+
 `core::ToolRegistry` 按 `ToolTypeId` 保存工具描述、后端 `SchemaSupport` 和工厂。工具和应用装配方提供注册项，
 `workflow` 只依赖注册接口。快照捕获可复用目录描述，规划逐个核对所选工具的配置版本、Schema 和所需能力。
 显式创建实例时复用 `create_tool_instance` 的身份、所有权及异常检查。

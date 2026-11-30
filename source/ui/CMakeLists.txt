@@ -3,6 +3,7 @@ add_library(visionpro_ui STATIC
     canvas_overview.cpp canvas_overview.hpp
     binary_editor.cpp binary_editor.hpp endpoint_editor.cpp endpoint_editor.hpp
     class_palette.cpp class_palette.hpp
+    display_style_editor.cpp display_style_editor.hpp
     threshold_display_settings.cpp threshold_display_settings.hpp
     control_graph_model.cpp control_graph_model.hpp
     control_scene.cpp control_scene.hpp

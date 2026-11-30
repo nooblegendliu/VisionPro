@@ -620,6 +620,8 @@ void sauvola_and_geometry(const Fixture& fixture)
     check(std::abs(*rectangle.field(key<FieldId>("angle"))->as_float64() - 30) < 1e-9
         && *rectangle.field(key<FieldId>("width"))->as_float64() == 3, "Box angle is clockwise degrees.");
     const auto& polygon = produced(result, "shield_polygons").elements()->at(0);
+    check(polygon.type().schema_id() == key<SchemaId>("visionpro.image.threshold.polygon")
+        && polygon.type().schema_version() == 1, "Shield polygon records keep their published schema identity.");
     check(*polygon.field(key<FieldId>("count"))->as_int64() == 3
         && polygon.field(key<FieldId>("points"))->elements()->at(2).as_point2d()->x == 4, "Shield vertices preserve drawing order.");
     auto polygon_roi = region(camera(), PolygonRegion{{{1,1}, {7,1}, {7,7}, {1,7}}});
@@ -646,12 +648,108 @@ void sauvola_and_geometry(const Fixture& fixture)
         && *annulus.field(key<FieldId>("outer_diameter"))->as_float64() == 6
         && *annulus.field(key<FieldId>("sweep_angle"))->as_float64() == 180, "Annulus exports diameters and degrees.");
 }
+
+void geometry_across_runs(const Fixture& fixture)
+{
+    constexpr std::array<unsigned char, 32 * 32> black{};
+    const auto input = image({32, 32, 32, mono8}, black);
+    const auto image_id = key<InputId>("image"), shape_id = key<InputId>("shape");
+    const auto flow = id<WorkflowId>();
+    const Binding image_binding{image_id, {ScopedInputReference{flow, {}, image_id, {}}}};
+    const auto roi = key<ParameterId>("roi");
+    const ToolConfiguration config{fixture.type, threshold_config_version};
+    const Node producer{id<NodeId>(), "Measure ROI", config,
+        {image_binding, {roi, {ScopedInputReference{flow, {}, shape_id, {}}}}}, {}};
+    const OutputReference width{flow, producer.id, key<OutputId>("detection_box"), {FieldSelection{key<FieldId>("width")}}};
+    const RegionDefinition inherited{id<RegionId>('2'), camera(), pixels,
+        InheritedRegion{flow, producer.id, key<OutputId>("effective_roi"), camera(), pixels}, {}};
+    const auto sigma = key<ParameterId>("sigma");
+    const Node consumer{id<NodeId>('2'), "Use ROI and box width", config,
+        {image_binding, {roi, {take(ConfigValue::region2d(inherited))}}, fixture.choice("method", "Gaussian"), {sigma, {width}}}, {}};
+    auto model = fixture.solution(input, {producer, consumer}, {{id<ControlLinkId>(), producer.id, {}, consumer.id}});
+    InputDescriptor shape{shape_id, "Shape", DataType::region2d()};
+    shape.binding.allowed_sources = {BindingSourceKind::PublicInput};
+    shape.semantics = {pixels, camera()};
+    model.workflows.front().interface.inputs.push_back(shape);
+    const auto engine = take(WorkflowEngine::create(fixture.registry));
+    const auto snapshot = take(ConfigSnapshot::capture(model, fixture.registry.descriptors(),
+        {engine->session(), take(RuntimeIdFactory::from_value<ConfigSnapshotId>(1))}));
+    const auto submit = [&](const RegionDefinition& shape_value) {
+        const auto request = take(RunRequest::create(snapshot, WorkflowTarget{flow},
+            {{image_id, take(DataValue::image(input))}, {shape_id, take(DataValue::region2d(shape_value))}},
+            {TriggerKind::Manual, key<SchemaId>("geometry.test")}));
+        const auto run = accepted(engine->submit(request));
+        const auto settled = take(run.wait(RunWaitTarget::Quiescence, std::chrono::steady_clock::now() + 5s));
+        check(settled.outcome == RunWaitOutcome::Satisfied, "Geometry workflow reaches quiescence.");
+        return run;
+    };
+
+    auto rectangle = region(camera(), AxisAlignedRect{1, 1, 2, 4});
+    auto& correction = std::get<RegionPrimitive>(rectangle.source).transform;
+    correction = Transform2D{camera(), camera(), pixels, pixels, TransformModel::Affine, {0, -1, 10, 1, 0, 20, 0, 0, 1}};
+    const auto first = submit(rectangle);
+    const auto before = take(first.inspect());
+    if (!before.diagnostics.empty()) { throw std::runtime_error(error_text(before.diagnostics.front())); }
+    check(before.status == ExecutionStatus::Succeeded, "Both geometry producer and subscriber succeed.");
+    const auto original = result_of(first, progress_of(before, '1'));
+    const auto copied = result_of(first, progress_of(before, '2'));
+    const auto& box = produced(original, "detection_box");
+    check(box.type().schema_id() == key<SchemaId>("visionpro.image.threshold.box") && box.type().schema_version() == 1
+        && *box.field(key<FieldId>("center"))->as_point2d() == Point2D{camera(), pixels, 7, 22}
+        && std::abs(*box.field(key<FieldId>("angle"))->as_float64() - 90) < 1e-9
+        && produced(copied, "detection_box") == box, "Inherited box retains its once-transformed center, frame, units and angle.");
+    expect_pixels(produced(original, "binary").as_image()->image, black);
+    check(*produced(original, "module_status").as_int64() == 1 && original.data().judgement == Judgement::NotEvaluated,
+        "All-black pixels and a successful invocation have independent meanings.");
+
+    correction->matrix = {1, 1, 0, 0, 1, 0, 0, 0, 1};
+    const auto second = submit(rectangle);
+    const auto after = take(second.inspect());
+    const auto sheared = result_of(second, progress_of(after, '1'));
+    check(sheared.data().status == ExecutionStatus::Succeeded && sheared.data().identity.run != original.data().identity.run
+        && std::get<NotProduced>(sheared.output(key<OutputId>("detection_box"))->content).reason == OutputAbsenceReason::ConditionNotMet,
+        "A shear leaves the image operation valid and makes the rotated-box record unavailable in this run.");
+    check(after.status == ExecutionStatus::Failed && !progress_of(after, '2').invocation,
+        "The subscriber does not run with the previous box width.");
+    expect_code(after, ErrorCode::InputUnavailable, consumer.id, [&](const DiagnosticLocation& l) { return l.parameter == sigma; });
+    const auto archived = result_of(first, progress_of(before, '1'));
+    check(*take(project_output_value(archived, width)).as_float64() == 2, "The first run still resolves its own nested width.");
+}
+
+void annulus_representation(const Fixture& fixture)
+{
+    constexpr std::array<unsigned char, 16 * 16> gray{};
+    const auto input = image({16, 16, 16, mono8}, gray);
+    auto roi = region(camera(), SectorRingRegion{5, 5, 2, 5, std::numbers::pi / 2, std::numbers::pi});
+    auto& placement = std::get<RegionPrimitive>(roi.source).transform;
+    placement = Transform2D{camera(), camera(), pixels, pixels, TransformModel::Affine, {1, 0, 0, 0, -1, 14, 0, 0, 1}};
+    const auto reflected = binarize(fixture, input, roi, "Hard");
+    const auto& ring = produced(reflected, "roi_annulus");
+    check(ring.type().schema_id() == key<SchemaId>("visionpro.image.threshold.annulus") && ring.type().schema_version() == 1
+        && *ring.field(key<FieldId>("center"))->as_point2d() == Point2D{camera(), pixels, 5, 9}
+        && *ring.field(key<FieldId>("inner_diameter"))->as_float64() == 4
+        && *ring.field(key<FieldId>("outer_diameter"))->as_float64() == 10
+        && std::abs(*ring.field(key<FieldId>("start_angle"))->as_float64() + 90) < 1e-9
+        && std::abs(*ring.field(key<FieldId>("sweep_angle"))->as_float64() + 180) < 1e-9,
+        "A reflected sector exports diameters in pixels and reverses its sweep in degrees.");
+    placement->matrix = {1.5, 0, 0, 0, 1, 0, 0, 0, 1};
+    const auto elliptical = binarize(fixture, input, roi, "Hard");
+    check(elliptical.data().status == ExecutionStatus::Succeeded
+        && std::get<NotProduced>(elliptical.output(key<OutputId>("roi_annulus"))->content).reason == OutputAbsenceReason::ConditionNotMet,
+        "A nonuniformly scaled annulus has valid mask pixels but no exact annulus record.");
+}
 } // namespace
 
-int main()
+int main(int argc, char** argv)
 {
     try {
         const Fixture fixture;
+        if (argc == 2 && std::string_view{argv[1]} == "geometry") {
+            geometry_across_runs(fixture);
+            annulus_representation(fixture);
+            return 0;
+        }
+        if (argc != 1) { throw std::runtime_error("Unknown threshold test group."); }
         threshold_edges(fixture);
         cropped_source(fixture);
         rejected_inputs_and_empty_roi(fixture);
