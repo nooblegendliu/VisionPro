@@ -214,14 +214,14 @@ struct GroupExports {
     std::vector<RunExportTrace> sources;
 };
 
-OutputContent project_export(const NodeResult& record, const OutputReference& reference)
+OutputContent project_export(const NodeResult& record, const OutputReference& reference, const ValueSemantics& target)
 {
     if (const auto* id = std::get_if<OutputId>(&reference.output)) {
         if (const auto* slot = record.output(*id); slot && !std::holds_alternative<DataValue>(slot->content)) {
             return slot->content;
         }
     }
-    auto value = detail::project_region_export(record, reference);
+    auto value = project_output_value(record, reference, target);
     if (auto* failure = std::get_if<Diagnostic>(&value)) { return InvalidOutput{std::move(*failure)}; }
     return std::get<DataValue>(std::move(value));
 }
@@ -836,7 +836,7 @@ private:
                 const auto mapping = std::ranges::find(flow.outputs, port.id, &OutputMapping::output);
                 if (mapping == flow.outputs.end()) { throw std::logic_error("Missing validated workflow output mapping."); }
                 if (const auto record = body_result(0, mapping->source.node)) {
-                    content = project_export(*record, mapping->source);
+                    content = project_export(*record, mapping->source, port.semantics);
                     if (auto* invalid = std::get_if<InvalidOutput>(&content)) {
                         auto& location = invalid->diagnostic.location;
                         location.solution = request().snapshot().solution().id;
@@ -1330,7 +1330,8 @@ Result<bool> collect_iteration(EngineRun& run, detail::LoopExecution& loop)
         const auto& source = std::ranges::find(loop.group->outputs, spec.output, &OutputMapping::output)->source;
         const auto record = run.body_result(*loop.frame, source.node);
         if (!record) { return error(ErrorCode::InputUnavailable, "Loop export has no invocation in this iteration.", run.request(), source.node); }
-        auto value = detail::project_region_export(*record, source);
+        const auto port = std::ranges::find(loop.group->interface.outputs, spec.output, &OutputDescriptor::id);
+        auto value = project_output_value(*record, source, port->semantics);
         if (const auto* bad = std::get_if<Diagnostic>(&value)) { return *bad; }
         traces.push_back({spec.output, source, record->data().identity});
         auto saved = loop.collect(spec, std::get<DataValue>(value));
@@ -1364,7 +1365,7 @@ Result<std::vector<OutputSlot>> group_outputs(EngineRun& run, const GroupBody& g
             return failure;
         }
         traces.push_back({port.id, mapping.source, record->data().identity});
-        auto value = project_export(*record, mapping.source);
+        auto value = project_export(*record, mapping.source, port.semantics);
         if (const auto* absent = std::get_if<NotProduced>(&value); absent && !allows_output_absence(port, absent->reason)) {
             auto failure = error(ErrorCode::InputUnavailable, "Group output producer did not produce a required value.", run.request(), mapping.source.node);
             failure.location.output = port.id;

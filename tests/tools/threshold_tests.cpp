@@ -5,6 +5,7 @@
 #include <visionpro/core/runtime_id_factory.hpp>
 #include <visionpro/core/schema_id_factory.hpp>
 #include <visionpro/infrastructure/file_resources.hpp>
+#include <visionpro/workflow/threshold_migration.hpp>
 #include <visionpro/workflow/workflow_engine.hpp>
 
 #include <algorithm>
@@ -64,6 +65,14 @@ struct Fixture {
     const ToolRegistry registry = take(ToolRegistry::create(visionpro::tools::vision::registrations()));
     const ToolTypeId type = key<ToolTypeId>("visionpro.image.threshold");
 
+    Binding choice(std::string_view name, std::string_view selected) const
+    {
+        const auto* tool = registry.find_descriptor(type);
+        const auto id = key<ParameterId>(name);
+        const auto parameter = std::ranges::find(tool->parameters, id, &ParameterDescriptor::id);
+        return {id, {take(ConfigValue::enumeration(parameter->type, key<EnumMemberId>(selected)))}};
+    }
+
     Node node(const RegionDefinition& roi, std::int64_t level, std::string_view mode, char suffix = '1') const
     {
         const auto* descriptor = registry.find_descriptor(type);
@@ -93,13 +102,15 @@ struct Fixture {
     }
 
     RunSubmission execute(const Solution& model, const ImageFrame& input,
-        std::shared_ptr<InvocationResourceProvider> files = {}) const
+        std::shared_ptr<InvocationResourceProvider> files = {}, const ImageFrame* mask = nullptr) const
     {
         const auto engine = take(WorkflowEngine::create(registry, std::move(files)));
         const auto snapshot_id = take(RuntimeIdFactory::from_value<ConfigSnapshotId>(1));
         const auto snapshot = take(ConfigSnapshot::capture(model, registry.descriptors(), {engine->session(), snapshot_id}));
+        std::vector<RunInput> inputs{{key<InputId>("image"), take(DataValue::image(input))}};
+        if (mask) { inputs.push_back({key<InputId>("mask_source"), take(DataValue::image(*mask))}); }
         const auto request = take(RunRequest::create(snapshot, WorkflowTarget{id<WorkflowId>()},
-            {{key<InputId>("image"), take(DataValue::image(input))}}, {TriggerKind::Manual, key<SchemaId>("s44.test")}));
+            inputs, {TriggerKind::Manual, key<SchemaId>("s44.test")}));
         auto submission = engine->submit(request);
         if (const auto* run = std::get_if<RunHandle>(&submission)) {
             const auto waited = take(run->wait(RunWaitTarget::Quiescence, std::chrono::steady_clock::now() + 5s));
@@ -145,7 +156,10 @@ const DataValue& produced(const NodeResult& result, std::string_view name)
 {
     const auto* slot = result.output(key<OutputId>(name));
     const auto* value = slot ? std::get_if<DataValue>(&slot->content) : nullptr;
-    check(value, "All three threshold outputs are available on success.");
+    if (!value) {
+        if (!result.data().diagnostics.empty()) { throw std::runtime_error(error_text(result.data().diagnostics.front())); }
+        throw std::runtime_error("Expected threshold output: " + std::string(name));
+    }
     return *value;
 }
 
@@ -386,6 +400,252 @@ void fixed_mask(const Fixture& fixture)
     const auto result = result_of(run, call);
     check(verify_outputs(result, input, roi.id, binary, members) == roi, "The effective ROI retains the fixed mask configuration.");
 }
+
+Binding integer(std::string_view name, int value)
+{ return {key<ParameterId>(name), {ConfigValue::integer(value)}}; }
+
+Binding real(std::string_view name, double value)
+{ return {key<ParameterId>(name), {take(ConfigValue::real(value))}}; }
+
+RunHandle run_binarization(const Fixture& fixture, const ImageFrame& input, const RegionDefinition& roi,
+    std::string_view method, std::vector<Binding> settings, const ImageFrame* mask, std::uint32_t version)
+{
+    const auto port = key<InputId>("image");
+    settings.push_back({port, {ScopedInputReference{id<WorkflowId>(), {}, port, {}}}});
+    const BindingTarget roi_target{key<ParameterId>("roi")};
+    if (std::ranges::find(settings, roi_target, &Binding::target) == settings.end()) {
+        settings.push_back({roi_target, {take(ConfigValue::region2d(roi))}});
+    }
+    settings.push_back(fixture.choice("method", method));
+    const auto mask_port = key<InputId>("mask_source");
+    if (mask) {
+        settings.push_back(fixture.choice("roi_mode", "Image"));
+        settings.push_back({mask_port, {ScopedInputReference{id<WorkflowId>(), {}, mask_port, {}}}});
+    }
+    Node node{id<NodeId>(), "Binarization", ToolConfiguration{fixture.type, version}, std::move(settings), {}};
+    auto model = fixture.solution(input, {std::move(node)});
+    if (mask) {
+        auto declaration = model.workflows.front().interface.inputs.front();
+        declaration.id = mask_port;
+        model.workflows.front().interface.inputs.push_back(std::move(declaration));
+        if (mask->image.coordinate_frame() != input.image.coordinate_frame()) {
+            model.coordinates.push_back(coordinates(mask->image.coordinate_frame()));
+        }
+        if (const auto* primary = std::get_if<RegionPrimitive>(&roi.source)) {
+            if (const auto* file = std::get_if<MaskConfig>(&primary->geometry)) {
+                model.workflows.front().nodes.front().resources.push_back({key<SchemaId>("mask"), file->resource});
+                model.resources.push_back({file->resource.id, "Inactive geometric mask", ResourceKind::Mask, ExternalFileResource{
+                    {PathBase::SolutionDirectory, "missing-geometric-mask.png", {}}, ResourceReadPolicy::PerInvocation, {}, {}}});
+            }
+        }
+    }
+    return accepted(fixture.execute(model, input, {}, mask));
+}
+
+NodeResult binarize(const Fixture& fixture, const ImageFrame& input, const RegionDefinition& roi,
+    std::string_view method, std::vector<Binding> settings = {}, const ImageFrame* mask = nullptr,
+    std::uint32_t version = threshold_config_version)
+{
+    const auto run = run_binarization(fixture, input, roi, method, std::move(settings), mask, version);
+    const auto progress = take(run.inspect());
+    const auto& node_progress = progress_of(progress, '1');
+    if (!node_progress.invocation && !progress.diagnostics.empty()) {
+        throw std::runtime_error(std::string(method) + ": " + error_text(progress.diagnostics.front()));
+    }
+    return result_of(run, node_progress);
+}
+
+void interval_and_masks(const Fixture& fixture)
+{
+    constexpr unsigned char source[]{20, 49, 50, 100, 150, 151, 220, 17};
+    auto input = image({8, 1, 8, mono8}, source);
+    input.frame = FrameId{id<ResourceId>(), 37};
+    input.acquisition = ImageAcquisitionInfo{"camera-A", "device", 37};
+    auto roi = region(camera(), AxisAlignedRect{1, 0, 6, 1});
+    roi.exclusions.push_back(RegionPrimitive{camera(), MeasurementUnit::Pixel, AxisAlignedRect{3, 0, 1, 1}});
+    const auto result = binarize(fixture, input, roi, "Hard", {integer("low_threshold", 50), integer("high_threshold", 150),
+        fixture.choice("outside", "Original")});
+    constexpr unsigned char expected[]{20, 0, 255, 100, 255, 0, 0, 17}, membership[]{0, 255, 255, 0, 255, 255, 255, 0};
+    expect_pixels(produced(result, "binary").as_image()->image, expected);
+    expect_pixels(produced(result, "mask_image").as_image()->image, membership);
+    check(produced(result, "binary").as_image()->acquisition == input.acquisition
+        && produced(result, "mask_image").as_image()->acquisition == input.acquisition,
+        "Both result images preserve the source frame acquisition metadata.");
+    expect_pixels(input.image, source);
+    check(std::ranges::equal(*produced(result, "image_data").as_binary(), expected), "Image bytes match the composed image.");
+    check(*produced(result, "image_width").as_int64() == 8 && *produced(result, "mask_height").as_int64() == 1
+        && *produced(result, "pixel_format").as_int64() == 17301505 && *produced(result, "module_status").as_int64() == 1
+        && *produced(result, "elapsed_ms").as_float64() >= 0, "Image metadata and per-invocation status are published.");
+    const auto inverse = binarize(fixture, input, roi, "Hard", {integer("low_threshold", 150), integer("high_threshold", 50)});
+    constexpr unsigned char inverted[]{0, 255, 0, 0, 0, 255, 255, 0};
+    expect_pixels(produced(inverse, "binary").as_image()->image, inverted);
+    const auto equal = binarize(fixture, input, region(camera(), FullImageRegion{}), "Hard",
+        {integer("low_threshold", 100), integer("high_threshold", 100)});
+    constexpr unsigned char single[]{0, 0, 0, 255, 0, 0, 0, 0};
+    expect_pixels(produced(equal, "binary").as_image()->image, single);
+}
+
+void local_and_automatic(const Fixture& fixture)
+{
+    constexpr unsigned char flat[]{80, 80, 255, 80, 80};
+    const auto input = image({5, 1, 5, mono8}, flat);
+    auto roi = region(camera(), FullImageRegion{});
+    roi.exclusions.push_back(RegionPrimitive{camera(), pixels, AxisAlignedRect{2, 0, 1, 1}});
+    constexpr unsigned char white[]{255, 255, 0, 255, 255}, black[]{0, 0, 0, 0, 0};
+    for (auto method : {"Mean", "Gaussian"}) {
+        for (std::string_view compare : {"GreaterEqual", "LessEqual", "Equal", "NotEqual"}) {
+            std::vector<Binding> parameters{fixture.choice("comparison", compare)};
+            if (std::string_view(method) == "Mean") {
+                parameters.push_back(integer("kernel_width", 15));
+                parameters.push_back(integer("kernel_height", 16));
+            }
+            const auto result = binarize(fixture, input, roi, method, parameters);
+            expect_pixels(produced(result, "binary").as_image()->image, compare == "NotEqual" ? std::span{black} : std::span{white});
+        }
+        constexpr unsigned char point[]{100, 100, 100, 100, 10, 100, 100, 100, 100};
+        const auto point_image = image({3, 3, 3, mono8}, point);
+        const auto result = binarize(fixture, point_image, region(camera(), FullImageRegion{}), method,
+            {fixture.choice("comparison", "LessEqual"), integer("offset", -50)});
+        constexpr unsigned char point_mask[]{0, 0, 0, 0, 255, 0, 0, 0, 0};
+        expect_pixels(produced(result, "binary").as_image()->image, point_mask);
+    }
+    constexpr unsigned char otsu[]{10, 11, 12, 13, 255, 255, 255, 255};
+    const auto auto_result = binarize(fixture, image({8, 1, 8, mono8}, otsu),
+        region(camera(), AxisAlignedRect{0, 0, 4, 1}), "Auto");
+    constexpr unsigned char split[]{0, 0, 255, 255, 0, 0, 0, 0};
+    expect_pixels(produced(auto_result, "binary").as_image()->image, split);
+    const auto bad = binarize(fixture, input, roi, "Gaussian", {integer("gaussian_kernel", 4)});
+    const auto* absent = bad.output(key<OutputId>("binary"));
+    check(bad.data().status == ExecutionStatus::Failed && *produced(bad, "module_status").as_int64() == 0
+        && (!absent || !std::holds_alternative<DataValue>(absent->content)),
+        "Invalid Gaussian parameters report failure with no stale image.");
+}
+
+void dynamic_mask(const Fixture& fixture)
+{
+    constexpr unsigned char gray[]{20, 100, 200, 120, 170}, mask_bytes[]{1, 255, 0, 2, 255};
+    const auto input = image({5, 1, 5, mono8}, gray);
+    const auto mask = image({5, 1, 5, mono8}, mask_bytes);
+    auto roi = region(camera(), AxisAlignedRect{0, 0, 1, 1});
+    roi.exclusions.push_back(RegionPrimitive{camera(), pixels, AxisAlignedRect{3, 0, 1, 1}});
+    const std::vector<Binding> settings{integer("low_threshold", 50), integer("high_threshold", 180),
+        fixture.choice("outside", "Original"), {key<ParameterId>("output_mask"), {ConfigValue::boolean(false)}}};
+    const auto result = binarize(fixture, input, roi, "Hard", settings, &mask);
+    constexpr unsigned char output[]{0, 255, 200, 120, 255}, members[]{255, 255, 0, 0, 255};
+    expect_pixels(produced(result, "binary").as_image()->image, output);
+    expect_pixels(produced(result, "roi_mask").as_raster_mask()->pixels, members);
+    expect_pixels(mask.image, mask_bytes);
+    for (const auto field : {"mask_image", "mask_width", "mask_height", "mask_pixel_format", "effective_roi"}) {
+        check(!result.output(key<OutputId>(field)), "Disabled mask outputs and unrepresentable geometry are not published.");
+    }
+    check(std::holds_alternative<NotProduced>(result.output(key<OutputId>("detection_box"))->content)
+        && !produced(result, "shield_string").as_string()->empty(), "Image ROI keeps shield geometry and has no synthetic detection box.");
+    auto stale = roi;
+    stale.source = InheritedRegion{id<WorkflowId>(), id<NodeId>('9'), key<OutputId>("effective_roi"), camera(), pixels};
+    const auto missing_primary = binarize(fixture, input, stale, "Hard", settings, &mask);
+    expect_pixels(produced(missing_primary, "binary").as_image()->image, output);
+    check(std::holds_alternative<InheritedRegion>(stale.source),
+        "The inactive geometric source is preserved in the draft and never resolved as a dependency.");
+    auto whole_region = settings;
+    whole_region.push_back({key<ParameterId>("roi"), {
+        OutputReference{id<WorkflowId>(), id<NodeId>('9'), key<OutputId>("effective_roi"), {}}}});
+    const auto unavailable = binarize(fixture, input, roi, "Hard", whole_region, &mask);
+    constexpr unsigned char unshielded[]{0, 255, 200, 255, 255};
+    expect_pixels(produced(unavailable, "binary").as_image()->image, unshielded);
+    const ResourceReference file{id<ResourceId>('8'), ResourceKind::Mask, {}};
+    stale.source = RegionPrimitive{camera(), pixels,
+        MaskConfig{file, camera(), 5, 1, mono8, {camera(), 5, 1, {}, MaskSampling::None}, {}}};
+    const auto missing_file = binarize(fixture, input, stale, "Hard", settings, &mask);
+    expect_pixels(produced(missing_file, "binary").as_image()->image, output);
+
+    const auto rejects_mask = [&](const ImageFrame& invalid, ErrorCode expected) {
+        const auto run = run_binarization(fixture, input, roi, "Hard", {}, &invalid, threshold_config_version);
+        const auto progress = take(run.inspect());
+        const auto& node = progress_of(progress, '1');
+        check(progress.status == ExecutionStatus::Failed, "An invalid mask fails the workflow.");
+        expect_code(progress, expected, id<NodeId>(), [](const DiagnosticLocation& location) {
+            return location.input == key<InputId>("mask_source");
+        });
+        if (expected == ErrorCode::UnsupportedPixelFormat) {
+            check(!node.invocation && progress.call_order.empty(), "Unsupported mask formats fail at binding before dispatch.");
+        } else {
+            const auto failed = result_of(run, node);
+            check(failed.data().status == ExecutionStatus::Failed && *produced(failed, "module_status").as_int64() == 0,
+                "Mask size, coordinates and empty-policy errors yield a failed invocation.");
+        }
+    };
+    rejects_mask(image({4, 1, 4, mono8}, mask_bytes), ErrorCode::InvalidMask);
+    const auto foreign = key<CoordinateSystemId>("s44.other");
+    rejects_mask({take(ImageHandle::copy({5, 1, 5, mono8}, std::as_bytes(std::span{mask_bytes}), foreign))},
+        ErrorCode::CoordinateMismatch);
+    constexpr unsigned char rgb[15]{}, empty[5]{};
+    rejects_mask(image({5, 1, 15, {PixelDepth::UInt8, ChannelOrder::RGB}}, rgb), ErrorCode::UnsupportedPixelFormat);
+    const auto blank = image({5, 1, 5, mono8}, empty);
+    rejects_mask(blank, ErrorCode::EmptyRegion);
+    roi.empty_policy = EmptyRegionPolicy::ValidEmptyOutput;
+    const auto permitted = binarize(fixture, input, roi, "Hard", settings, &blank);
+    expect_pixels(produced(permitted, "binary").as_image()->image, gray);
+}
+
+void sauvola_and_geometry(const Fixture& fixture)
+{
+    const auto full = region(camera(), FullImageRegion{});
+    const auto center = [&](std::span<const unsigned char> source, std::string_view polarity) {
+        const auto result = binarize(fixture, image({3, 3, 3, mono8}, source), full, "Sauvola",
+            {integer("sauvola_width", 3), integer("sauvola_height", 3), real("k", .2), real("r", 100),
+             fixture.choice("polarity", polarity)});
+        return produced(result, "image_data").as_binary()->at(4);
+    };
+    constexpr unsigned char dark[]{70,70,70,100,70,130,130,130,130}, bright[]{70,70,70,100,130,70,130,130,130};
+    constexpr unsigned char zero[9]{};
+    check(center(dark, "Bright") == 0 && center(bright, "Bright") == 255
+        && center(dark, "Dark") == 255 && center(bright, "Dark") == 0
+        && center(zero, "Dark") == 0 && center(zero, "Bright") == 0, "Sauvola uses both strict polarities.");
+    const auto sample = image({3, 3, 3, mono8}, dark);
+    const auto old = binarize(fixture, sample, full, "Sauvola",
+        {integer("kernel_width", 3), integer("kernel_height", 3), real("r", 100)}, nullptr, 2);
+    const auto independent = binarize(fixture, sample, full, "Sauvola",
+        {integer("kernel_width", 1), integer("kernel_height", 1), integer("sauvola_width", 3), integer("sauvola_height", 3),
+         real("r", 100)});
+    check(*produced(old, "image_data").as_binary() == *produced(independent, "image_data").as_binary()
+        && produced(independent, "image_data").as_binary()->at(4) == 0, "v2 windows migrate and new mean settings do not alter Sauvola.");
+
+    std::array<unsigned char, 81> ones{};
+    ones.fill(255);
+    const auto input = image({9, 9, 9, mono8}, ones);
+    auto box = region(camera(), RotatedRect{4, 4, 3, 2, std::numbers::pi / 6});
+    box.exclusions.push_back(RegionPrimitive{camera(), pixels, PolygonRegion{{{3,3}, {4,3}, {4,4}}}});
+    const auto result = binarize(fixture, input, box, "Auto");
+    const auto& rectangle = produced(result, "detection_box");
+    check(std::abs(*rectangle.field(key<FieldId>("angle"))->as_float64() - 30) < 1e-9
+        && *rectangle.field(key<FieldId>("width"))->as_float64() == 3, "Box angle is clockwise degrees.");
+    const auto& polygon = produced(result, "shield_polygons").elements()->at(0);
+    check(*polygon.field(key<FieldId>("count"))->as_int64() == 3
+        && polygon.field(key<FieldId>("points"))->elements()->at(2).as_point2d()->x == 4, "Shield vertices preserve drawing order.");
+    auto polygon_roi = region(camera(), PolygonRegion{{{1,1}, {7,1}, {7,7}, {1,7}}});
+    polygon_roi.exclusions.push_back(RegionPrimitive{camera(), pixels, AxisAlignedRect{1, 1, 1, 1}});
+    const auto polygon_result = binarize(fixture, input, polygon_roi, "Hard",
+        {{key<InputId>("shield_source"), {take(ConfigValue::string(*produced(result, "shield_string").as_string()))}}});
+    auto both = polygon_roi.exclusions;
+    both.insert(both.end(), box.exclusions.begin(), box.exclusions.end());
+    check(*produced(polygon_result, "polygon_string").as_string() == "1,1,7,1,7,7,1,7"
+        && produced(polygon_result, "effective_roi").as_region2d()->exclusions == both,
+        "A downstream node combines its local shield with the inherited shield in the original image frame.");
+    const auto shield_id = key<InputId>("shield_source");
+    const std::string_view mismatch = R"({"version":1,"coordinate_frame":"other","unit":"pixel","exclusions":[]})";
+    for (auto text : {std::string_view{"invalid shield"}, mismatch}) {
+        const auto failed = binarize(fixture, input, polygon_roi, "Hard", {{shield_id, {take(ConfigValue::string(text))}}});
+        check(failed.data().status == ExecutionStatus::Failed
+            && std::ranges::any_of(failed.data().diagnostics, [&](const auto& issue) {
+                return issue.location.input == shield_id && (text != mismatch || issue.code == ErrorCode::CoordinateMismatch);
+            }), "Malformed and foreign-frame shields fail at the shield_source input.");
+    }
+    const auto ring_result = binarize(fixture, input, region(camera(), SectorRingRegion{4, 4, 1, 3, 0, std::numbers::pi}), "Auto");
+    const auto& annulus = produced(ring_result, "roi_annulus");
+    check(*annulus.field(key<FieldId>("inner_diameter"))->as_float64() == 2
+        && *annulus.field(key<FieldId>("outer_diameter"))->as_float64() == 6
+        && *annulus.field(key<FieldId>("sweep_angle"))->as_float64() == 180, "Annulus exports diameters and degrees.");
+}
 } // namespace
 
 int main()
@@ -397,6 +657,10 @@ int main()
         rejected_inputs_and_empty_roi(fixture);
         frozen_inheritance(fixture);
         fixed_mask(fixture);
+        interval_and_masks(fixture);
+        dynamic_mask(fixture);
+        local_and_automatic(fixture);
+        sauvola_and_geometry(fixture);
         std::cout << "Real threshold workflow pixel, ROI, ownership and failure checks passed.\n";
         return 0;
     } catch (const std::exception& failure) {

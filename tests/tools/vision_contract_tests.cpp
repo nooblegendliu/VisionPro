@@ -50,7 +50,9 @@ void schemas()
     const auto registry = take(ToolRegistry::create(vision::registrations()));
     for (const auto& tool : tools) {
         take(validate_descriptor(tool));
-        check(tool.config_version == 1 && tool.schema.version == 1 && tool.schema.id.text() == tool.id.text(), "Tool Schema must be version 1.");
+        const auto version = tool.id.text() == "visionpro.image.threshold" ? 3u : 1u;
+        check(tool.config_version == version && tool.schema.version == version && tool.schema.id.text() == tool.id.text(),
+            "Each production tool advertises its supported configuration and schema versions.");
         take(registry.validate(tool));
     }
 

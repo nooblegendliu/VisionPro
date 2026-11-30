@@ -38,7 +38,7 @@ if(VISIONPRO_WITH_OPENCV)
         vision/read_file.cpp vision/read_file.hpp
         vision/roi.cpp vision/roi.hpp
         vision/roi_mask.cpp vision/roi_mask.hpp
-        vision/threshold.cpp vision/threshold.hpp
+        vision/threshold.cpp vision/threshold.hpp vision/threshold_geometry.cpp vision/threshold_geometry.hpp
         vision/blob.cpp vision/blob.hpp
     )
     target_include_directories(visionpro_vision_tools PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>")

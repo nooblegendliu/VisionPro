@@ -106,9 +106,7 @@ core::Result<SolutionDocument> load_solution(const fs::path& directory, const To
         std::vector<Diagnostic> diagnostics;
         auto solution = detail::decode_solution(detail::Reader{json, diagnostics});
         const bool complete = diagnostics.empty();
-        if (registry.find_descriptor(std::get<ToolTypeId>(SchemaIdFactory::parse<ToolTypeId>("visionpro.image.source")))) {
-            detail::migrate_image_sources(solution);
-        }
+        detail::migrate_persisted_tools(solution, &registry);
         auto diagnosed = diagnose_solution(solution, registry.descriptors());
         if (auto* failure = std::get_if<Diagnostic>(&diagnosed)) { return std::move(*failure); }
         const auto& edit = std::get<std::vector<Diagnostic>>(diagnosed);

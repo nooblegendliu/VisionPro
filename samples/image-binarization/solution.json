@@ -1,0 +1,480 @@
+{
+  "format": "visionpro.solution",
+  "format_version": 1,
+  "id": "b45b6fb3-6505-455b-ba03-000000000001",
+  "name": "图像二值化存图验证",
+  "revision": "1",
+  "coordinates": [
+    {
+      "id": "binarization.image",
+      "kind": "image",
+      "unit": "pixel",
+      "handedness": "left_handed",
+      "origin": {
+        "x": 0,
+        "y": 0
+      },
+      "x_axis": {
+        "x": 1,
+        "y": 0
+      },
+      "y_axis": {
+        "x": 0,
+        "y": -1
+      }
+    }
+  ],
+  "queues": [],
+  "variables": [],
+  "workflows": [
+    {
+      "id": "b45b6fb3-6505-455b-ba03-000000000002",
+      "name": "二值化存图",
+      "enabled": true,
+      "interface": {
+        "id": "binarization.workflow",
+        "version": 1,
+        "inputs": [],
+        "outputs": [],
+        "control_outputs": []
+      },
+      "entries": [
+        "b45b6fb3-6505-455b-ba03-000000000011"
+      ],
+      "nodes": [
+        {
+          "id": "b45b6fb3-6505-455b-ba03-000000000011",
+          "name": "图像源",
+          "enabled": true,
+          "join": "all_activated",
+          "configuration": {
+            "kind": "tool",
+            "type": "visionpro.image.source",
+            "config_version": 1
+          },
+          "bindings": [
+            {
+              "target": {
+                "kind": "parameter",
+                "id": "frame_origin"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "point2d"
+                    },
+                    "value": {
+                      "coordinate_frame": "binarization.image",
+                      "unit": "pixel",
+                      "x": 0,
+                      "y": 0
+                    }
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "parameter",
+                "id": "auto_next"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "bool"
+                    },
+                    "value": false
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            }
+          ],
+          "resources": [
+            {
+              "slot": "source",
+              "resource": {
+                "id": "b45b6fb3-6505-455b-ba03-000000000004",
+                "kind": "image",
+                "revision": null
+              }
+            }
+          ]
+        },
+        {
+          "id": "b45b6fb3-6505-455b-ba03-000000000012",
+          "name": "图像二值化",
+          "enabled": true,
+          "join": "all_activated",
+          "configuration": {
+            "kind": "tool",
+            "type": "visionpro.image.threshold",
+            "config_version": 3
+          },
+          "bindings": [
+            {
+              "target": {
+                "kind": "input",
+                "id": "image"
+              },
+              "sources": [
+                {
+                  "kind": "run_output",
+                  "value": {
+                    "workflow": "b45b6fb3-6505-455b-ba03-000000000002",
+                    "node": "b45b6fb3-6505-455b-ba03-000000000011",
+                    "output": {
+                      "kind": "port",
+                      "id": "image"
+                    },
+                    "selector": []
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "parameter",
+                "id": "roi"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "region2d"
+                    },
+                    "value": {
+                      "id": "b45b6fb3-6505-455b-ba03-000000000007",
+                      "coordinate_frame": "binarization.image",
+                      "unit": "pixel",
+                      "source": {
+                        "coordinate_frame": "binarization.image",
+                        "unit": "pixel",
+                        "kind": "primitive",
+                        "geometry": {
+                          "kind": "full_image"
+                        },
+                        "local_direction_radians": 0,
+                        "transform": null
+                      },
+                      "exclusions": [],
+                      "empty_policy": "error",
+                      "boundary_policy": "reject",
+                      "fill": null
+                    }
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "parameter",
+                "id": "low_threshold"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "int64"
+                    },
+                    "value": "50"
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "parameter",
+                "id": "high_threshold"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "int64"
+                    },
+                    "value": "150"
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            }
+          ],
+          "resources": []
+        },
+        {
+          "id": "b45b6fb3-6505-455b-ba03-000000000013",
+          "name": "输出图像",
+          "enabled": true,
+          "join": "all_activated",
+          "configuration": {
+            "kind": "tool",
+            "type": "visionpro.image.output",
+            "config_version": 1
+          },
+          "bindings": [
+            {
+              "target": {
+                "kind": "input",
+                "id": "image"
+              },
+              "sources": [
+                {
+                  "kind": "run_output",
+                  "value": {
+                    "workflow": "b45b6fb3-6505-455b-ba03-000000000002",
+                    "node": "b45b6fb3-6505-455b-ba03-000000000012",
+                    "output": {
+                      "kind": "port",
+                      "id": "binary"
+                    },
+                    "selector": []
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "parameter",
+                "id": "save_enabled"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "bool"
+                    },
+                    "value": true
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "parameter",
+                "id": "save_original"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "bool"
+                    },
+                    "value": true
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "parameter",
+                "id": "original_prefix"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "string"
+                    },
+                    "value": "binary"
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "parameter",
+                "id": "pixel_mode"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "enum",
+                      "schema": "visionpro.image.output.pixel_mode",
+                      "version": 1,
+                      "members": [
+                        {
+                          "id": "RGB24",
+                          "display_name": "RGB24"
+                        },
+                        {
+                          "id": "Mono8",
+                          "display_name": "Mono8"
+                        }
+                      ]
+                    },
+                    "value": "Mono8"
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "parameter",
+                "id": "file_format"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "enum",
+                      "schema": "visionpro.image.output.file_format",
+                      "version": 1,
+                      "members": [
+                        {
+                          "id": "PNG",
+                          "display_name": "PNG"
+                        },
+                        {
+                          "id": "JPEG",
+                          "display_name": "JPEG"
+                        },
+                        {
+                          "id": "BMP",
+                          "display_name": "BMP"
+                        }
+                      ]
+                    },
+                    "value": "BMP"
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            }
+          ],
+          "resources": [
+            {
+              "slot": "original_path",
+              "resource": {
+                "id": "b45b6fb3-6505-455b-ba03-000000000005",
+                "kind": "output_path",
+                "revision": null
+              }
+            }
+          ]
+        }
+      ],
+      "control_links": [
+        {
+          "id": "b45b6fb3-6505-455b-ba03-000000000021",
+          "source": "b45b6fb3-6505-455b-ba03-000000000011",
+          "output": null,
+          "target": "b45b6fb3-6505-455b-ba03-000000000012"
+        },
+        {
+          "id": "b45b6fb3-6505-455b-ba03-000000000022",
+          "source": "b45b6fb3-6505-455b-ba03-000000000012",
+          "output": null,
+          "target": "b45b6fb3-6505-455b-ba03-000000000013"
+        }
+      ],
+      "containment": [],
+      "control_exports": [],
+      "outputs": []
+    }
+  ],
+  "layouts": [
+    {
+      "workflow": "b45b6fb3-6505-455b-ba03-000000000002",
+      "nodes": [
+        {
+          "node": "b45b6fb3-6505-455b-ba03-000000000011",
+          "x": 0,
+          "y": 0
+        },
+        {
+          "node": "b45b6fb3-6505-455b-ba03-000000000012",
+          "x": 0,
+          "y": 120
+        },
+        {
+          "node": "b45b6fb3-6505-455b-ba03-000000000013",
+          "x": 0,
+          "y": 240
+        }
+      ]
+    }
+  ],
+  "resources": [
+    {
+      "id": "b45b6fb3-6505-455b-ba03-000000000004",
+      "kind": "image",
+      "name": "三级灰度与亮暗点",
+      "location": {
+        "kind": "external_file",
+        "path": {
+          "base": "solution_directory",
+          "path": "gray-levels.png",
+          "named_root": null
+        },
+        "revision": null,
+        "expected_sha256": null,
+        "read_policy": "per_invocation"
+      }
+    },
+    {
+      "id": "b45b6fb3-6505-455b-ba03-000000000005",
+      "kind": "output_path",
+      "name": "二值化结果目录",
+      "location": {
+        "kind": "output_path",
+        "directory": {
+          "base": "solution_directory",
+          "path": "results",
+          "named_root": null
+        },
+        "naming": "sequence_number",
+        "stem": "binary",
+        "extension": "bmp",
+        "overwrite": "unique_suffix",
+        "capacity_bytes": "16777216"
+      }
+    }
+  ]
+}

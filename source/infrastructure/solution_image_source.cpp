@@ -1,5 +1,7 @@
 #include "solution_image_source.hpp"
 #include "json_codec.hpp"
+#include <visionpro/core/tool_registry.hpp>
+#include <visionpro/workflow/threshold_migration.hpp>
 
 namespace visionpro::infrastructure::detail {
 namespace {
@@ -81,8 +83,13 @@ void migrate_image_source(workflow::Node& node, LegacyImageSource source)
     }
 }
 
-void migrate_image_sources(workflow::Solution& solution)
+void migrate_persisted_tools(workflow::Solution& solution, const core::ToolRegistry* registry)
 {
+    if (!registry || supports_current_threshold(registry->descriptors())) {
+        auto converted = migrate_thresholds(solution);
+        if (auto* failure = std::get_if<Diagnostic>(&converted)) { throw CodecError{std::move(*failure)}; }
+    }
+    if (registry && !registry->find_descriptor(key<ToolTypeId>("visionpro.image.source"))) { return; }
     for (auto& flow : solution.workflows) {
         for (auto& node : flow.nodes) {
             if (const auto kind = legacy_image_source(node)) {

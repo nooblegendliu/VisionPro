@@ -21,6 +21,7 @@ public:
 
     bool edit_draft(const QString& label, const DraftEdit& edit);
     bool set_class_palette(const core::NodeId& node, workflow::ClassPalette palette);
+    bool edit_threshold_display(core::WorkflowId flow, core::NodeId node, const std::function<void(workflow::ThresholdDisplay&)>& change);
     void set_editing_enabled(bool enabled);
     bool show_available_ports(const QtNodes::NodeGraphicsObject& node) const;
     bool add_workflow(std::string name);

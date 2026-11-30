@@ -4,6 +4,7 @@
 #include <QGraphicsPathItem>
 #include <QGraphicsPixmapItem>
 #include <QGraphicsRectItem>
+#include <QGraphicsSimpleTextItem>
 #include <QGraphicsScene>
 #include <QKeyEvent>
 #include <QMouseEvent>
@@ -53,7 +54,7 @@ Result<QImage> copy_rows(const ImageHandle& image, QImage::Format format)
     return copy;
 }
 
-Result<QPixmap> mask_pixmap(const RasterMask& mask, const ImageHandle& image)
+Result<QPixmap> mask_pixmap(const RasterMask& mask, const ImageHandle& image, QRgb member_color)
 {
     const auto checked = validate_raster_mask(mask, image);
     if (const auto* invalid = std::get_if<Diagnostic>(&checked)) { return *invalid; }
@@ -66,7 +67,6 @@ Result<QPixmap> mask_pixmap(const RasterMask& mask, const ImageHandle& image)
     auto copied = copy_rows(mask.pixels, QImage::Format_Indexed8);
     if (const auto* invalid = std::get_if<Diagnostic>(&copied)) { return *invalid; }
     auto& indexed = std::get<QImage>(copied);
-    constexpr QRgb member_color = qRgba(16, 211, 166, 100);
     QList<QRgb> palette(256, qRgba(0, 0, 0, 0));
     for (int i = 0; i < palette.size(); ++i) {
         const bool member = mask.valid_pixels.mode == MaskValueMode::NonZero
@@ -184,6 +184,13 @@ Result<std::monostate> validate_blob(const ImageHandle& image, const BlobAnnotat
 
 } // namespace
 
+QColor overlay_color(const core::DisplayItemStyle& style, const char* fallback, bool ok)
+{
+    const auto& status = ok ? style.ok_color : style.ng_color;
+    const auto& color = status.empty() ? style.color : status;
+    return QColor(color.empty() ? QString::fromLatin1(fallback) : QString::fromStdString(color));
+}
+
 core::Result<QImage> to_display_image(const core::ImageHandle& image)
 {
     if (image.format() == mono8) { return copy_rows(image, QImage::Format_Grayscale8); }
@@ -220,6 +227,8 @@ ImageView::ImageView(QWidget* parent)
     drawing_item_ = display_scene->addRect({}, overlay_pen(QColor(245, 247, 251), 1, Qt::DashLine));
     drawing_item_->setZValue(5);
     drawing_item_->hide();
+    caption_item_ = display_scene->addSimpleText({});
+    caption_item_->setZValue(4);
 }
 
 core::Result<std::monostate> ImageView::set_image(const core::ImageHandle& image, const QList<QRgb>& palette, bool same_source)
@@ -263,6 +272,44 @@ core::Result<std::monostate> ImageView::recolor_labels(const QList<QRgb>& palett
     const auto pixmap = QPixmap::fromImage(labels_);
     if (pixmap.isNull()) { return error(ErrorCode::InvalidImage, "Qt could not recolor the class raster."); }
     image_item_->setPixmap(pixmap);
+    return std::monostate{};
+}
+
+void ImageView::set_roi_visible(bool visible)
+{
+    roi_visible_ = visible;
+    inclusion_item_->setVisible(visible && display_.detection.visible);
+    exclusions_item_->setVisible(visible && display_.shields.visible);
+    mask_item_->setVisible(visible && display_.mask.visible);
+}
+
+core::Result<std::monostate> ImageView::set_threshold_display(const workflow::ThresholdDisplay& display, bool ok,
+    std::optional<QPointF> caption_position)
+{
+    const auto mask_color = overlay_color(display.mask.style, "#10D3A6", ok);
+    if (image_ && displayed_mask_ && mask_color != overlay_color(display_.mask.style, "#10D3A6", display_ok_)) {
+        auto pixmap = mask_pixmap(*displayed_mask_, *image_, mask_color.rgb());
+        if (auto* failure = std::get_if<Diagnostic>(&pixmap)) { return *failure; }
+        mask_item_->setPixmap(std::get<QPixmap>(std::move(pixmap)));
+    }
+    display_ = display;
+    display_ok_ = ok;
+    const auto outline_style = [&](QGraphicsPathItem* item, const DisplayItemStyle& style, const char* fallback, Qt::PenStyle line) {
+        item->setPen(overlay_pen(overlay_color(style, fallback, ok), style.thickness, line));
+        item->setOpacity(style.opacity / 100.0);
+    };
+    outline_style(inclusion_item_, display.detection.style, "#FFD155", Qt::SolidLine);
+    outline_style(exclusions_item_, display.shields.style, "#FB7C87", Qt::DashLine);
+    mask_item_->setOpacity(display.mask.style.opacity / 100.0);
+    caption_item_->setText(QString::fromStdString(display.caption));
+    caption_item_->setVisible(caption_position.has_value() && display.text.visible && !display.caption.empty());
+    caption_item_->setBrush(overlay_color(display.text.style, "#FFFFFF", ok));
+    caption_item_->setOpacity(display.text.style.opacity / 100.0);
+    auto font = this->font();
+    font.setPixelSize(display.font_size);
+    caption_item_->setFont(font);
+    if (caption_position) { caption_item_->setPos(*caption_position + QPointF(pixel_edge, pixel_edge)); }
+    set_roi_visible(roi_visible_);
     return std::monostate{};
 }
 
@@ -320,7 +367,8 @@ core::Result<std::monostate> ImageView::set_overlays(
 
     QPixmap mask;
     if (member_mask) {
-        auto converted = mask_pixmap(*member_mask, *image_);
+        const auto color = append ? qRgba(16, 211, 166, 100) : overlay_color(display_.mask.style, "#10D3A6", display_ok_).rgb();
+        auto converted = mask_pixmap(*member_mask, *image_, color);
         if (const auto* invalid = std::get_if<Diagnostic>(&converted)) { return *invalid; }
         mask = std::get<QPixmap>(std::move(converted));
     }
@@ -339,6 +387,7 @@ core::Result<std::monostate> ImageView::set_overlays(
         qDeleteAll(extra_masks_);
         extra_masks_.clear();
         mask_item_->setPixmap(mask);
+        displayed_mask_ = member_mask;
     }
     inclusion_item_->setPath(inclusion);
     exclusions_item_->setPath(exclusions);
@@ -626,6 +675,8 @@ void ImageView::clear_overlays()
     qDeleteAll(extra_masks_);
     extra_masks_.clear();
     mask_item_->setPixmap({});
+    displayed_mask_.reset();
+    (void)set_threshold_display({}, true);
     inclusion_item_->setPath({});
     exclusions_item_->setPath({});
     blob_bounds_item_->setPath({});

@@ -135,4 +135,8 @@ private:
     std::shared_ptr<const NodeResultData> data_;
 };
 
+// Read a published result without executing a producer. The selector must use resolved indices.
+[[nodiscard]] core::Result<core::DataValue> project_output_value(const NodeResult& record,
+    const OutputReference& source, const core::ValueSemantics& target = {});
+
 } // namespace visionpro::workflow

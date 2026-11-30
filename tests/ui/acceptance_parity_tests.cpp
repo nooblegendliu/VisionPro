@@ -120,9 +120,17 @@ void wait_for_file(EditorWindow& window)
         "The editor file action did not finish.");
 }
 
-QPushButton* inspector_button(EditorWindow& window, const char* name, const QString& target)
+QPushButton* inspector_button(EditorWindow& window, const char* name, const QString& target, const QString& page = {})
 {
     action(window, "showProperties").trigger();
+    if (!page.isEmpty()) {
+        auto* tabs = window.findChild<QTabBar*>("moduleConfigTabs");
+        if (!tabs || !tabs->isVisible()) { return nullptr; }
+        int tab = 0;
+        while (tab < tabs->count() && tabs->tabText(tab) != page) { ++tab; }
+        if (tab == tabs->count() || !tabs->isTabVisible(tab)) { return nullptr; }
+        if (tabs->currentIndex() != tab) { QTest::mouseClick(tabs, Qt::LeftButton, {}, tabs->tabRect(tab).center()); }
+    }
     for (auto* button : window.findChildren<QPushButton*>(QString::fromLatin1(name))) {
         if (button->isVisible() && button->property("bindingTarget").toString() == target) { return button; }
     }
@@ -138,11 +146,11 @@ QPushButton* ok_button(QDialog& dialog)
 using DialogStep = std::function<QPushButton*(QDialog&)>;
 
 void drive_dialog(EditorWindow& window, const char* name, const QString& target,
-    std::initializer_list<DialogStep> steps)
+    std::initializer_list<DialogStep> steps, const QString& page = {})
 {
     QPushButton* start = nullptr;
     require(QTest::qWaitFor([&] {
-        start = inspector_button(window, name, target);
+        start = inspector_button(window, name, target, page);
         return start && start->isEnabled();
     }, 3000), "The inspector target did not become available: " + target.toStdString());
     auto next = steps.begin();
@@ -476,7 +484,7 @@ void apply_semantic_edits(EditorWindow& window, const json& workflows)
             if (!constant) { return nullptr; }
             constant->setTextValue(QStringLiteral("150"));
             return ok_button(dialog);
-        }, accept_binding});
+        }, accept_binding}, QStringLiteral("运行参数"));
 
     reveal(inherited, inherited.at("blob_node_id"));
     drive_dialog(window, "editRegion", QStringLiteral("roi"), {[](QDialog& dialog) -> QPushButton* {
@@ -1868,7 +1876,7 @@ void AcceptanceParityTests::compares_saved_blob_loop()
                 if (!field) { return nullptr; }
                 field->setTextValue(QStringLiteral("255"));
                 return ok_button(dialog);
-            }, accept_binding});
+            }, accept_binding}, QStringLiteral("运行参数"));
         action(window, "saveSolution").trigger();
         wait_for_file(window);
         compare(0);
@@ -1946,7 +1954,7 @@ void AcceptanceParityTests::compares_saved_loop_in_group()
                 if (!value) { return nullptr; }
                 value->setTextValue(QStringLiteral("255"));
                 return ok_button(dialog);
-            }, accept_binding});
+            }, accept_binding}, QStringLiteral("运行参数"));
         action(window, "saveSolution").trigger();
         wait_for_file(window);
         compare(true);

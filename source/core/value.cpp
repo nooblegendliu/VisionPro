@@ -1,4 +1,5 @@
 #include <visionpro/core/value.hpp>
+#include <visionpro/core/schema_id_factory.hpp>
 #include <visionpro/core/text.hpp>
 #include "class_map_validation.hpp"
 
@@ -116,6 +117,15 @@ const std::optional<SchemaId>& DataType::schema_id() const noexcept { return nod
 std::uint32_t DataType::schema_version() const noexcept { return node_->version; }
 const std::vector<EnumMember>& DataType::enum_members() const noexcept { return node_->members; }
 const std::vector<FieldSchema>& DataType::fields() const noexcept { return node_->fields; }
+
+const std::vector<FieldSchema>& DataType::selectable_fields() const
+{
+    if (kind() != TypeKind::Point2D) { return fields(); }
+    static const std::vector<FieldSchema> coordinates{
+        {std::get<FieldId>(SchemaIdFactory::parse<FieldId>("x")), real()},
+        {std::get<FieldId>(SchemaIdFactory::parse<FieldId>("y")), real()}};
+    return coordinates;
+}
 
 bool DataType::operator==(const DataType& other) const
 {
@@ -293,6 +303,18 @@ const BasicValue<Domain>* BasicValue<Domain>::field(const FieldId& id) const noe
     if (values == nullptr) { return nullptr; }
     const auto found = std::ranges::find(*values, id, &BasicFieldValue<Domain>::id);
     return found == values->end() ? nullptr : &found->value;
+}
+
+template <ValueDomain Domain>
+std::optional<BasicValue<Domain>> BasicValue<Domain>::select_field(const FieldId& id) const
+{
+    if (const auto* member = field(id)) { return *member; }
+    if (const auto* point = as_point2d()) {
+        // Point construction already guarantees finite coordinates.
+        if (id.text() == "x") { return std::get<BasicValue>(real(point->x)); }
+        if (id.text() == "y") { return std::get<BasicValue>(real(point->y)); }
+    }
+    return std::nullopt;
 }
 
 template <ValueDomain Domain>

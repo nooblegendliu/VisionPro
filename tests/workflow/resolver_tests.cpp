@@ -286,6 +286,55 @@ void resolver_values()
             && failed->diagnostic.location.input == input_id() && !failed->diagnostic.location.path.empty(), "selector failure locates consumer target and structured path");
     }
 
+    const auto points = key<FieldId>("points");
+    const auto polygon = take(DataType::record(key<SchemaId>("resolver.polygon"), 1, {{points, DataType::list(DataType::point2d())}}));
+    const auto frame = key<CoordinateSystemId>("image");
+    const Point2D vertex{frame, MeasurementUnit::Pixel, 12.5, -4.25};
+    const auto vertices = take(DataValue::list(DataType::point2d(), {take(DataValue::point2d(vertex))}));
+    const auto polygons = take(DataValue::list(polygon, {take(DataValue::record(polygon, {{points, vertices}}))}));
+    f = fixture(polygons.type(), DataType::real());
+    f.solution.coordinates.push_back({frame, CoordinateKind::Image, MeasurementUnit::Pixel,
+        {0, 0}, {1, 0}, {0, -1}, Handedness::LeftHanded});
+    Selector vertex_path{ElementSelection{0}, FieldSelection{points}, ElementSelection{0}};
+    const auto bind_vertex = [&](std::string_view axis) {
+        auto path = vertex_path;
+        if (!axis.empty()) { path.emplace_back(FieldSelection{key<FieldId>(axis)}); }
+        f.consumer().bindings[0].sources = {f.output(1, std::move(path))};
+    };
+    for (const auto axis : {"x", "y"}) {
+        bind_vertex(axis);
+        Harness selected_coordinate(f);
+        selected_coordinate.put(polygons);
+        const auto value = selected_coordinate.resolve();
+        if (const auto* result = resolved(value, "A nested vertex coordinate can bind to Float64")) {
+            check(result->value.as_float64() && *result->value.as_float64() == (std::string_view(axis) == "x" ? vertex.x : vertex.y),
+                "Projection preserves the signed subpixel coordinate.");
+            check(std::get<ResultTrace>(result->sources.front().origin).reference.selector
+                == std::get<OutputReference>(f.consumer().bindings.front().sources.front()).selector,
+                "The trace preserves both list indices and the selected axis.");
+        }
+    }
+    f.input().semantics.unit = MeasurementUnit::Millimetre;
+    Harness incompatible_coordinate(f);
+    incompatible_coordinate.put(polygons);
+    const auto incompatible = incompatible_coordinate.resolve();
+    const auto* mismatch = std::get_if<BindingFailure>(&incompatible);
+    check(mismatch && mismatch->diagnostic.code == ErrorCode::CoordinateMismatch,
+        "Selecting a pixel coordinate cannot silently reinterpret it in millimeters.");
+    f.input().semantics = {};
+    bind_vertex("z");
+    const auto bad_axis = validate_solution(f.solution, f.tools);
+    check(std::get<Diagnostic>(bad_axis).code == ErrorCode::UnknownField, "Point2D rejects an undeclared coordinate.");
+    bind_vertex("");
+    f.input().type = DataType::point2d();
+    Harness whole_point(f);
+    whole_point.put(polygons);
+    const auto whole = whole_point.resolve();
+    if (const auto* result = resolved(whole, "Existing whole-point subscriptions remain valid")) {
+        check(result->value.as_point2d() && *result->value.as_point2d() == vertex,
+            "Selecting the whole vertex preserves the frame, unit and coordinates.");
+    }
+
     f = fixture(DataType::integer(), DataType::optional(DataType::integer()));
     f.consumer().bindings[0].conversion = ConversionKind::WrapOptional;
     Harness wrapped(f); wrapped.put(DataValue::integer(8));

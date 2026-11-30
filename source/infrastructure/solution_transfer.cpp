@@ -264,7 +264,7 @@ core::Result<SolutionTransferResult> transfer_solution(const fs::path& destinati
         } else if (operation != SolutionTransfer::SaveAs) {
             return error(ErrorCode::InvalidModel, draft.id, "The solution transfer operation is invalid.");
         }
-        detail::migrate_image_sources(model);
+        detail::migrate_persisted_tools(model);
         auto assets = asset_directory();
         if (auto* failure = std::get_if<Diagnostic>(&assets)) { return std::move(*failure); }
         auto resolved = source ? detail::resource_paths(source->directory(), source->resource_roots())

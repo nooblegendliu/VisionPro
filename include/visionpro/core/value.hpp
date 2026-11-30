@@ -59,6 +59,8 @@ public:
     [[nodiscard]] std::uint32_t schema_version() const noexcept;
     [[nodiscard]] const std::vector<EnumMember>& enum_members() const noexcept;
     [[nodiscard]] const std::vector<FieldSchema>& fields() const noexcept;
+    // Fields available to a binding, including the x and y projections of a Point2D.
+    [[nodiscard]] const std::vector<FieldSchema>& selectable_fields() const;
     [[nodiscard]] bool operator==(const DataType& other) const;
 
 private:
@@ -122,6 +124,7 @@ public:
     [[nodiscard]] const std::vector<BasicValue>* elements() const noexcept;
     [[nodiscard]] const std::vector<BasicFieldValue<Domain>>* fields() const noexcept;
     [[nodiscard]] const BasicValue* field(const FieldId& id) const noexcept;
+    [[nodiscard]] std::optional<BasicValue> select_field(const FieldId& id) const;
     [[nodiscard]] const BasicValue* optional_value() const noexcept;
     [[nodiscard]] bool operator==(const BasicValue& other) const;
 

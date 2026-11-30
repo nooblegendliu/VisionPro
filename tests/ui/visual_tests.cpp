@@ -1,6 +1,8 @@
 #include "control_scene.hpp"
 #include "editor_window.hpp"
 #include "image_panel.hpp"
+#include "image_source_fields.hpp"
+#include <visionpro/workflow/copy.hpp>
 #include "run_image.hpp"
 #include "run_panel.hpp"
 #include "tool_catalog.hpp"
@@ -9,6 +11,7 @@
 #include <visionpro/core/id_factory.hpp>
 #include <visionpro/core/runtime_id_factory.hpp>
 #include <visionpro/core/schema_id_factory.hpp>
+#include <visionpro/infrastructure/region_text.hpp>
 #include <visionpro/workflow/workflow_session.hpp>
 
 #include <QAction>
@@ -17,6 +20,8 @@
 #include <QComboBox>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QGraphicsSimpleTextItem>
+#include <QDir>
 #include <QDockWidget>
 #include <QFileDialog>
 #include <QGraphicsPathItem>
@@ -33,12 +38,14 @@
 #include <QTemporaryDir>
 #include <QTest>
 #include <QTimer>
+#include <QToolButton>
 #include <QTreeWidget>
 #include <QUndoStack>
 
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace visionpro::ui {
@@ -139,6 +146,7 @@ class VisualTests final : public QObject {
 
 private slots:
     void fixed_geometry_matches_s4_outputs();
+    void displays_binarized_image_and_roi_mask_separately();
     void mask_resources_and_boundary_policy();
     void edits_and_reloads_shape_members_data();
     void edits_and_reloads_shape_members();
@@ -222,6 +230,217 @@ void VisualTests::displays_the_actual_dynamically_selected_group_image()
         QCOMPARE(shown, view->transform()); // Same image geometry, different resolved list element.
         view->zoom_by(2);
     }
+}
+
+void VisualTests::displays_binarized_image_and_roi_mask_separately()
+{
+    QTemporaryDir temporary;
+    QVERIFY(temporary.isValid());
+    const auto registry = take(app::make_tool_registry());
+    const fs::path directory{temporary.path().toStdU16String()};
+    const auto sample = fixture.parent_path() / "image-binarization";
+    for (const auto file : {"solution.json", "gray-levels.png"}) { QVERIFY(fs::copy_file(sample / file, directory / file)); }
+    const auto document = take(load_solution(directory, registry));
+    const auto& flow = document.solution().workflows.front();
+    const auto node = std::ranges::find_if(flow.nodes, [](const Node& n) { return is_image_threshold(&n); });
+    QVERIFY(node != flow.nodes.end());
+    const auto execution = take(open_solution_execution(document, registry));
+    const auto request = take(RunRequest::create(execution.snapshot, WorkflowTarget{flow.id}, {},
+        {TriggerKind::Manual, key<SchemaId>("test.ui.binarization")}));
+    const auto submission = execution.engine->submit(request);
+    const auto* run = std::get_if<RunHandle>(&submission);
+    QVERIFY2(run, run ? "" : std::get<RunRejected>(submission).diagnostic.message.c_str());
+    const auto waited = take(run->wait(RunWaitTarget::Quiescence, std::chrono::steady_clock::now() + 10s));
+    QCOMPARE(waited.progress.status, ExecutionStatus::Succeeded);
+    take(document.flush_image_archive());
+    const QDir results(temporary.filePath("results"));
+    const auto files = results.entryList({"*.bmp"}, QDir::Files);
+    QCOMPARE(files.size(), 1);
+    const QImage saved(results.filePath(files.front()));
+    QVERIFY(!saved.isNull());
+    const auto result = run_result(*run, waited.progress, node->id);
+    QCOMPARE(result.data().status, ExecutionStatus::Succeeded);
+    const auto sources = workspace_image_sources(*run, result);
+    QCOMPARE(sources.size(), 2U);
+    ImagePanel panel;
+    panel.show();
+    auto* toggle = panel.findChild<QToolButton*>("showDetectionRoi");
+    QVERIFY(toggle);
+    const auto binary = key<OutputId>("binary");
+    const auto mask = key<OutputId>("mask_image");
+    for (const auto& output : {binary, mask}) {
+        const auto entry = std::ranges::find(sources, std::optional{output}, &WorkspaceImageSource::output);
+        QVERIFY(entry != sources.end());
+        QVERIFY(!take(workspace_thumbnail(*run, *entry, document.solution())).isNull());
+        take(show_run_image(panel, *run, result.data().identity.invocation, output, &document.solution(), true));
+        const auto& pixels = std::get<DataValue>(result.output(output)->content).as_image()->image;
+        QVERIFY(panel.frame() && *panel.frame() == pixels);
+        QCOMPARE(toggle->isVisible(), output == binary);
+        if (output == binary) {
+            QCOMPARE(saved.size(), QSize(static_cast<int>(pixels.width()), static_cast<int>(pixels.height())));
+            for (int y = 0; y < saved.height(); ++y) {
+                const auto row = take(pixels.row(static_cast<std::size_t>(y)));
+                for (int x = 0; x < saved.width(); ++x) {
+                    QCOMPARE(qGray(saved.pixel(x, y)), std::to_integer<int>(row[static_cast<std::size_t>(x)]));
+                }
+            }
+            auto styled = document.solution();
+            auto& positions = styled.layouts.front().nodes;
+            const auto placement = std::ranges::find(positions, node->id, &NodePlacement::node);
+            QVERIFY(placement != positions.end());
+            auto& display = placement->threshold_display.emplace();
+            display.detection.style.ok_color = "#31ab62";
+            display.detection.style.thickness = 4;
+            display.detection.style.opacity = 53;
+            display.mask.visible = false;
+            display.caption = "Part A";
+            display.font_size = 18;
+            display.text_x = 3;
+            display.text_y = 2;
+            const auto hidden_thumb = take(workspace_thumbnail(*run, *entry, styled));
+            const auto background = qGray(saved.pixel(0, 0));
+            QCOMPARE(hidden_thumb.pixel(0, 0), qRgb(background, background, background));
+            display.mask.visible = true;
+            display.mask.style.ok_color = "#c80064";
+            display.mask.style.opacity = 100;
+            QCOMPARE(take(workspace_thumbnail(*run, *entry, styled)).pixel(0, 0), qRgb(200, 0, 100));
+            display.mask.style.opacity = 50;
+            const auto tinted = take(workspace_thumbnail(*run, *entry, styled)).pixel(0, 0);
+            QVERIFY(std::abs(qRed(tinted) - (200 + background) / 2) <= 1);
+            QVERIFY(std::abs(qBlue(tinted) - (100 + background) / 2) <= 1);
+            display.mask.visible = false;
+            const auto save = save_solution(document, styled);
+            const auto* save_error = std::get_if<Diagnostic>(&save);
+            QVERIFY2(!save_error, save_error ? save_error->message.c_str() : "");
+            const auto reload = load_solution(directory, registry);
+            const auto* load_error = std::get_if<Diagnostic>(&reload);
+            QVERIFY2(!load_error, load_error ? load_error->message.c_str() : "");
+            const auto reloaded = std::get<SolutionDocument>(reload);
+            QVERIFY(find_placement(reloaded.solution(), flow.id, node->id)->threshold_display == display);
+            take(panel.refresh_display(reloaded.solution()));
+            bool saw_outline = false, saw_caption = false, hid_mask = false;
+            for (auto* item : panel.findChild<ImageView*>()->scene()->items()) {
+                if (const auto* path = dynamic_cast<QGraphicsPathItem*>(item); path && path->zValue() == 2) {
+                    saw_outline = path->isVisible() && path->pen().color() == QColor("#31ab62")
+                        && path->pen().width() == 4 && qFuzzyCompare(path->opacity(), 0.53);
+                }
+                if (const auto* caption = dynamic_cast<QGraphicsSimpleTextItem*>(item)) {
+                    saw_caption = caption->isVisible() && caption->text() == QStringLiteral("Part A")
+                        && caption->font().pixelSize() == 18 && caption->pos() == QPointF(2.5, 1.5);
+                }
+                if (item->zValue() == 1 && dynamic_cast<QGraphicsPixmapItem*>(item)) { hid_mask = !item->isVisible(); }
+            }
+            QVERIFY(saw_outline && saw_caption && hid_mask);
+            const auto source = std::ranges::find_if(flow.nodes, [](const Node& n) { return is_image_source(&n); });
+            QVERIFY(source != flow.nodes.end());
+            display.text_x_source = IndexOutputReference{flow.id, node->id, key<OutputId>("detection_box"),
+                {FieldSelection{key<FieldId>("center")}, FieldSelection{key<FieldId>("x")}}};
+            display.text_y_source = IndexOutputReference{flow.id, source->id, key<OutputId>("image_height"), {}};
+            styled.revision = reloaded.solution().revision;
+            take(save_solution(reloaded, styled));
+            const auto with_sources = take(load_solution(directory, registry));
+            QVERIFY(find_placement(with_sources.solution(), flow.id, node->id)->threshold_display == display);
+            const auto copy = take(clone_solution(with_sources.solution(), ExternalReferencePolicy::Reject));
+            const auto copied_flow = copy.identities.workflows.at(flow.id);
+            const auto copied_node = copy.identities.nodes.at(node->id);
+            const auto& copied = *find_placement(copy.solution, copied_flow, copied_node)->threshold_display;
+            QVERIFY(copied.text_x_source->workflow == copied_flow && copied.text_x_source->node == copied_node);
+            QVERIFY(copied.text_y_source->node == copy.identities.nodes.at(source->id));
+            QVERIFY(copied.text_x_source->selector == display.text_x_source->selector);
+            const auto caption = [&]() -> QGraphicsSimpleTextItem* {
+                for (auto* item : panel.findChild<ImageView*>()->scene()->items()) {
+                    if (auto* text = dynamic_cast<QGraphicsSimpleTextItem*>(item)) { return text; }
+                }
+                return nullptr;
+            };
+            take(panel.refresh_display(with_sources.solution()));
+            const auto box = std::get<DataValue>(result.output(key<OutputId>("detection_box"))->content);
+            const auto cx = box.field(key<FieldId>("center"))->as_point2d()->x;
+            QVERIFY(caption() && caption()->isVisible());
+            QCOMPARE(caption()->pos(), QPointF(cx - 0.5, saved.height() - 0.5));
+
+            const auto other = directory / "circle";
+            QVERIFY(fs::create_directory(other));
+            for (const auto file : {"solution.json", "gray-levels.png"}) { QVERIFY(fs::copy_file(directory / file, other / file)); }
+            const auto alternate = take(load_solution(other, registry));
+            auto circular = alternate.solution();
+            auto& next_node = *std::ranges::find(circular.workflows.front().nodes, node->id, &Node::id);
+            auto circle = *source_value(next_node, "roi")->as_region2d();
+            circle.source = RegionPrimitive{circle.coordinate_frame, circle.unit, CircleRegion{4, 4, 3}};
+            set_source_value(next_node, "roi", take(ConfigValue::region2d(circle)));
+            take(save_solution(alternate, circular));
+            const auto circular_doc = take(load_solution(other, registry));
+            const auto changed = take(open_solution_execution(circular_doc, registry));
+            const auto next = take(RunRequest::create(changed.snapshot, WorkflowTarget{flow.id}, {}, request.trigger()));
+            const auto later = std::get<RunHandle>(changed.engine->submit(next));
+            const auto later_progress = take(later.wait(RunWaitTarget::Quiescence, std::chrono::steady_clock::now() + 10s)).progress;
+            QCOMPARE(later_progress.status, ExecutionStatus::Succeeded);
+            const auto later_result = run_result(later, later_progress, node->id);
+            take(show_run_image(panel, later, later_result.data().identity.invocation, binary, &styled, true));
+            QVERIFY(caption() && !caption()->isVisible());
+            take(show_run_image(panel, *run, result.data().identity.invocation, binary, &styled, true));
+            QVERIFY(caption()->isVisible());
+            QCOMPARE(caption()->pos(), QPointF(cx - 0.5, saved.height() - 0.5));
+            toggle->click();
+            const auto items = panel.findChild<ImageView*>()->scene()->items();
+            QVERIFY(std::ranges::none_of(items, [](const QGraphicsItem* item) {
+                const auto* path = dynamic_cast<const QGraphicsPathItem*>(item);
+                return path && path->isVisible() && !path->path().isEmpty();
+            }));
+            QVERIFY(*panel.frame() == pixels);
+        }
+    }
+    const auto& membership = std::get<DataValue>(result.output(key<OutputId>("roi_mask"))->content);
+    QCOMPARE(members(*membership.as_raster_mask()).size(), saved.width() * saved.height());
+
+    const auto styled_document = take(load_solution(directory, registry));
+    auto preview_draft = styled_document.solution();
+    auto& preview_node = *std::ranges::find(preview_draft.workflows.front().nodes, node->id, &Node::id);
+    auto region = *source_value(preview_node, "roi")->as_region2d();
+    auto shield = region;
+    shield.exclusions.push_back(RegionPrimitive{region.coordinate_frame, MeasurementUnit::Pixel, AxisAlignedRect{2,2,3,2}});
+    const auto shield_source = key<InputId>("shield_source");
+    preview_node.bindings.push_back({shield_source, {take(ConfigValue::string(take(encode_shield_regions(shield))))}});
+    const auto preview = [&] {
+        return app::preview_roi(membership.as_raster_mask()->pixels, preview_draft, flow.id, preview_node.id,
+            key<ParameterId>("roi"), region, directory);
+    };
+    QCOMPARE(take(preview()).member_count, static_cast<std::size_t>(saved.width() * saved.height() - 6));
+    preview_node.bindings.back().sources = {OutputReference{flow.id, flow.nodes.front().id, key<OutputId>("file_name"), {}}};
+    const auto error = std::get<Diagnostic>(preview());
+    QCOMPARE(error.code, ErrorCode::InputUnavailable);
+    QVERIFY(error.location.input == shield_source);
+    preview_node.bindings.pop_back();
+    const auto* threshold_tool = registry.find_descriptor(key<ToolTypeId>("visionpro.image.threshold"));
+    QVERIFY(threshold_tool);
+    const auto mode = std::ranges::find(threshold_tool->parameters, key<ParameterId>("roi_mode"), &ParameterDescriptor::id);
+    QVERIFY(mode != threshold_tool->parameters.end());
+    set_source_value(preview_node, "roi_mode", take(ConfigValue::enumeration(mode->type, key<EnumMemberId>("Image"))));
+    const auto dynamic_roi = std::get<Diagnostic>(preview());
+    QCOMPARE(dynamic_roi.code, ErrorCode::InputUnavailable);
+    QVERIFY(dynamic_roi.location.input == key<InputId>("mask_source"));
+    const auto source_binding = std::ranges::find(preview_node.bindings, BindingTarget{key<InputId>("image")}, &Binding::target);
+    QVERIFY(source_binding != preview_node.bindings.end());
+    preview_node.bindings.push_back({key<InputId>("mask_source"), source_binding->sources});
+    set_source_value(preview_node, "output_mask", ConfigValue::boolean(false));
+    take(save_solution(styled_document, preview_draft));
+    const auto masked_doc = take(load_solution(directory, registry));
+    const auto masked_execution = take(open_solution_execution(masked_doc, registry));
+    const auto masked_request = take(RunRequest::create(masked_execution.snapshot, WorkflowTarget{flow.id}, {},
+        {TriggerKind::Manual, key<SchemaId>("test.ui.roi.image")}));
+    const auto masked_submission = masked_execution.engine->submit(masked_request);
+    const auto* masked_run = std::get_if<RunHandle>(&masked_submission);
+    QVERIFY(masked_run);
+    const auto completed = take(masked_run->wait(RunWaitTarget::Quiescence, std::chrono::steady_clock::now() + 10s));
+    QCOMPARE(completed.progress.status, ExecutionStatus::Succeeded);
+    take(masked_doc.flush_image_archive());
+    const auto masked_result = run_result(*masked_run, completed.progress, node->id);
+    QVERIFY(!masked_result.output(key<OutputId>("effective_roi")));
+    QVERIFY(!masked_result.output(mask));
+    take(show_run_image(panel, *masked_run, masked_result.data().identity.invocation, binary, &masked_doc.solution(), true));
+    QVERIFY(toggle->isVisible() && panel.frame());
+    const auto masked_sources = workspace_image_sources(*masked_run, masked_result);
+    QVERIFY(std::ranges::none_of(masked_sources, [&](const auto& entry) { return entry.output == mask; }));
 }
 
 void VisualTests::fixed_geometry_matches_s4_outputs()
@@ -329,7 +548,7 @@ void VisualTests::mask_resources_and_boundary_policy()
         auto* shape = dialog.findChild<QComboBox*>(QStringLiteral("roiSource"));
         auto* resource = dialog.findChild<QComboBox*>(QStringLiteral("roiMaskResource"));
         if (!shape || !resource || resource->count() < 2) { return false; }
-        shape->setCurrentText(QStringLiteral("Raster mask"));
+        shape->setCurrentText(QStringLiteral("掩膜资源"));
         resource->setCurrentIndex(1);
         return true;
     }));
@@ -349,13 +568,13 @@ void VisualTests::edits_and_reloads_shape_members_data()
 {
     QTest::addColumn<QString>("shape");
     QTest::addColumn<QList<QPoint>>("expected");
-    QTest::newRow("circle") << QStringLiteral("Circle")
+    QTest::newRow("circle") << QStringLiteral("圆")
         << QList<QPoint>{{4,3},{3,4},{4,4},{5,4},{4,5}};
-    QTest::newRow("ring") << QStringLiteral("Ring")
+    QTest::newRow("ring") << QStringLiteral("圆环")
         << QList<QPoint>{{4,2},{3,3},{4,3},{5,3},{2,4},{3,4},{5,4},{6,4},{3,5},{4,5},{5,5},{4,6}};
-    QTest::newRow("sector-across-zero") << QStringLiteral("Annular sector")
+    QTest::newRow("sector-across-zero") << QStringLiteral("圆弧")
         << QList<QPoint>{{5,3},{5,4},{6,4},{5,5}};
-    QTest::newRow("polygon") << QStringLiteral("Polygon")
+    QTest::newRow("polygon") << QStringLiteral("多边形")
         << QList<QPoint>{{3,3},{4,3},{5,3},{3,4},{4,4},{3,5}};
 }
 
@@ -389,7 +608,7 @@ void VisualTests::edits_and_reloads_shape_members()
         dialog.findChild<QLineEdit*>(QStringLiteral("roiY"))->setText(QStringLiteral("4"));
         dialog.findChild<QLineEdit*>(QStringLiteral("roiInnerRadius"))->setText(QStringLiteral("1"));
         dialog.findChild<QLineEdit*>(QStringLiteral("roiRadius"))->setText(
-            shape == QStringLiteral("Circle") ? QStringLiteral("1") : QStringLiteral("2"));
+            shape == QStringLiteral("圆") ? QStringLiteral("1") : QStringLiteral("2"));
         dialog.findChild<QLineEdit*>(QStringLiteral("roiStart"))->setText(QStringLiteral("315"));
         dialog.findChild<QLineEdit*>(QStringLiteral("roiSweep"))->setText(QStringLiteral("90"));
         dialog.findChild<QPlainTextEdit*>(QStringLiteral("roiVertices"))->setPlainText(QStringLiteral("3,3\n5,3\n3,5"));

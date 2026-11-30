@@ -11,6 +11,7 @@ add_test(NAME infrastructure.camera_workflow COMMAND visionpro_camera_tests work
 set_tests_properties(infrastructure.camera_lease infrastructure.camera_workflow PROPERTIES TIMEOUT 30)
 
 add_executable(visionpro_solution_roundtrip_tests solution_roundtrip_tests.cpp)
+target_include_directories(visionpro_solution_roundtrip_tests SYSTEM PRIVATE "${PROJECT_SOURCE_DIR}/third_party/nlohmann_json/include")
 target_link_libraries(visionpro_solution_roundtrip_tests PRIVATE visionpro_infrastructure visionpro_build_options)
 add_test(NAME infrastructure.solution_roundtrip COMMAND visionpro_solution_roundtrip_tests)
 

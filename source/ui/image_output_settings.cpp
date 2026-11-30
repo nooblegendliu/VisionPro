@@ -18,7 +18,8 @@
 #include <set>
 
 namespace visionpro::ui {
-std::set<core::NodeId> preceding_nodes(const workflow::Workflow& flow,core::NodeId target)
+std::set<core::NodeId> preceding_nodes(const workflow::Workflow& flow,core::NodeId target,
+    const std::set<core::ControlLinkId>* arrived)
 {
     std::set<core::NodeId> found;
     std::vector<core::NodeId> pending{target};
@@ -26,6 +27,7 @@ std::set<core::NodeId> preceding_nodes(const workflow::Workflow& flow,core::Node
         const auto next = pending.back();
         pending.pop_back();
         for (const auto& link : flow.control_links) {
+            if (arrived && !arrived->contains(link.id)) { continue; }
             if (link.target == next && link.source != target && found.insert(link.source).second) { pending.push_back(link.source); }
         }
     }
@@ -45,7 +47,9 @@ QFormLayout* section(QVBoxLayout& page, const QString& name)
     return form;
 }
 
-std::optional<DisplayItemStyle> choose_style(QWidget* parent, const DisplayItemStyle& initial)
+} // namespace
+
+std::optional<core::DisplayItemStyle> choose_display_style(QWidget* parent, const core::DisplayItemStyle& initial, bool line_width)
 {
     QDialog dialog(parent);
     dialog.setWindowTitle(QObject::tr("显示项样式"));
@@ -70,7 +74,8 @@ std::optional<DisplayItemStyle> choose_style(QWidget* parent, const DisplayItemS
     width->setObjectName("layerThickness");
     width->setRange(1,64);
     width->setValue(initial.thickness);
-    form.addRow(QObject::tr("线宽（px）"),width);
+    if (line_width) { form.addRow(QObject::tr("线宽（px）"),width); }
+    else { width->hide(); }
     auto* error = new QLabel(&dialog);
     form.addRow(error);
     QDialogButtonBox buttons(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
@@ -97,6 +102,7 @@ std::optional<DisplayItemStyle> choose_style(QWidget* parent, const DisplayItemS
     return style;
 }
 
+namespace {
 void layer_choices(QVBoxLayout& page, const Workflow& flow, const Node& selected, const ToolRegistry& registry,
     const ToolDescriptor& consumer, const OutputEditorActions& edit)
 {
@@ -147,7 +153,7 @@ void layer_choices(QVBoxLayout& page, const Workflow& flow, const Node& selected
                     auto* configure = new QPushButton(QObject::tr("样式…"),items->parentWidget());
                     configure->setObjectName(check->objectName() + ".style");
                     QObject::connect(configure,&QPushButton::clicked,configure,[configure,style,apply=edit.style,source,target] {
-                        if (auto value = choose_style(configure,style)) { apply(target,source,*value); }
+                        if (auto value = choose_display_style(configure,style)) { apply(target,source,*value); }
                     });
                     row->addWidget(configure);
                 }

@@ -2,6 +2,14 @@
 
 ## 1. 当前阶段
 
+图像二值化的三节点样例自带 19 × 9 的 Mono8 PNG，图中有三段灰度和两个局部亮暗点。图像源读取本地样图，示例将低／高阈值设为 50／150，输出图像节点订阅 `binary` 并写入方案内的 `results`。在桌面版打开方案后按 F5，或在 OpenCV 运行库已加入 PATH 的终端用相同配置运行 CLI。专项测试在临时目录运行五种方式，还覆盖以本轮上游图像为 ROI、屏蔽区继承和关闭掩膜发布，并重新打开保存的 BMP 逐像素核对。[示例方案](../samples/image-binarization/solution.json) · [验收用例](../tests/app/image_binarization_tests.py)
+
+```powershell
+$buildDir = "out/build/s67-gui"
+ctest --test-dir $buildDir -C Release --output-on-failure -R 'app.image_binarization_save|tools.threshold'
+& "$buildDir/source/app/visionpro_cli.exe" run --solution samples/image-binarization/solution.json --workflow b45b6fb3-6505-455b-ba03-000000000002
+```
+
 输出图像的专项测试在启用 OpenCV、Qt 和 Python 3 的 Windows 构建中运行。FTP 用例会启动临时回环服务器。以仓库根目录为当前目录，可执行下列命令。[逐项验收与运行约定](design/image-output-node.md#8-功能验收与版本核对)
 
 ```powershell

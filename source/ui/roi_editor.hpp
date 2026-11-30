@@ -20,6 +20,7 @@ struct RoiEditContext {
     const core::RegionCapabilities* capabilities{};
     core::ValueSemantics semantics{};
     const core::ImageHandle* image{};
+    bool shields_only{};
 };
 
 [[nodiscard]] std::optional<core::RegionDefinition> edit_roi(QWidget* parent, const RoiEditContext& context,

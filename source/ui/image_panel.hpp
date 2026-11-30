@@ -9,6 +9,7 @@
 #include <functional>
 
 class QLabel;
+class QToolButton;
 class QTreeWidget;
 class QComboBox;
 class QListView;
@@ -40,7 +41,10 @@ public:
         const std::optional<RunImageSource>& source = {});
     [[nodiscard]] core::Result<std::monostate> present_class_map(const core::ClassMap& map, const RunImageSource& source,
         workflow::ClassPalette palette);
-    [[nodiscard]] core::Result<std::monostate> refresh_class_palette(const workflow::Solution& draft);
+    [[nodiscard]] core::Result<std::monostate> refresh_display(const workflow::Solution& draft);
+    using CoordinateReader = std::function<std::optional<double>(const workflow::IndexOutputReference&)>;
+    [[nodiscard]] core::Result<std::monostate> set_threshold_display(const workflow::Solution& draft, bool ok,
+        CoordinateReader coordinate);
     [[nodiscard]] core::Result<std::monostate> set_overlays(const std::optional<core::RegionDefinition>& region,
         const std::optional<core::RasterMask>& mask);
     [[nodiscard]] core::Result<std::monostate> present_result(const workflow::NodeResult& image_result,
@@ -80,7 +84,10 @@ private:
     QListView* thumbnails_;
     SourceThumbnailDelegate* thumbnail_delegate_;
     QPushButton* follow_;
+    QToolButton* roi_toggle_;
     std::optional<std::pair<core::WorkflowId, core::NodeId>> class_producer_;
+    struct ThresholdPresentation { bool ok; CoordinateReader coordinate; };
+    std::optional<ThresholdPresentation> threshold_presentation_;
     workflow::ClassPalette palette_;
     std::optional<core::ImageHandle> frame_;
     std::optional<RunImageSource> source_;

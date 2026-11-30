@@ -557,7 +557,7 @@ core::Result<std::monostate> export_subgraph_package(const fs::path& directory, 
         const auto manifest = target / subgraph_manifest_name;
         if (fs::exists(detail::windows_access_path(manifest))) { fail(ErrorCode::SolutionAlreadyExists, "The subgraph package already exists."); }
         Package pack{extract(draft, workflow, group), group.has_value(), {}, {}};
-        detail::migrate_image_sources(pack.model);
+        detail::migrate_persisted_tools(pack.model);
         resolve_dependencies(pack, draft);
         collect_coordinates(pack, draft, registry);
         const auto needs = required_capabilities(pack, registry);
@@ -592,7 +592,7 @@ core::Result<SubgraphImport> import_subgraph_package(const fs::path& directory, 
         if (pack.services.node_state != recorded.node_state || pack.services.file_leases != recorded.file_leases || pack.services.shared_data != recorded.shared_data) {
             fail(ErrorCode::InvalidModel, "The host-service manifest does not match its tool and resource dependencies.");
         }
-        detail::migrate_image_sources(pack.model);
+        detail::migrate_persisted_tools(pack.model);
         const auto needs = required_capabilities(pack, registry);
         if (needs.node_state && !capabilities.node_state) { fail(ErrorCode::MissingCapability, "The package requires a host node state service."); }
         if (needs.shared_data && !capabilities.shared_data) { fail(ErrorCode::MissingCapability, "The package requires host shared data services."); }

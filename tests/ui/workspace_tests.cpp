@@ -272,6 +272,7 @@ private slots:
     void format_image_sources();
     void image_source_workbench();
     void image_output_keeps_exact_history_and_result_fields();
+    void binarization_shield_vertices_display_and_export_coordinates();
     void recovers_image_view_after_failed_measurement();
     void flow_image_remembers_skipped_source();
     void pages_large_output_collection();
@@ -1260,6 +1261,66 @@ void WorkspaceTests::image_output_keeps_exact_history_and_result_fields()
     history->browse_run(controller->runs().back());
     QTRY_VERIFY(scene.node_badge(canvas_output).completion == 0);
     QCOMPARE(scene.node_badge(canvas_output).judgement,Judgement::NotEvaluated);
+}
+
+void WorkspaceTests::binarization_shield_vertices_display_and_export_coordinates()
+{
+    QTemporaryDir scratch;
+    QVERIFY(scratch.isValid());
+    const fs::path package{scratch.path().toStdU16String()};
+    const auto sample = fs::path(QString::fromUtf8(VISIONPRO_S69_DIRECTORY).toStdU16String()).parent_path() / "image-binarization";
+    for (const auto file : {"solution.json", "gray-levels.png"}) { QVERIFY(fs::copy_file(sample / file, package / file)); }
+    const auto registry = take(app::make_tool_registry());
+    const auto document = take(infrastructure::load_solution(package, registry));
+    auto draft = document.solution();
+    auto& flow = draft.workflows.front();
+    const auto node = std::ranges::find_if(flow.nodes, [](const Node& n) { return is_image_threshold(&n); });
+    QVERIFY(node != flow.nodes.end());
+    auto roi = *source_value(*node, "roi")->as_region2d();
+    roi.exclusions.push_back(RegionPrimitive{roi.coordinate_frame, roi.unit, PolygonRegion{{{1,1}, {6.5,2.25}, {1,5}}}});
+    set_source_value(*node, "roi", take(ConfigValue::region2d(roi)));
+    const auto vertex_x = source_key<OutputId>("vertex_x");
+    const auto polygons = source_key<OutputId>("shield_polygons");
+    const Selector path{ElementSelection{0}, FieldSelection{source_key<FieldId>("points")},
+        ElementSelection{1}, FieldSelection{source_key<FieldId>("x")}};
+    flow.interface.outputs.push_back({vertex_x, "X", DataType::real(), {roi.unit, roi.coordinate_frame}});
+    flow.outputs.push_back({vertex_x, {flow.id, node->id, polygons, path}});
+    take(infrastructure::save_solution(document, draft));
+    EditorWindow window(draft, registry);
+    window.show();
+    window.open_document(package);
+    QTRY_VERIFY_WITH_TIMEOUT(!window.file_busy(), 10000);
+    auto& scene = dynamic_cast<ControlScene&>(*control<QGraphicsView>(window, "workflowCanvas")->scene());
+    QVERIFY(scene.reveal_node(node->id));
+    control<QAction>(window, "runWorkflow")->trigger();
+    const auto* controller = window.findChild<RunController*>();
+    QTRY_VERIFY_WITH_TIMEOUT(controller->can_start() && controller->runs().size() == 1, 10000);
+    const auto exported = take(controller->runs().front().public_result());
+    const auto entry = std::ranges::find(exported.outputs, vertex_x, &OutputSlot::id);
+    QVERIFY(entry != exported.outputs.end());
+    const auto* scalar = std::get_if<DataValue>(&entry->content);
+    QVERIFY(scalar && scalar->as_float64());
+    QCOMPARE(*scalar->as_float64(), 6.5);
+
+    control<QTabBar>(window, "workspaceOutputTabs")->setCurrentIndex(2);
+    auto* tree = control<QTreeWidget>(window, "moduleOutputTree");
+    const auto rows = tree->findItems(QStringLiteral("屏蔽区多边形"), Qt::MatchExactly | Qt::MatchRecursive);
+    QCOMPARE(rows.size(), 1);
+    rows.front()->setExpanded(true);
+    QCOMPARE(rows.front()->childCount(), 1);
+    auto* polygon = rows.front()->child(0);
+    polygon->setExpanded(true);
+    const auto sets = tree->findItems(QStringLiteral("多边形点集"), Qt::MatchExactly | Qt::MatchRecursive);
+    QCOMPARE(sets.size(), 1);
+    sets.front()->setExpanded(true);
+    QCOMPARE(sets.front()->childCount(), 3);
+    auto* vertex = sets.front()->child(1);
+    vertex->setExpanded(true);
+    QCOMPARE(vertex->childCount(), 2);
+    QCOMPARE(vertex->child(0)->text(0), QStringLiteral("多边形点X"));
+    QCOMPARE(vertex->child(0)->text(2).toDouble(), 6.5);
+    QCOMPARE(vertex->child(1)->text(0), QStringLiteral("多边形点Y"));
+    QCOMPARE(vertex->child(1)->text(2).toDouble(), 2.25);
 }
 
 void WorkspaceTests::image_source_workbench()

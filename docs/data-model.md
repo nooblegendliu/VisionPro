@@ -645,7 +645,7 @@ S6.2 在 `groups` 中记录每次普通 Group 调用的节点、父作用域、�
 
 ### 4.12 S4.1 视觉工具 Schema
 
-四个视觉工具的配置版本与工具 Schema 版本均为 1，SchemaId 和工具类型 ID 使用同一拼写。
+S4.1 初版的四个视觉工具配置版本与工具 Schema 版本均为 1，SchemaId 和工具类型 ID 使用同一拼写。当前二值化配置已升为 v3，旧单阈值方案的转换和新输出见第 7.3 节。
 `decode_mode` 与 `mode` 的 Enum Schema 分别为 `visionpro.image.read_file.decode_mode` 和 `visionpro.image.threshold.mode`，版本均为 1。
 Blob 的 `components` 元素使用 `visionpro.image.blob.component`，其中 `bounds` 使用 `visionpro.image.blob.bounds`，两个 Record Schema 均为版本 1。
 `area_pixels`、`count` 和 `total_area_pixels` 是 Int64 计数。`largest_area_pixels` 是必需输出，其值为 `Optional<Int64>`。
@@ -1180,9 +1180,11 @@ RasterMask 保留只读像素所有权、掩膜坐标系、目标图像映射及
 ### 7.3 S4.4 二值化结果
 
 `visionpro.image.threshold` 的 `binary` 是独立存储的 UInt8 Mono 图像，保留输入尺寸、当前与根坐标、原点、可选帧身份及采集时间。
-`effective_roi` 是必需的 `Region2D`，保留配置身份和展开后的区域定义，供后继调用继承。
+图形类型下的 `effective_roi: Region2D` 保留配置身份和展开后的区域定义，供后继调用继承。图像类型通过本轮 `mask_source: Image` 定义有效像素，输出对应的栅格成员掩膜。
 `roi_mask` 是与输入同尺寸、直接映射的 `RasterMask`，以 255 表示成员、0 表示域外。
-空域策略为 `ValidEmptyOutput` 时发布全零 `binary` 与 `roi_mask`。ROI 求值或展开失败时，该次调用失败且三项输出均不发布。
+空域策略为 `ValidEmptyOutput` 时掩膜全零。ROI 外选黑色时主图全零，选原图时主图保留输入灰度。ROI 求值或展开失败时，该次调用失败，图像和区域结果不可用。
+
+配置 v3 的 `method` 决定本轮参与解析的参数，均值与 Sauvola 各自保存窗口宽高。五种方式均发布 `binary: Image`、逐行紧密排列的 `image_data: Binary`、输出宽高、格式、耗时和模块状态。`output_mask` 默认开启；关闭后不再声明 `mask_image: Image` 及其宽高、像素格式，`roi_mask` 仍反映本轮实际成员。有效矩形、圆弧和多边形结果按几何类型发布。前序节点的 `shield_string` 可绑定到 `shield_source`，将与本节点同坐标系的屏蔽区并入检测配置。屏蔽多边形顶点可通过已有列表元素和字段路径选择器订阅整点或 `x`、`y` 浮点坐标。v2 的共享窗口绑定同时迁移到均值和 Sauvola。v1 文件和内存方案转换到 `Legacy` 分支，保留单阈值订阅、ROI 外置黑和原有三个输出。[节点参数与结果契约](design/image-binarization-node.md)
 
 ### 7.4 S5.4 ROI 编辑与显示
 

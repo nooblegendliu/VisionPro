@@ -23,6 +23,7 @@
 #include <QBuffer>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QCompleter>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QDockWidget>
@@ -193,11 +194,13 @@ class InspectorTests final : public QObject {
 
 private Q_SLOTS:
     void edits_threshold_inline_then_binds_output();
+    void configures_binarization_methods_and_default_roi();
     void preserves_full_width_values_and_defaults();
     void locates_diagnostic_field_data();
     void locates_diagnostic_field();
     void locates_workflow_input_from_inside_group();
     void commits_binding_and_group_outlet_through_dialogs();
+    void subscribes_to_a_shield_vertex_coordinate();
     void edits_loop_settings_and_collects_a_selected_field();
     void edits_and_reloads_dynamic_indices_and_format_options();
     void resets_only_the_selected_session_accumulator();
@@ -503,6 +506,134 @@ void InspectorTests::edits_threshold_inline_then_binds_output()
     QVERIFY(locate);
     locate->click();
     QVERIFY(canvas.selected_nodes() == std::vector<NodeId>{producer});
+}
+
+void InspectorTests::configures_binarization_methods_and_default_roi()
+{
+    auto tools = take(app::make_tool_registry());
+    const auto type = key<ToolTypeId>("visionpro.image.threshold");
+    if (!tools.find_descriptor(type)) { QSKIP("The threshold tool requires OpenCV."); }
+    auto draft = canvas_example();
+    const auto flow = draft.workflows.front().id;
+    ControlGraphModel model(std::move(draft), flow, tools);
+    ControlScene canvas(model);
+    QVERIFY(canvas.add_tool(type, QPointF(50, 50)));
+    const auto id = canvas.selected_nodes().front();
+    const auto current = [&]() -> const Node& { return *find_node(*find_workflow(model.draft(), flow), id); };
+    const auto* roi = source_value(current(), "roi");
+    QVERIFY(roi && roi->as_region2d());
+    const auto& primitive = std::get<RegionPrimitive>(roi->as_region2d()->source);
+    QVERIFY(std::holds_alternative<FullImageRegion>(primitive.geometry));
+    QVERIFY(std::ranges::find(model.draft().coordinates, primitive.coordinate_frame,
+        &CoordinateFrameDefinition::id) != model.draft().coordinates.end());
+    EditorInspector inspector(model, canvas, tools);
+    inspector.resize(500, 670);
+    inspector.pin(NodeTarget{flow, id});
+    inspector.show();
+    auto* tabs = inspector.findChild<QTabBar*>("moduleConfigTabs");
+    QVERIFY(tabs);
+    QCOMPARE(tabs->tabText(1), QStringLiteral("运行参数"));
+    QCOMPARE(tabs->tabText(2), QStringLiteral("结果显示"));
+    QVERIFY(binding_button(inspector, "image") && binding_button(inspector, "shield_source"));
+    QVERIFY(inspector.findChild<QPushButton*>("editRegion"));
+    auto* roi_type = constant_editor<QComboBox>(inspector, "roi_mode");
+    QVERIFY(roi_type);
+    QCOMPARE(roi_type->currentText(), QStringLiteral("图形类型"));
+    QVERIFY(!binding_button(inspector, "mask_source"));
+    roi_type->setCurrentText(QStringLiteral("图像类型"));
+    roi_type->activated(roi_type->currentIndex());
+    QTRY_VERIFY(binding_button(inspector, "mask_source") && binding_button(inspector, "mask_source")->isVisible());
+    auto* output_mask = inspector.findChild<QCheckBox*>("thresholdOutputMask");
+    QVERIFY(output_mask && output_mask->isChecked());
+    output_mask->click();
+    QTRY_VERIFY(!source_flag(current(), "output_mask", true));
+    QCoreApplication::processEvents();
+    tabs->setCurrentIndex(2);
+    QTRY_VERIFY(!inspector.findChild<QCheckBox*>("thresholdDetection"));
+    tabs->setCurrentIndex(0);
+    roi_type = constant_editor<QComboBox>(inspector, "roi_mode");
+    QVERIFY(roi_type);
+    roi_type->setCurrentText(QStringLiteral("图形类型"));
+    roi_type->activated(roi_type->currentIndex());
+    QTRY_VERIFY(!binding_button(inspector, "mask_source"));
+    tabs->setCurrentIndex(1);
+    const auto method = [&] { return constant_editor<QComboBox>(inspector, "method"); };
+    const auto select = [&](const QString& key) {
+        auto* combo = method();
+        if (!combo || combo->findData(key) < 0) { return false; }
+        combo->setCurrentIndex(combo->findData(key));
+        combo->activated(combo->currentIndex());
+        return true;
+    };
+    QTRY_VERIFY(method());
+    QCOMPARE(method()->count(), 5);
+    QCOMPARE(method()->currentData().toString(), QStringLiteral("Hard"));
+    QVERIFY(constant_editor<QSpinBox>(inspector, "low_threshold"));
+    QVERIFY(constant_editor<QSpinBox>(inspector, "high_threshold"));
+    QVERIFY(!constant_editor<QSpinBox>(inspector, "threshold"));
+    QVERIFY(select("Mean"));
+    QTRY_VERIFY(constant_editor<QSpinBox>(inspector, "kernel_height"));
+    QVERIFY(!constant_editor<QSpinBox>(inspector, "low_threshold"));
+    constant_editor<QSpinBox>(inspector, "kernel_height")->setValue(16);
+    QTRY_VERIFY(source_value(current(), "kernel_height"));
+    QCOMPARE(*source_value(current(), "kernel_height")->as_int64(), 16);
+    QTRY_VERIFY(constant_editor<QComboBox>(inspector, "comparison"));
+    QCOMPARE(constant_editor<QComboBox>(inspector, "comparison")->count(), 4);
+    QVERIFY(select("Gaussian"));
+    QTRY_VERIFY(constant_editor<QSpinBox>(inspector, "gaussian_kernel"));
+    QVERIFY(constant_editor<QLineEdit>(inspector, "sigma"));
+    QVERIFY(!constant_editor<QSpinBox>(inspector, "kernel_height"));
+    QVERIFY(select("Sauvola"));
+    QTRY_VERIFY(constant_editor<QComboBox>(inspector, "polarity"));
+    QVERIFY(constant_editor<QLineEdit>(inspector, "k") && constant_editor<QLineEdit>(inspector, "r"));
+    QCOMPARE(constant_editor<QSpinBox>(inspector, "sauvola_height")->value(), 15);
+    constant_editor<QSpinBox>(inspector, "sauvola_height")->setValue(19);
+    QTRY_VERIFY(source_value(current(), "sauvola_height"));
+    QCOMPARE(*source_value(current(), "kernel_height")->as_int64(), 16);
+    QCoreApplication::processEvents();
+    QVERIFY(!constant_editor<QComboBox>(inspector, "comparison"));
+    QVERIFY(select("Auto"));
+    QTRY_VERIFY(!constant_editor<QComboBox>(inspector, "polarity"));
+    QVERIFY(constant_editor<QComboBox>(inspector, "outside"));
+    QVERIFY(!constant_editor<QSpinBox>(inspector, "kernel_width"));
+    canvas.undoStack().undo();
+    QTRY_VERIFY(constant_editor<QComboBox>(inspector, "polarity"));
+    QCOMPARE(method()->currentData().toString(), QStringLiteral("Sauvola"));
+    tabs->setCurrentIndex(2);
+    const auto display = [&] { return find_placement(model.draft(), flow, id)->threshold_display; };
+    auto* mask_layer = inspector.findChild<QCheckBox*>("thresholdMask");
+    QVERIFY(mask_layer && mask_layer->isVisible());
+    mask_layer->click();
+    QTRY_VERIFY(display() && !display()->mask.visible);
+    QCoreApplication::processEvents();
+    auto* text = inspector.findChild<QLineEdit*>("thresholdCaption");
+    QVERIFY(text && text->isVisible());
+    QTest::keyClicks(text, "Part A");
+    QTest::keyClick(text, Qt::Key_Return);
+    QTRY_VERIFY(display() && display()->caption == "Part A");
+    QCoreApplication::processEvents();
+    const auto screenshot = qEnvironmentVariable("VISIONPRO_BINARIZATION_SCREENSHOT");
+    if (!screenshot.isEmpty()) { QVERIFY2(inspector.grab().save(screenshot), qPrintable(screenshot)); }
+    canvas.undoStack().undo();
+    QVERIFY(display() && display()->caption.empty() && !display()->mask.visible);
+    QCoreApplication::processEvents();
+    auto* subscribe = inspector.findChild<QPushButton*>("thresholdTextX.source");
+    QVERIFY(subscribe && subscribe->isVisible());
+    const auto picked = exercise_dialog(inspector, *subscribe, {
+        [](QDialog& dialog) -> QPushButton* {
+            auto* outputs = dialog.findChild<QComboBox*>("bindingSource");
+            auto* path = dialog.findChild<QLineEdit*>("bindingSelector");
+            if (!outputs || !path || !select_choice(*outputs, QStringLiteral("检测区域"), true)) { return nullptr; }
+            path->setText("center/x");
+            return accept_button(dialog);
+        }});
+    QVERIFY2(picked.isEmpty(), qPrintable(picked));
+    QTRY_VERIFY(display()->text_x_source.has_value());
+    QCOMPARE(display()->text_x_source->node, id);
+    QCOMPARE(display()->text_x_source->selector.size(), 2U);
+    QTRY_VERIFY(inspector.findChild<QPushButton*>("thresholdTextX.fixed"));
+    inspector.findChild<QPushButton*>("thresholdTextX.fixed")->click();
+    QTRY_VERIFY(!display()->text_x_source);
 }
 
 void InspectorTests::preserves_full_width_values_and_defaults()
@@ -1359,6 +1490,56 @@ void InspectorTests::edits_loop_settings_and_collects_a_selected_field()
     QVERIFY(result.outputs.front().source == expected);
     scene.undoStack().undo();
     QVERIFY(group_config(model, loop_id).loop->exports.empty() && group_config(model, loop_id).interface.outputs.empty());
+}
+
+void InspectorTests::subscribes_to_a_shield_vertex_coordinate()
+{
+    const auto tools = take(app::make_tool_registry());
+    const auto threshold = key<ToolTypeId>("visionpro.image.threshold");
+    if (!tools.find_descriptor(threshold)) { QSKIP("The threshold tool requires OpenCV."); }
+    auto draft = canvas_example();
+    const auto flow = draft.workflows.front().id;
+    ControlGraphModel model(std::move(draft), flow, tools);
+    ControlScene canvas(model);
+    QVERIFY(canvas.add_tool(threshold, {20, 20}));
+    const auto producer = canvas.selected_nodes().front();
+    QVERIFY(canvas.add_tool(threshold, {220, 20}));
+    const auto consumer = canvas.selected_nodes().front();
+    EditorInspector inspector(model, canvas, tools);
+    inspector.pin(NodeTarget{flow, consumer});
+    inspector.show();
+    auto* tabs = inspector.findChild<QTabBar*>("moduleConfigTabs");
+    QVERIFY(tabs);
+    tabs->setCurrentIndex(1);
+    auto* method = constant_editor<QComboBox>(inspector, "method");
+    QVERIFY(method && method->findData("Gaussian") >= 0);
+    method->setCurrentIndex(method->findData("Gaussian"));
+    method->activated(method->currentIndex());
+    QTRY_VERIFY(binding_button(inspector, "sigma"));
+    const auto edit = exercise_dialog(inspector, *binding_button(inspector, "sigma"), {
+        [](QDialog& dialog) { return dialog.findChild<QPushButton*>("setBindingSource"); },
+        [](QDialog& dialog) -> QPushButton* {
+            auto* choice = dialog.findChild<QComboBox*>("choice");
+            return choice && select_choice(*choice, QStringLiteral("节点输出")) ? accept_button(dialog) : nullptr;
+        },
+        [](QDialog& dialog) -> QPushButton* {
+            auto* choice = dialog.findChild<QComboBox*>("bindingSource");
+            auto* path = dialog.findChild<QLineEdit*>("bindingSelector");
+            if (!choice || !path || !select_choice(*choice, QStringLiteral("屏蔽区多边形"), true)) { return nullptr; }
+            path->setText("0/points/1/");
+            const auto* fields = path->completer()->model();
+            if (fields->rowCount() != 2 || fields->index(1, 0).data().toString() != "0/points/1/y") { return nullptr; }
+            path->setText("0/points/1/y");
+            return accept_button(dialog);
+        },
+        accept_button});
+    QVERIFY2(edit.isEmpty(), qPrintable(edit));
+    const auto& bindings = find_node(*find_workflow(model.draft(), flow), consumer)->bindings;
+    const auto bound = std::ranges::find(bindings, BindingTarget{key<ParameterId>("sigma")}, &Binding::target);
+    QVERIFY(bound != bindings.end());
+    const OutputReference expected{flow, producer, key<OutputId>("shield_polygons"),
+        {ElementSelection{0}, FieldSelection{key<FieldId>("points")}, ElementSelection{1}, FieldSelection{key<FieldId>("y")}}};
+    QVERIFY(std::get<OutputReference>(bound->sources.front()) == expected);
 }
 
 void InspectorTests::commits_binding_and_group_outlet_through_dialogs()

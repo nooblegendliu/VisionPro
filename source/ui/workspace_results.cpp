@@ -99,13 +99,14 @@ const ImageHandle* image_pixels(const DataValue& value)
 
 class ValueItem final : public QTreeWidgetItem {
 public:
-    ValueItem(QString label, DataValue v) : QTreeWidgetItem(), value(std::move(v))
+    ValueItem(QString label, DataValue v, bool shield_polygon = false)
+        : value(std::move(v)), polygon(shield_polygon)
     {
         setText(0, std::move(label));
         setText(1, type_text(value.type()));
         if (const auto* list = value.elements()) { count = list->size(); }
-        else if (const auto* fields = value.fields()) { count = fields->size(); }
         else if (value.optional_value()) { count = 1; }
+        else { count = value.type().selectable_fields().size(); }
         setText(2, shared_value_text(value));
         if (const auto* image = image_pixels(value)) {
             const auto format = image->format();
@@ -122,15 +123,24 @@ public:
         const auto end = std::min(count, loaded + 64);
         for (; loaded < end; ++loaded) {
             if (auto* list = value.elements()) {
-                addChild(new ValueItem(QStringLiteral("[%1]").arg(loaded), (*list)[loaded]));
-            } else if (auto* fields = value.fields()) {
-                const auto& field = (*fields)[loaded];
+                addChild(new ValueItem(QStringLiteral("[%1]").arg(loaded), (*list)[loaded], polygon));
+            } else if (const auto* payload = value.optional_value()) {
+                addChild(new ValueItem(QObject::tr("值"), *payload));
+            } else {
+                const auto& field = value.type().selectable_fields()[loaded];
                 const auto id = QString::fromUtf8(field.id.text());
-                auto* child = new ValueItem(display_field(id), field.value);
+                QString label = display_field(id);
+                if (polygon && id == "points") { label = QObject::tr("多边形点集"); }
+                else if (polygon && id == "count") { label = QObject::tr("多边形点数"); }
+                else if (polygon && id == "x") { label = QObject::tr("多边形点X"); }
+                else if (polygon && id == "y") { label = QObject::tr("多边形点Y"); }
+                const auto* members = value.fields();
+                const auto datum = members ? (*members)[loaded].value : *value.select_field(field.id);
+                auto* child = new ValueItem(label, datum, polygon);
                 child->setData(0, Qt::UserRole, id);
                 child->setToolTip(0, id);
                 addChild(child);
-            } else { addChild(new ValueItem(QObject::tr("值"), *value.optional_value())); }
+            }
         }
         if (loaded < count) {
             auto* next = new QTreeWidgetItem(this, {QObject::tr("显示更多（剩余 %1）").arg(count - loaded)});
@@ -138,6 +148,7 @@ public:
         }
     }
     DataValue value;
+    bool polygon;
     std::size_t count{};
     std::size_t loaded{};
 };
@@ -262,7 +273,8 @@ WorkspaceResults::WorkspaceResults(QDockWidget& upper, QDockWidget& lower, Image
         if (slot == ports.end()) { return; }
         if (source_page_) {
             image_tabs_->setCurrentIndex(0);
-            emit source_preview_requested(slot->id);
+            const auto mask_image = source_key<OutputId>("mask_image");
+            emit source_preview_requested(slot->id.text() == "roi_mask" && (*found)->output(mask_image) ? mask_image : slot->id);
             return;
         }
         if (output_detail_) { output_detail_->close(); }
@@ -389,9 +401,10 @@ void WorkspaceResults::update(const Solution& draft, const Workflow* draft_flow,
                                          : registry.find_descriptor(tool_config->type)) : nullptr;
     const bool image_source = is_image_source(node);
     const bool image_output = is_image_output(node);
-    const bool image_results = image_source || image_output;
+    const bool threshold = is_image_threshold(node);
+    const bool image_results = image_source || image_output || threshold;
     std::optional<ToolDescriptor> projected;
-    if (!run && image_source && tool) { projected = specialize_tool(*tool, *node); tool = &*projected; }
+    if (!run && (image_source || threshold) && tool) { projected = specialize_tool(*tool, *node); tool = &*projected; }
     source_node_ = image_results ? std::optional{NodeTarget{flow->id,node->id}} : std::nullopt;
     if (source_page_ != image_results || reference_->property("imageSource").toBool() != image_source
         || !reference_->property("initialized").toBool()) {
@@ -415,6 +428,7 @@ void WorkspaceResults::update(const Solution& draft, const Workflow* draft_flow,
     if (result_tabs_->currentIndex() == 2) {
         help_->setText(image_source ? tr("图像源为流程提供本轮图像。双击节点编辑来源和触发设置，在图像页导入本地图片。模块结果列出当前调用的输出，选择历史记录可回看该轮。")
             : image_output ? tr("输出图像订阅底图和前序检测结果，生成本次调用的结果图。存图按配置独立执行，历史结果可查看当时的图像及归档路径。")
+            : threshold ? tr("输出图像显示本轮像素分类结果，输出掩膜显示检测区扣除屏蔽区后的范围。双击模块可调整检测区和二值化参数。")
             : tool ? tr("%1\n输入 %2 项　参数 %3 项　输出 %4 项\n双击模块可查看其输入绑定、参数和输出定义。")
             .arg(toolbox_entry(tool->id.text(), QString::fromStdString(tool->display_name)).name)
             .arg(tool->inputs.size()).arg(tool->parameters.size()).arg(tool->outputs.size())
@@ -479,7 +493,7 @@ void WorkspaceResults::update_outputs(const Node* node, const ToolDescriptor* to
         const auto& id = result->data().identity;
         rendered_outputs_ = id;
         title += tr(" · 第 %1 轮").arg(id.run.run.value());
-        if (!source_page_ || is_image_output(node)) {
+        if (!is_image_source(node)) {
             title += tr(" · 作用域 %1 · 调用 %2 · 尝试 %3").arg(id.invocation.scope.value())
                 .arg(id.invocation.invocation.value()).arg(id.attempt.value());
         }
@@ -543,12 +557,12 @@ void WorkspaceResults::update_outputs(const Node* node, const ToolDescriptor* to
         auto* value = slot ? std::get_if<DataValue>(&slot->content) : nullptr;
         QTreeWidgetItem* row;
         if (value) {
-            row = new ValueItem(name, *value);
+            row = new ValueItem(name, *value, is_image_threshold(node) && key == "shield_polygons");
             if (source_page_ && key == "elapsed_ms" && value->as_float64()) {
                 row->setText(2, tr("%1 ms").arg(*value->as_float64(), 0, 'f', 3));
                 row->setToolTip(2, tr("%1 ms").arg(*value->as_float64(), 0, 'g', 16));
             }
-            if (is_image_output(node) && key == "module_status" && result) {
+            if ((is_image_output(node) || is_image_threshold(node)) && key == "module_status" && result) {
                 const auto state = result->data().status;
                 if (const auto code = module_completion_code(state)) {
                     row->setText(2, tr("%1（%2）").arg(*code).arg(execution_status_text(state)));
@@ -570,7 +584,7 @@ void WorkspaceResults::update_outputs(const Node* node, const ToolDescriptor* to
                         ? tr("设备未提供") : absence(absent);
                 }
             }
-            if (result && is_image_output(node)) {
+            if (result && (is_image_output(node) || is_image_threshold(node))) {
                 const auto& record = result->data();
                 if (key == "module_status") {
                     if (const auto code = module_completion_code(record.status)) {
@@ -597,8 +611,18 @@ void WorkspaceResults::update_outputs(const Node* node, const ToolDescriptor* to
             if (port.type == DataType::image()) {
                 const auto* img = value && value->as_image() ? &value->as_image()->image : nullptr;
                 auto* entry = new QTreeWidgetItem(row, {tr("图像数据"), {}, img ? tr("双击预览") : row->text(2)});
-                entry->setData(0, Qt::UserRole, id);
+                const bool threshold_image = is_image_threshold(node) && id == "binary"
+                    && std::ranges::find(ports, source_key<OutputId>("image_data"), &OutputDescriptor::id) != ports.end();
+                const bool threshold_mask = is_image_threshold(node) && id == "mask_image";
+                entry->setData(0, Qt::UserRole, threshold_image ? QStringLiteral("image_data") : id);
                 entry->setData(0, Qt::UserRole + 2, true);
+                if (threshold_image) {
+                    const auto data_id = source_key<OutputId>("image_data");
+                    if (const auto* data = result ? result->output(data_id) : nullptr) {
+                        if (const auto* bytes = std::get_if<DataValue>(&data->content)) { entry->setText(2, shared_value_text(*bytes)); }
+                    }
+                    map_variable(entry, data_id, tr("图像数据"));
+                }
                 const auto child = [&](const QString& name, const QString& output, const QString& format = {}) {
                     const auto key = source_key<OutputId>(output.toStdString());
                     if (std::ranges::find(ports, key, &OutputDescriptor::id) == ports.end()) { return; }
@@ -612,20 +636,23 @@ void WorkspaceResults::update_outputs(const Node* node, const ToolDescriptor* to
                     }
                     map_variable(item, key, name);
                 };
-                child(tr("宽度"), id + "_width");
-                child(tr("高度"), id + "_height");
+                const auto prefix = threshold_image ? QStringLiteral("image") : threshold_mask ? QStringLiteral("mask") : id;
+                child(tr("宽度"), prefix + "_width");
+                child(tr("高度"), prefix + "_height");
                 const auto format = !img ? QString{} : img->format().order == ChannelOrder::Mono ? tr("Mono8")
                     : img->format().order == ChannelOrder::RGB ? tr("RGB24") : tr("BGR8");
-                child(tr("像素格式"), id == "image" ? QStringLiteral("pixel_format") : id + "_pixel_format", format);
+                child(tr("像素格式"), prefix == "image" ? QStringLiteral("pixel_format") : prefix + "_pixel_format", format);
             }
             if (expanded.contains(id)) { row->setExpanded(true); }
         } else { outputs_->addTopLevelItem(row); }
     };
-    if (root && is_image_output(node)) {
+    if (root && (is_image_output(node) || is_image_threshold(node))) {
         for (const auto& port : ports) {
             const auto key = port.id.text();
             if (key == "image_width" || key == "image_height" || key == "pixel_format") { continue; }
-            add_port(port, key == "image" ? tr("输出图像") : display_field(QString::fromUtf8(port.id.text())));
+            if (is_image_threshold(node) && (key == "image_data" || key == "mask_width" || key == "mask_height"
+                    || key == "mask_pixel_format")) { continue; }
+            add_port(port, key == "image" || key == "binary" ? tr("输出图像") : display_field(QString::fromStdString(port.display_name)));
         }
         root->setExpanded(root_expanded);
     } else if (root) {
@@ -665,7 +692,9 @@ void WorkspaceResults::update_flow_image(const Workflow* flow, const ToolRegistr
         if (flow) {
             for (const auto& node : flow->nodes) {
                 const auto* config = std::get_if<ToolConfiguration>(&node.configuration);
-                const auto* tool = config ? (run ? run->request().snapshot().find_tool(config->type) : registry.find_descriptor(config->type)) : nullptr;
+                const auto* tool = config ? (run ? run->request().snapshot().find_tool(node) : registry.find_descriptor(config->type)) : nullptr;
+                std::optional<ToolDescriptor> projected;
+                if (!run && tool && tool->specialize) { projected = specialize_tool(*tool, node); tool = &*projected; }
                 for (const auto& port : declarations(&node, tool)) {
                     if (!image_type(port.type)) { continue; }
                     ports_.emplace_back(node.id, port.id);

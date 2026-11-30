@@ -1,6 +1,7 @@
 #include "editor_inspector.hpp"
 #include "image_source_fields.hpp"
 #include "image_output_settings.hpp"
+#include "threshold_display_settings.hpp"
 #include "data_type_text.hpp"
 #include "toolbox_catalog.hpp"
 #include "workspace_icons.hpp"
@@ -21,6 +22,7 @@
 #include <QApplication>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QCompleter>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QDir>
@@ -45,6 +47,7 @@
 #include <QSignalBlocker>
 #include <QSpinBox>
 #include <QStringList>
+#include <QStringListModel>
 #include <QTimer>
 #include <QToolButton>
 #include <QTabBar>
@@ -263,12 +266,13 @@ Result<Selection> parse_selector(DataType type, const QString& path, std::span<c
     Selector selected;
     if (path.isEmpty()) { return Selection{std::move(type), std::move(selected)}; }
     for (const auto& part : path.split(u'/')) {
-        if (type.kind() == TypeKind::Record) {
-            const auto field = std::ranges::find_if(type.fields(), [&](const FieldSchema& member) {
+        if (type.kind() == TypeKind::Record || type.kind() == TypeKind::Point2D) {
+            const auto& fields = type.selectable_fields();
+            const auto field = std::ranges::find_if(fields, [&](const FieldSchema& member) {
                 return id_text(member.id) == part;
             });
-            if (field == type.fields().end()) {
-                return error(ErrorCode::UnknownField, "The record does not declare that field.");
+            if (field == fields.end()) {
+                return error(ErrorCode::UnknownField, "The source type does not declare that field.");
             }
             selected.emplace_back(FieldSelection{field->id});
             type = DataType{field->type};
@@ -286,7 +290,7 @@ Result<Selection> parse_selector(DataType type, const QString& path, std::span<c
             } else { selected.emplace_back(ElementSelection{index}); }
             type = DataType{*type.element_type()};
         } else {
-            return error(ErrorCode::InvalidSelector, "A selector can continue only through a Record or List.");
+            return error(ErrorCode::InvalidSelector, "A selector can continue only through a Record, List or Point2D.");
         }
     }
     return Selection{std::move(type), std::move(selected)};
@@ -389,8 +393,12 @@ Choices<TypedSource> outputs_in(const Workflow& flow, const ToolRegistry& regist
         if (node.id == exclude || parent_of(flow, node.id) != scope) { continue; }
         const auto prefix = QStringLiteral("%1 [%2]").arg(qtext(node.name), short_id(node.id));
         std::span<const OutputDescriptor> outputs;
+        std::optional<ToolDescriptor> projected;
         if (const auto* group = std::get_if<GroupConfiguration>(&node.configuration)) { outputs = group->interface.outputs; }
-        else if (const auto* tool = metadata(registry, node)) { outputs = tool->outputs; }
+        else if (const auto* tool = metadata(registry, node)) {
+            if (tool->specialize) { projected = specialize_tool(*tool, node); tool = &*projected; }
+            outputs = tool->outputs;
+        }
         for (const auto& output : outputs) {
             choices.emplace_back(QStringLiteral("%1 → %2").arg(prefix, qtext(output.display_name)),
                 TypedSource{OutputReference{flow.id, node.id, output.id, {}}, output.type, output.semantics});
@@ -424,7 +432,7 @@ bool reachable_type(const DataType& type, const Match& match)
 {
     if (match(type)) { return true; }
     if (type.kind() == TypeKind::List) { return reachable_type(*type.element_type(), match); }
-    return type.kind() == TypeKind::Record && std::ranges::any_of(type.fields(), [&](const FieldSchema& field) {
+    return std::ranges::any_of(type.selectable_fields(), [&](const FieldSchema& field) {
         return reachable_type(field.type, match);
     });
 }
@@ -456,10 +464,12 @@ std::optional<TypedSource> choose_reference(QWidget* parent, Choices<TypedSource
     }
     auto* selector = new QLineEdit(&dialog);
     selector->setObjectName(QStringLiteral("bindingSelector"));
+    auto* paths = new QStringListModel(selector);
+    selector->setCompleter(new QCompleter(paths, selector));
     selector->setPlaceholderText(QObject::tr("例如 0/area_pixels"));
     selector->setToolTip(pick_index
         ? QObject::tr("用 / 分隔字段 ID 和从 0 开始的下标。将光标放在下标上可选择其来源。")
-        : QObject::tr("用 / 分隔记录的字段 ID 和列表下标，下标从 0 开始。"));
+        : QObject::tr("用 / 分隔字段 ID 和从 0 开始的下标。点坐标字段为 x、y。"));
     auto* details = new QLabel(&dialog);
     details->setWordWrap(true);
     form->addRow(QObject::tr("来源"), source);
@@ -508,9 +518,32 @@ std::optional<TypedSource> choose_reference(QWidget* parent, Choices<TypedSource
     form->addRow(details);
     layout->addLayout(form);
 
+    const auto show_fields = [&] {
+        const auto& root = choices[static_cast<std::size_t>(source->currentIndex())].second.type;
+        const auto path = selector->text();
+        const auto split = path.lastIndexOf(u'/');
+        const auto prefix = path.left(split + 1);
+        const auto parsed = parse_selector(root, split < 0 ? QString{} : path.left(split), indices);
+        QStringList suggestions;
+        QStringList fields;
+        if (const auto* selected = std::get_if<Selection>(&parsed)) {
+            const bool list = selected->type.kind() == TypeKind::List;
+            if (list) { suggestions.append(prefix + u'0'); }
+            const auto& item = list ? *selected->type.element_type() : selected->type;
+            for (const auto& field : item.selectable_fields()) {
+                const auto name = id_text(field.id);
+                suggestions.append(prefix + (list ? QStringLiteral("0/") : QString{}) + name);
+                fields.append(name);
+            }
+        }
+        paths->setStringList(suggestions);
+        details->setText(fields.isEmpty() ? type_text(root)
+            : QObject::tr("%1\n可用字段：%2").arg(type_text(root), fields.join(QStringLiteral(", "))));
+    };
+    QObject::connect(selector, &QLineEdit::textChanged, &dialog, show_fields);
     const auto show_schema = [&] {
         const auto& type = choices[static_cast<std::size_t>(source->currentIndex())].second.type;
-        const bool composite = type.kind() == TypeKind::List || type.kind() == TypeKind::Record;
+        const bool composite = type.kind() == TypeKind::List || !type.selectable_fields().empty();
         selector->setEnabled(composite);
         selector->clear();
         indices.clear();
@@ -518,14 +551,8 @@ std::optional<TypedSource> choose_reference(QWidget* parent, Choices<TypedSource
         if (index_button) {
             index_button->setEnabled(reachable_type(type, [](const DataType& value) { return value.kind() == TypeKind::List; }));
         }
-        if (!composite) { details->clear(); return; }
-        const auto& listed = type.kind() == TypeKind::List ? *type.element_type() : type;
-        QStringList fields;
-        if (listed.kind() == TypeKind::Record) {
-            for (const auto& field : listed.fields()) { fields.append(id_text(field.id)); }
-        }
-        details->setText(fields.isEmpty() ? type_text(type)
-            : QObject::tr("%1\n可用字段：%2").arg(type_text(type), fields.join(QStringLiteral(", "))));
+        if (composite) { show_fields(); }
+        else { details->clear(); }
     };
     QObject::connect(source, &QComboBox::currentIndexChanged, &dialog, [&](int) { guarded(&dialog, show_schema); });
     if (current) {
@@ -561,6 +588,26 @@ std::optional<TypedSource> choose_reference(QWidget* parent, Choices<TypedSource
     layout->addWidget(buttons);
     dialog.exec();
     return result;
+}
+
+std::optional<IndexOutputReference> choose_caption_coordinate(QWidget* owner, const Workflow& flow, NodeId node,
+    const ToolRegistry& registry, const std::optional<IndexOutputReference>& prior)
+{
+    auto choices = outputs_in(flow, registry, parent_of(flow, node));
+    auto allowed = preceding_nodes(flow, node);
+    allowed.insert(node);
+    std::erase_if(choices, [&](const auto& item) {
+        const auto& ref = std::get<OutputReference>(item.second.source);
+        return !allowed.contains(ref.node) || !std::holds_alternative<OutputId>(ref.output);
+    });
+    const auto numeric = [](BindingSourceKind, const DataType& type, const ValueSemantics&) -> Check {
+        if (type.kind() == TypeKind::Int64 || type.kind() == TypeKind::Float64) { return std::monostate{}; }
+        return error(ErrorCode::TypeMismatch, "请选择整数或浮点坐标。");
+    };
+    const std::optional<BindingSource> current = prior ? std::optional{index_binding_source(*prior)} : std::nullopt;
+    const auto next = choose_reference(owner, std::move(choices), current ? &*current : nullptr, numeric);
+    if (!next) { return {}; }
+    return std::get<IndexOutputReference>(std::get<IndexSource>(make_index_source(next->source)));
 }
 
 std::optional<ConfigValue> constant_result(QWidget* owner, Result<ConfigValue> result)
@@ -1475,7 +1522,8 @@ void open_binding(const InspectorContext& context, const WorkflowId& id, const N
     const auto preview_image = context.preview_image;
     const RoiEditContext roi{solution, context.registry, flow, node,
         tool && tool->region_capabilities ? &*tool->region_capabilities : nullptr, target.semantics,
-        preview_image ? &*preview_image : nullptr};
+        preview_image ? &*preview_image : nullptr,
+        is_image_threshold(node) && source_enum(*node, "roi_mode", "Geometry") == "Image"};
     const auto edited = region_only ? edit_region_binding(context.owner, roi, target, existing)
         : edit_binding(context.owner, roi, target, existing);
     if (!edited || (!existing && !edited->binding)) { return; }
@@ -2569,6 +2617,120 @@ void output_settings(QVBoxLayout& basic, QVBoxLayout& render, QVBoxLayout& layer
     image_output_settings(basic, render, layers, context.model.draft(), flow, node, context.registry, descriptor, actions);
 }
 
+void threshold_settings(QVBoxLayout& basic, QVBoxLayout& settings, const InspectorContext& context,
+    const Workflow& flow, const Node& node, const ToolDescriptor& descriptor)
+{
+    const auto active = specialize_tool(descriptor, node);
+    auto* inputs = new QFormLayout(section(basic, QObject::tr("图像输入")));
+    auto* region = new QFormLayout(section(basic, QObject::tr("ROI区域")));
+    auto* parameters = new QFormLayout(section(settings, QObject::tr("二值化设置")));
+    for (auto* form : {inputs, region, parameters}) {
+        form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+        form->setRowWrapPolicy(QFormLayout::WrapLongRows);
+    }
+    const auto input_row = [&](QFormLayout& form, std::string_view id, std::string label) {
+        auto port = std::ranges::find(active.inputs, source_key<InputId>(id), &InputDescriptor::id);
+        if (port == active.inputs.end()) { return; }
+        auto field = *port;
+        field.display_name = std::move(label);
+        binding_row(form, form.parentWidget(), context, flow, node, field);
+    };
+    input_row(*inputs, "image", "输入源");
+    const bool image_roi = source_enum(node, "roi_mode", "Geometry") == "Image";
+    const auto add_field = [&](QFormLayout& form, const ParameterDescriptor& field) {
+        if (field.id.text() == "roi") {
+            if (image_roi) {
+                const auto original = *std::ranges::find(descriptor.parameters, field.id, &ParameterDescriptor::id);
+                auto* draw = action(form.parentWidget(), QObject::tr("绘制…"), "editRegion",
+                    [context, id = flow.id, selected = node.id, original] { open_binding(context, id, selected, original, true); });
+                draw->setProperty("bindingTarget", id_text(field.id));
+                draw->setProperty("bindingIsParameter", true);
+                const auto prior = std::ranges::find(node.bindings, BindingTarget{field.id}, &Binding::target);
+                draw->setEnabled(prior == node.bindings.end() || source_value(node, "roi"));
+                draw->setAccessibleName(QObject::tr("绘制屏蔽区"));
+                if (!draw->isEnabled()) { draw->setToolTip(QObject::tr("检测区域已绑定外部来源，可在下方继承屏蔽区。")); }
+                form.addRow(QObject::tr("屏蔽区创建"), draw);
+            } else {
+                binding_row(form, form.parentWidget(), context, flow, node, field);
+            }
+        } else if (field.id.text() == "output_mask") {
+            auto* box = checkbox(form.parentWidget(), source_flag(node, "output_mask", true), "thresholdOutputMask",
+                [context, id = flow.id, selected = node.id](bool enabled) {
+                    return context.edit_node(id, selected, QObject::tr("设置输出掩膜"), [&](Solution&, Workflow&, Node& draft) -> Check {
+                        set_source_value(draft, "output_mask", ConfigValue::boolean(enabled));
+                        return std::monostate{};
+                    });
+                });
+            box->setAccessibleName(qtext(field.display_name));
+            box->setProperty("bindingTarget", id_text(field.id));
+            box->setProperty("bindingIsParameter", true);
+            form.addRow(box->accessibleName(), box);
+        } else if (field.id.text() == "method") {
+            const auto current = source_enum(node, "method", "Hard");
+            auto* method = new QComboBox(parameters->parentWidget());
+            method->setObjectName(QStringLiteral("inlineConstant"));
+            method->setProperty("bindingTarget", QStringLiteral("method"));
+            method->setProperty("bindingIsParameter", true);
+            method->setAccessibleName(QObject::tr("二值化类型"));
+            for (const auto& member : field.type.enum_members()) {
+                if (member.id.text() != "Legacy" || current == "Legacy") {
+                    method->addItem(qtext(member.display_name), id_text(member.id));
+                }
+            }
+            method->setCurrentIndex(method->findData(qtext(current)));
+            QObject::connect(method, &QComboBox::activated, method,
+                [method, type = field.type, context, id = flow.id, selected = node.id](int index) {
+                    const auto next = ConfigValue::enumeration(type,
+                        source_key<EnumMemberId>(utf8(method->itemData(index).toString())));
+                    if (const auto* value = std::get_if<ConfigValue>(&next)) {
+                        context.edit_node(id, selected, QObject::tr("切换二值化类型"), [&](Solution&, Workflow&, Node& draft) -> Check {
+                            set_source_value(draft, "method", *value);
+                            return std::monostate{};
+                        });
+                    }
+                });
+            parameters->addRow(method->accessibleName(), method);
+        } else {
+            if (field.binding.time == BindingTime::SnapshotBuild) {
+                const auto binding = std::ranges::find(node.bindings, BindingTarget{field.id}, &Binding::target);
+                if (auto* box = constant_field(form.parentWidget(), context, flow.id, node.id, field,
+                        binding == node.bindings.end() ? nullptr : &*binding)) {
+                    auto* editor = box->focusProxy();
+                    editor->setProperty("bindingTarget", id_text(field.id));
+                    editor->setProperty("bindingIsParameter", true);
+                    editor->setAccessibleName(qtext(field.display_name));
+                    if (auto* combo = qobject_cast<QComboBox*>(editor); combo && field.id.text() == "mode") {
+                        for (int i = 0; i < combo->count(); ++i) {
+                            const auto id = field.type.enum_members()[static_cast<std::size_t>(i)].id.text();
+                            combo->setItemText(i, id == "Binary" ? QObject::tr("正向") : QObject::tr("反向"));
+                        }
+                    }
+                    form.addRow(editor->accessibleName(), box);
+                    return;
+                }
+            }
+            binding_row(form, form.parentWidget(), context, flow, node, field);
+        }
+    };
+    const auto parameter_row = [&](QFormLayout& form, std::string_view id) {
+        const auto item = std::ranges::find(active.parameters, source_key<ParameterId>(id), &ParameterDescriptor::id);
+        if (item != active.parameters.end()) { add_field(form, *item); }
+    };
+    parameter_row(*region, "output_mask");
+    parameter_row(*region, "roi_mode");
+    input_row(*region, "mask_source", "掩膜图像");
+    parameter_row(*region, "roi");
+    input_row(*region, "shield_source", "屏蔽区来源");
+    for (const auto id : {"outside", "method", "low_threshold", "high_threshold", "kernel_width", "kernel_height",
+             "gaussian_kernel", "sigma", "comparison", "offset", "k", "r", "polarity", "sauvola_width", "sauvola_height",
+             "mode", "threshold"}) {
+        parameter_row(*parameters, id);
+    }
+    for (const auto& resource : active.resources) {
+        resource_row(*region, region->parentWidget(), context, flow, node, resource, QObject::tr("掩膜资源"));
+    }
+}
+
 void tool_settings(QVBoxLayout& panel, QVBoxLayout* source_connection, const InspectorContext& context, const Workflow& flow, const Node& node)
 {
     const auto* tool = metadata(context.registry, node);
@@ -3190,14 +3352,17 @@ void EditorInspector::refresh()
             QVBoxLayout* layers = nullptr;
             const bool source = is_image_source(node);
             const bool output = is_image_output(node) && metadata(registry_,*node);
+            const bool threshold = is_image_threshold(node) && metadata(registry_, *node);
             const auto source_type = source ? source_enum(*node, "source_type", "Local") : std::string_view{};
             const bool connection_tab = source && source_type != "Local";
-            const bool show_tabs = output || connection_tab || (pinned_ && !source);
+            const bool threshold_display = threshold && source_enum(*node, "method", "Hard") != "Legacy";
+            const bool show_tabs = output || threshold_display || connection_tab || (pinned_ && !source);
             tabs_->setVisible(show_tabs);
             if (show_tabs) {
                 if (!same_node) { tabs_->setCurrentIndex(0); }
-                tabs_->setTabText(1, output ? tr("渲染参数") : source ? (source_type == "Camera" ? tr("相机接入") : tr("SDK 接入")) : tr("运行设置"));
-                tabs_->setTabText(2, output ? tr("渲染设置") : tr("输出说明"));
+                tabs_->setTabText(1, output ? tr("渲染参数") : source ? (source_type == "Camera" ? tr("相机接入") : tr("SDK 接入"))
+                    : threshold ? tr("运行参数") : tr("运行设置"));
+                tabs_->setTabText(2, output ? tr("渲染设置") : threshold_display ? tr("结果显示") : tr("输出说明"));
                 auto* pages = new QStackedWidget(content.get());
                 layout->addWidget(pages);
                 const auto add_page = [pages] {
@@ -3211,11 +3376,16 @@ void EditorInspector::refresh()
                 basic = add_page();
                 settings = add_page();
                 const auto* tool = metadata(registry_, *node);
+                std::optional<ToolDescriptor> threshold_descriptor;
+                if (threshold) {
+                    threshold_descriptor = specialize_tool(*tool, *node);
+                    tool = &*threshold_descriptor;
+                }
                 const auto* group = std::get_if<GroupConfiguration>(&node->configuration);
                 const auto* outputs = tool ? &tool->outputs : group ? &group->interface.outputs : nullptr;
                 const bool has_outputs = !source && outputs && !outputs->empty();
                 tabs_->setTabVisible(2, has_outputs);
-                if (output) { layers = add_page(); }
+                if (output || threshold_display) { layers = add_page(); }
                 else if (has_outputs) {
                     auto* list = section(*add_page(), tr("声明输出"));
                     auto* form = new QFormLayout(list);
@@ -3228,7 +3398,7 @@ void EditorInspector::refresh()
                 pages->setCurrentIndex(tabs_->currentIndex());
                 connect(tabs_, &QTabBar::currentChanged, pages, &QStackedWidget::setCurrentIndex);
             }
-            if (!source && !output) { node_properties(*basic, context, *flow, *node, settings); }
+            if (!source && !output && !threshold) { node_properties(*basic, context, *flow, *node, settings); }
             if (const auto* configuration = std::get_if<GroupConfiguration>(&node->configuration)) {
                 if (!configuration->interface.inputs.empty()) {
                     auto* group = section(*basic, tr("输入"));
@@ -3241,6 +3411,22 @@ void EditorInspector::refresh()
                 boundary_controls(*basic, context, *flow, node->id);
             } else if (output) {
                 output_settings(*basic,*settings,*layers,context,*flow,*node,*metadata(registry_,*node));
+            } else if (threshold) {
+                threshold_settings(*basic, settings ? *settings : *basic, context, *flow, *node, *metadata(registry_, *node));
+                if (threshold_display) {
+                    const auto* placement = find_placement(model_.draft(), flow->id, node->id);
+                    threshold_display_settings(*layers, placement && placement->threshold_display ? *placement->threshold_display : ThresholdDisplay{},
+                        source_enum(*node, "roi_mode", "Geometry") != "Image",
+                        [this, id = flow->id, selected = node->id](QWidget* owner, const auto& prior) {
+                            const auto* current = find_workflow(model_.draft(), id);
+                            return current ? choose_caption_coordinate(owner, *current, selected, registry_, prior) : std::nullopt;
+                        },
+                        [this](const IndexOutputReference& ref) { return source_text(model_.draft(), index_binding_source(ref)); },
+                        [this, id = flow->id, selected = node->id](const ThresholdDisplayChange& change) {
+                            if (!refresh_pending_) { scene_.edit_threshold_display(id, selected, change); }
+                        });
+                }
+                node_properties(*basic, context, *flow, *node);
             } else { tool_settings(*basic, source ? settings : nullptr, context, *flow, *node); }
         } else if (pinned_) {
             layout->addWidget(new QLabel(tr("此模块已从草稿中删除。"), content.get()));
@@ -3280,7 +3466,8 @@ bool EditorInspector::focus_diagnostic_field(const DiagnosticLocation& location)
     const auto field = parameter ? id_text(*location.parameter) : id_text(*location.input);
     QWidget* target = nullptr;
     if (location.node) {
-        for (const auto& editor : {QStringLiteral("inlineConstant"), QStringLiteral("editBinding")}) {
+        for (const auto& editor : {QStringLiteral("inlineConstant"), QStringLiteral("editBinding"),
+                 QStringLiteral("thresholdOutputMask"), QStringLiteral("editRegion")}) {
             for (auto* widget : content->findChildren<QWidget*>(editor)) {
                 if (widget->property("bindingIsParameter").toBool() == parameter
                     && widget->property("bindingTarget").toString() == field) {

@@ -23,6 +23,11 @@ set_tests_properties(app.cli_camera app.camera_stream_lifecycle PROPERTIES TIMEO
 find_package(Python3 COMPONENTS Interpreter QUIET)
 if(Python3_Interpreter_FOUND)
     if(VISIONPRO_WITH_OPENCV)
+        add_test(NAME app.image_binarization_save COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/image_binarization_tests.py"
+            $<TARGET_FILE:visionpro_cli> "${PROJECT_SOURCE_DIR}/samples/image-binarization")
+        set_tests_properties(app.image_binarization_save PROPERTIES TIMEOUT 90
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:opencv_core>")
         foreach(mode IN ITEMS local package ftp)
             add_test(NAME app.image_output_${mode} COMMAND "${Python3_EXECUTABLE}" -B
                 "${CMAKE_CURRENT_SOURCE_DIR}/image_output_cli_tests.py" ${mode}

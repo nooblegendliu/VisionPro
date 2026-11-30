@@ -174,7 +174,7 @@ public:
             if (original && !simple_transform(*original)) { fields_[i]->setReadOnly(true); }
         }
         if (original && !simple_transform(*original)) {
-            auto* notice = new QLabel(QStringLiteral("This existing correction is preserved as configured."), this);
+            auto* notice = new QLabel(QStringLiteral("沿用已有位置修正。"), this);
             notice->setWordWrap(true);
             layout->addRow(notice);
         }
@@ -219,49 +219,49 @@ public:
         auto* layout = new QFormLayout(this);
         layout->setContentsMargins(0, 0, 0, 0);
         resource_ = combo(this, "roiMaskResource");
-        resource_->addItem(QStringLiteral("Select a mask resource"));
+        resource_->addItem(QStringLiteral("选择掩膜资源"));
         for (const auto& resource : context.solution.resources) {
             if (resource.kind != ResourceKind::Mask) { continue; }
             resources_.push_back(resource.id);
             resource_->addItem(QStringLiteral("%1 [%2]").arg(text(resource.name), text(resource.id.to_string()).left(8)));
             if (original && original->resource.id == resource.id) { resource_->setCurrentIndex(resource_->count() - 1); }
         }
-        layout->addRow(QStringLiteral("Mask resource"), resource_);
+        layout->addRow(QStringLiteral("掩膜资源"), resource_);
         depth_ = combo(this, "roiMaskDepth");
         for (const auto depth : {PixelDepth::UInt8, PixelDepth::UInt16, PixelDepth::Float32, PixelDepth::Float64}) {
             if (!context.capabilities || contains(context.capabilities->mask_depths, depth)
                 || (original && original->format.depth == depth)) { add_choice(depth_, depth_name(depth), depth); }
         }
         if (original) { select(depth_, original->format.depth); }
-        layout->addRow(QStringLiteral("Mask sample type"), depth_);
+        layout->addRow(QStringLiteral("掩膜像素类型"), depth_);
         const auto width = context.image ? context.image->width() : 0;
         const auto height = context.image ? context.image->height() : 0;
         width_ = field(this, "roiMaskWidth", size_text(original ? original->width : width));
         height_ = field(this, "roiMaskHeight", size_text(original ? original->height : height));
-        layout->addRow(QStringLiteral("Mask width"), width_);
-        layout->addRow(QStringLiteral("Mask height"), height_);
+        layout->addRow(QStringLiteral("掩膜宽度"), width_);
+        layout->addRow(QStringLiteral("掩膜高度"), height_);
         sampling_ = combo(this, "roiMaskSampling");
-        add_choice(sampling_, QStringLiteral("Direct (same frame and size)"), MaskSampling::None);
-        add_choice(sampling_, QStringLiteral("Nearest neighbour"), MaskSampling::Nearest);
+        add_choice(sampling_, QStringLiteral("直接映射（坐标系和尺寸相同）"), MaskSampling::None);
+        add_choice(sampling_, QStringLiteral("最近邻"), MaskSampling::Nearest);
         if (original) { select(sampling_, original->mapping.sampling); }
-        layout->addRow(QStringLiteral("Mask mapping"), sampling_);
+        layout->addRow(QStringLiteral("掩膜映射"), sampling_);
         mask_frame_ = new FrameBox(this, "roiMaskFrame", context, MeasurementUnit::Pixel);
         if (original) { mask_frame_->find_frame(original->mask_frame); }
         else if (context.image) { mask_frame_->find_frame(context.image->coordinate_frame()); }
-        layout->addRow(QStringLiteral("Mask coordinate frame"), mask_frame_);
+        layout->addRow(QStringLiteral("掩膜坐标系"), mask_frame_);
         target_width_ = field(this, "roiMaskTargetWidth", size_text(original ? original->mapping.target_width : width));
         target_height_ = field(this, "roiMaskTargetHeight", size_text(original ? original->mapping.target_height : height));
-        layout->addRow(QStringLiteral("Mapped width"), target_width_);
-        layout->addRow(QStringLiteral("Mapped height"), target_height_);
+        layout->addRow(QStringLiteral("映射宽度"), target_width_);
+        layout->addRow(QStringLiteral("映射高度"), target_height_);
         transform_ = new TransformForm(this, original ? original->mapping.transform : std::nullopt, true);
-        layout->addRow(QStringLiteral("Mask → ROI"), transform_);
+        layout->addRow(QStringLiteral("掩膜到检测区域"), transform_);
         mode_ = combo(this, "roiMaskPixelRule");
-        add_choice(mode_, QStringLiteral("Nonzero"), MaskValueMode::NonZero);
-        add_choice(mode_, QStringLiteral("At least threshold"), MaskValueMode::AtLeastThreshold);
+        add_choice(mode_, QStringLiteral("非零"), MaskValueMode::NonZero);
+        add_choice(mode_, QStringLiteral("大于等于阈值"), MaskValueMode::AtLeastThreshold);
         if (original) { select(mode_, original->valid_pixels.mode); }
-        layout->addRow(QStringLiteral("Valid pixels"), mode_);
+        layout->addRow(QStringLiteral("有效像素"), mode_);
         threshold_ = field(this, "roiMaskThreshold", number(original ? original->valid_pixels.threshold : 0));
-        layout->addRow(QStringLiteral("Threshold"), threshold_);
+        layout->addRow(QStringLiteral("阈值"), threshold_);
         const auto refresh = [=, this] {
             const auto nearest = choice<MaskSampling>(sampling_) == MaskSampling::Nearest;
             layout->setRowVisible(mask_frame_, nearest);
@@ -345,17 +345,17 @@ SourceKind source_kind(const RegionSource& source)
 QString source_name(SourceKind source)
 {
     switch (source) {
-    case SourceKind::FullImage: return QStringLiteral("Full image");
-    case SourceKind::Empty: return QStringLiteral("Empty region");
-    case SourceKind::AxisAligned: return QStringLiteral("Axis-aligned rectangle");
-    case SourceKind::Rotated: return QStringLiteral("Rotated rectangle");
-    case SourceKind::Circle: return QStringLiteral("Circle");
-    case SourceKind::Ring: return QStringLiteral("Ring");
-    case SourceKind::SectorRing: return QStringLiteral("Annular sector");
-    case SourceKind::Polygon: return QStringLiteral("Polygon");
-    case SourceKind::Inherited: return QStringLiteral("Inherited region");
-    case SourceKind::Mask: return QStringLiteral("Raster mask");
-    case SourceKind::Existing: return QStringLiteral("Preserve existing source");
+    case SourceKind::FullImage: return QStringLiteral("全图");
+    case SourceKind::Empty: return QStringLiteral("空区域");
+    case SourceKind::AxisAligned: return QStringLiteral("矩形");
+    case SourceKind::Rotated: return QStringLiteral("旋转矩形");
+    case SourceKind::Circle: return QStringLiteral("圆");
+    case SourceKind::Ring: return QStringLiteral("圆环");
+    case SourceKind::SectorRing: return QStringLiteral("圆弧");
+    case SourceKind::Polygon: return QStringLiteral("多边形");
+    case SourceKind::Inherited: return QStringLiteral("继承区域");
+    case SourceKind::Mask: return QStringLiteral("掩膜资源");
+    case SourceKind::Existing: return QStringLiteral("沿用当前区域");
     }
     return {};
 }
@@ -372,13 +372,13 @@ std::optional<NodeId> parent_of(const Workflow& flow, const NodeId& node)
     return it == flow.containment.end() ? std::nullopt : std::optional{it->parent};
 }
 
-std::span<const OutputDescriptor> outputs(const ToolRegistry& registry, const Node& node)
+std::vector<OutputDescriptor> outputs(const ToolRegistry& registry, const Node& node)
 {
     if (const auto* group = std::get_if<workflow::GroupConfiguration>(&node.configuration)) { return group->interface.outputs; }
     const auto& configured = std::get<workflow::ToolConfiguration>(node.configuration);
     const auto* tool = registry.find_descriptor(configured.type);
-    return tool && tool->config_version == configured.config_version ? std::span<const OutputDescriptor>{tool->outputs}
-                                                                   : std::span<const OutputDescriptor>{};
+    return tool && tool->config_version == configured.config_version
+        ? specialize_tool(*tool, node).outputs : std::vector<OutputDescriptor>{};
 }
 
 class SourceForm final : public QWidget {
@@ -391,7 +391,7 @@ public:
         source_ = combo(this, "roiSource");
         frame_ = new FrameBox(this, "roiSourceFrame", context);
         inherited_ = combo(this, "roiInheritedOutput");
-        inherited_->addItem(QStringLiteral("Select a Region2D output"));
+        inherited_->addItem(QStringLiteral("选择前序模块的区域"));
         add_outputs(exclusion);
         const auto* previous_output = original ? std::get_if<InheritedRegion>(original) : nullptr;
         if (previous_output && context.workflow && previous_output->workflow == context.workflow->id) {
@@ -425,13 +425,15 @@ public:
             }
             select(source_, previous);
             std::visit([&](const auto& item) { frame_->find_frame(item.coordinate_frame); }, *original);
+        } else if (exclusion && source_->findData(static_cast<int>(SourceKind::Polygon)) >= 0) {
+            select(source_, SourceKind::Polygon);
         }
-        layout_->addRow(QStringLiteral("Source"), source_);
-        existing_ = new QLabel(QStringLiteral("This existing source uses a shape, mapping or reference outside the editor's available choices."), this);
+        layout_->addRow(QStringLiteral("形状或来源"), source_);
+        existing_ = new QLabel(QStringLiteral("当前区域包含已有形状、映射或引用，保留原配置。"), this);
         existing_->setWordWrap(true);
         layout_->addRow(existing_);
-        layout_->addRow(QStringLiteral("Sibling output"), inherited_);
-        layout_->addRow(QStringLiteral("Source coordinate frame"), frame_);
+        layout_->addRow(QStringLiteral("继承区域"), inherited_);
+        layout_->addRow(QStringLiteral("源坐标系"), frame_);
 
         const auto* primitive = original ? std::get_if<RegionPrimitive>(original) : nullptr;
         const auto* axis = primitive ? std::get_if<AxisAlignedRect>(&primitive->geometry) : nullptr;
@@ -450,9 +452,9 @@ public:
         angle_ = field(this, "roiAngle", angle_text(shape_angle_));
         layout_->addRow(QStringLiteral("X"), x_);
         layout_->addRow(QStringLiteral("Y"), y_);
-        layout_->addRow(QStringLiteral("Width"), width_);
-        layout_->addRow(QStringLiteral("Height"), height_);
-        layout_->addRow(QStringLiteral("Rectangle angle (°)"), angle_);
+        layout_->addRow(QStringLiteral("宽度"), width_);
+        layout_->addRow(QStringLiteral("高度"), height_);
+        layout_->addRow(QStringLiteral("矩形角度（°）"), angle_);
         const auto* circle = primitive ? std::get_if<CircleRegion>(&primitive->geometry) : nullptr;
         const auto* ring = primitive ? std::get_if<RingRegion>(&primitive->geometry) : nullptr;
         const auto* sector = primitive ? std::get_if<SectorRingRegion>(&primitive->geometry) : nullptr;
@@ -462,33 +464,33 @@ public:
         sweep_angle_ = sector ? sector->sweep_radians : std::numbers::pi / 2;
         start_ = field(this, "roiStart", angle_text(start_angle_));
         sweep_ = field(this, "roiSweep", angle_text(sweep_angle_));
-        layout_->addRow(QStringLiteral("Outer radius"), outer_);
-        layout_->addRow(QStringLiteral("Inner radius"), inner_);
-        layout_->addRow(QStringLiteral("Start angle (°)"), start_);
-        layout_->addRow(QStringLiteral("Signed sweep (°)"), sweep_);
+        layout_->addRow(QStringLiteral("外半径"), outer_);
+        layout_->addRow(QStringLiteral("内半径"), inner_);
+        layout_->addRow(QStringLiteral("起始角度（°）"), start_);
+        layout_->addRow(QStringLiteral("角度范围（°）"), sweep_);
         vertices_ = new QPlainTextEdit(this);
         vertices_->setObjectName(QStringLiteral("roiVertices"));
-        vertices_->setPlaceholderText(QStringLiteral("One x, y pair per line"));
+        vertices_->setPlaceholderText(QStringLiteral("每行输入一个顶点的 X, Y"));
         vertices_->setMaximumHeight(100);
         if (const auto* polygon = primitive ? std::get_if<PolygonRegion>(&primitive->geometry) : nullptr) {
             QStringList lines;
             for (const auto& p : polygon->vertices) { lines.append(number(p.x) + QStringLiteral(", ") + number(p.y)); }
             vertices_->setPlainText(lines.join(QLatin1Char('\n')));
         }
-        layout_->addRow(QStringLiteral("Vertices (x, y)"), vertices_);
+        layout_->addRow(QStringLiteral("多边形顶点（X, Y）"), vertices_);
         mask_ = new MaskForm(this, context, primitive ? std::get_if<MaskConfig>(&primitive->geometry) : nullptr);
         layout_->addRow(mask_);
         direction_angle_ = original ? std::visit([](const auto& source) { return source.local_direction_radians; }, *original) : 0.0;
         direction_ = field(this, "roiLocalDirection", angle_text(direction_angle_));
-        layout_->addRow(QStringLiteral("Local direction (°)"), direction_);
+        layout_->addRow(QStringLiteral("局部方向（°）"), direction_);
         const auto transform = original ? std::visit([](const auto& source) { return source.transform; }, *original) : std::nullopt;
-        correction_ = new QCheckBox(QStringLiteral("Apply position correction"), this);
+        correction_ = new QCheckBox(QStringLiteral("位置修正"), this);
         correction_->setObjectName(QStringLiteral("roiCorrection"));
         correction_->setChecked(transform.has_value());
         correction_->setEnabled(!capabilities || capabilities->transforms);
         layout_->addRow(correction_);
         transform_ = new TransformForm(this, transform, false);
-        layout_->addRow(QStringLiteral("Source → target"), transform_);
+        layout_->addRow(QStringLiteral("源到目标"), transform_);
 
         connect(source_, &QComboBox::currentIndexChanged, this, [this] { update_form(); });
         connect(inherited_, &QComboBox::currentIndexChanged, this, [this] { update_form(); });
@@ -598,9 +600,9 @@ private:
         for (auto* field : {x_, y_}) { layout_->setRowVisible(field, rectangle || radial); }
         for (auto* field : {width_, height_}) { layout_->setRowVisible(field, rectangle); }
         layout_->setRowVisible(angle_, rotated);
-        static_cast<QLabel*>(layout_->labelForField(x_))->setText(rotated || radial ? QStringLiteral("Center X") : QStringLiteral("X"));
-        static_cast<QLabel*>(layout_->labelForField(y_))->setText(rotated || radial ? QStringLiteral("Center Y") : QStringLiteral("Y"));
-        static_cast<QLabel*>(layout_->labelForField(outer_))->setText(annular ? QStringLiteral("Outer radius") : QStringLiteral("Radius"));
+        static_cast<QLabel*>(layout_->labelForField(x_))->setText(rotated || radial ? QStringLiteral("中心 X") : QStringLiteral("X"));
+        static_cast<QLabel*>(layout_->labelForField(y_))->setText(rotated || radial ? QStringLiteral("中心 Y") : QStringLiteral("Y"));
+        static_cast<QLabel*>(layout_->labelForField(outer_))->setText(annular ? QStringLiteral("外半径") : QStringLiteral("半径"));
         layout_->setRowVisible(outer_, radial);
         layout_->setRowVisible(inner_, annular);
         layout_->setRowVisible(start_, source == SourceKind::SectorRing);
@@ -622,8 +624,8 @@ private:
             && target_ && context_.image && target_->unit == MeasurementUnit::Pixel
             && target_->id == context_.image->coordinate_frame() && !correction_->isChecked();
         draw_->setEnabled(drawable);
-        draw_->setText(polygon ? QStringLiteral("Click the image to append vertices")
-            : radial ? QStringLiteral("Drag a box to set the center and outer radius") : QStringLiteral("Draw rectangle on the image"));
+        draw_->setText(polygon ? QStringLiteral("在图像上依次点击顶点")
+            : radial ? QStringLiteral("拖动矩形确定圆心和外半径") : QStringLiteral("在图像上绘制矩形"));
         view_->set_drawing_mode(!drawable || !draw_->isChecked() ? ImageView::DrawingMode::Off
             : polygon ? ImageView::DrawingMode::Vertex : ImageView::DrawingMode::Rectangle);
     }
@@ -697,15 +699,15 @@ private:
 QString source_summary(const RegionSource& source)
 {
     if (const auto* inherited = std::get_if<InheritedRegion>(&source)) {
-        return QStringLiteral("Inherited region — %1").arg(text(inherited->output.text()));
+        return QStringLiteral("继承区域 %1").arg(text(inherited->output.text()));
     }
     const auto& geometry = std::get<RegionPrimitive>(source).geometry;
     if (const auto* rectangle = std::get_if<AxisAlignedRect>(&geometry)) {
-        return QStringLiteral("Rectangle (%1, %2), %3 × %4").arg(number(rectangle->x), number(rectangle->y),
+        return QStringLiteral("矩形 (%1, %2)，%3 × %4").arg(number(rectangle->x), number(rectangle->y),
             number(rectangle->width), number(rectangle->height));
     }
     if (const auto* rectangle = std::get_if<RotatedRect>(&geometry)) {
-        return QStringLiteral("Rotated rectangle (%1, %2), %3 × %4").arg(number(rectangle->center_x),
+        return QStringLiteral("旋转矩形 (%1, %2)，%3 × %4").arg(number(rectangle->center_x),
             number(rectangle->center_y), number(rectangle->width), number(rectangle->height));
     }
     return source_name(source_kind(source));
@@ -751,7 +753,7 @@ public:
           id_(current ? Result<RegionId>{current->id} : IdFactory::generate<RegionId>())
     {
         setObjectName(QStringLiteral("roiEditor"));
-        setWindowTitle(QStringLiteral("Edit ROI"));
+        setWindowTitle(context.shields_only ? tr("编辑屏蔽区") : tr("编辑检测区域"));
         auto* layout = new QVBoxLayout(this);
         auto* panels = new QHBoxLayout;
         layout->addLayout(panels, 1);
@@ -765,26 +767,27 @@ public:
             frame_->find_frame(context.image->coordinate_frame());
             if (frame_->currentIndex() < 0 && frame_->count() > 0) { frame_->setCurrentIndex(0); }
         }
-        form->addRow(QStringLiteral("ROI coordinate frame"), frame_);
+        form->addRow(QStringLiteral("区域坐标系"), frame_);
         source_ = new SourceForm(editor, context, current ? &current->source : nullptr, false);
         editor_layout->addWidget(source_);
+        if (context.shields_only) { source_->hide(); }
 
         auto* policies = new QFormLayout;
         editor_layout->addLayout(policies);
         boundary_ = combo(editor, "roiBoundary");
-        add_boundary(RegionBoundaryPolicy::Reject, QStringLiteral("Reject outside image"));
-        add_boundary(RegionBoundaryPolicy::Intersect, QStringLiteral("Intersect with image"));
-        add_boundary(RegionBoundaryPolicy::Fill, QStringLiteral("Fill outside image"));
+        add_boundary(RegionBoundaryPolicy::Reject, QStringLiteral("越界时报错"));
+        add_boundary(RegionBoundaryPolicy::Intersect, QStringLiteral("与图像取交集"));
+        add_boundary(RegionBoundaryPolicy::Fill, QStringLiteral("填充图像外区域"));
         if (current) { select(boundary_, current->boundary_policy); }
-        policies->addRow(QStringLiteral("Boundary"), boundary_);
+        policies->addRow(QStringLiteral("边界处理"), boundary_);
         fill_mode_ = combo(editor, "roiFillMode");
-        add_choice(fill_mode_, QStringLiteral("Constant"), RegionFillMode::Constant);
-        add_choice(fill_mode_, QStringLiteral("Replicate"), RegionFillMode::Replicate);
-        add_choice(fill_mode_, QStringLiteral("Reflect"), RegionFillMode::Reflect);
+        add_choice(fill_mode_, QStringLiteral("常量"), RegionFillMode::Constant);
+        add_choice(fill_mode_, QStringLiteral("复制边缘"), RegionFillMode::Replicate);
+        add_choice(fill_mode_, QStringLiteral("反射"), RegionFillMode::Reflect);
         if (current && current->fill) { select(fill_mode_, current->fill->mode); }
-        policies->addRow(QStringLiteral("Fill mode"), fill_mode_);
+        policies->addRow(QStringLiteral("填充方式"), fill_mode_);
         fill_value_ = field(editor, "roiFillValue", number(current && current->fill ? current->fill->value : 0));
-        policies->addRow(QStringLiteral("Fill value"), fill_value_);
+        policies->addRow(QStringLiteral("填充值"), fill_value_);
         const auto refresh_fill = [this, policies] {
             const bool fill = choice<RegionBoundaryPolicy>(boundary_) == RegionBoundaryPolicy::Fill;
             policies->setRowVisible(fill_mode_, fill);
@@ -794,13 +797,13 @@ public:
         connect(fill_mode_, &QComboBox::currentIndexChanged, this, refresh_fill);
         refresh_fill();
         empty_ = combo(editor, "roiEmpty");
-        add_choice(empty_, QStringLiteral("Report an error"), EmptyRegionPolicy::Error);
+        add_choice(empty_, QStringLiteral("报错"), EmptyRegionPolicy::Error);
         if (!context.capabilities || context.capabilities->valid_empty_output
             || (current && current->empty_policy == EmptyRegionPolicy::ValidEmptyOutput)) {
-            add_choice(empty_, QStringLiteral("Allow valid empty output"), EmptyRegionPolicy::ValidEmptyOutput);
+            add_choice(empty_, QStringLiteral("允许空结果"), EmptyRegionPolicy::ValidEmptyOutput);
         }
         if (current) { select(empty_, current->empty_policy); }
-        policies->addRow(QStringLiteral("Empty region"), empty_);
+        policies->addRow(QStringLiteral("空区域"), empty_);
         setup_exclusions(*editor_layout, editor);
         editor_layout->addStretch();
 
@@ -843,7 +846,7 @@ private:
     {
         const auto* frame = frame_->frame();
         if (!frame) { return invalid(ErrorCode::InvalidCoordinate, "Select a declared ROI coordinate frame."); }
-        auto source = source_->value();
+        auto source = context_.shields_only && current_ ? Result<RegionSource>{current_->source} : source_->value();
         if (const auto* failure = std::get_if<Diagnostic>(&source)) { return *failure; }
         if (const auto* failure = std::get_if<Diagnostic>(&id_)) { return *failure; }
         const auto boundary = choice<RegionBoundaryPolicy>(boundary_);
@@ -864,7 +867,7 @@ private:
 
     void setup_exclusions(QVBoxLayout& parent, QWidget* owner)
     {
-        auto* group = new QGroupBox(QStringLiteral("Exclusions"), owner);
+        auto* group = new QGroupBox(tr("屏蔽区"), owner);
         parent.addWidget(group);
         auto* layout = new QVBoxLayout(group);
         list_ = new QListWidget(group);
@@ -874,11 +877,11 @@ private:
         layout->addWidget(list_);
         auto* row = new QHBoxLayout;
         layout->addLayout(row);
-        auto* add = new QPushButton(QStringLiteral("Add…"), group);
+        auto* add = new QPushButton(tr("添加…"), group);
         add->setObjectName(QStringLiteral("addRoiExclusion"));
-        auto* edit = new QPushButton(QStringLiteral("Edit…"), group);
+        auto* edit = new QPushButton(tr("编辑…"), group);
         edit->setObjectName(QStringLiteral("editRoiExclusion"));
-        auto* remove = new QPushButton(QStringLiteral("Remove"), group);
+        auto* remove = new QPushButton(tr("删除"), group);
         remove->setObjectName(QStringLiteral("removeRoiExclusion"));
         row->addWidget(add);
         row->addWidget(edit);
@@ -916,11 +919,42 @@ private:
         const auto* original = index < 0 ? nullptr : &exclusions_[static_cast<std::size_t>(index)];
         QDialog dialog(this);
         dialog.setObjectName(QStringLiteral("roiExclusionEditor"));
-        dialog.setWindowTitle(index < 0 ? QStringLiteral("Add ROI exclusion") : QStringLiteral("Edit ROI exclusion"));
+        dialog.setWindowTitle(index < 0 ? tr("添加屏蔽区") : tr("编辑屏蔽区"));
         auto* layout = new QVBoxLayout(&dialog);
         auto* source = new SourceForm(nullptr, context_, original, true);
         source->set_target(target);
-        layout->addWidget(scroll_contents(*source, &dialog));
+        auto* panes = new QHBoxLayout;
+        layout->addLayout(panes, 1);
+        panes->addWidget(scroll_contents(*source, &dialog));
+        if (context_.image) {
+            auto* preview = new QVBoxLayout;
+            panes->addLayout(preview, 1);
+            auto* view = new ImageView(&dialog);
+            preview->addWidget(view, 1);
+            if (std::holds_alternative<std::monostate>(view->set_image(*context_.image))) {
+                auto* draw = new QCheckBox(tr("在图像上绘制屏蔽区"), &dialog);
+                preview->addWidget(draw);
+                source->monitor_drawing(*draw, *view);
+                const auto redraw = [this, view, source, target] {
+                    auto edited = source->value();
+                    const auto* shape = std::get_if<RegionSource>(&edited);
+                    const auto* id = std::get_if<RegionId>(&id_);
+                    if (id && shape && std::holds_alternative<RegionPrimitive>(*shape)) {
+                        RegionDefinition outline{*id, target->id, target->unit,
+                            RegionPrimitive{target->id, target->unit, EmptyRegionShape{}}, {*shape},
+                            RegionBoundaryPolicy::Intersect, {}, EmptyRegionPolicy::ValidEmptyOutput};
+                        if (std::holds_alternative<std::monostate>(view->set_overlays(outline, {}))) { return; }
+                    }
+                    (void)view->set_overlays({}, {});
+                };
+                for (auto* input : source->findChildren<QLineEdit*>()) { connect(input, &QLineEdit::textChanged, view, redraw); }
+                for (auto* input : source->findChildren<QPlainTextEdit*>()) { connect(input, &QPlainTextEdit::textChanged, view, redraw); }
+                for (auto* input : source->findChildren<QComboBox*>()) { connect(input, &QComboBox::currentIndexChanged, view, redraw); }
+                for (auto* input : source->findChildren<QCheckBox*>()) { connect(input, &QCheckBox::toggled, view, redraw); }
+                redraw();
+                QTimer::singleShot(0, view, &ImageView::fit_image);
+            }
+        }
         auto* notice = validation_label(&dialog);
         layout->addWidget(notice);
         auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
@@ -948,7 +982,7 @@ private:
                 dialog.accept();
             });
         });
-        dialog.resize(445, 470);
+        dialog.resize(context_.image ? 850 : 445, 470);
         dialog.exec();
     }
 
@@ -966,10 +1000,11 @@ private:
             show_error(notice, *failure);
             return;
         }
-        auto* draw = new QCheckBox(QStringLiteral("Draw rectangle on the image"), panel);
+        auto* draw = new QCheckBox(tr("在图像上绘制矩形"), panel);
         draw->setObjectName(QStringLiteral("roiDrawRectangle"));
         layout->addWidget(draw);
-        source_->monitor_drawing(*draw, *view);
+        draw->setVisible(!context_.shields_only);
+        if (!context_.shields_only) { source_->monitor_drawing(*draw, *view); }
         preview_ = view;
         QTimer::singleShot(0, view, &ImageView::fit_image);
     }
@@ -995,6 +1030,9 @@ private:
                 if (auto* region = std::get_if<RegionDefinition>(&draft); region
                     && region->coordinate_frame == context_.image->coordinate_frame()
                     && std::holds_alternative<RegionPrimitive>(region->source)) {
+                    if (context_.shields_only) {
+                        region->source = RegionPrimitive{region->coordinate_frame, region->unit, EmptyRegionShape{}};
+                    }
                     auto painted = preview_->set_overlays(std::optional{std::move(*region)}, std::nullopt);
                     if (std::holds_alternative<std::monostate>(painted)) { return; }
                 }

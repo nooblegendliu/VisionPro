@@ -1,10 +1,12 @@
 #include "solution_codec.hpp"
 #include "solution_image_source.hpp"
 #include <visionpro/infrastructure/solution_file.hpp>
+#include <visionpro/workflow/threshold_migration.hpp>
 #include "resource_codec.hpp"
 #include "value_codec.hpp"
 
 #include <array>
+#include <limits>
 #include <type_traits>
 
 namespace visionpro::infrastructure::detail {
@@ -481,6 +483,10 @@ Json encode_node(const Node& original)
     if (const auto kind = legacy_image_source(original)) {
         migrated = original;
         migrate_image_source(*migrated, *kind);
+    } else if (is_legacy_threshold(original)) {
+        migrated = original;
+        auto converted = migrate_threshold(*migrated);
+        if (auto* failure = std::get_if<Diagnostic>(&converted)) { throw CodecError{std::move(*failure)}; }
     }
     const auto& node = migrated ? *migrated : original;
     Json result{{"id", write_id(node.id)}, {"name", node.name}, {"configuration", encode_configuration(node.configuration)},
@@ -663,12 +669,29 @@ Json encode_placement(const NodePlacement& placement)
         }
         result["class_palette"] = std::move(entries);
     }
+    if (placement.threshold_display) {
+        const auto& display = *placement.threshold_display;
+        const auto layer = [](const OverlayLayer& entry) {
+            const auto& style = entry.style;
+            return Json{{"visible", entry.visible}, {"color", style.color}, {"ok_color", style.ok_color},
+                {"ng_color", style.ng_color}, {"opacity", style.opacity}, {"thickness", style.thickness}};
+        };
+        result["threshold_display"] = {{"detection", layer(display.detection)}, {"shields", layer(display.shields)},
+            {"mask", layer(display.mask)}, {"text", layer(display.text)}, {"caption", display.caption},
+            {"font_size", display.font_size}, {"text_x", display.text_x}, {"text_y", display.text_y}};
+        auto& settings = result["threshold_display"];
+        const auto coordinate = [&](const char* name, const std::optional<IndexOutputReference>& source) {
+            if (source) { settings[name] = encode_output_reference(std::get<OutputReference>(index_binding_source(*source))); }
+        };
+        coordinate("text_x_source", display.text_x_source);
+        coordinate("text_y_source", display.text_y_source);
+    }
     return result;
 }
 
 NodePlacement decode_placement(const Reader& reader)
 {
-    reader.object({"node", "x", "y", "class_palette"});
+    reader.object({"node", "x", "y", "class_palette", "threshold_display"});
     NodePlacement placement{read_id<NodeId>(reader.field("node")), reader.field("x").number(), reader.field("y").number()};
     if (reader.contains("class_palette")) {
         const auto entries = reader.field("class_palette");
@@ -685,6 +708,33 @@ NodePlacement decode_placement(const Reader& reader)
             if (!placement.class_palette.emplace(byte(entry.field("id")), DisplayColor{byte(rgb.at(0)), byte(rgb.at(1)), byte(rgb.at(2))}).second) {
                 entry.fail(ErrorCode::InvalidSolutionManifest, "A class ID occurs twice in the display palette.");
             }
+        }
+    }
+    if (reader.contains("threshold_display")) {
+        const auto entry = reader.field("threshold_display");
+        entry.object({"detection", "shields", "mask", "text", "caption", "font_size", "text_x", "text_y",
+            "text_x_source", "text_y_source"});
+        const auto integer = [](const Reader& field, std::uint32_t minimum, std::uint32_t maximum) {
+            const auto value = field.u32();
+            if (value < minimum || value > maximum) { field.fail(ErrorCode::ConstraintViolation, "Display setting exceeds its range."); }
+            return static_cast<int>(value);
+        };
+        const auto layer = [&](const Reader& row) {
+            row.object({"visible", "color", "ok_color", "ng_color", "opacity", "thickness"});
+            DisplayItemStyle style{std::string(row.field("ok_color").text()), std::string(row.field("ng_color").text()),
+                integer(row.field("opacity"), 0, 100), integer(row.field("thickness"), 1, 64), std::string(row.field("color").text())};
+            if (!style.valid()) { row.fail(ErrorCode::ConstraintViolation, "Invalid overlay color."); }
+            return OverlayLayer{row.field("visible").boolean(), std::move(style)};
+        };
+        placement.threshold_display = ThresholdDisplay{layer(entry.field("detection")), layer(entry.field("shields")),
+            layer(entry.field("mask")), layer(entry.field("text")), std::string(entry.field("caption").text()),
+            integer(entry.field("font_size"), 1, 512), integer(entry.field("text_x"), 0, std::numeric_limits<int>::max()),
+            integer(entry.field("text_y"), 0, std::numeric_limits<int>::max())};
+        if (entry.contains("text_x_source")) {
+            placement.threshold_display->text_x_source = decode_output_reference<FixedSelectionStep>(entry.field("text_x_source"));
+        }
+        if (entry.contains("text_y_source")) {
+            placement.threshold_display->text_y_source = decode_output_reference<FixedSelectionStep>(entry.field("text_y_source"));
         }
     }
     return placement;

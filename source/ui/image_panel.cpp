@@ -233,6 +233,15 @@ ImagePanel::ImagePanel(QWidget* parent)
     zoom_level->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
     zoom_level->setMinimumWidth(zoom_level->fontMetrics().horizontalAdvance(QStringLiteral("9999%")));
     inspection->addWidget(zoom_level);
+    roi_toggle_ = new QToolButton(this);
+    roi_toggle_->setObjectName(QStringLiteral("showDetectionRoi"));
+    roi_toggle_->setText(tr("检测区"));
+    roi_toggle_->setToolTip(tr("显示或隐藏检测区、屏蔽区和区域掩膜"));
+    roi_toggle_->setAccessibleName(roi_toggle_->toolTip());
+    roi_toggle_->setCheckable(true);
+    roi_toggle_->setChecked(true);
+    connect(roi_toggle_, &QToolButton::toggled, view_, &ImageView::set_roi_visible);
+    inspection->addWidget(roi_toggle_);
     inspection->addWidget(fit);
     fit->setMinimumHeight(workspace_size::control_height);
     connect(view_, &ImageView::zoom_changed, zoom_level, [zoom_level](double ratio) {
@@ -289,7 +298,12 @@ Result<std::monostate> ImagePanel::set_pixels(const ImageHandle& image, const st
     const QList<QRgb>& palette)
 {
     auto shown = view_->set_image(image, palette, source && source == source_);
-    if (!std::holds_alternative<Diagnostic>(shown)) { source_ = source; }
+    if (!std::holds_alternative<Diagnostic>(shown)) {
+        source_ = source;
+        threshold_presentation_.reset();
+        roi_toggle_->hide();
+        view_->set_roi_visible(true);
+    }
     return shown;
 }
 
@@ -341,10 +355,31 @@ void ImagePanel::color_legend()
     }
 }
 
-Result<std::monostate> ImagePanel::refresh_class_palette(const workflow::Solution& draft)
+Result<std::monostate> ImagePanel::set_threshold_display(const workflow::Solution& draft, bool ok, CoordinateReader coordinate)
+{
+    if (!source_) { return std::monostate{}; }
+    threshold_presentation_.emplace(ThresholdPresentation{ok, std::move(coordinate)});
+    return refresh_display(draft);
+}
+
+Result<std::monostate> ImagePanel::refresh_display(const workflow::Solution& draft)
 {
     // A draft edit can recolor a thumbnail even when another source occupies the main view.
     thumbnail_delegate_->invalidate();
+    if (threshold_presentation_ && source_) {
+        const auto* placement = workflow::find_placement(draft, source_->workflow, source_->node);
+        const auto display = placement && placement->threshold_display ? *placement->threshold_display : workflow::ThresholdDisplay{};
+        std::optional<QPointF> position;
+        if (display.text.visible && !display.caption.empty()) {
+            const auto axis = [&](int fixed, const std::optional<workflow::IndexOutputReference>& bound) -> std::optional<double> {
+                return bound ? threshold_presentation_->coordinate(*bound) : std::optional<double>{fixed};
+            };
+            const auto x = axis(display.text_x, display.text_x_source);
+            const auto y = axis(display.text_y, display.text_y_source);
+            if (x && y) { position = QPointF(*x, *y); }
+        }
+        return view_->set_threshold_display(display, threshold_presentation_->ok, position);
+    }
     if (!class_producer_) { return std::monostate{}; }
     const auto* saved = workflow::find_placement(draft, class_producer_->first, class_producer_->second);
     auto colors = saved ? saved->class_palette : workflow::ClassPalette{};
@@ -385,10 +420,10 @@ Result<std::monostate> ImagePanel::present_image(const ImageHandle& image, const
     if (roi_result) {
         const auto* outline = output_value(*roi_result, key<OutputId>("effective_roi"));
         const auto* members = output_value(*roi_result, key<OutputId>("roi_mask"));
-        if (!outline || !outline->as_region2d() || !members || !members->as_raster_mask()) {
-            return issue(ErrorCode::InvalidValue, "The selected result has no effective ROI and member mask.");
+        if ((outline && !outline->as_region2d()) || !members || !members->as_raster_mask()) {
+            return issue(ErrorCode::InvalidValue, "The selected result has no valid ROI or member mask.");
         }
-        region = *outline->as_region2d();
+        if (outline) { region = *outline->as_region2d(); }
         mask = *members->as_raster_mask();
     }
     std::vector<BlobAnnotation> blobs;
@@ -398,7 +433,12 @@ Result<std::monostate> ImagePanel::present_image(const ImageHandle& image, const
         blobs = std::get<std::vector<BlobAnnotation>>(std::move(annotations));
     }
     if (auto shown = set_frame(image, source); std::holds_alternative<Diagnostic>(shown)) { return shown; }
-    return view_->set_overlays(region, mask, blobs);
+    auto shown = view_->set_overlays(region, mask, blobs);
+    if (roi_result && !std::holds_alternative<Diagnostic>(shown)) {
+        roi_toggle_->show();
+        view_->set_roi_visible(roi_toggle_->isChecked());
+    }
+    return shown;
 }
 
 void ImagePanel::set_provenance(const QString& text)
@@ -451,12 +491,20 @@ void ImagePanel::set_manual_view(bool manual)
 void ImagePanel::clear_overlays()
 {
     if (frame_) { (void)view_->set_overlays({}, {}); }
+    if (threshold_presentation_) {
+        threshold_presentation_.reset();
+        (void)view_->set_threshold_display({}, true);
+    }
+    roi_toggle_->hide();
+    view_->set_roi_visible(true);
 }
 
 void ImagePanel::clear_frame(bool retain_view)
 {
     view_->clear_image(retain_view);
+    roi_toggle_->hide();
     frame_.reset();
+    threshold_presentation_.reset();
     if (!retain_view) { source_.reset(); }
     class_producer_.reset();
     palette_.clear();

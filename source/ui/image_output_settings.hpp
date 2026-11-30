@@ -8,9 +8,13 @@
 
 class QFormLayout;
 class QVBoxLayout;
+class QWidget;
 
 namespace visionpro::ui {
-std::set<core::NodeId> preceding_nodes(const workflow::Workflow& flow, core::NodeId target);
+std::optional<core::DisplayItemStyle> choose_display_style(QWidget* parent, const core::DisplayItemStyle& initial,
+    bool line_width = true);
+std::set<core::NodeId> preceding_nodes(const workflow::Workflow& flow, core::NodeId target,
+    const std::set<core::ControlLinkId>* arrived = nullptr);
 struct OutputEditorActions {
     std::function<void(QFormLayout&, const core::InputDescriptor&)> input;
     std::function<void(QFormLayout&, const core::ParameterDescriptor&)> parameter;

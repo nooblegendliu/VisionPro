@@ -2,6 +2,7 @@
 
 #include <visionpro/core/geometry.hpp>
 #include <visionpro/core/value.hpp>
+#include <visionpro/workflow/model.hpp>
 
 #include <QGraphicsView>
 #include <QImage>
@@ -13,6 +14,7 @@
 class QGraphicsPathItem;
 class QGraphicsPixmapItem;
 class QGraphicsRectItem;
+class QGraphicsSimpleTextItem;
 
 namespace visionpro::ui {
 
@@ -33,6 +35,7 @@ struct ImagePixel {
 
 // Copies each visible row into Qt-owned storage in source channel order.
 [[nodiscard]] core::Result<QImage> to_display_image(const core::ImageHandle& image);
+[[nodiscard]] QColor overlay_color(const core::DisplayItemStyle& style, const char* fallback, bool ok);
 
 class ImageView final : public QGraphicsView {
     Q_OBJECT
@@ -50,6 +53,9 @@ public:
         std::span<const BlobAnnotation> blobs = {}, bool append = false,
         bool bounds = true, bool centers = true);
     [[nodiscard]] core::Result<std::monostate> append_geometry(const core::DataValue& value);
+    void set_roi_visible(bool visible);
+    [[nodiscard]] core::Result<std::monostate> set_threshold_display(const workflow::ThresholdDisplay& display, bool ok,
+        std::optional<QPointF> caption_position = {});
     void clear_image(bool retain_view = false);
     void fit_image();
     void zoom_by(double factor);
@@ -105,6 +111,11 @@ private:
     QGraphicsPathItem* exclusions_item_;
     QGraphicsPathItem* blob_bounds_item_;
     QGraphicsRectItem* drawing_item_;
+    QGraphicsSimpleTextItem* caption_item_;
+    std::optional<core::RasterMask> displayed_mask_;
+    workflow::ThresholdDisplay display_;
+    bool roi_visible_{true};
+    bool display_ok_{true};
     QPolygonF blob_centroids_;
     bool fit_on_resize_{true};
     double fitted_scale_{1};

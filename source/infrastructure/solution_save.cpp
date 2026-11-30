@@ -79,7 +79,7 @@ Result<SavePreparation> prepare_save(const SolutionDocument& source, const Solut
     SavePreparation prepared{edited, source.directory() / (".visionpro-manifest-" + transaction + ".tmp"),
         source.directory() / "resources", {}, {}};
     auto& next = prepared.solution;
-    detail::migrate_image_sources(next);
+    detail::migrate_persisted_tools(next);
     next.revision = previous.revision + 1;
     prepared.files.reserve(writes.size());
     std::set<ResourceId> supplied;

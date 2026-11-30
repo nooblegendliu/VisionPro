@@ -4,8 +4,6 @@
 
 namespace visionpro::workflow::detail {
 
-[[nodiscard]] core::Result<core::DataValue> project_region_export(const NodeResult& record, const OutputReference& source);
-
 // One running loop. Bounds and entry inputs stay frozen; each body frame gets
 // its own index and output accumulators refer only to completed iterations.
 class LoopExecution final {

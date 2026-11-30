@@ -139,11 +139,27 @@ struct DisplayColor {
     bool operator==(const DisplayColor&) const = default;
 };
 using ClassPalette = std::map<std::uint8_t, DisplayColor>;
+struct OverlayLayer {
+    bool visible{true};
+    core::DisplayItemStyle style;
+    bool operator==(const OverlayLayer&) const = default;
+};
+struct ThresholdDisplay {
+    OverlayLayer detection{true, {{}, {}, 100, 2, "#FFD155"}};
+    OverlayLayer shields{true, {{}, {}, 100, 2, "#FB7C87"}};
+    OverlayLayer mask{true, {{}, {}, 39, 1, "#10D3A6"}};
+    OverlayLayer text{true, {{}, {}, 100, 1, "#FFFFFF"}};
+    std::string caption;
+    int font_size{16}, text_x{}, text_y{};
+    std::optional<IndexOutputReference> text_x_source{}, text_y_source{};
+    bool operator==(const ThresholdDisplay&) const = default;
+};
 struct NodePlacement {
     core::NodeId node;
     double x;
     double y;
     ClassPalette class_palette{};
+    std::optional<ThresholdDisplay> threshold_display{};
 };
 struct WorkflowLayout { core::WorkflowId workflow; std::vector<NodePlacement> nodes; };
 inline constexpr std::uint32_t solution_graph_manifest_version = 2;

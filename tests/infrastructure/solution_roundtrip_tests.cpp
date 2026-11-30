@@ -4,8 +4,11 @@
 #include <visionpro/infrastructure/solution_file.hpp>
 #include <visionpro/infrastructure/subgraph_package.hpp>
 #include <visionpro/workflow/copy.hpp>
+#include <visionpro/workflow/threshold_migration.hpp>
 #include <visionpro/workflow/tool_execution.hpp>
 
+#include <nlohmann/json.hpp>
+#include <algorithm>
 #include <array>
 #include <filesystem>
 #include <fstream>
@@ -476,6 +479,137 @@ void solution_graph_roundtrip(const Solution& original, const ToolRegistry& regi
         && read_manifest(directory) == extended, "Unrecognized solution graph fields protect the source from overwrite.");
 }
 
+void threshold_migration_roundtrip(const PackageDirectories& directories)
+{
+    const auto cutoff = key<ParameterId>("threshold");
+    const auto method = key<ParameterId>("method");
+    ParameterDescriptor threshold{cutoff, "Threshold", DataType::integer(), true};
+    threshold.subscribable = true;
+    threshold.binding.allowed_sources = {BindingSourceKind::Constant, BindingSourceKind::PublicInput};
+    ParameterDescriptor selector{method, "Method", threshold_method_type(), true};
+    selector.binding.time = BindingTime::SnapshotBuild;
+    const auto mode = key<ParameterId>("mode");
+    const auto mode_type = take(DataType::enumeration(key<SchemaId>("visionpro.image.threshold.mode"), 1,
+        {{key<EnumMemberId>("Binary"), "Binary"}, {key<EnumMemberId>("BinaryInverse"), "Binary inverse"}}));
+    ParameterDescriptor direction{mode, "Direction", mode_type, true};
+    direction.binding.time = BindingTime::SnapshotBuild;
+    ToolDescriptor tool{key<ToolTypeId>("visionpro.image.threshold"), "Threshold", threshold_config_version,
+        {key<SchemaId>("visionpro.image.threshold"), threshold_config_version}, {selector, threshold, direction}};
+    const std::array registrations{ToolRegistration{tool, {tool.schema.id, threshold_config_version, threshold_config_version, {}},
+        std::make_shared<UnusedFactory>()}};
+    const auto registry = take(ToolRegistry::create(registrations));
+    const auto flow = uuid<WorkflowId>();
+    const auto group = uuid<NodeId>('1');
+    const auto child = uuid<NodeId>('2');
+    const auto level = key<InputId>("level");
+    const Node owner{group, "Group", GroupConfiguration{{key<SchemaId>("legacy.group"), 1,
+        {integer_input("level", 127)}}, {child}}};
+    const Node old{child, "Old threshold", ToolConfiguration{tool.id, 1}, {
+        {cutoff, {ScopedInputReference{flow, group, level, {}}}},
+        {mode, {take(ConfigValue::enumeration(mode_type, key<EnumMemberId>("BinaryInverse")))}}}};
+    const auto width = key<ParameterId>("kernel_width"), height = key<ParameterId>("kernel_height");
+    const auto x = key<ParameterId>("sauvola_width"), y = key<ParameterId>("sauvola_height");
+    const ScopedInputReference window{flow, group, level, {}};
+    Node v2{child, "Shared window", ToolConfiguration{tool.id, 2}, {
+        {width, {window}}, {height, {ConfigValue::integer(17)}}}};
+    take(migrate_threshold(v2));
+    take(migrate_threshold(v2));
+    const auto binding_at = [&](ParameterId id) -> const Binding& {
+        const auto found = std::ranges::find(v2.bindings, BindingTarget{id}, &Binding::target);
+        check(found != v2.bindings.end(), "Both independent window bindings exist.");
+        return *found;
+    };
+    check(std::get<ToolConfiguration>(v2.configuration).config_version == threshold_config_version
+        && v2.bindings.size() == 4 && std::get<ScopedInputReference>(binding_at(x).sources.at(0)) == window
+        && std::get<ConfigValue>(binding_at(y).sources.at(0)).as_int64()
+        && *std::get<ConfigValue>(binding_at(y).sources.at(0)).as_int64() == 17
+        && std::get<ScopedInputReference>(binding_at(width).sources.at(0)) == window,
+        "Migrating v2 preserves shared window values and live bindings once for both methods.");
+    const Solution draft{uuid<SolutionId>(), "Old threshold", 1, 1, {{flow, "Flow", {key<SchemaId>("legacy.flow"), 1},
+        {owner, old}, {}, {{group, child}}, {group}}}};
+    auto invalid = draft;
+    auto conflicting = old;
+    conflicting.id = uuid<NodeId>('3');
+    conflicting.bindings.push_back({method, {ConfigValue::integer(9)}});
+    invalid.workflows.front().nodes.push_back(std::move(conflicting));
+    const auto refused = migrate_thresholds(invalid);
+    check(std::holds_alternative<Diagnostic>(refused) && std::get<Diagnostic>(refused).location.parameter == method
+        && is_legacy_threshold(invalid.workflows.front().nodes[1]), "A malformed v1 binding leaves every node unmodified.");
+    const auto shield = key<InputId>("shield_source");
+    auto& malformed = invalid.workflows.front().nodes.back();
+    malformed.bindings.back().target = shield;
+    const auto bad_input = migrate_thresholds(invalid);
+    const auto* diagnostic = std::get_if<Diagnostic>(&bad_input);
+    check(diagnostic && diagnostic->code == ErrorCode::UnsupportedSolutionContent && diagnostic->location.solution == invalid.id
+        && diagnostic->location.workflow == flow && diagnostic->location.node == malformed.id && diagnostic->location.tool == tool.id
+        && diagnostic->location.input == shield && !diagnostic->location.parameter
+        && is_legacy_threshold(malformed) && is_legacy_threshold(invalid.workflows.front().nodes[1])
+        && invalid.workflows.front().nodes[1].bindings.size() == old.bindings.size()
+        && malformed.bindings.back().target == BindingTarget{shield},
+        "A v2-only input is diagnosed at the original v1 input without changing either node or discarding the binding.");
+
+    // Produce real v1 manifests, including pre-upgrade subgraph files. Writers always emit the current form.
+    const auto restore_old_wire = [](const fs::path& file, bool package) {
+        nlohmann::json encoded;
+        { std::ifstream input(file, std::ios::binary); input >> encoded; }
+        auto& model = package ? encoded.at("model") : encoded;
+        for (auto& node : model.at("workflows").at(0).at("nodes")) {
+            auto& config = node.at("configuration");
+            if (config.value("type", "") != "visionpro.image.threshold") { continue; }
+            check(config.at("config_version") == threshold_config_version, "Writing a legacy threshold emits the current configuration.");
+            config["config_version"] = 1;
+            auto& bindings = node.at("bindings");
+            const auto entry = std::find_if(bindings.begin(), bindings.end(), [](const nlohmann::json& binding) {
+                return binding.at("target").at("id") == "method";
+            });
+            check(entry != bindings.end(), "The writer encodes the compatibility method.");
+            bindings.erase(entry);
+        }
+        std::ofstream output(file, std::ios::binary | std::ios::trunc);
+        output << encoded;
+    };
+    const auto check_node = [&](const Node& migrated, WorkflowId expected_flow, std::optional<NodeId> expected_group) {
+        check(std::get<ToolConfiguration>(migrated.configuration).config_version == threshold_config_version && migrated.bindings.size() == 3,
+            "Threshold migration is idempotent and preserves its old parameters.");
+        const auto binding = [&](ParameterId id) -> const BindingSource& {
+            const auto found = std::ranges::find(migrated.bindings, BindingTarget{id}, &Binding::target);
+            check(found != migrated.bindings.end() && found->sources.size() == 1, "Expected migrated binding is present.");
+            return found->sources.front();
+        };
+        check(std::get<ConfigValue>(binding(method)).as_enum()->text() == "Legacy"
+            && std::get<ConfigValue>(binding(mode)).as_enum()->text() == "BinaryInverse"
+            && std::get<ScopedInputReference>(binding(cutoff)) == ScopedInputReference{expected_flow, expected_group, level, {}},
+            "The migrated cutoff is still a live input in its own scope and keeps its inverse direction.");
+    };
+    take(validate_solution(draft, registry.descriptors()));
+    const auto directory = directories.package(u8"legacy threshold");
+    take(write_new_solution(directory, draft));
+    restore_old_wire(directory / solution_manifest_name, false);
+    const auto loaded = take(load_solution(directory, registry));
+    check(loaded.diagnostics().empty(), "A valid old threshold loads without editing diagnostics.");
+    check_node(*find_node(loaded.solution().workflows.front(), child), flow, group);
+    take(save_solution(loaded, loaded.solution()));
+    const auto reopened = take(load_solution(directory, registry));
+    check_node(*find_node(reopened.solution().workflows.front(), child), flow, group);
+
+    for (const bool standalone_group : {false, true}) {
+        const auto package = directories.package(standalone_group ? u8"legacy group" : u8"legacy workflow");
+        take(export_subgraph_package(package, draft, flow, standalone_group ? std::optional{group} : std::nullopt, registry));
+        restore_old_wire(package / subgraph_manifest_name, true);
+        const auto imported = take(import_subgraph_package(package, reopened.solution(),
+            standalone_group ? std::optional{flow} : std::nullopt, {}, registry));
+        const auto* copy = find_workflow(imported.solution, imported.workflow);
+        const auto new_child = std::ranges::find_if(copy->nodes, [&](const Node& node) {
+            const auto* config = std::get_if<ToolConfiguration>(&node.configuration);
+            return config && config->type == tool.id && node.id != child;
+        });
+        check(new_child != copy->nodes.end(), "Import retains the legacy threshold under a fresh node identity.");
+        const auto parent = std::ranges::find(copy->containment, new_child->id, &Containment::child);
+        check(parent != copy->containment.end(), "The copied threshold remains inside its Group.");
+        check_node(*new_child, copy->id, parent->parent);
+    }
+}
+
 void roundtrip()
 {
     auto tool = counter_tool();
@@ -483,6 +617,7 @@ void roundtrip()
     const auto factory = std::make_shared<UnusedFactory>();
     const std::array registrations{ToolRegistration{tool, {tool.schema.id, 4, 4, {}}, factory}};
     const auto registry = take(ToolRegistry::create(registrations));
+    threshold_migration_roundtrip(PackageDirectories{});
     const auto original = configured_solution(tool);
     take(validate_solution(original, registry.descriptors()));
 

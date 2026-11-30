@@ -1,4 +1,5 @@
 #include <visionpro/workflow/validation.hpp>
+#include <visionpro/workflow/threshold_migration.hpp>
 #include <visionpro/core/schema_id_factory.hpp>
 #include "model_shape.hpp"
 #include "runtime_values.hpp"
@@ -93,10 +94,10 @@ Result<SourceType> select(SourceType source, const Selector& selector)
     for (const auto& step : selector) {
         if (const auto* field = std::get_if<FieldSelection>(&step)) {
             where.path.emplace_back(field->field);
-            if (source.type.kind() != TypeKind::Record) {
-                return error(ErrorCode::InvalidSelector, "Field selection requires a Record, without implicit Optional unwrapping.", where);
+            if (source.type.kind() != TypeKind::Record && source.type.kind() != TypeKind::Point2D) {
+                return error(ErrorCode::InvalidSelector, "Field selection requires a Record or Point2D, without implicit Optional unwrapping.", where);
             }
-            const auto* member = find(source.type.fields(), field->field);
+            const auto* member = find(source.type.selectable_fields(), field->field);
             if (!member) { return error(ErrorCode::UnknownField, "Selected field is not declared in the source Schema.", where); }
             source.type = member->type;
         } else {
@@ -1167,9 +1168,33 @@ core::Result<core::DataType> system_field_type(SystemField field)
     }
     return error(core::ErrorCode::InvalidBinding, "Unknown system result field.");
 }
+namespace {
+template<class Validate>
+auto validate_current_model(const Solution& solution, std::span<const core::ToolDescriptor> tools, Validate validate)
+    -> decltype(validate(solution))
+{
+    const auto needs_projection = [](const Workflow& flow) { return std::ranges::any_of(flow.nodes, [](const Node& node) {
+        return is_legacy_threshold(node) || uses_threshold_image_roi(node);
+    }); };
+    if (!supports_current_threshold(tools) || !std::ranges::any_of(solution.workflows, needs_projection)) {
+        return validate(solution);
+    }
+    auto candidate = solution;
+    auto converted = migrate_thresholds(candidate);
+    if (auto* failure = std::get_if<core::Diagnostic>(&converted)) { return std::move(*failure); }
+    auto projected = project_threshold_image_rois(candidate);
+    if (auto* failure = std::get_if<core::Diagnostic>(&projected)) { return std::move(*failure); }
+    return validate(candidate);
+}
+} // namespace
+
 core::Result<ValidationIndex> validate_solution(const Solution& solution,
     std::span<const core::ToolDescriptor> tools, std::span<const core::SchemaSupport> support)
-{ return Validator(solution, tools, support).run(); }
+{
+    return validate_current_model(solution, tools, [&](const Solution& candidate) {
+        return Validator(candidate, tools, support).run();
+    });
+}
 
 core::Result<std::monostate> validate_camera_trigger_ownership(const Solution& solution,
     const Workflow& flow, std::span<const core::ToolDescriptor> tools)
@@ -1228,7 +1253,11 @@ core::Result<std::monostate> validate_camera_trigger_ownership(const Solution& s
 
 core::Result<std::vector<core::Diagnostic>> diagnose_solution(const Solution& solution,
     std::span<const core::ToolDescriptor> tools)
-{ return Validator(solution, tools, {}).diagnose(); }
+{
+    return validate_current_model(solution, tools, [&](const Solution& candidate) {
+        return Validator(candidate, tools, {}).diagnose();
+    });
+}
 
 Check Validator::public_catalog()
 {

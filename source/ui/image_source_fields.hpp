@@ -2,6 +2,7 @@
 
 #include <visionpro/core/schema_id_factory.hpp>
 #include <visionpro/workflow/model.hpp>
+#include <visionpro/workflow/threshold_migration.hpp>
 
 #include <algorithm>
 #include <array>
@@ -21,6 +22,17 @@ inline bool is_image_output(const workflow::Node* node)
 {
     const auto* tool = node ? std::get_if<workflow::ToolConfiguration>(&node->configuration) : nullptr;
     return tool && tool->type.text() == "visionpro.image.output";
+}
+
+inline bool is_image_threshold(const workflow::ToolConfiguration* tool)
+{
+    return tool && tool->type.text() == "visionpro.image.threshold"
+        && tool->config_version >= 1 && tool->config_version <= workflow::threshold_config_version;
+}
+
+inline bool is_image_threshold(const workflow::Node* node)
+{
+    return node && is_image_threshold(std::get_if<workflow::ToolConfiguration>(&node->configuration));
 }
 
 template<class Id>
@@ -58,17 +70,26 @@ inline void set_source_value(workflow::Node& node, std::string_view name, core::
     else { *it = std::move(next); }
 }
 
+inline core::CoordinateSystemId default_image_frame(workflow::Solution& solution, const workflow::Node& node)
+{
+    const auto existing = std::ranges::find_if(solution.coordinates, [](const auto& frame) {
+        return frame.kind == core::CoordinateKind::Image && frame.unit == core::MeasurementUnit::Pixel;
+    });
+    if (existing != solution.coordinates.end()) { return existing->id; }
+    const auto id = source_key<core::CoordinateSystemId>("image." + node.id.to_string());
+    solution.coordinates.push_back({id, core::CoordinateKind::Image, core::MeasurementUnit::Pixel,
+        {0,0}, {1,0}, {0,-1}, core::Handedness::LeftHanded});
+    return id;
+}
+
 inline core::Result<std::monostate> ensure_source_frame(workflow::Solution& solution, workflow::Node& node, bool stitch)
 {
     const auto field = stitch ? "stitch_origin" : "frame_origin";
     if (source_value(node, field)) { return std::monostate{}; }
     const auto* original = source_value(node, "frame_origin");
     const auto* original_point = original ? original->as_point2d() : nullptr;
-    const auto existing = std::ranges::find_if(solution.coordinates, [&](const auto& frame) {
-        return !stitch && frame.kind == core::CoordinateKind::Image && frame.unit == core::MeasurementUnit::Pixel;
-    });
-    auto id = existing != solution.coordinates.end() ? existing->id : source_key<core::CoordinateSystemId>(
-        std::string(stitch ? "stitched." : "image.") + node.id.to_string());
+    const auto id = stitch ? source_key<core::CoordinateSystemId>("stitched." + node.id.to_string())
+        : default_image_frame(solution, node);
     if (stitch && original_point && original_point->coordinate_frame == id) {
         return core::Diagnostic{core::ErrorCode::InvalidCoordinate, core::Severity::Error, {}, "Stitched and source coordinate systems must differ."};
     }

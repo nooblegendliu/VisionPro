@@ -14,6 +14,8 @@ namespace visionpro::workflow::detail {
 
 // Pure exact materialization: no lookup, conversion, resource loading or execution.
 [[nodiscard]] core::Result<core::DataValue> materialize_config_value(const core::ConfigValue& value);
+[[nodiscard]] core::Result<std::monostate> validate_runtime_semantics(
+    const core::ValueSemantics& actual, const core::ValueSemantics& expected);
 [[nodiscard]] core::Result<std::monostate> validate_runtime_value(const core::DataType& type,
     const core::ValueConstraints& constraints, const core::DataValue& value);
 [[nodiscard]] core::Result<std::monostate> validate_global_read_snapshot(const Solution& solution,

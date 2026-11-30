@@ -34,18 +34,22 @@ Owner parent(const Workflow& flow, NodeId node)
 template<SchemaIdentity T> T key(std::string_view name)
 { return std::get<T>(SchemaIdFactory::parse<T>(name)); }
 
-Result<DataValue> selected(DataValue value, const Selector& selector)
+Result<DataValue> selected(DataValue value, const Selector& selector, const ValueSemantics& target)
 {
     DiagnosticLocation where;
     for (const auto& step : selector) {
         if (const auto* field = std::get_if<FieldSelection>(&step)) {
             where.path.emplace_back(field->field);
-            if (value.type().kind() != TypeKind::Record) {
-                auto failure = error(ErrorCode::InvalidSelector, "Field selection requires a Record; Optional is not implicitly unwrapped.");
+            if (value.type().kind() != TypeKind::Record && value.type().kind() != TypeKind::Point2D) {
+                auto failure = error(ErrorCode::InvalidSelector, "Field selection requires a Record or Point2D. Optional is not implicitly unwrapped.");
                 failure.location = where; return failure;
             }
-            const auto* member = value.field(field->field);
+            const auto member = value.select_field(field->field);
             if (!member) { auto failure = error(ErrorCode::UnknownField, "Runtime value has no selected field."); failure.location = where; return failure; }
+            if (const auto* point = value.as_point2d()) {
+                auto checked = detail::validate_runtime_semantics({point->unit, point->coordinate_frame}, target);
+                if (auto* failure = std::get_if<Diagnostic>(&checked)) { failure->location = where; return *failure; }
+            }
             value = *member;
         } else {
             const auto* element = std::get_if<ElementSelection>(&step);
@@ -162,7 +166,7 @@ private:
     const NodeTarget* debug_target() const { return request_ ? std::get_if<NodeTarget>(&request_->target()) : nullptr; }
     bool independent() const { return debug_target() && debug_target()->node == context_.consumer.node; }
     template<class Target> BindingResolution resolve(const Target& descriptor);
-    Evaluation source(const BindingSource& value, std::size_t index);
+    Evaluation source(const BindingSource& value, std::size_t index, const ValueSemantics& target);
     Evaluation read_source(const BindingSource& value, std::size_t index);
     Evaluation output(const OutputReference& reference, std::size_t index);
     Evaluation configured(const ConfigValue& value, std::size_t index, bool defaulted);
@@ -481,7 +485,7 @@ Evaluation Resolution::configured(const ConfigValue& value, std::size_t index, b
     if (result.value) { merge(result, inherited(*result.value, index)); }
     return result;
 }
-Evaluation Resolution::source(const BindingSource& reference, std::size_t index)
+Evaluation Resolution::source(const BindingSource& reference, std::size_t index, const ValueSemantics& target)
 {
     auto read = read_source(reference, index);
     const auto* path = binding_selector(reference);
@@ -494,7 +498,7 @@ Evaluation Resolution::source(const BindingSource& reference, std::size_t index)
         const auto first = traces_.size();
         // Evaluate each declared index even while the list is pending. A failed
         // producer must stay visible and can never be treated as an empty list.
-        auto item = source(index_binding_source(dynamic->source), index);
+        auto item = source(index_binding_source(dynamic->source), index, {});
         const auto number = item.value ? item.value->as_int64() : nullptr;
         for (auto& trace : std::span{traces_}.subspan(first)) {
             trace.selector_step = i;
@@ -509,7 +513,7 @@ Evaluation Resolution::source(const BindingSource& reference, std::size_t index)
         merge(read, std::move(item));
     }
     if (read.value && !read.failure && !read.pending && read.absences.empty()) {
-        auto selection = selected(*read.value, resolved);
+        auto selection = selected(*read.value, resolved, target);
         if (const auto* bad = std::get_if<Diagnostic>(&selection)) { return invalid(*bad); }
         read.value = std::get<DataValue>(std::move(selection));
     }
@@ -574,7 +578,7 @@ template<class Target> BindingResolution Resolution::resolve(const Target& descr
     std::vector<DataValue> values;
     for (std::size_t index = 0; index < count; ++index) {
         const auto first_region = regions_.size();
-        auto read = defaulted ? configured(*descriptor.default_value, index, true) : source(binding->sources[index], index);
+        auto read = defaulted ? configured(*descriptor.default_value, index, true) : source(binding->sources[index], index, descriptor.semantics);
         bool omitted = false;
         std::vector<Absence> rejected;
         for (const auto& absence : read.absences) {
@@ -645,17 +649,22 @@ BindingResolution Resolution::run()
 }
 } // namespace
 
-core::Result<core::DataValue> detail::project_region_export(const NodeResult& record, const OutputReference& source)
+core::Result<core::DataValue> project_output_value(const NodeResult& record, const OutputReference& source,
+    const core::ValueSemantics& target)
 {
+    const auto& identity = record.data().identity;
+    if (source.workflow != identity.run.workflow || source.node != identity.invocation.node) {
+        return error(ErrorCode::ResultIdentityMismatch, "Selected output belongs to another producer.");
+    }
     if (const auto* system = std::get_if<SystemField>(&source.output)) {
         auto value = system_value(record.data(), *system);
         if (auto* bad = std::get_if<Diagnostic>(&value)) { return *bad; }
-        return selected(std::get<DataValue>(value), source.selector);
+        return selected(std::get<DataValue>(value), source.selector, target);
     }
     const auto* slot = record.output(std::get<OutputId>(source.output));
     const auto* value = slot ? std::get_if<DataValue>(&slot->content) : nullptr;
-    if (!value) { return error(ErrorCode::InputUnavailable, "A region export requires a produced value in the current child scope."); }
-    return selected(*value, source.selector);
+    if (!value) { return error(ErrorCode::InputUnavailable, "The selected invocation did not produce this value."); }
+    return selected(*value, source.selector, target);
 }
 
 core::Result<BindingResolver> BindingResolver::create(const ConfigSnapshot& snapshot)

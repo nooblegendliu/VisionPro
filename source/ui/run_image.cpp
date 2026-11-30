@@ -1,6 +1,7 @@
 #include "run_image.hpp"
 
 #include "image_panel.hpp"
+#include "image_output_settings.hpp"
 #include "image_source_fields.hpp"
 #include "toolbox_catalog.hpp"
 #include "class_palette.hpp"
@@ -218,7 +219,8 @@ const OutputSlot* display_output(const NodeResult& result)
     return found != outputs.end() ? &*found : nullptr;
 }
 
-Result<QImage> sample_thumbnail(const ImageHandle& image, const RasterMask* mask, const ClassPalette* palette)
+Result<QImage> sample_thumbnail(const ImageHandle& image, const RasterMask* mask, const ClassPalette* palette,
+    QRgb tint = qRgba(16, 211, 166, 100))
 {
     const bool mono = image.format() == PixelFormat{PixelDepth::UInt8, ChannelOrder::Mono};
     const bool rgb = image.format() == PixelFormat{PixelDepth::UInt8, ChannelOrder::RGB};
@@ -239,6 +241,7 @@ Result<QImage> sample_thumbnail(const ImageHandle& image, const RasterMask* mask
     auto size = source_size.scaled({80, 48}, Qt::KeepAspectRatio).expandedTo({1, 1});
     QImage preview(size, QImage::Format_RGB32);
     if (preview.isNull()) { return issue(ErrorCode::InvalidImage, "Could not allocate the preview image."); }
+    const auto blend = [alpha = qAlpha(tint)](int base, int layer) { return (base * (255 - alpha) + layer * alpha + 127) / 255; };
     for (int y = 0; y < size.height(); ++y) {
         const auto sy = static_cast<std::size_t>(y) * image.height() / size.height();
         const auto row = image.row(sy);
@@ -264,14 +267,46 @@ Result<QImage> sample_thumbnail(const ImageHandle& image, const RasterMask* mask
             if (mask) {
                 const auto value = std::to_integer<std::uint8_t>(members[sx]);
                 if (mask->valid_pixels.mode == MaskValueMode::NonZero ? value != 0 : value >= mask->valid_pixels.threshold) {
-                    color = qRgb((qRed(color) * 155 + 16 * 100) / 255, (qGreen(color) * 155 + 211 * 100) / 255,
-                        (qBlue(color) * 155 + 166 * 100) / 255);
+                    color = qRgb(blend(qRed(color), qRed(tint)), blend(qGreen(color), qGreen(tint)), blend(qBlue(color), qBlue(tint)));
                 }
             }
             target[x] = color;
         }
     }
     return preview;
+}
+std::optional<double> caption_coordinate(const RunHandle& run, const InvocationKey& selected,
+    const IndexOutputReference& source, const CoordinateSystemId& image_frame)
+{
+    if (run.identity().workflow != source.workflow) { return {}; }
+    auto call = selected;
+    if (source.node != selected.node) {
+        const auto* flow = find_workflow(run.request().snapshot().solution(), source.workflow);
+        const auto inspected = run.inspect();
+        const auto* progress = std::get_if<RunProgress>(&inspected);
+        if (!flow || !progress) { return {}; }
+        std::set<ControlLinkId> arrived;
+        for (const auto& link : progress->control_links) {
+            const bool same_scope = link.scope ? *link.scope == selected.scope : selected.scope.value() == 0;
+            if (same_scope && link.status == ControlLinkStatus::Arrived) { arrived.insert(link.link); }
+        }
+        if (!preceding_nodes(*flow, selected.node, &arrived).contains(source.node)) { return {}; }
+        const auto producer = std::ranges::find_if(progress->nodes, [&](const RunNodeProgress& node) {
+            return node.node == source.node && node.invocation && node.invocation->scope == selected.scope;
+        });
+        if (producer == progress->nodes.end()) { return {}; }
+        call = *producer->invocation;
+    }
+    const auto record = run.lookup(call);
+    const auto* published = std::get_if<std::optional<NodeResult>>(&record);
+    if (!published || !*published) { return {}; }
+    const auto reference = std::get<OutputReference>(index_binding_source(source));
+    const auto projected = project_output_value(**published, reference, {MeasurementUnit::Pixel, image_frame});
+    const auto* value = std::get_if<DataValue>(&projected);
+    if (!value) { return {}; }
+    if (const auto* real = value->as_float64()) { return *real; }
+    if (const auto* integer = value->as_int64()) { return static_cast<double>(*integer); }
+    return {};
 }
 } // namespace
 
@@ -297,7 +332,11 @@ std::vector<WorkspaceImageSource> workspace_image_sources(const RunHandle& run, 
             const auto* value = std::get_if<DataValue>(&slot.content);
             if (value && (value->as_image() || value->as_raster_mask() || value->type() == class_map_type())) {
                 auto channel = QString::fromUtf8(slot.id.text());
-                if (is_image_source(node)) {
+                if (is_image_threshold(tool)) {
+                    // The image and geometry ports share the same ROI membership pixels.
+                    if (!referenced && slot.id.text() == "roi_mask" && record.output(source_key<OutputId>("mask_image"))) { continue; }
+                    channel = display_field(channel);
+                } else if (is_image_source(node)) {
                     channel = display_field(channel);
                     const auto* filename = record.output(source_key<OutputId>("file_name"));
                     const auto* file_value = filename ? std::get_if<DataValue>(&filename->content) : nullptr;
@@ -365,8 +404,15 @@ Result<QImage> workspace_thumbnail(const RunHandle& run, const WorkspaceImageSou
     if (const auto* error = std::get_if<Diagnostic>(&available)) { return *error; }
     const auto& value = std::get<DataValue>(available);
     if (const auto* image = value.as_image()) {
-        const bool threshold = version_one_tool(tool, "visionpro.image.threshold") && source.output->text() == "binary";
-        return sample_thumbnail(image->image, threshold ? mask() : nullptr, nullptr);
+        const bool threshold = is_image_threshold(tool) && source.output->text() == "binary";
+        if (threshold) {
+            const auto* placement = find_placement(display_config, source.result.run.workflow, source.result.invocation.node);
+            const auto layer = placement && placement->threshold_display ? placement->threshold_display->mask : ThresholdDisplay{}.mask;
+            auto tint = overlay_color(layer.style, "#10D3A6", record->data().status == ExecutionStatus::Succeeded);
+            tint.setAlphaF(layer.style.opacity / 100.0F);
+            return sample_thumbnail(image->image, layer.visible ? mask() : nullptr, nullptr, tint.rgba());
+        }
+        return sample_thumbnail(image->image, nullptr, nullptr);
     }
     if (const auto* raster = value.as_raster_mask()) { return sample_thumbnail(raster->pixels, nullptr, nullptr); }
     if (value.type() == class_map_type()) {
@@ -416,8 +462,14 @@ Result<std::monostate> show_run_image(ImagePanel& panel, const RunHandle& run, c
             placement ? placement->class_palette : ClassPalette{});
     }
     if (data.as_image()) {
-        const bool threshold = version_one_tool(tool, "visionpro.image.threshold") && slot->id.text() == "binary";
-        return panel.present_result(*selected, slot->id, threshold ? &*selected : nullptr, nullptr);
+        const bool threshold = is_image_threshold(tool) && slot->id.text() == "binary";
+        auto shown = panel.present_result(*selected, slot->id, threshold ? &*selected : nullptr, nullptr);
+        if (!threshold || std::holds_alternative<Diagnostic>(shown)) { return shown; }
+        const auto& layout = display_config ? *display_config : run.request().snapshot().solution();
+        return panel.set_threshold_display(layout, selected->data().status == ExecutionStatus::Succeeded,
+            [run, invocation, frame = data.as_image()->image.coordinate_frame()](const IndexOutputReference& source) {
+                return caption_coordinate(run, invocation, source, frame);
+            });
     }
     if (const auto* mask = data.as_raster_mask()) {
         return panel.set_frame(mask->pixels, RunImageSource{run.identity().snapshot.session, run.identity().workflow, invocation.node, slot->id});

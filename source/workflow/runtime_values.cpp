@@ -39,23 +39,12 @@ Check frame(const core::CoordinateSystemId& id, core::MeasurementUnit unit, cons
     return core::validate_coordinate_frame(*found);
 }
 
-Check compatible(const core::ValueSemantics& actual, const core::ValueSemantics& expected)
-{
-    if ((actual.unit != core::MeasurementUnit::Unspecified && expected.unit != core::MeasurementUnit::Unspecified
-            && actual.unit != expected.unit)
-        || (actual.coordinate_system && expected.coordinate_system
-            && actual.coordinate_system != expected.coordinate_system)) {
-        return error(ErrorCode::CoordinateMismatch, "Runtime payload does not match the declared coordinate frame or unit.");
-    }
-    return std::monostate{};
-}
-
 Check config_domain(Result<ConfigValue> configured, const Solution& solution,
     const core::ValueSemantics& semantics, const core::ToolDescriptor* tool, bool allow_inherited)
 {
     if (const auto* invalid = std::get_if<Diagnostic>(&configured)) { return *invalid; }
     const auto& value = std::get<ConfigValue>(configured);
-    if (auto checked = compatible(config_value_semantics(value), semantics); failed(checked)) { return checked; }
+    if (auto checked = validate_runtime_semantics(config_value_semantics(value), semantics); failed(checked)) { return checked; }
     return validate_config_references(value, solution,
         tool && tool->region_capabilities ? &*tool->region_capabilities : nullptr,
         [&](const core::InheritedRegion&) -> Check {
@@ -74,6 +63,17 @@ Check image(const core::ImageHandle& value, const Solution& solution, const core
     return std::monostate{};
 }
 } // namespace
+
+Check validate_runtime_semantics(const core::ValueSemantics& actual, const core::ValueSemantics& expected)
+{
+    if ((actual.unit != core::MeasurementUnit::Unspecified && expected.unit != core::MeasurementUnit::Unspecified
+            && actual.unit != expected.unit)
+        || (actual.coordinate_system && expected.coordinate_system
+            && actual.coordinate_system != expected.coordinate_system)) {
+        return error(ErrorCode::CoordinateMismatch, "Runtime payload does not match the declared coordinate frame or unit.");
+    }
+    return std::monostate{};
+}
 
 Result<DataValue> materialize_config_value(const ConfigValue& value)
 {
@@ -222,12 +222,12 @@ Check validate_runtime_domain(const DataValue& value, const Solution& solution,
     if (const auto* region = value.as_region2d()) { return domain(ConfigValue::region2d(*region)); }
     if (const auto* reference = value.as_resource_reference()) { return core::validate_resource_reference(*reference, solution.resources); }
     if (const auto* pixels = value.as_image()) {
-        if (auto checked = compatible({core::MeasurementUnit::Pixel, pixels->image.coordinate_frame()}, semantics); failed(checked)) { return checked; }
+        if (auto checked = validate_runtime_semantics({core::MeasurementUnit::Pixel, pixels->image.coordinate_frame()}, semantics); failed(checked)) { return checked; }
         return image(pixels->image, solution, tool);
     }
     if (const auto* mask = value.as_raster_mask()) {
         if (auto checked = core::validate_raster_mask(*mask); failed(checked)) { return checked; }
-        if (auto checked = compatible({core::MeasurementUnit::Pixel, mask->mapping.target_frame}, semantics); failed(checked)) { return checked; }
+        if (auto checked = validate_runtime_semantics({core::MeasurementUnit::Pixel, mask->mapping.target_frame}, semantics); failed(checked)) { return checked; }
         if (auto checked = image(mask->pixels, solution, nullptr); failed(checked)) { return checked; }
         if (auto checked = frame(mask->mapping.target_frame, core::MeasurementUnit::Pixel, solution); failed(checked)) { return checked; }
         if (mask->mapping.transform) {

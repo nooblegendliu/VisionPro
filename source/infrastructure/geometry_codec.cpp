@@ -3,6 +3,9 @@
 #include "resource_codec.hpp"
 #include "value_codec.hpp"
 
+#include <visionpro/infrastructure/region_text.hpp>
+
+#include <iterator>
 #include <type_traits>
 
 namespace visionpro::infrastructure::detail {
@@ -352,3 +355,61 @@ CoordinateFrameDefinition decode_coordinate(const Reader& reader)
 }
 
 } // namespace visionpro::infrastructure::detail
+
+namespace visionpro::infrastructure {
+namespace {
+using namespace core;
+
+bool resolved_exclusions(const std::vector<RegionSource>& exclusions)
+{
+    return std::ranges::all_of(exclusions, [](const auto& source) {
+        return std::holds_alternative<RegionPrimitive>(source);
+    });
+}
+} // namespace
+
+core::Result<std::string> encode_shield_regions(const core::RegionDefinition& region)
+{
+    if (region.exclusions.empty()) { return std::string{}; }
+    if (auto checked = validate_region(region); auto* error = std::get_if<Diagnostic>(&checked)) { return *error; }
+    if (!resolved_exclusions(region.exclusions)) {
+        return Diagnostic{ErrorCode::InvalidGeometry, Severity::Error, {}, "Shield output requires resolved exclusion geometry."};
+    }
+    const detail::Json payload{{"version", 1}, {"coordinate_frame", detail::write_id(region.coordinate_frame)},
+        {"unit", detail::write_enum(region.unit)}, {"exclusions", detail::write_array(region.exclusions, detail::encode_region_source)}};
+    return payload.dump();
+}
+
+core::Result<std::monostate> append_shield_regions(std::string_view text, core::RegionDefinition& target)
+{
+    if (text.empty()) { return std::monostate{}; }
+    try {
+        const auto value = detail::parse_manifest(text);
+        std::vector<Diagnostic> unknown;
+        const detail::Reader reader(value, unknown);
+        reader.object({"version", "coordinate_frame", "unit", "exclusions"});
+        if (reader.field("version").u32() != 1) {
+            reader.field("version").fail(ErrorCode::IncompatibleSchemaVersion, "Unsupported shield string version.");
+        }
+        if (detail::read_id<CoordinateSystemId>(reader.field("coordinate_frame")) != target.coordinate_frame
+            || detail::read_enum<MeasurementUnit>(reader.field("unit")) != target.unit) {
+            reader.fail(ErrorCode::CoordinateMismatch, "Shield coordinates must match the receiving ROI.");
+        }
+        auto additions = detail::read_array<RegionSource>(reader.field("exclusions"), detail::decode_region_source);
+        if (!unknown.empty()) { return std::move(unknown.front()); }
+        if (!resolved_exclusions(additions)) {
+            reader.fail(ErrorCode::InvalidGeometry, "A shield string must contain resolved geometry.");
+        }
+        auto combined = target;
+        combined.exclusions.insert(combined.exclusions.end(),
+            std::make_move_iterator(additions.begin()), std::make_move_iterator(additions.end()));
+        if (auto checked = validate_region(combined); auto* error = std::get_if<Diagnostic>(&checked)) { return *error; }
+        target.exclusions = std::move(combined.exclusions);
+        return std::monostate{};
+    } catch (const detail::CodecError& error) {
+        return error.diagnostic;
+    } catch (const detail::Json::exception& error) {
+        return Diagnostic{ErrorCode::InvalidGeometry, Severity::Error, {}, error.what()};
+    }
+}
+} // namespace visionpro::infrastructure

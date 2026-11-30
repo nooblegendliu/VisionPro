@@ -8,6 +8,7 @@
 #include <QUndoStack>
 
 #include <visionpro/core/id_factory.hpp>
+#include <visionpro/workflow/threshold_migration.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -63,6 +64,12 @@ ControlGraphModel::ControlGraphModel(Solution draft, std::optional<core::Workflo
     const core::ToolRegistry& registry)
     : draft_(std::move(draft)), registry_(registry), workflow_id_(workflow_id)
 {
+    if (workflow::supports_current_threshold(registry_.descriptors())) {
+        const auto migrated = workflow::migrate_thresholds(draft_);
+        if (const auto* failure = std::get_if<core::Diagnostic>(&migrated)) {
+            throw std::invalid_argument(failure->message);
+        }
+    }
     if (const auto checked = validate_global_invariants(draft_);
         const auto* failure = std::get_if<core::Diagnostic>(&checked)) {
         throw std::invalid_argument(failure->message);
