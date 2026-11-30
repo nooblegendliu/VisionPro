@@ -60,6 +60,7 @@ constexpr Classification classifications[] = {
     {"visionpro.image.output", ToolMaturity::Production},
     {"visionpro.image.threshold", ToolMaturity::Production},
     {"visionpro.list.blob_at", ToolMaturity::Experimental},
+    {"visionpro.locate.blob_analysis", ToolMaturity::Production},
     {"visionpro.image.blob", ToolMaturity::Experimental},
     {"visionpro.calibration.fit", ToolMaturity::Experimental},
     {"visionpro.geometry.map_point", ToolMaturity::Experimental},

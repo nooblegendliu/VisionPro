@@ -274,7 +274,7 @@ class OutputFactory final : public ToolInstanceFactory
 
 core::ToolRegistration image_output_registration(core::ToolDescriptor descriptor)
 {
-    const auto schema = descriptor.schema.id;
-    return {std::move(descriptor), {schema, 1, 1, {}}, std::make_shared<OutputFactory>()};
+    const auto support = core::SchemaSupport{descriptor.schema.id, descriptor.schema.version, descriptor.schema.version, {}};
+    return {std::move(descriptor), support, std::make_shared<OutputFactory>()};
 }
 } // namespace visionpro::tools::vision

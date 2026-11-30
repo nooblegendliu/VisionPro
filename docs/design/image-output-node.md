@@ -119,7 +119,11 @@
 
 ## 7. VisionPro 实现约定
 
-工具 ID 为 `visionpro.image.output`，配置版本为 `1`，在启用 OpenCV 的构建中注册。双击节点可设置底图、触发变量及前项显示项。打开「设置 → 采集策略」可指定全方案的打包目录和每包图像数。在「工具 → 存图大数据解压」中可预览并解压 VisionPro 生成的包。无 GUI 宿主也可读取同一套结果。[节点定义](../../source/tools/vision/image_output_model.cpp) · [归档接口](../../include/visionpro/infrastructure/image_archive.hpp)
+工具 ID 为 `visionpro.image.output`，配置和 Schema 版本为 `2`，在启用 OpenCV 的构建中注册。双击节点可设置底图、触发变量及前项显示项。打开「设置 → 采集策略」可指定全方案的打包目录和每包图像数。在「工具 → 存图大数据解压」中可预览并解压 VisionPro 生成的包。无 GUI 宿主也可读取同一套结果。[节点定义](../../source/tools/vision/image_output_model.cpp) · [归档接口](../../include/visionpro/infrastructure/image_archive.hpp)
+
+在「渲染设置 → 前项存储设置」中，可分别订阅「Blob分析」本轮的质心、轴对齐框、旋转框与轮廓。对应输入为 `blob_centroids`、`blob_aabbs`、`blob_boxes`、`blob_contours`，每个来源都是 `List<BlobItem v1>`。有序轮廓逐环绘制，无序轮廓只画点，单体的 OK／NG 决定该体使用的前项颜色。归档样式保存在输出图像节点中。[渲染实现](../../source/tools/vision/image_output_render.cpp)
+
+整方案、工作流包和 Group 包加载时在内存中将 v1 归一化为 v2，新前项默认留空。显示来源、样式、目录与存图条件从原文件沿用，显式保存时写入 v2。注册了当前描述符的快照、工作流校验和编辑器也接受内存中的旧节点。手动构造配置的调用方可使用 `workflow::migrate_image_output(Node&)` 或 `migrate_image_outputs(Solution&)`。未知版本的诊断包含节点身份。[迁移入口](../../include/visionpro/workflow/image_output_migration.hpp)
 
 | 接入位置 | 实现要求与现有依据 |
 | --- | --- |

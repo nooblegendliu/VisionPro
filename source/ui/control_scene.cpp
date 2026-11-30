@@ -384,7 +384,7 @@ void ControlScene::display_run(const std::optional<RunHandle>& run, std::optiona
                 label = call.skip_reason == NodeSkipReason::Disabled ? tr("已禁用") : execution_status_text(call.status);
                 const auto* flow = find_workflow(run->request().snapshot().solution(), run->identity().workflow);
                 const auto* definition = flow ? find_node(*flow, call.node) : nullptr;
-                if (is_image_output(definition) || (is_image_threshold(definition)
+                if (is_image_output(definition) || is_blob_analysis(definition) || (is_image_threshold(definition)
                         && source_enum(*definition, "method", "Hard") != "Legacy")) {
                     badge.completion = module_completion_code(call.status);
                     if (badge.completion) { label += tr(" · 状态 %1").arg(*badge.completion); }
@@ -460,7 +460,19 @@ bool ControlScene::set_class_palette(const core::NodeId& node, workflow::ClassPa
 
 bool ControlScene::edit_threshold_display(core::WorkflowId flow, core::NodeId node, const std::function<void(workflow::ThresholdDisplay&)>& change)
 {
-    return edit_draft(tr("修改二值化结果显示"), [&](workflow::Solution& draft) -> EditResult {
+    return edit_display(tr("修改二值化结果显示"), flow, node, &workflow::NodePlacement::threshold_display, change);
+}
+
+bool ControlScene::edit_blob_display(core::WorkflowId flow, core::NodeId node, const std::function<void(workflow::BlobDisplay&)>& change)
+{
+    return edit_display(tr("修改 Blob 结果显示"), flow, node, &workflow::NodePlacement::blob_display, change);
+}
+
+template<class Display>
+bool ControlScene::edit_display(const QString& label, core::WorkflowId flow, core::NodeId node,
+    std::optional<Display> workflow::NodePlacement::* member, const std::function<void(Display&)>& change)
+{
+    return edit_draft(label, [&](workflow::Solution& draft) -> EditResult {
         const auto* active = find_workflow(draft, flow);
         if (!active || !find_node(*active, node)) { return edit_error(core::ErrorCode::UnknownTarget, "The display node no longer exists."); }
         auto& placements = layout_for(draft, flow).nodes;
@@ -472,10 +484,11 @@ bool ControlScene::edit_threshold_display(core::WorkflowId flow, core::NodeId no
             placements.push_back({node, position.x(), position.y()});
             found = std::prev(placements.end());
         }
-        auto display = found->threshold_display.value_or(workflow::ThresholdDisplay{});
+        auto& saved = (*found).*member;
+        auto display = saved.value_or(Display{});
         change(display);
-        if (display == workflow::ThresholdDisplay{}) { found->threshold_display.reset(); }
-        else { found->threshold_display = std::move(display); }
+        if (display == Display{}) { saved.reset(); }
+        else { saved = std::move(display); }
         return std::monostate{};
     });
 }
@@ -545,6 +558,8 @@ bool ControlScene::add_tool(core::ToolTypeId type, QPointF position)
         if (is_image_source(&node)) {
             const auto created = ensure_source_frame(draft, node, false);
             if (const auto* failure = std::get_if<core::Diagnostic>(&created)) { return *failure; }
+        } else if (is_blob_analysis(&node)) {
+            default_image_frame(draft, node);
         } else if (is_image_threshold(&node) && tool->config_version >= 2) {
             const auto region = core::IdFactory::generate<core::RegionId>();
             if (const auto* failure = std::get_if<core::Diagnostic>(&region)) { return *failure; }
@@ -663,13 +678,11 @@ bool ControlScene::paste_nodes()
             if (root) { roots.push_back(id->second); }
             auto clone = position;
             clone.node = id->second;
-            if (clone.threshold_display) {
-                for (auto* ref : {&clone.threshold_display->text_x_source, &clone.threshold_display->text_y_source}) {
-                    if (!*ref || (*ref)->workflow != flow.id) { continue; }
-                    const auto mapped = fragment.identities.nodes.find((*ref)->node);
-                    if (mapped != fragment.identities.nodes.end()) { (*ref)->node = mapped->second; }
-                }
-            }
+            workflow::visit_display_coordinates(clone, [&](workflow::IndexOutputReference& ref) {
+                if (ref.workflow != flow.id) { return; }
+                const auto mapped = fragment.identities.nodes.find(ref.node);
+                if (mapped != fragment.identities.nodes.end()) { ref.node = mapped->second; }
+            });
             if (root) { clone.x += offset; clone.y += offset; }
             placements.push_back(std::move(clone));
         }

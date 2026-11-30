@@ -18,6 +18,7 @@ class QTreeWidget;
 
 namespace visionpro::ui {
 
+class BlobResultModel;
 class ImagePanel;
 class ImageComparison;
 class ModuleHistoryPanel;
@@ -50,7 +51,10 @@ private:
     QTabBar* result_tabs_;
     QLabel* context_;
     QLabel* current_;
+    QWidget* blob_controls_;
+    BlobResultModel* blob_model_;
     QLabel* help_;
+    bool blob_outputs_{};
     QLabel* output_origin_;
     QTreeWidget* outputs_;
     QMenu* camera_variable_menu_;

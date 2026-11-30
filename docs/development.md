@@ -2,6 +2,8 @@
 
 ## 1. 当前阶段
 
+在现有 Release 构建中，运行 `ctest --test-dir out/build/s67-gui -C Release -R 'blob_analysis|image_output_v2_migration' --output-on-failure --no-tests=error` 可检查 Blob 算法、工作流、旧版输出图像迁移和 CLI 归档。独立运行三个固定流程的命令和预期结果见[Blob 分析样例](../samples/blob-analysis/README.md)。
+
 2026-11-30 的节点目录回归使用 Windows x64、MSVC 19.51、Ninja、Release 和 `BUILD_TESTING=ON`。桌面构建启用了 Qt 6.11.1、QtNodes 3.0.16、OpenCV 4.14.0-pre 和 MVS。两个无 GUI 配置均关闭 MVS，分别启用和关闭 OpenCV。三个配置的 190、165、138 项 CTest 均已验证通过。通信和 FTP 用例使用本机回环服务及测试凭据，受限环境中的失败项在正常用户环境单独复测。[分配置结果、样例像素及设备边界](acceptance/node-design-foundation.md)
 
 在已初始化的 x64 MSVC Developer PowerShell 中，使用已有桌面和基础构建目录。新配置无 GUI 的视觉构建时，`$env:OpenCV_DIR` 指向已验证安装包的 CMake 目录。

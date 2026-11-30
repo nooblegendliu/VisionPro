@@ -50,8 +50,9 @@ void product_catalog(const ToolRegistry& registry)
     check(demo == std::set<std::string_view>{"visionpro.sim.file_byte", "visionpro.sim.add", "visionpro.sim.select",
         "visionpro.sim.collect", "visionpro.sim.deliver", "visionpro.sim.call_count"}, "Unexpected simulation catalog.");
 #ifdef VISIONPRO_WITH_OPENCV
-    check(registry.descriptors().size() == 41 && standard == std::set<std::string_view>{
-        "visionpro.image.source", "visionpro.image.output", "visionpro.image.threshold"}, "Unexpected OpenCV product catalog.");
+    check(registry.descriptors().size() == 42 && standard == std::set<std::string_view>{
+        "visionpro.image.source", "visionpro.image.output", "visionpro.image.threshold", "visionpro.locate.blob_analysis"},
+        "Unexpected OpenCV product catalog.");
 #else
     check(registry.descriptors().size() == 31 && standard == std::set<std::string_view>{"visionpro.image.source"},
         "Unexpected product catalog without OpenCV.");
@@ -97,7 +98,7 @@ void reclassified_sample_contracts(const ToolRegistry& registry)
     };
     verify("visionpro.image.source", 1, "image", "source", ResourceKind::Image, true, ToolEffects::State);
     verify("visionpro.image.threshold", 3, "binary", "mask", ResourceKind::Mask, false, ToolEffects::None);
-    verify("visionpro.image.output", 1, "image", "original_path", ResourceKind::OutputPath, false, ToolEffects::External);
+    verify("visionpro.image.output", 2, "image", "original_path", ResourceKind::OutputPath, false, ToolEffects::External);
 }
 
 void threshold_specialization(const ToolRegistry& registry)

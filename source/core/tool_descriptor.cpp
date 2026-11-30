@@ -298,6 +298,9 @@ Result<ConfigValue> configured_value(const Target& descriptor, const std::option
         failure->location = location(descriptor);
         return *failure;
     }
+    if (configured && !descriptor.binding.allow_bound_none && selected->type().kind() == TypeKind::Optional && !selected->optional_value()) {
+        return error(ErrorCode::InputUnavailable, "The configured binding requires a value.", location(descriptor));
+    }
     return *selected;
 }
 

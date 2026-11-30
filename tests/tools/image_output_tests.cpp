@@ -1,6 +1,7 @@
 #include "vision/image_output.hpp"
 #include "vision/vision_tools.hpp"
 #include <algorithm>
+#include <fstream>
 #include <iostream>
 #include <opencv2/imgcodecs.hpp>
 #include <stdexcept>
@@ -9,7 +10,9 @@
 #include <visionpro/core/runtime_id_factory.hpp>
 #include <visionpro/core/schema_id_factory.hpp>
 #include <visionpro/infrastructure/solution_file.hpp>
+#include <visionpro/infrastructure/subgraph_package.hpp>
 #include <visionpro/workflow/tool_execution.hpp>
+#include <visionpro/workflow/validation.hpp>
 #include <visionpro/workflow/workflow_engine.hpp>
 
 namespace
@@ -132,7 +135,7 @@ struct Fixture
     std::shared_ptr<Provider> provider = std::make_shared<Provider>();
     WorkflowId flow_id = id<WorkflowId>();
     CoordinateSystemId frame = key<CoordinateSystemId>("camera");
-    Node node{id<NodeId>(), "Image output", ToolConfiguration{tool.id, 1}};
+    Node node{id<NodeId>(), "Image output", ToolConfiguration{tool.id, tool.config_version}};
     Workflow flow{flow_id, "Image", {key<SchemaId>("test.image_output"), 1}, {}, {}, {}, {node.id}};
     std::vector<RunInput> values;
     std::vector<Node> upstream;
@@ -265,7 +268,25 @@ struct TestDirectory
     }
 };
 
-void source_style_roundtrip()
+std::string read_text(const std::filesystem::path& path)
+{
+    std::ifstream input(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(input), {});
+}
+
+std::string write_legacy_version(const std::filesystem::path& path, char version)
+{
+    auto text = read_text(path);
+    constexpr std::string_view marker = "\"config_version\": 2";
+    const auto index = text.find(marker);
+    check(index != std::string::npos && text.find(marker, index + 1) == std::string::npos,
+          "The fixture contains exactly one image output v2 node.");
+    text[index + marker.size() - 1] = version;
+    std::ofstream(path, std::ios::binary) << text;
+    return text;
+}
+
+void source_style_roundtrip(bool legacy_file = false)
 {
     namespace infra = visionpro::infrastructure;
     Fixture f;
@@ -304,12 +325,45 @@ void source_style_roundtrip()
     f.set("text_thickness", ConfigValue::integer(3));
 
     TestDirectory temp;
+    const auto manifest = temp.path / infra::solution_manifest_name;
+    if (legacy_file) {
+        f.set("save_enabled", ConfigValue::boolean(true));
+        f.set("save_original", ConfigValue::boolean(true));
+        f.set("original_prefix", take(ConfigValue::string("raw")));
+        const auto resource = id<ResourceId>();
+        f.directories.push_back({resource, "Raw images", ResourceKind::OutputPath,
+            OutputPathResource{{PathBase::SolutionDirectory, "raw-images", {}}, OutputNaming::SequenceNumber,
+                               "raw", "png", OutputOverwrite::UniqueSuffix, 1024 * 1024}});
+        f.node.resources.push_back({key<SchemaId>("original_path"), {resource, ResourceKind::OutputPath}});
+        std::filesystem::create_directory(temp.path / "raw-images");
+    }
     take(infra::write_new_solution(temp.path, f.configuration()));
+    const auto on_disk = legacy_file ? write_legacy_version(manifest, '1') : read_text(manifest);
     const auto doc = take(infra::load_solution(temp.path, f.registry));
     const auto& restored = doc.solution().workflows.front().nodes.back();
+    if (legacy_file) {
+        check(std::get<ToolConfiguration>(restored.configuration).config_version == 2 && restored.id == f.node.id &&
+              restored.resources.front().resource.id == f.node.resources.front().resource.id &&
+              restored.bindings.size() == f.node.bindings.size() && read_text(manifest) == on_disk,
+              "Loading v1 normalizes only the in-memory version and preserves the old file, ports and resource.");
+        take(infra::save_solution(doc, doc.solution()));
+        check(read_text(manifest).find("\"config_version\": 2") != std::string::npos,
+              "An explicit save publishes image output v2.");
+        write_legacy_version(manifest, '9');
+        const auto rejected = infra::load_solution(temp.path, f.registry);
+        const auto* error = std::get_if<Diagnostic>(&rejected);
+        check(error && error->code == ErrorCode::IncompatibleSchemaVersion && error->location.node == f.node.id,
+              "An unknown output version is rejected with the exact node identity.");
+    }
     check(restored.display_styles == f.node.display_styles,
           "Source references and their exact independent styles round-trip.");
-    const auto result = f.execute({}, &doc.solution());
+    const auto disk = legacy_file ? take(infra::FileResourceProvider::create(doc.solution(), temp.path)) : nullptr;
+    const auto result = f.execute(disk, &doc.solution());
+    if (legacy_file) {
+        const auto filename = *value(result, "original_name").as_string();
+        check(std::filesystem::is_regular_file(temp.path / "raw-images" / filename),
+              "The migrated production binding writes to the original directory.");
+    }
     const auto& image = value(result, "image").as_image()->image;
     const auto row = take(image.row(14));
     const auto rgb = [&](int x, int r, int g, int b) {
@@ -334,7 +388,9 @@ void source_style_roundtrip()
     };
     const auto thick = text_pixels(image);
     f.set("text_thickness", ConfigValue::integer(1));
-    const auto thin = f.execute();
+    auto thin_config = f.configuration();
+    thin_config.id = doc.solution().id;
+    const auto thin = f.execute(disk, &thin_config);
     check(thick > text_pixels(value(thin, "image").as_image()->image) && thick > 0,
           "Text thickness expands glyph pixels.");
 }
@@ -400,6 +456,42 @@ void typed_trigger_directories()
     exercise("String", take(DataValue::string("OK")), "NG", "");
     exercise("String", take(DataValue::string("NG")), "NG", "ng");
     exercise("String", take(DataValue::string("unknown")), "All", "plain");
+}
+
+void legacy_package_migration()
+{
+    namespace infra = visionpro::infrastructure;
+    for (bool grouped : {false, true}) {
+        TestDirectory temp;
+        Fixture f;
+        auto solution = f.configuration();
+        auto& flow = solution.workflows.front();
+        std::optional<NodeId> group;
+        if (grouped) {
+            group = id<NodeId>();
+            auto& image_source = std::get<ScopedInputReference>(flow.nodes.front().bindings.front().sources.front());
+            auto group_binding = flow.nodes.front().bindings.front();
+            image_source.group = group;
+            auto ports = flow.interface;
+            ports.id = key<SchemaId>("test.group_image");
+            flow.nodes.push_back({*group, "Archive group", GroupConfiguration{ports, flow.entries}, {group_binding}});
+            flow.entries = {*group};
+            flow.containment.push_back({*group, f.node.id});
+        }
+        const auto directory = temp.path / "package";
+        take(infra::export_subgraph_package(directory, solution, flow.id, group, f.registry));
+        const auto file = directory / infra::subgraph_manifest_name;
+        const auto previous = write_legacy_version(file, '1');
+        const auto imported = take(infra::import_subgraph_package(directory, solution,
+            grouped ? std::optional{flow.id} : std::nullopt, {}, f.registry));
+        const auto& imported_flow = *std::ranges::find(imported.solution.workflows, imported.workflow, &Workflow::id);
+        const auto current = std::ranges::find_if(imported_flow.nodes, [&](const Node& node) {
+            const auto* config = std::get_if<ToolConfiguration>(&node.configuration);
+            return config && config->type == f.tool.id && node.id != f.node.id;
+        });
+        check(current != imported_flow.nodes.end() && std::get<ToolConfiguration>(current->configuration).config_version == 2
+              && read_text(file) == previous, "Import migrates the copied output inside a workflow or Group package.");
+    }
 }
 
 void render_and_publish()
@@ -497,6 +589,99 @@ void selectable_blob_items()
     auto bounds = f.execute();
     const auto& box_only = value(bounds, "image").as_image()->image;
     check(marked(box_only, 20, 6) && !marked(box_only, 35, 16), "Disabling centroid preserves the box.");
+}
+
+void analysis_blob_layers()
+{
+    Fixture f;
+    const auto& blob = *f.registry.find_descriptor(key<ToolTypeId>("visionpro.locate.blob_analysis"));
+    Node producer{id<NodeId>(), "Blob analysis", ToolConfiguration{blob.id, blob.config_version}};
+    const auto setting = [&](std::string_view name, ConfigValue value) {
+        producer.bindings.push_back({key<ParameterId>(name), {std::move(value)}});
+    };
+    const auto choice = [&](std::string_view name, std::string_view value) {
+        const auto it = std::ranges::find(blob.parameters, key<ParameterId>(name), &ParameterDescriptor::id);
+        return take(ConfigValue::enumeration(it->type, key<EnumMemberId>(value)));
+    };
+    const auto input = key<InputId>("features");
+    f.flow.interface.inputs.push_back({input, "Features", DataType::image()});
+    std::vector<std::byte> members(1000 * 32);
+    for (int y = 8; y <= 16; ++y) {
+        for (int x = 25; x <= 33; ++x) {
+            if (!(x >= 28 && x <= 30 && y >= 11 && y <= 13)) { members[y * 1000 + x] = std::byte{255}; }
+        }
+    }
+    for (int i = 0; i < 12; ++i) { members[(8+i) * 1000 + 60+i] = std::byte{255}; }
+    ImageFrame binary{take(ImageHandle::copy({1000, 32, 1000, {PixelDepth::UInt8, ChannelOrder::Mono}}, members, f.frame))};
+    f.values.push_back({input, take(DataValue::image(binary))});
+    producer.bindings.push_back({key<InputId>("image"), {ScopedInputReference{f.flow_id, {}, input, {}}}});
+    setting("threshold_method", choice("threshold_method", "None"));
+    setting("judge_area_enabled", ConfigValue::boolean(true));
+    setting("judge_area_min", take(ConfigValue::real(20)));
+    setting("contour_mode", choice("contour_mode", "Ordered"));
+    f.flow.entries = {producer.id};
+    f.flow.control_links.push_back({id<ControlLinkId>(), producer.id, {}, f.node.id});
+    f.upstream.push_back(producer);
+    const OutputReference items{f.flow_id, producer.id, key<OutputId>("items"), {}};
+    auto incompatible = f.configuration();
+    incompatible.workflows.front().nodes.back().bindings.push_back({
+        key<InputId>("bounds"), {items}, BindingCardinality::MultipleSources});
+    check(std::holds_alternative<Diagnostic>(validate_solution(incompatible, f.registry.descriptors())),
+          "Legacy component layers reject the versioned BlobItem list.");
+    const auto select = [&](std::string_view layer) {
+        const auto target = key<InputId>(layer);
+        std::erase_if(f.node.bindings, [](const Binding& b) {
+            const auto* input = std::get_if<InputId>(&b.target);
+            return input && input->text().starts_with("blob_");
+        });
+        f.node.bindings.push_back({target, {items}, BindingCardinality::MultipleSources});
+        f.node.display_styles = {{target, items, {"#00FF00", "#FF0000", 100, 1, "#0000FF"}}};
+    };
+    select("blob_aabbs");
+    const auto box = value(f.execute(), "image").as_image()->image;
+    check(marked(box, 25, 8) && !marked(box, 29, 12) && take(box.row(8))[71*3] == std::byte{255},
+          "AABB outlines both accepted and individually NG components.");
+    select("blob_boxes");
+    const auto rotated = value(f.execute(), "image").as_image()->image;
+    check(take(rotated.row(8))[71*3] == std::byte{} && take(rotated.row(13))[64*3] == std::byte{255},
+          "The diagonal Blob's long-axis box is rendered at its measured angle.");
+    select("blob_contours");
+    const auto rings = value(f.execute(), "image").as_image()->image;
+    check(marked(rings, 29, 11) && !marked(rings, 29, 12), "An ordered inner ring surrounds the hole.");
+    auto& mode = *std::ranges::find(f.upstream.front().bindings, BindingTarget{key<ParameterId>("contour_mode")}, &Binding::target);
+    mode.sources = {choice("contour_mode", "Unordered")};
+    const auto dots = value(f.execute(), "image").as_image()->image;
+    check(marked(dots, 29, 11) && !marked(dots, 27, 9), "Unordered vertices do not connect across the interior.");
+    mode.sources = {choice("contour_mode", "None")};
+    const auto absent = value(f.execute(), "image").as_image()->image;
+    check(!marked(absent, 29, 11) && !marked(absent, 25, 8), "Disabled contours draw nothing.");
+
+    select("blob_centroids");
+    f.storage("OK");
+    const auto original = f.original.image.copy_pixels();
+    const auto centers = value(f.execute(), "image").as_image()->image;
+    check(marked(centers, 29, 12) && take(centers.row(14))[66*3] == std::byte{255} && !marked(centers, 25, 8),
+          "Single-item OK and NG colors are independent of the overall NG judgement.");
+    const auto& files = f.provider->archive->files;
+    const auto raw = cv::imdecode(files[0].bytes, cv::IMREAD_COLOR);
+    const auto annotated = cv::imdecode(files[1].bytes, cv::IMREAD_COLOR);
+    check(raw.at<cv::Vec3b>(12, 29) == cv::Vec3b(0,0,0) && annotated.at<cv::Vec3b>(12, 29) == cv::Vec3b(0,255,0) &&
+          original == f.original.image.copy_pixels(), "Only the independently encoded rendered PNG contains the marks.");
+    f.choice("pixel_mode", "Mono8");
+    f.node.display_styles.front().style.opacity = 50;
+    const auto mono = value(f.execute(), "image").as_image()->image;
+    check(take(mono.row(14))[66] == std::byte{38}, "Mono8 converts red to luminance and applies source opacity.");
+
+    const auto crop_frame = key<CoordinateSystemId>("crop");
+    const auto cropped = take(f.original.image.crop({10, 4, 100, 24}, crop_frame));
+    f.values.front().value = take(DataValue::image(ImageFrame{cropped}));
+    auto solution = f.configuration();
+    auto crop_definition = solution.coordinates.front();
+    crop_definition.id = crop_frame;
+    solution.coordinates.push_back(crop_definition);
+    const auto translated = value(f.execute({}, &solution), "image").as_image()->image;
+    check(translated.root_frame() == f.frame && take(translated.row(10))[56] == std::byte{38},
+          "Blob root-frame geometry is translated to the crop's pixel origin for archival.");
 }
 
 cv::Rect text_bounds(const ImageHandle& image)
@@ -676,9 +861,18 @@ void storage_modes()
           "Partial external effects are reported with the committed artifact.");
 }
 } // namespace
-int main()
+int main(int argc, char** argv)
 {
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "migration") {
+            source_style_roundtrip(true);
+            legacy_package_migration();
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "blob_analysis") {
+            analysis_blob_layers();
+            return 0;
+        }
         render_and_publish();
         line_styles_and_placement();
         selectable_blob_items();

@@ -1,5 +1,6 @@
 #include "vision_tools.hpp"
 #include "blob.hpp"
+#include "blob_analysis.hpp"
 #include "calibration.hpp"
 #include "class_map_tool.hpp"
 #include "inspection.hpp"
@@ -7,7 +8,7 @@
 #include "image_output.hpp"
 #include "read_file.hpp"
 #include "threshold.hpp"
-#include "threshold_geometry.hpp"
+#include "region_geometry.hpp"
 
 #include <visionpro/core/schema_id_factory.hpp>
 #include <visionpro/workflow/threshold_migration.hpp>
@@ -65,7 +66,9 @@ OutputDescriptor output(std::string_view id, DataType type, ValueSemantics seman
     return port;
 }
 
-const RegionCapabilities& region_capabilities()
+} // namespace
+
+const core::RegionCapabilities& vision_region_capabilities()
 {
     static const RegionCapabilities capabilities{
         {RegionShapeKind::FullImage, RegionShapeKind::Empty, RegionShapeKind::AxisAlignedRect,
@@ -76,6 +79,7 @@ const RegionCapabilities& region_capabilities()
     return capabilities;
 }
 
+namespace {
 ToolDescriptor read_file_descriptor()
 {
     auto tool = descriptor("visionpro.image.read_file", "Read image file");
@@ -208,9 +212,9 @@ ToolDescriptor threshold_descriptor()
     port("elapsed_ms", "耗时（ms）", DataType::real());
     port("module_status", "模块状态", DataType::integer());
     tool.module_status_output = key<OutputId>("module_status");
-    threshold_geometry::declare_outputs(tool);
+    region_geometry::declare_outputs(tool);
     tool.resources = {{key<SchemaId>("mask"), ResourceKind::Mask, false}};
-    tool.region_capabilities = region_capabilities();
+    tool.region_capabilities = vision_region_capabilities();
     tool.image_formats = {mono8};
     return tool;
 }
@@ -244,7 +248,7 @@ ToolDescriptor blob_descriptor()
         output("total_area_pixels", integer), output("largest_area_pixels", DataType::optional(integer))};
     tool.outputs[1].display_items = {key<SchemaId>("bounds"), key<SchemaId>("centroids")};
     tool.resources = {{key<SchemaId>("mask"), ResourceKind::Mask, false}};
-    tool.region_capabilities = region_capabilities();
+    tool.region_capabilities = vision_region_capabilities();
     tool.image_formats = {mono8};
     return tool;
 }
@@ -323,7 +327,7 @@ ToolDescriptor color_mean_descriptor()
     tool.outputs = {output("blue", DataType::real()), output("green", DataType::real()), output("red", DataType::real()),
         output("effective_roi", DataType::region2d(), pixels), output("roi_mask", DataType::raster_mask(), pixels)};
     tool.resources = {{key<SchemaId>("mask"), ResourceKind::Mask, false}};
-    tool.region_capabilities = region_capabilities();
+    tool.region_capabilities = vision_region_capabilities();
     tool.region_capabilities->valid_empty_output = false;
     tool.image_formats = {{PixelDepth::UInt8, ChannelOrder::BGR}, {PixelDepth::UInt8, ChannelOrder::RGB}};
     return tool;
@@ -332,7 +336,7 @@ ToolDescriptor color_mean_descriptor()
 
 std::span<const core::ToolDescriptor> tool_descriptors()
 {
-    static const std::array descriptors{read_file_descriptor(), threshold_descriptor(), blob_descriptor(), integer_range_descriptor(),
+    static const std::array descriptors{read_file_descriptor(), threshold_descriptor(), blob_descriptor(), blob_analysis_descriptor(), integer_range_descriptor(),
         fit_descriptor(), map_point_descriptor(), distance_descriptor(), locate_descriptor(), color_mean_descriptor(),
         float_range_descriptor(), class_map_descriptor(), image_output_descriptor()};
     return descriptors;
@@ -341,7 +345,7 @@ std::span<const core::ToolDescriptor> tool_descriptors()
 std::vector<core::ToolRegistration> registrations()
 {
     return {read_file_registration(read_file_descriptor()), threshold_registration(threshold_descriptor()),
-        blob_registration(blob_descriptor()), integer_range_registration(integer_range_descriptor()),
+        blob_registration(blob_descriptor()), blob_analysis_registration(blob_analysis_descriptor()), integer_range_registration(integer_range_descriptor()),
         fit_registration(fit_descriptor()), map_point_registration(map_point_descriptor()), distance_registration(distance_descriptor()),
         locate_registration(locate_descriptor()), color_mean_registration(color_mean_descriptor()),
         float_range_registration(float_range_descriptor()), class_map_registration(class_map_descriptor()),
@@ -367,7 +371,7 @@ core::Result<std::monostate> validate_file_frame_origin(const core::Point2D& ori
 
 core::Result<std::monostate> validate_region_support(const core::RegionDefinition& region)
 {
-    if (auto checked = validate_region(region, region_capabilities()); std::holds_alternative<Diagnostic>(checked)) {
+    if (auto checked = validate_region(region, vision_region_capabilities()); std::holds_alternative<Diagnostic>(checked)) {
         return checked;
     }
     DiagnosticLocation location;

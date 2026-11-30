@@ -1,5 +1,6 @@
 #include <visionpro/workflow/validation.hpp>
 #include <visionpro/workflow/threshold_migration.hpp>
+#include <visionpro/workflow/image_output_migration.hpp>
 #include <visionpro/core/schema_id_factory.hpp>
 #include "model_shape.hpp"
 #include "runtime_values.hpp"
@@ -1173,16 +1174,25 @@ template<class Validate>
 auto validate_current_model(const Solution& solution, std::span<const core::ToolDescriptor> tools, Validate validate)
     -> decltype(validate(solution))
 {
-    const auto needs_projection = [](const Workflow& flow) { return std::ranges::any_of(flow.nodes, [](const Node& node) {
-        return is_legacy_threshold(node) || uses_threshold_image_roi(node);
+    const bool threshold = supports_current_threshold(tools);
+    const bool image_output = supports_current_image_output(tools);
+    const auto needs_projection = [&](const Workflow& flow) { return std::ranges::any_of(flow.nodes, [&](const Node& node) {
+        return (threshold && is_legacy_threshold(node)) || uses_image_roi(node) ||
+               (image_output && needs_image_output_migration(node));
     }); };
-    if (!supports_current_threshold(tools) || !std::ranges::any_of(solution.workflows, needs_projection)) {
+    if (!std::ranges::any_of(solution.workflows, needs_projection)) {
         return validate(solution);
     }
     auto candidate = solution;
-    auto converted = migrate_thresholds(candidate);
-    if (auto* failure = std::get_if<core::Diagnostic>(&converted)) { return std::move(*failure); }
-    auto projected = project_threshold_image_rois(candidate);
+    if (image_output) {
+        auto upgraded = migrate_image_outputs(candidate);
+        if (auto* failure = std::get_if<core::Diagnostic>(&upgraded)) { return std::move(*failure); }
+    }
+    if (threshold) {
+        auto converted = migrate_thresholds(candidate);
+        if (auto* failure = std::get_if<core::Diagnostic>(&converted)) { return std::move(*failure); }
+    }
+    auto projected = project_image_rois(candidate);
     if (auto* failure = std::get_if<core::Diagnostic>(&projected)) { return std::move(*failure); }
     return validate(candidate);
 }

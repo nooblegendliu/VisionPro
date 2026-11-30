@@ -1,0 +1,1845 @@
+{
+  "format": "visionpro.solution",
+  "format_version": 1,
+  "id": "fe79057a-0626-47d8-a24a-000000000001",
+  "name": "Blob 分析验证",
+  "revision": "1",
+  "coordinates": [
+    {
+      "id": "blob.image",
+      "kind": "image",
+      "unit": "pixel",
+      "handedness": "left_handed",
+      "origin": {
+        "x": 0,
+        "y": 0
+      },
+      "x_axis": {
+        "x": 1,
+        "y": 0
+      },
+      "y_axis": {
+        "x": 0,
+        "y": -1
+      }
+    }
+  ],
+  "queues": [],
+  "variables": [],
+  "workflows": [
+    {
+      "id": "fe79057a-0626-47d8-a24a-000000000100",
+      "name": "灰度直接分析",
+      "enabled": true,
+      "interface": {
+        "id": "blob.flow1",
+        "version": 1,
+        "inputs": [],
+        "outputs": [],
+        "control_outputs": []
+      },
+      "entries": [
+        "fe79057a-0626-47d8-a24a-000000000101"
+      ],
+      "nodes": [
+        {
+          "id": "fe79057a-0626-47d8-a24a-000000000101",
+          "name": "图像源",
+          "enabled": true,
+          "join": "all_activated",
+          "configuration": {
+            "kind": "tool",
+            "type": "visionpro.image.source",
+            "config_version": 1
+          },
+          "bindings": [
+            {
+              "target": {
+                "kind": "parameter",
+                "id": "frame_origin"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "point2d"
+                    },
+                    "value": {
+                      "coordinate_frame": "blob.image",
+                      "unit": "pixel",
+                      "x": 0,
+                      "y": 0
+                    }
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "parameter",
+                "id": "auto_next"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "bool"
+                    },
+                    "value": false
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            }
+          ],
+          "resources": [
+            {
+              "slot": "source",
+              "resource": {
+                "id": "fe79057a-0626-47d8-a24a-000000000002",
+                "kind": "image",
+                "revision": null
+              }
+            }
+          ]
+        },
+        {
+          "id": "fe79057a-0626-47d8-a24a-000000000103",
+          "name": "Blob分析",
+          "enabled": true,
+          "join": "all_activated",
+          "configuration": {
+            "kind": "tool",
+            "type": "visionpro.locate.blob_analysis",
+            "config_version": 1
+          },
+          "resources": [],
+          "bindings": [
+            {
+              "target": {
+                "kind": "input",
+                "id": "image"
+              },
+              "sources": [
+                {
+                  "kind": "run_output",
+                  "value": {
+                    "workflow": "fe79057a-0626-47d8-a24a-000000000100",
+                    "node": "fe79057a-0626-47d8-a24a-000000000101",
+                    "output": {
+                      "kind": "port",
+                      "id": "image"
+                    },
+                    "selector": []
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "parameter",
+                "id": "area_min"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "float64"
+                    },
+                    "value": 5
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "parameter",
+                "id": "area_max"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "float64"
+                    },
+                    "value": 100
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "parameter",
+                "id": "judge_count_enabled"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "bool"
+                    },
+                    "value": true
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "parameter",
+                "id": "judge_count_min"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "int64"
+                    },
+                    "value": "3"
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "parameter",
+                "id": "judge_count_max"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "int64"
+                    },
+                    "value": "3"
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "parameter",
+                "id": "contour_mode"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "enum",
+                      "schema": "visionpro.locate.blob_analysis.contour_mode",
+                      "version": 1,
+                      "members": [
+                        {
+                          "id": "None",
+                          "display_name": "不输出"
+                        },
+                        {
+                          "id": "Unordered",
+                          "display_name": "无序边界点"
+                        },
+                        {
+                          "id": "Ordered",
+                          "display_name": "有序闭合环"
+                        }
+                      ]
+                    },
+                    "value": "Ordered"
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            }
+          ]
+        },
+        {
+          "id": "fe79057a-0626-47d8-a24a-000000000104",
+          "name": "输出图像",
+          "enabled": true,
+          "join": "all_activated",
+          "configuration": {
+            "kind": "tool",
+            "type": "visionpro.image.output",
+            "config_version": 2
+          },
+          "bindings": [
+            {
+              "target": {
+                "kind": "input",
+                "id": "image"
+              },
+              "sources": [
+                {
+                  "kind": "run_output",
+                  "value": {
+                    "workflow": "fe79057a-0626-47d8-a24a-000000000100",
+                    "node": "fe79057a-0626-47d8-a24a-000000000101",
+                    "output": {
+                      "kind": "port",
+                      "id": "image"
+                    },
+                    "selector": []
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "input",
+                "id": "blob_centroids"
+              },
+              "sources": [
+                {
+                  "kind": "run_output",
+                  "value": {
+                    "workflow": "fe79057a-0626-47d8-a24a-000000000100",
+                    "node": "fe79057a-0626-47d8-a24a-000000000103",
+                    "output": {
+                      "kind": "port",
+                      "id": "items"
+                    },
+                    "selector": []
+                  }
+                }
+              ],
+              "cardinality": "multiple_sources",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "input",
+                "id": "blob_contours"
+              },
+              "sources": [
+                {
+                  "kind": "run_output",
+                  "value": {
+                    "workflow": "fe79057a-0626-47d8-a24a-000000000100",
+                    "node": "fe79057a-0626-47d8-a24a-000000000103",
+                    "output": {
+                      "kind": "port",
+                      "id": "items"
+                    },
+                    "selector": []
+                  }
+                }
+              ],
+              "cardinality": "multiple_sources",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "input",
+                "id": "trigger"
+              },
+              "sources": [
+                {
+                  "kind": "run_output",
+                  "value": {
+                    "workflow": "fe79057a-0626-47d8-a24a-000000000100",
+                    "node": "fe79057a-0626-47d8-a24a-000000000103",
+                    "output": {
+                      "kind": "system",
+                      "field": "judgement"
+                    },
+                    "selector": []
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "parameter",
+                "id": "save_enabled"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "bool"
+                    },
+                    "value": true
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "parameter",
+                "id": "trigger_enabled"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "bool"
+                    },
+                    "value": true
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "parameter",
+                "id": "save_rendered"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "bool"
+                    },
+                    "value": true
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "parameter",
+                "id": "save_condition"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "enum",
+                      "schema": "visionpro.image.output.save_condition",
+                      "version": 1,
+                      "members": [
+                        {
+                          "id": "All",
+                          "display_name": "All"
+                        },
+                        {
+                          "id": "OK",
+                          "display_name": "OK"
+                        },
+                        {
+                          "id": "NG",
+                          "display_name": "NG"
+                        },
+                        {
+                          "id": "None",
+                          "display_name": "None"
+                        }
+                      ]
+                    },
+                    "value": "OK"
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "parameter",
+                "id": "rendered_prefix"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "string"
+                    },
+                    "value": "blob1"
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            }
+          ],
+          "resources": [
+            {
+              "slot": "rendered_ok_path",
+              "resource": {
+                "kind": "output_path",
+                "id": "fe79057a-0626-47d8-a24a-000000000003",
+                "revision": null
+              }
+            }
+          ]
+        }
+      ],
+      "control_links": [
+        {
+          "id": "fe79057a-0626-47d8-a24a-000000000110",
+          "source": "fe79057a-0626-47d8-a24a-000000000101",
+          "output": null,
+          "target": "fe79057a-0626-47d8-a24a-000000000103"
+        },
+        {
+          "id": "fe79057a-0626-47d8-a24a-000000000111",
+          "source": "fe79057a-0626-47d8-a24a-000000000103",
+          "output": null,
+          "target": "fe79057a-0626-47d8-a24a-000000000104"
+        }
+      ],
+      "containment": [],
+      "control_exports": [],
+      "outputs": []
+    },
+    {
+      "id": "fe79057a-0626-47d8-a24a-000000000200",
+      "name": "二值化后分析",
+      "enabled": true,
+      "interface": {
+        "id": "blob.flow2",
+        "version": 1,
+        "inputs": [],
+        "outputs": [],
+        "control_outputs": []
+      },
+      "entries": [
+        "fe79057a-0626-47d8-a24a-000000000201"
+      ],
+      "nodes": [
+        {
+          "id": "fe79057a-0626-47d8-a24a-000000000201",
+          "name": "图像源",
+          "enabled": true,
+          "join": "all_activated",
+          "configuration": {
+            "kind": "tool",
+            "type": "visionpro.image.source",
+            "config_version": 1
+          },
+          "bindings": [
+            {
+              "target": {
+                "kind": "parameter",
+                "id": "frame_origin"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "point2d"
+                    },
+                    "value": {
+                      "coordinate_frame": "blob.image",
+                      "unit": "pixel",
+                      "x": 0,
+                      "y": 0
+                    }
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "parameter",
+                "id": "auto_next"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "bool"
+                    },
+                    "value": false
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            }
+          ],
+          "resources": [
+            {
+              "slot": "source",
+              "resource": {
+                "id": "fe79057a-0626-47d8-a24a-000000000002",
+                "kind": "image",
+                "revision": null
+              }
+            }
+          ]
+        },
+        {
+          "id": "fe79057a-0626-47d8-a24a-000000000202",
+          "name": "图像二值化",
+          "enabled": true,
+          "join": "all_activated",
+          "configuration": {
+            "kind": "tool",
+            "type": "visionpro.image.threshold",
+            "config_version": 3
+          },
+          "bindings": [
+            {
+              "target": {
+                "kind": "input",
+                "id": "image"
+              },
+              "sources": [
+                {
+                  "kind": "run_output",
+                  "value": {
+                    "workflow": "fe79057a-0626-47d8-a24a-000000000200",
+                    "node": "fe79057a-0626-47d8-a24a-000000000201",
+                    "output": {
+                      "kind": "port",
+                      "id": "image"
+                    },
+                    "selector": []
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "parameter",
+                "id": "roi"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "region2d"
+                    },
+                    "value": {
+                      "id": "fe79057a-0626-47d8-a24a-000000000208",
+                      "coordinate_frame": "blob.image",
+                      "unit": "pixel",
+                      "source": {
+                        "coordinate_frame": "blob.image",
+                        "unit": "pixel",
+                        "kind": "primitive",
+                        "geometry": {
+                          "kind": "full_image"
+                        },
+                        "local_direction_radians": 0,
+                        "transform": null
+                      },
+                      "exclusions": [],
+                      "empty_policy": "error",
+                      "boundary_policy": "reject",
+                      "fill": null
+                    }
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "parameter",
+                "id": "low_threshold"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "int64"
+                    },
+                    "value": "0"
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "parameter",
+                "id": "high_threshold"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "int64"
+                    },
+                    "value": "50"
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            }
+          ],
+          "resources": []
+        },
+        {
+          "id": "fe79057a-0626-47d8-a24a-000000000203",
+          "name": "Blob分析",
+          "enabled": true,
+          "join": "all_activated",
+          "configuration": {
+            "kind": "tool",
+            "type": "visionpro.locate.blob_analysis",
+            "config_version": 1
+          },
+          "resources": [],
+          "bindings": [
+            {
+              "target": {
+                "kind": "input",
+                "id": "image"
+              },
+              "sources": [
+                {
+                  "kind": "run_output",
+                  "value": {
+                    "workflow": "fe79057a-0626-47d8-a24a-000000000200",
+                    "node": "fe79057a-0626-47d8-a24a-000000000202",
+                    "output": {
+                      "kind": "port",
+                      "id": "binary"
+                    },
+                    "selector": []
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "parameter",
+                "id": "area_min"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "float64"
+                    },
+                    "value": 5
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "parameter",
+                "id": "area_max"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "float64"
+                    },
+                    "value": 100
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "parameter",
+                "id": "judge_count_enabled"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "bool"
+                    },
+                    "value": true
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "parameter",
+                "id": "judge_count_min"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "int64"
+                    },
+                    "value": "3"
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "parameter",
+                "id": "judge_count_max"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "int64"
+                    },
+                    "value": "3"
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "parameter",
+                "id": "contour_mode"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "enum",
+                      "schema": "visionpro.locate.blob_analysis.contour_mode",
+                      "version": 1,
+                      "members": [
+                        {
+                          "id": "None",
+                          "display_name": "不输出"
+                        },
+                        {
+                          "id": "Unordered",
+                          "display_name": "无序边界点"
+                        },
+                        {
+                          "id": "Ordered",
+                          "display_name": "有序闭合环"
+                        }
+                      ]
+                    },
+                    "value": "Ordered"
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "parameter",
+                "id": "threshold_method"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "enum",
+                      "schema": "visionpro.locate.blob_analysis.threshold_method",
+                      "version": 1,
+                      "members": [
+                        {
+                          "id": "Single",
+                          "display_name": "单阈值"
+                        },
+                        {
+                          "id": "Dual",
+                          "display_name": "双阈值"
+                        },
+                        {
+                          "id": "Otsu",
+                          "display_name": "自动阈值"
+                        },
+                        {
+                          "id": "None",
+                          "display_name": "不进行二值化"
+                        }
+                      ]
+                    },
+                    "value": "None"
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            }
+          ]
+        },
+        {
+          "id": "fe79057a-0626-47d8-a24a-000000000204",
+          "name": "输出图像",
+          "enabled": true,
+          "join": "all_activated",
+          "configuration": {
+            "kind": "tool",
+            "type": "visionpro.image.output",
+            "config_version": 2
+          },
+          "bindings": [
+            {
+              "target": {
+                "kind": "input",
+                "id": "image"
+              },
+              "sources": [
+                {
+                  "kind": "run_output",
+                  "value": {
+                    "workflow": "fe79057a-0626-47d8-a24a-000000000200",
+                    "node": "fe79057a-0626-47d8-a24a-000000000201",
+                    "output": {
+                      "kind": "port",
+                      "id": "image"
+                    },
+                    "selector": []
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "input",
+                "id": "blob_centroids"
+              },
+              "sources": [
+                {
+                  "kind": "run_output",
+                  "value": {
+                    "workflow": "fe79057a-0626-47d8-a24a-000000000200",
+                    "node": "fe79057a-0626-47d8-a24a-000000000203",
+                    "output": {
+                      "kind": "port",
+                      "id": "items"
+                    },
+                    "selector": []
+                  }
+                }
+              ],
+              "cardinality": "multiple_sources",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "input",
+                "id": "blob_contours"
+              },
+              "sources": [
+                {
+                  "kind": "run_output",
+                  "value": {
+                    "workflow": "fe79057a-0626-47d8-a24a-000000000200",
+                    "node": "fe79057a-0626-47d8-a24a-000000000203",
+                    "output": {
+                      "kind": "port",
+                      "id": "items"
+                    },
+                    "selector": []
+                  }
+                }
+              ],
+              "cardinality": "multiple_sources",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "input",
+                "id": "trigger"
+              },
+              "sources": [
+                {
+                  "kind": "run_output",
+                  "value": {
+                    "workflow": "fe79057a-0626-47d8-a24a-000000000200",
+                    "node": "fe79057a-0626-47d8-a24a-000000000203",
+                    "output": {
+                      "kind": "system",
+                      "field": "judgement"
+                    },
+                    "selector": []
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "parameter",
+                "id": "save_enabled"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "bool"
+                    },
+                    "value": true
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "parameter",
+                "id": "trigger_enabled"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "bool"
+                    },
+                    "value": true
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "parameter",
+                "id": "save_rendered"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "bool"
+                    },
+                    "value": true
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "parameter",
+                "id": "save_condition"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "enum",
+                      "schema": "visionpro.image.output.save_condition",
+                      "version": 1,
+                      "members": [
+                        {
+                          "id": "All",
+                          "display_name": "All"
+                        },
+                        {
+                          "id": "OK",
+                          "display_name": "OK"
+                        },
+                        {
+                          "id": "NG",
+                          "display_name": "NG"
+                        },
+                        {
+                          "id": "None",
+                          "display_name": "None"
+                        }
+                      ]
+                    },
+                    "value": "OK"
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "parameter",
+                "id": "rendered_prefix"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "string"
+                    },
+                    "value": "blob2"
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            }
+          ],
+          "resources": [
+            {
+              "slot": "rendered_ok_path",
+              "resource": {
+                "kind": "output_path",
+                "id": "fe79057a-0626-47d8-a24a-000000000003",
+                "revision": null
+              }
+            }
+          ]
+        }
+      ],
+      "control_links": [
+        {
+          "id": "fe79057a-0626-47d8-a24a-000000000210",
+          "source": "fe79057a-0626-47d8-a24a-000000000201",
+          "output": null,
+          "target": "fe79057a-0626-47d8-a24a-000000000202"
+        },
+        {
+          "id": "fe79057a-0626-47d8-a24a-000000000211",
+          "source": "fe79057a-0626-47d8-a24a-000000000202",
+          "output": null,
+          "target": "fe79057a-0626-47d8-a24a-000000000203"
+        },
+        {
+          "id": "fe79057a-0626-47d8-a24a-000000000212",
+          "source": "fe79057a-0626-47d8-a24a-000000000203",
+          "output": null,
+          "target": "fe79057a-0626-47d8-a24a-000000000204"
+        }
+      ],
+      "containment": [],
+      "control_exports": [],
+      "outputs": []
+    },
+    {
+      "id": "fe79057a-0626-47d8-a24a-000000000300",
+      "name": "截断后判定",
+      "enabled": true,
+      "interface": {
+        "id": "blob.flow3",
+        "version": 1,
+        "inputs": [],
+        "outputs": [],
+        "control_outputs": []
+      },
+      "entries": [
+        "fe79057a-0626-47d8-a24a-000000000301"
+      ],
+      "nodes": [
+        {
+          "id": "fe79057a-0626-47d8-a24a-000000000301",
+          "name": "图像源",
+          "enabled": true,
+          "join": "all_activated",
+          "configuration": {
+            "kind": "tool",
+            "type": "visionpro.image.source",
+            "config_version": 1
+          },
+          "bindings": [
+            {
+              "target": {
+                "kind": "parameter",
+                "id": "frame_origin"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "point2d"
+                    },
+                    "value": {
+                      "coordinate_frame": "blob.image",
+                      "unit": "pixel",
+                      "x": 0,
+                      "y": 0
+                    }
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "parameter",
+                "id": "auto_next"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "bool"
+                    },
+                    "value": false
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            }
+          ],
+          "resources": [
+            {
+              "slot": "source",
+              "resource": {
+                "id": "fe79057a-0626-47d8-a24a-000000000002",
+                "kind": "image",
+                "revision": null
+              }
+            }
+          ]
+        },
+        {
+          "id": "fe79057a-0626-47d8-a24a-000000000303",
+          "name": "Blob分析",
+          "enabled": true,
+          "join": "all_activated",
+          "configuration": {
+            "kind": "tool",
+            "type": "visionpro.locate.blob_analysis",
+            "config_version": 1
+          },
+          "resources": [],
+          "bindings": [
+            {
+              "target": {
+                "kind": "input",
+                "id": "image"
+              },
+              "sources": [
+                {
+                  "kind": "run_output",
+                  "value": {
+                    "workflow": "fe79057a-0626-47d8-a24a-000000000300",
+                    "node": "fe79057a-0626-47d8-a24a-000000000301",
+                    "output": {
+                      "kind": "port",
+                      "id": "image"
+                    },
+                    "selector": []
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "parameter",
+                "id": "area_min"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "float64"
+                    },
+                    "value": 5
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "parameter",
+                "id": "area_max"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "float64"
+                    },
+                    "value": 100
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "parameter",
+                "id": "judge_count_enabled"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "bool"
+                    },
+                    "value": true
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "parameter",
+                "id": "judge_count_min"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "int64"
+                    },
+                    "value": "3"
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "parameter",
+                "id": "judge_count_max"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "int64"
+                    },
+                    "value": "3"
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "parameter",
+                "id": "contour_mode"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "enum",
+                      "schema": "visionpro.locate.blob_analysis.contour_mode",
+                      "version": 1,
+                      "members": [
+                        {
+                          "id": "None",
+                          "display_name": "不输出"
+                        },
+                        {
+                          "id": "Unordered",
+                          "display_name": "无序边界点"
+                        },
+                        {
+                          "id": "Ordered",
+                          "display_name": "有序闭合环"
+                        }
+                      ]
+                    },
+                    "value": "Ordered"
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "parameter",
+                "id": "max_results"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "int64"
+                    },
+                    "value": "2"
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            }
+          ]
+        },
+        {
+          "id": "fe79057a-0626-47d8-a24a-000000000304",
+          "name": "输出图像",
+          "enabled": true,
+          "join": "all_activated",
+          "configuration": {
+            "kind": "tool",
+            "type": "visionpro.image.output",
+            "config_version": 2
+          },
+          "bindings": [
+            {
+              "target": {
+                "kind": "input",
+                "id": "image"
+              },
+              "sources": [
+                {
+                  "kind": "run_output",
+                  "value": {
+                    "workflow": "fe79057a-0626-47d8-a24a-000000000300",
+                    "node": "fe79057a-0626-47d8-a24a-000000000301",
+                    "output": {
+                      "kind": "port",
+                      "id": "image"
+                    },
+                    "selector": []
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "input",
+                "id": "blob_centroids"
+              },
+              "sources": [
+                {
+                  "kind": "run_output",
+                  "value": {
+                    "workflow": "fe79057a-0626-47d8-a24a-000000000300",
+                    "node": "fe79057a-0626-47d8-a24a-000000000303",
+                    "output": {
+                      "kind": "port",
+                      "id": "items"
+                    },
+                    "selector": []
+                  }
+                }
+              ],
+              "cardinality": "multiple_sources",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "input",
+                "id": "blob_contours"
+              },
+              "sources": [
+                {
+                  "kind": "run_output",
+                  "value": {
+                    "workflow": "fe79057a-0626-47d8-a24a-000000000300",
+                    "node": "fe79057a-0626-47d8-a24a-000000000303",
+                    "output": {
+                      "kind": "port",
+                      "id": "items"
+                    },
+                    "selector": []
+                  }
+                }
+              ],
+              "cardinality": "multiple_sources",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "input",
+                "id": "trigger"
+              },
+              "sources": [
+                {
+                  "kind": "run_output",
+                  "value": {
+                    "workflow": "fe79057a-0626-47d8-a24a-000000000300",
+                    "node": "fe79057a-0626-47d8-a24a-000000000303",
+                    "output": {
+                      "kind": "system",
+                      "field": "judgement"
+                    },
+                    "selector": []
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "parameter",
+                "id": "save_enabled"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "bool"
+                    },
+                    "value": true
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "parameter",
+                "id": "trigger_enabled"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "bool"
+                    },
+                    "value": true
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "parameter",
+                "id": "save_rendered"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "bool"
+                    },
+                    "value": true
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "parameter",
+                "id": "save_condition"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "enum",
+                      "schema": "visionpro.image.output.save_condition",
+                      "version": 1,
+                      "members": [
+                        {
+                          "id": "All",
+                          "display_name": "All"
+                        },
+                        {
+                          "id": "OK",
+                          "display_name": "OK"
+                        },
+                        {
+                          "id": "NG",
+                          "display_name": "NG"
+                        },
+                        {
+                          "id": "None",
+                          "display_name": "None"
+                        }
+                      ]
+                    },
+                    "value": "OK"
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "parameter",
+                "id": "rendered_prefix"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "string"
+                    },
+                    "value": "blob3"
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            }
+          ],
+          "resources": [
+            {
+              "slot": "rendered_ok_path",
+              "resource": {
+                "kind": "output_path",
+                "id": "fe79057a-0626-47d8-a24a-000000000003",
+                "revision": null
+              }
+            }
+          ]
+        }
+      ],
+      "control_links": [
+        {
+          "id": "fe79057a-0626-47d8-a24a-000000000310",
+          "source": "fe79057a-0626-47d8-a24a-000000000301",
+          "output": null,
+          "target": "fe79057a-0626-47d8-a24a-000000000303"
+        },
+        {
+          "id": "fe79057a-0626-47d8-a24a-000000000311",
+          "source": "fe79057a-0626-47d8-a24a-000000000303",
+          "output": null,
+          "target": "fe79057a-0626-47d8-a24a-000000000304"
+        }
+      ],
+      "containment": [],
+      "control_exports": [],
+      "outputs": []
+    }
+  ],
+  "layouts": [
+    {
+      "workflow": "fe79057a-0626-47d8-a24a-000000000100",
+      "nodes": [
+        {
+          "node": "fe79057a-0626-47d8-a24a-000000000101",
+          "x": 0,
+          "y": 0
+        },
+        {
+          "node": "fe79057a-0626-47d8-a24a-000000000103",
+          "x": 0,
+          "y": 120
+        },
+        {
+          "node": "fe79057a-0626-47d8-a24a-000000000104",
+          "x": 0,
+          "y": 240
+        }
+      ]
+    },
+    {
+      "workflow": "fe79057a-0626-47d8-a24a-000000000200",
+      "nodes": [
+        {
+          "node": "fe79057a-0626-47d8-a24a-000000000201",
+          "x": 0,
+          "y": 0
+        },
+        {
+          "node": "fe79057a-0626-47d8-a24a-000000000202",
+          "x": 0,
+          "y": 120
+        },
+        {
+          "node": "fe79057a-0626-47d8-a24a-000000000203",
+          "x": 0,
+          "y": 240
+        },
+        {
+          "node": "fe79057a-0626-47d8-a24a-000000000204",
+          "x": 0,
+          "y": 360
+        }
+      ]
+    },
+    {
+      "workflow": "fe79057a-0626-47d8-a24a-000000000300",
+      "nodes": [
+        {
+          "node": "fe79057a-0626-47d8-a24a-000000000301",
+          "x": 0,
+          "y": 0
+        },
+        {
+          "node": "fe79057a-0626-47d8-a24a-000000000303",
+          "x": 0,
+          "y": 120
+        },
+        {
+          "node": "fe79057a-0626-47d8-a24a-000000000304",
+          "x": 0,
+          "y": 240
+        }
+      ]
+    }
+  ],
+  "resources": [
+    {
+      "id": "fe79057a-0626-47d8-a24a-000000000002",
+      "kind": "image",
+      "name": "40 × 30 灰度目标",
+      "location": {
+        "kind": "external_file",
+        "path": {
+          "base": "solution_directory",
+          "path": "parts.png",
+          "named_root": null
+        },
+        "revision": null,
+        "expected_sha256": null,
+        "read_policy": "per_invocation"
+      }
+    },
+    {
+      "id": "fe79057a-0626-47d8-a24a-000000000003",
+      "kind": "output_path",
+      "name": "Blob 归档目录",
+      "location": {
+        "kind": "output_path",
+        "directory": {
+          "base": "solution_directory",
+          "path": "results",
+          "named_root": null
+        },
+        "naming": "sequence_number",
+        "stem": "blob",
+        "extension": "png",
+        "overwrite": "unique_suffix",
+        "capacity_bytes": "16777216"
+      }
+    }
+  ]
+}

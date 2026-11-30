@@ -4,6 +4,7 @@
 #include <visionpro/workflow/run.hpp>
 
 #include <QWidget>
+#include <array>
 #include <functional>
 
 class QScrollArea;
@@ -22,6 +23,9 @@ public:
     EditorInspector(ControlGraphModel& model, ControlScene& scene, const core::ToolRegistry& registry,
         QWidget* parent = nullptr, HashFile hash_file = {}, std::function<void()> camera_manager = {});
     void set_preview_image(std::optional<core::ImageHandle> image);
+    void set_blob_preview(const std::optional<workflow::NodeResult>& result,
+        const std::function<std::optional<core::ImageHandle>()>& read_input);
+    std::optional<core::ImageHandle> blob_input(const core::NodeId& node) const;
     void edit_workflow_trigger(QWidget* owner, core::WorkflowId flow);
     void pin(std::optional<workflow::NodeTarget> target);
     const std::optional<workflow::NodeTarget>& pinned_node() const noexcept { return pinned_; }
@@ -39,6 +43,11 @@ private:
     QScrollArea* scroll_;
     QTabBar* tabs_;
     std::optional<core::ImageHandle> preview_image_;
+    std::optional<workflow::ResultIdentity> blob_result_;
+    std::optional<core::ImageHandle> blob_input_;
+    std::optional<std::int64_t> blob_threshold_;
+    bool blob_advanced_{false};
+    std::array<bool, 3> blob_sections_{true, true, false};
     std::optional<core::NodeId> displayed_node_;
     std::optional<workflow::NodeTarget> pinned_;
     bool refresh_pending_{false};

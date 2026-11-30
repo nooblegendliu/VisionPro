@@ -939,6 +939,9 @@ void EditorWindow::show_properties()
     const auto target = flow && selected.size() == 1 ? std::optional{NodeTarget{*flow, selected.front()}} : std::nullopt;
     inspector_->pin(target);
     const auto* workflow = flow ? find_workflow(draft(), *flow) : nullptr;
+    const auto* editing = workflow && target ? find_node(*workflow, target->node) : nullptr;
+    auto* done = properties_dialog_->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Close);
+    done->setText(is_blob_analysis(editing) ? tr("确定") : tr("关闭"));
     if (workflow && target && is_image_source(find_node(*workflow, target->node))) {
         if (!properties_dialog_->property("sourceLayout").toBool()) {
             properties_dialog_->setProperty("previousGeometry", properties_dialog_->saveGeometry());

@@ -1,13 +1,14 @@
-#include "threshold_geometry.hpp"
+#include "region_geometry.hpp"
 
 #include <visionpro/core/schema_id_factory.hpp>
 #include <visionpro/infrastructure/region_text.hpp>
 
+#include <algorithm>
 #include <charconv>
 #include <cmath>
 #include <numbers>
 
-namespace visionpro::tools::vision::threshold_geometry {
+namespace visionpro::tools::vision::region_geometry {
 namespace {
 using namespace core;
 
@@ -16,30 +17,27 @@ using Check = Result<std::monostate>;
 constexpr NotProduced absent{OutputAbsenceReason::ConditionNotMet};
 constexpr double degrees = 180 / std::numbers::pi;
 
-DataType record_type(std::string_view name, std::vector<FieldSchema> fields)
+DataType record_type(std::string_view tool, std::string_view name, std::vector<FieldSchema> fields)
 {
-    return std::get<DataType>(DataType::record(key<SchemaId>("visionpro.image.threshold." + std::string(name)), 1, fields));
+    return std::get<DataType>(DataType::record(key<SchemaId>(std::string(tool) + "." + std::string(name)), 1, fields));
 }
-const DataType& box_type()
+DataType box_type(std::string_view tool)
 {
-    static const auto type = record_type("box", {{key<FieldId>("center"), DataType::point2d()},
+    return record_type(tool, "box", {{key<FieldId>("center"), DataType::point2d()},
         {key<FieldId>("center_x"), DataType::real()}, {key<FieldId>("center_y"), DataType::real()},
         {key<FieldId>("width"), DataType::real()}, {key<FieldId>("height"), DataType::real()}, {key<FieldId>("angle"), DataType::real()}});
-    return type;
 }
-const DataType& annulus_type()
+DataType annulus_type(std::string_view tool)
 {
-    static const auto type = record_type("annulus", {{key<FieldId>("center"), DataType::point2d()},
+    return record_type(tool, "annulus", {{key<FieldId>("center"), DataType::point2d()},
         {key<FieldId>("center_x"), DataType::real()}, {key<FieldId>("center_y"), DataType::real()},
         {key<FieldId>("inner_diameter"), DataType::real()}, {key<FieldId>("outer_diameter"), DataType::real()},
         {key<FieldId>("start_angle"), DataType::real()}, {key<FieldId>("sweep_angle"), DataType::real()}});
-    return type;
 }
-const DataType& polygon_type()
+DataType polygon_type(std::string_view tool)
 {
-    static const auto type = record_type("polygon", {{key<FieldId>("count"), DataType::integer()},
+    return record_type(tool, "polygon", {{key<FieldId>("count"), DataType::integer()},
         {key<FieldId>("points"), DataType::list(DataType::point2d())}});
-    return type;
 }
 
 Vector2D map_vector(const RegionPrimitive& source, Vector2D vector)
@@ -93,23 +91,41 @@ std::optional<RotatedRect> box_of(const RegionPrimitive& source, const ImageHand
     return {};
 }
 
-Check publish_box(std::vector<ToolOutput>& outputs, const RegionPrimitive& source, const ImageHandle& image)
+Check publish_box(std::vector<ToolOutput>& outputs, const RegionPrimitive& source, const ImageHandle& image, const DataType& type, bool clip)
 {
     if (auto box = box_of(source, image)) {
         const double c = std::cos(box->angle_radians), s = std::sin(box->angle_radians);
         const auto x = map_vector(source, {c, s}), y = map_vector(source, {-s, c});
         // A sheared rectangle has no exact box representation in the target frame.
         if (perpendicular(x, y)) {
-            return publish_centered(outputs, "detection_box", box_type(), mapped(source, box->center_x, box->center_y),
-                {{"width", box->width * std::hypot(x.x, x.y)}, {"height", box->height * std::hypot(y.x, y.y)},
-                 {"angle", std::atan2(x.y, x.x) * degrees}});
+            const auto center = mapped(source, box->center_x, box->center_y);
+            if (const auto* failure = std::get_if<Diagnostic>(&center)) { return *failure; }
+            const auto& point = std::get<Point2D>(center);
+            const double dx = (std::abs(x.x) * box->width + std::abs(y.x) * box->height) / 2;
+            const double dy = (std::abs(x.y) * box->width + std::abs(y.y) * box->height) / 2;
+            if (!clip || (point.x - dx >= 0 && point.y - dy >= 0
+                    && point.x + dx <= image.width() && point.y + dy <= image.height())) {
+                return publish_centered(outputs, "detection_box", type, center,
+                    {{"width", box->width * std::hypot(x.x, x.y)}, {"height", box->height * std::hypot(y.x, y.y)},
+                     {"angle", std::atan2(x.y, x.x) * degrees}});
+            }
+            if ((x.x == 0 || x.y == 0) && (y.x == 0 || y.y == 0)) {
+                const double left = std::max(0., point.x - dx), top = std::max(0., point.y - dy);
+                const double right = std::min(double(image.width()), point.x + dx);
+                const double bottom = std::min(double(image.height()), point.y + dy);
+                if (right > left && bottom > top) {
+                    return publish_centered(outputs, "detection_box", type,
+                        Point2D{point.coordinate_frame, point.unit, (left + right) / 2, (top + bottom) / 2},
+                        {{"width", right - left}, {"height", bottom - top}, {"angle", 0}});
+                }
+            }
         }
     }
     outputs.push_back({key<OutputId>("detection_box"), absent});
     return std::monostate{};
 }
 
-Check publish_annulus(std::vector<ToolOutput>& outputs, const RegionPrimitive& source)
+Check publish_annulus(std::vector<ToolOutput>& outputs, const RegionPrimitive& source, const DataType& type)
 {
     const auto* ring = std::get_if<RingRegion>(&source.geometry);
     const auto* sector = std::get_if<SectorRingRegion>(&source.geometry);
@@ -120,7 +136,7 @@ Check publish_annulus(std::vector<ToolOutput>& outputs, const RegionPrimitive& s
             const double start = sector ? sector->start_radians : 0;
             const auto direction = map_vector(source, {std::cos(start), std::sin(start)});
             const double sign = x.x * y.y < x.y * y.x ? -1 : 1;
-            return publish_centered(outputs, "roi_annulus", annulus_type(),
+            return publish_centered(outputs, "roi_annulus", type,
                 mapped(source, sector ? sector->center_x : ring->center_x, sector ? sector->center_y : ring->center_y),
                 {{"inner_diameter", (sector ? sector->inner_radius : ring->inner_radius) * 2 * scale},
                  {"outer_diameter", (sector ? sector->outer_radius : ring->outer_radius) * 2 * scale},
@@ -143,7 +159,7 @@ Result<std::vector<Point2D>> vertices(const RegionPrimitive& source, const Polyg
     return points;
 }
 
-Check publish_polygons(std::vector<ToolOutput>& outputs, const RegionDefinition& region, bool geometric_detection)
+Check publish_polygons(std::vector<ToolOutput>& outputs, const RegionDefinition& region, bool geometric_detection, const DataType& polygon_schema)
 {
     const auto& source = std::get<RegionPrimitive>(region.source);
     if (const auto* polygon = std::get_if<PolygonRegion>(&source.geometry); geometric_detection && polygon) {
@@ -173,13 +189,13 @@ Check publish_polygons(std::vector<ToolOutput>& outputs, const RegionDefinition&
         for (const auto& point : std::get<std::vector<Point2D>>(points)) {
             values.push_back(std::get<DataValue>(DataValue::point2d(point)));
         }
-        auto record = DataValue::record(polygon_type(), {
+        auto record = DataValue::record(polygon_schema, {
             {key<FieldId>("count"), DataValue::integer(static_cast<std::int64_t>(values.size()))},
             {key<FieldId>("points"), std::get<DataValue>(DataValue::list(DataType::point2d(), values))}});
         if (auto* failure = std::get_if<Diagnostic>(&record)) { return *failure; }
         polygons.push_back(std::get<DataValue>(std::move(record)));
     }
-    outputs.push_back({key<OutputId>("shield_polygons"), std::get<DataValue>(DataValue::list(polygon_type(), polygons))});
+    outputs.push_back({key<OutputId>("shield_polygons"), std::get<DataValue>(DataValue::list(polygon_schema, polygons))});
     auto encoded = infrastructure::encode_shield_regions(region);
     if (auto* failure = std::get_if<Diagnostic>(&encoded)) { return *failure; }
     outputs.push_back({key<OutputId>("shield_string"), std::get<DataValue>(DataValue::string(std::get<std::string>(encoded)))});
@@ -194,26 +210,31 @@ void declare_outputs(ToolDescriptor& tool)
         if (conditional) { port.allowed_absence = {OutputAbsenceReason::ConditionNotMet}; }
         tool.outputs.push_back(std::move(port));
     };
-    output("detection_box", "检测区域", box_type(), true);
-    output("roi_annulus", "ROI圆弧", annulus_type(), true);
-    output("shield_polygons", "屏蔽区多边形", DataType::list(polygon_type()), false);
+    output("detection_box", "检测区域", box_type(tool.id.text()), true);
+    output("roi_annulus", "ROI圆弧", annulus_type(tool.id.text()), true);
+    output("shield_polygons", "屏蔽区多边形", DataType::list(polygon_type(tool.id.text())), false);
     output("polygon_string", "多边形字符串", DataType::string(), true);
     output("shield_string", "屏蔽区字符串", DataType::string(), false);
 }
 
-Check publish(std::vector<ToolOutput>& outputs, const RegionDefinition& region, const ImageHandle& image, bool geometric_detection)
+Check publish(std::vector<ToolOutput>& outputs, const RegionDefinition& region, const ImageHandle& image, bool geometric_detection,
+    const ToolDescriptor& tool, bool clip_detection_box)
 {
+    const auto type = [&](std::string_view id) -> const DataType& {
+        return std::ranges::find(tool.outputs, key<OutputId>(id), &OutputDescriptor::id)->type;
+    };
     if (geometric_detection) {
         const auto& source = std::get<RegionPrimitive>(region.source);
-        auto box = publish_box(outputs, source, image);
+        auto box = publish_box(outputs, source, image, type("detection_box"),
+            clip_detection_box && region.boundary_policy == RegionBoundaryPolicy::Intersect);
         if (auto* failure = std::get_if<Diagnostic>(&box)) { return *failure; }
-        auto annulus = publish_annulus(outputs, source);
+        auto annulus = publish_annulus(outputs, source, type("roi_annulus"));
         if (auto* failure = std::get_if<Diagnostic>(&annulus)) { return *failure; }
     } else {
         outputs.push_back({key<OutputId>("detection_box"), absent});
         outputs.push_back({key<OutputId>("roi_annulus"), absent});
     }
-    return publish_polygons(outputs, region, geometric_detection);
+    return publish_polygons(outputs, region, geometric_detection, *type("shield_polygons").element_type());
 }
 
-} // namespace visionpro::tools::vision::threshold_geometry
+} // namespace visionpro::tools::vision::region_geometry

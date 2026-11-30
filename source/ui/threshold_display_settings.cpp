@@ -1,4 +1,5 @@
 #include "threshold_display_settings.hpp"
+#include "collapsible_form.hpp"
 #include "display_style_editor.hpp"
 
 #include <QCheckBox>
@@ -13,9 +14,39 @@
 
 namespace visionpro::ui {
 
+namespace {
+template<class Display, class Edit>
+void layer(QFormLayout& form, const QString& label, const QString& id, const Display& display,
+    workflow::OverlayLayer Display::* member, bool line_width, const Edit& edit)
+{
+    const auto& value = display.*member;
+    auto* row = new QHBoxLayout;
+    auto* visible = new QCheckBox(label, form.parentWidget());
+    visible->setObjectName(id);
+    visible->setAccessibleName(QObject::tr("显示%1").arg(label));
+    visible->setChecked(value.visible);
+    QObject::connect(visible, &QCheckBox::toggled, visible, [member, edit](bool checked) {
+        edit([&](auto& draft) { (draft.*member).visible = checked; });
+    });
+    auto* style = new QPushButton(QObject::tr("样式…"), form.parentWidget());
+    style->setObjectName(id + ".style");
+    style->setAccessibleName(QObject::tr("%1样式").arg(label));
+    QObject::connect(style, &QPushButton::clicked, style, [style, initial = value.style, member, edit, line_width] {
+        if (const auto next = choose_display_style(style, initial, line_width)) {
+            edit([&](auto& draft) { (draft.*member).style = *next; });
+        }
+    });
+    row->addWidget(visible, 1);
+    row->addWidget(style);
+    form.addRow(row);
+}
+
+}
+
 void threshold_display_settings(QVBoxLayout& page, const workflow::ThresholdDisplay& display, bool geometry_roi,
     const CoordinatePicker& pick, const std::function<QString(const workflow::IndexOutputReference&)>& source_label,
-    const std::function<void(const ThresholdDisplayChange&)>& edit)
+    const std::function<void(const ThresholdDisplayChange&)>& edit, const workflow::BlobDisplay* blob,
+    const std::function<void(const BlobDisplayChange&)>& edit_blob, std::array<bool, 3>* sections)
 {
     using workflow::OverlayLayer;
     using workflow::ThresholdDisplay;
@@ -27,37 +58,25 @@ void threshold_display_settings(QVBoxLayout& page, const workflow::ThresholdDisp
         page.addWidget(group);
         return form;
     };
-    const auto layer = [&](QFormLayout& form, const QString& label, const QString& id,
-                           OverlayLayer ThresholdDisplay::* member, bool line_width) {
-        const auto& value = display.*member;
-        auto* row = new QHBoxLayout;
-        auto* visible = new QCheckBox(label, form.parentWidget());
-        visible->setObjectName(id);
-        visible->setAccessibleName(QObject::tr("显示%1").arg(label));
-        visible->setChecked(value.visible);
-        QObject::connect(visible, &QCheckBox::toggled, visible, [member, edit](bool checked) {
-            edit([&](auto& draft) { (draft.*member).visible = checked; });
-        });
-        auto* style = new QPushButton(QObject::tr("样式…"), form.parentWidget());
-        style->setObjectName(id + ".style");
-        style->setAccessibleName(QObject::tr("%1样式").arg(label));
-        QObject::connect(style, &QPushButton::clicked, style, [style, initial = value.style, member, edit, line_width] {
-            if (const auto next = choose_display_style(style, initial, line_width)) {
-                edit([&](auto& draft) { (draft.*member).style = *next; });
-            }
-        });
-        row->addWidget(visible, 1);
-        row->addWidget(style);
-        form.addRow(row);
-    };
-    auto* graphics = section(QObject::tr("图像显示"));
+    auto* graphics = sections ? collapsible_form(page, QObject::tr("图像显示"), "blobGraphics", (*sections)[1])
+                             : section(QObject::tr("图像显示"));
     if (geometry_roi) {
-        layer(*graphics, QObject::tr("检测区域"), "thresholdDetection", &ThresholdDisplay::detection, true);
-        layer(*graphics, QObject::tr("屏蔽区"), "thresholdShields", &ThresholdDisplay::shields, true);
+        layer(*graphics, QObject::tr("检测区域"), "thresholdDetection", display, &ThresholdDisplay::detection, true, edit);
     }
-    layer(*graphics, QObject::tr("区域掩膜"), "thresholdMask", &ThresholdDisplay::mask, false);
-    auto* text = section(QObject::tr("文本显示"));
-    layer(*text, QObject::tr("文本"), "thresholdText", &ThresholdDisplay::text, false);
+    if (geometry_roi || blob) {
+        layer(*graphics, QObject::tr("屏蔽区"), "thresholdShields", display, &ThresholdDisplay::shields, true, edit);
+    }
+    layer(*graphics, QObject::tr("区域掩膜"), "thresholdMask", display, &ThresholdDisplay::mask, false, edit);
+    if (blob) {
+        using workflow::BlobDisplay;
+        layer(*graphics, QObject::tr("轴对齐框"), "blobBounds", *blob, &BlobDisplay::bounds, true, edit_blob);
+        layer(*graphics, QObject::tr("旋转框"), "blobRotatedBox", *blob, &BlobDisplay::rotated_box, true, edit_blob);
+        layer(*graphics, QObject::tr("质心"), "blobCentroid", *blob, &BlobDisplay::centroid, true, edit_blob);
+        layer(*graphics, QObject::tr("轮廓（依赖轮廓输出）"), "blobContours", *blob, &BlobDisplay::contours, true, edit_blob);
+    }
+    auto* text = sections ? collapsible_form(page, QObject::tr("文本显示"), "blobText", (*sections)[2])
+                         : section(QObject::tr("文本显示"));
+    layer(*text, QObject::tr("文本"), "thresholdText", display, &ThresholdDisplay::text, false, edit);
     auto* caption = new QLineEdit(QString::fromStdString(display.caption), text->parentWidget());
     caption->setObjectName("thresholdCaption");
     caption->setAccessibleName(QObject::tr("文本内容"));
@@ -66,7 +85,20 @@ void threshold_display_settings(QVBoxLayout& page, const workflow::ThresholdDisp
         caption->setModified(false);
         edit([&](auto& draft) { draft.caption = caption->text().toStdString(); });
     });
-    text->addRow(QObject::tr("内容"), caption);
+    if (blob) { caption->setPlaceholderText(QObject::tr("支持 {count}、{total_area}、{judgement}")); }
+    text->addRow(blob ? QObject::tr("总览模板") : QObject::tr("内容"), caption);
+    if (blob) {
+        layer(*text, QObject::tr("逐体文字"), "blobLabels", *blob, &workflow::BlobDisplay::labels, false, edit_blob);
+        auto* format = new QLineEdit(QString::fromStdString(blob->label_template), text->parentWidget());
+        format->setAccessibleName(QObject::tr("逐体模板"));
+        format->setPlaceholderText(QObject::tr("支持 {ordinal}、{area}"));
+        QObject::connect(format, &QLineEdit::editingFinished, format, [format, edit_blob] {
+            if (!format->isModified()) { return; }
+            format->setModified(false);
+            edit_blob([&](auto& draft) { draft.label_template = format->text().toStdString(); });
+        });
+        text->addRow(QObject::tr("逐体模板"), format);
+    }
     const auto number = [&](const QString& label, const char* id, int ThresholdDisplay::* member, int min, int max,
                             std::optional<workflow::IndexOutputReference> ThresholdDisplay::* source = nullptr) {
         auto* spin = new QSpinBox(text->parentWidget());

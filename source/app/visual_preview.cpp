@@ -34,13 +34,14 @@ bool is_tool(const Node& node, std::string_view type)
             && tool->config_version <= threshold_config_version));
 }
 
-template<class Target> const BindingSource* single_source(const Node& node, std::string_view id)
+template<class Target> const BindingSource* single_source(const Node& node, std::string_view id, bool allow_wrap = false)
 {
     const BindingSource* source = nullptr;
     for (const auto& binding : node.bindings) {
         const auto* target = std::get_if<Target>(&binding.target);
         if (!target || target->text() != id) { continue; }
-        if (source || binding.cardinality != BindingCardinality::SingleSource || binding.conversion != ConversionKind::Exact
+        if (source || binding.cardinality != BindingCardinality::SingleSource
+            || (binding.conversion != ConversionKind::Exact && !(allow_wrap && binding.conversion == ConversionKind::WrapOptional))
             || !binding.availability.accepted_absence.empty() || binding.sources.size() != 1) { return nullptr; }
         source = &binding.sources.front();
     }
@@ -110,7 +111,9 @@ Result<NodeId> image_reader(const Solution& solution, const Workflow& flow, cons
         if (!visited.insert(producer->id).second) {
             return error(ErrorCode::DependencyCycle, "Image input declarations form a preview cycle.");
         }
-        if ((port->text() == "binary" || port->text() == "mask_image") && is_tool(*producer, "visionpro.image.threshold")) {
+        if (((port->text() == "binary" || port->text() == "mask_image") && is_tool(*producer, "visionpro.image.threshold"))
+            || ((port->text() == "binary_image" || port->text() == "mask_image" || port->text() == "blob_image")
+                && is_tool(*producer, "visionpro.locate.blob_analysis"))) {
             consumer = producer;
             continue;
         }
@@ -218,32 +221,52 @@ Result<RoiEvaluation> evaluate_draft(const ImageHandle& image, PreviewFiles& fil
     const ToolValueTarget& target, RegionDefinition region, const RegionDefinition* inherited)
 {
     const auto* configured = std::get_if<ToolConfiguration>(&node.configuration);
+    const bool blob = is_tool(node, "visionpro.locate.blob_analysis");
+    bool supports_shields = blob;
     if (configured && configured->config_version >= 2 && is_tool(node, "visionpro.image.threshold")) {
         const auto* source = single_source<ParameterId>(node, "method");
         const auto* value = source ? std::get_if<ConfigValue>(source) : nullptr;
-        const bool legacy = value && value->as_enum() && value->as_enum()->text() == "Legacy";
+        supports_shields = !(value && value->as_enum() && value->as_enum()->text() == "Legacy");
+    }
+    if (supports_shields) {
         const auto input = std::get<InputId>(SchemaIdFactory::parse<InputId>("shield_source"));
         const auto binding = std::ranges::find(node.bindings, BindingTarget{input}, &Binding::target);
-        if (!legacy && binding != node.bindings.end()) {
+        if (binding != node.bindings.end()) {
             const auto* shield = single_source<InputId>(node, "shield_source");
             const auto* constant = shield ? std::get_if<ConfigValue>(shield) : nullptr;
             if (!constant || !constant->as_string()) {
-                auto failure = error(ErrorCode::InputUnavailable, "The subscribed shield region requires a run. View the ROI of that invocation.");
+                auto failure = error(ErrorCode::InputUnavailable, "屏蔽区需要本轮订阅值，请运行流程后查看该次调用的 ROI。");
                 failure.location.input = input;
                 return failure;
             }
-            const auto text = *constant->as_string();
+            const auto& text = *constant->as_string();
             if (!text.empty()) {
                 auto appended = infrastructure::append_shield_regions(text, region);
                 if (auto* failure = std::get_if<Diagnostic>(&appended)) { failure->location.input = input; return *failure; }
             }
         }
     }
+    std::optional<Transform2D> placement;
+    if (blob) {
+        const auto input = std::get<InputId>(SchemaIdFactory::parse<InputId>("placement"));
+        const auto binding = std::ranges::find(node.bindings, BindingTarget{input}, &Binding::target);
+        if (binding != node.bindings.end()) {
+            const auto* source = single_source<InputId>(node, "placement", true);
+            const auto* transform = source ? std::get_if<ConfigValue>(source) : nullptr;
+            if (transform && binding->conversion == ConversionKind::Exact) { transform = transform->optional_value(); }
+            if (!transform || !transform->as_transform2d()) {
+                auto failure = error(ErrorCode::InputUnavailable, "区域变换已绑定，需要有效的本轮变换。请运行流程后查看该次调用的 ROI。");
+                failure.location.input = input;
+                return failure;
+            }
+            placement = *transform->as_transform2d();
+        }
+    }
     auto resource = mask_lease(files, node, region, inherited);
     if (auto* failure = std::get_if<Diagnostic>(&resource)) { return std::move(*failure); }
     const auto& lease = std::get<std::optional<InvocationResourceLease>>(resource);
     return evaluate_roi_preview(image, region, target, inherited,
-        lease ? std::span<const InvocationResourceLease>{&*lease, 1} : std::span<const InvocationResourceLease>{});
+        lease ? std::span<const InvocationResourceLease>{&*lease, 1} : std::span<const InvocationResourceLease>{}, placement);
 }
 
 struct InheritanceLayer { const Node* producer; const RegionDefinition* region; };
@@ -265,14 +288,16 @@ Result<std::vector<InheritanceLayer>> inheritance(const ImageHandle& image, cons
         if (!visited.insert(producer->id).second) {
             return error(ErrorCode::DependencyCycle, "Configured ROI inheritance forms a preview cycle.");
         }
-        if (reference->output.text() != "effective_roi" || !is_tool(*producer, "visionpro.image.threshold")) {
+        if (reference->output.text() != "effective_roi" || (!is_tool(*producer, "visionpro.image.threshold")
+                && !is_tool(*producer, "visionpro.locate.blob_analysis"))) {
             return error(ErrorCode::InputUnavailable, "Inherited output requires a runtime result from the declared source.");
         }
-        if (uses_threshold_image_roi(*producer)) {
+        if (uses_image_roi(*producer)) {
             return error(ErrorCode::InputUnavailable, "图像类型的 ROI 提供栅格掩膜。请通过掩膜图像继承该区域。");
         }
         const auto* binding = single_source<ParameterId>(*producer, "roi");
         const auto* value = binding ? std::get_if<ConfigValue>(binding) : nullptr;
+        if (value && value->type().kind() == TypeKind::Optional) { value = value->optional_value(); }
         const auto* configured = value ? value->as_region2d() : nullptr;
         if (!configured) { return error(ErrorCode::InputUnavailable, "The source threshold ROI requires a runtime binding value."); }
         auto reader = image_reader(solution, flow, *producer, image.coordinate_frame());
@@ -337,7 +362,7 @@ core::Result<RoiPreview> preview_roi(const core::ImageHandle& image, const workf
     const auto* flow = find_workflow(solution, workflow);
     const auto* owner = flow ? find_node(*flow, node) : nullptr;
     if (!owner) { return locate(error(ErrorCode::UnknownTarget, "ROI preview target node does not exist."), node, target, region); }
-    if (uses_threshold_image_roi(*owner)) {
+    if (uses_image_roi(*owner)) {
         auto issue = error(ErrorCode::InputUnavailable, "图像类型的 ROI 使用本轮上游掩膜。请运行流程后查看该次调用的区域掩膜。");
         issue.location.input = std::get<InputId>(SchemaIdFactory::parse<InputId>("mask_source"));
         return locate(std::move(issue), node, target, region);

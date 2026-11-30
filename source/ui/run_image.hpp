@@ -40,6 +40,8 @@ struct WorkspaceImageSelection {
 
 [[nodiscard]] std::vector<WorkspaceImageSource> workspace_image_sources(
     const workflow::RunHandle& run, const workflow::NodeResult& selected);
+[[nodiscard]] std::optional<core::ImageHandle> blob_input_image(const workflow::RunHandle& run,
+    const core::InvocationKey& invocation);
 [[nodiscard]] core::Result<QImage> workspace_thumbnail(const workflow::RunHandle& run,
     const WorkspaceImageSource& source, const workflow::Solution& display_config);
 

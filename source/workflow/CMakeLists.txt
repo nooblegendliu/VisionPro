@@ -2,6 +2,7 @@ add_library(visionpro_workflow STATIC
     binding.cpp
     model.cpp
     threshold_migration.cpp
+    image_output_migration.cpp
     snapshot.cpp
     copy.cpp
     run.cpp

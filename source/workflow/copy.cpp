@@ -459,13 +459,11 @@ Result<SolutionCopy> clone_solution(const Solution& solution, ExternalReferenceP
         layout.workflow = copier.identities.workflows.at(layout.workflow);
         for (auto& placement : layout.nodes) {
             placement.node = copier.identities.nodes.at(placement.node);
-            if (!placement.threshold_display) { continue; }
-            for (auto* source : {&placement.threshold_display->text_x_source, &placement.threshold_display->text_y_source}) {
-                if (!*source) { continue; }
-                const auto mapped = copier.output(std::get<OutputReference>(index_binding_source(**source)));
-                (*source)->workflow = mapped.workflow;
-                (*source)->node = mapped.node;
-            }
+            visit_display_coordinates(placement, [&](IndexOutputReference& source) {
+                const auto mapped = copier.output(std::get<OutputReference>(index_binding_source(source)));
+                source.workflow = mapped.workflow;
+                source.node = mapped.node;
+            });
         }
     }
     if (copier.failure) { return *copier.failure; }

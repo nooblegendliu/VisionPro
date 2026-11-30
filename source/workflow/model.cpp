@@ -536,6 +536,20 @@ Check detail::validate_layouts(const Solution& solution)
                 result.location.solution = solution.id; result.location.workflow = layout.workflow; result.location.node = placement.node;
                 return result;
             }
+            if (placement.blob_display) {
+                const auto& display = *placement.blob_display;
+                const auto& region = display.region;
+                const auto layers = {&region.detection, &region.shields, &region.mask, &region.text,
+                    &display.bounds, &display.rotated_box, &display.centroid, &display.contours, &display.labels};
+                if (region.font_size < 1 || region.font_size > 512 || region.text_x < 0 || region.text_y < 0
+                    || !std::ranges::all_of(layers, [](const auto* layer) { return layer->style.valid(); })) {
+                    auto result = error(core::ErrorCode::ConstraintViolation, "Invalid Blob overlay style or text placement.");
+                    result.location.solution = solution.id;
+                    result.location.workflow = layout.workflow;
+                    result.location.node = placement.node;
+                    return result;
+                }
+            }
         }
     }
     return std::monostate{};

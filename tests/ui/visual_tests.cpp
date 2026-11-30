@@ -1,4 +1,9 @@
 #include "control_scene.hpp"
+#include "module_history_panel.hpp"
+#include "workspace_results.hpp"
+#include <QTableView>
+#include <QCheckBox>
+#include <QTabBar>
 #include "editor_window.hpp"
 #include "image_panel.hpp"
 #include "image_source_fields.hpp"
@@ -12,6 +17,7 @@
 #include <visionpro/core/runtime_id_factory.hpp>
 #include <visionpro/core/schema_id_factory.hpp>
 #include <visionpro/infrastructure/region_text.hpp>
+#include <visionpro/infrastructure/subgraph_package.hpp>
 #include <visionpro/workflow/workflow_session.hpp>
 
 #include <QAction>
@@ -146,6 +152,9 @@ class VisualTests final : public QObject {
 
 private slots:
     void fixed_geometry_matches_s4_outputs();
+    void blob_analysis_draft_roi_uses_fixed_inputs();
+    void blob_analysis_result_history_and_display();
+    void browses_ten_thousand_blob_results();
     void displays_binarized_image_and_roi_mask_separately();
     void mask_resources_and_boundary_policy();
     void edits_and_reloads_shape_members_data();
@@ -230,6 +239,182 @@ void VisualTests::displays_the_actual_dynamically_selected_group_image()
         QCOMPARE(shown, view->transform()); // Same image geometry, different resolved list element.
         view->zoom_by(2);
     }
+}
+
+void VisualTests::blob_analysis_result_history_and_display()
+{
+    const auto registry = take(app::make_tool_registry());
+    const auto input = key<InputId>("image");
+    Workflow flow{workflow_id, "Blob", {key<SchemaId>("test.ui.blob"), 1, {{input, "Image", DataType::image()}}},
+        {{blob_id, "Blob分析", ToolConfiguration{key<ToolTypeId>("visionpro.locate.blob_analysis"), 1},
+            {{input, {ScopedInputReference{workflow_id, {}, input, {}}}}}}}, {}, {}, {blob_id}};
+    const auto baseline = take(load_solution(fixture, registry));
+    Solution solution{baseline.solution().id, "Blob", solution_format_version, 1, {flow}, {}, {}, {}, baseline.solution().coordinates};
+    BlobDisplay style;
+    style.region.caption = "{count}  blobs";
+    style.rotated_box.visible = true;
+    style.bounds.style.color = "#FF2233";
+    style.region.text_x_source = IndexOutputReference{workflow_id, blob_id, key<OutputId>("count"), {}};
+    solution.layouts.push_back({workflow_id, {{blob_id, 4, 8, {}, {}, style}}});
+    QTemporaryDir package;
+    QVERIFY(package.isValid());
+    const fs::path directory{package.path().toStdU16String()};
+    take(write_new_solution(directory, solution));
+    const auto loaded = take(load_solution(directory, registry));
+    QCOMPARE(*find_placement(loaded.solution(), workflow_id, blob_id)->blob_display, style);
+    const auto copied = take(clone_solution(loaded.solution(), ExternalReferencePolicy::Reject));
+    const auto& copy = copied.solution.layouts.front().nodes.front();
+    QCOMPARE(copy.blob_display->region.text_x_source->node, copy.node);
+    QVERIFY(copy.node != blob_id);
+    auto grouped = solution;
+    auto& nested = grouped.workflows.front();
+    const auto group_id = id<NodeId>("000000001390");
+    nested.nodes.front().bindings.front().sources = {ScopedInputReference{workflow_id, group_id, input, {}}};
+    nested.nodes.push_back({group_id, "Blob组", GroupConfiguration{nested.interface, {blob_id}},
+        {{input, {ScopedInputReference{workflow_id, {}, input, {}}}}}});
+    nested.entries = {group_id};
+    nested.containment = {{group_id, blob_id}};
+    take(export_subgraph_package(directory / "group", grouped, workflow_id, group_id, registry));
+    const auto imported = take(import_subgraph_package(directory / "group", solution, workflow_id, {}, registry));
+    const auto& imported_flow = *find_workflow(imported.solution, workflow_id);
+    const auto imported_child = std::ranges::find(imported_flow.containment, *imported.group, &Containment::parent);
+    QVERIFY(imported_child != imported_flow.containment.end());
+    const auto* imported_style = find_placement(imported.solution, workflow_id, imported_child->child);
+    QVERIFY(imported_style && imported_style->blob_display);
+    QCOMPARE(imported_style->blob_display->region.text_x_source->node, imported_child->child);
+    const auto session = take(WorkflowSession::create(registry));
+    const auto snapshot = take(session->activate(loaded.solution()));
+    QDockWidget upper, lower;
+    auto* image = new ImagePanel;
+    auto* history = new ModuleHistoryPanel;
+    WorkspaceResults workspace(upper, lower, *image, *history);
+    history->set_selection(&flow, &flow.nodes.front());
+    workspace.result_tabs()->setCurrentIndex(0);
+    upper.resize(640, 480); upper.show();
+    lower.resize(680, 280); lower.show();
+    auto* table = lower.findChild<QTableView*>("blobResults");
+    QVERIFY(table);
+    std::vector<RunHandle> runs;
+    const auto show = [&] {
+        workspace.update(solution, &flow, &flow.nodes.front(), registry, 1, {}, true);
+        const auto run = history->selected_run();
+        const auto call = history->selected_invocation();
+        if (!run || !call) { throw std::runtime_error("Missing Blob invocation"); }
+        take(show_run_image(*image, *run, *call, {}, &solution));
+    };
+    for (const bool empty : {false, true}) {
+        std::array<std::byte, 32> pixels;
+        pixels.fill(std::byte{255});
+        if (!empty) { pixels[1] = pixels[2] = pixels[20] = std::byte{0}; }
+        const auto handle = take(ImageHandle::copy({8, 4, 8, {PixelDepth::UInt8, ChannelOrder::Mono}}, pixels, frame_id));
+        const auto request = take(RunRequest::create(snapshot, WorkflowTarget{workflow_id}, {{input, take(DataValue::image({handle}))}},
+            {TriggerKind::Manual, key<SchemaId>("test.ui.blob")}));
+        const auto submitted = session->submit(request);
+        const auto run = std::get<RunHandle>(submitted);
+        const auto finished = take(run.wait(RunWaitTarget::Quiescence, std::chrono::steady_clock::now() + 10s));
+        QCOMPARE(finished.progress.status, ExecutionStatus::Succeeded);
+        runs.push_back(run);
+        history->update_runs(runs);
+        if (empty) {
+            show();
+            QCOMPARE(table->model()->rowCount(), 2);
+            QCOMPARE(history->selected_run()->identity(), runs.front().identity());
+            history->findChild<QCheckBox*>("followLatest")->setChecked(true);
+        }
+        show();
+        QCOMPARE(table->model()->rowCount(), empty ? 0 : 2);
+        QVERIFY(image->frame() && *image->frame() == handle);
+        const auto result = run_result(run, finished.progress, blob_id);
+        const auto pictures = workspace_image_sources(run, result);
+        QCOMPARE(pictures.size(), 4U);
+        QVERIFY(!pictures.front().output);
+        QVERIFY(pictures.back().label.contains(QStringLiteral("未启用")));
+        if (!empty) {
+            QCOMPARE(table->model()->index(0, 2).data().toDouble(), 2.0);
+            QCOMPARE(table->model()->index(1, 6).data().toString(), QStringLiteral("—"));
+            auto* view = image->findChild<ImageView*>();
+            const auto before = view->viewport()->grab().toImage();
+            table->selectRow(0);
+            QVERIFY(view->viewport()->grab().toImage() != before);
+            table->sortByColumn(2, Qt::AscendingOrder);
+            QCOMPARE(table->model()->index(0, 0).data().toInt(), 1);
+            const auto& items = *std::get<DataValue>(result.output(key<OutputId>("items"))->content).elements();
+            QCOMPARE(*items.front().field(key<FieldId>("area"))->as_float64(), 2.0);
+            workspace.image_tabs()->setCurrentIndex(2);
+            workspace.update(solution, &flow, &flow.nodes.front(), registry, 1, {}, true);
+            auto* tree = upper.findChild<QTreeWidget*>();
+            const auto entries = upper.findChildren<QTreeWidget*>();
+            const auto data_tree = std::ranges::find_if(entries, [](auto* t) { return t->topLevelItemCount() && t->topLevelItem(0)->childCount(); });
+            QVERIFY(data_tree != entries.end());
+            tree = *data_tree;
+            QTreeWidgetItem* objects{};
+            for (int i = 0; i < tree->topLevelItem(0)->childCount(); ++i) {
+                auto* row = tree->topLevelItem(0)->child(i);
+                if (row->data(0, Qt::UserRole) == "items") { objects = row; break; }
+            }
+            QVERIFY(objects);
+            objects->setExpanded(true);
+            QCOMPARE(objects->childCount(), 2);
+            workspace.image_tabs()->setCurrentIndex(0);
+            history->browse_run(run);
+        }
+    }
+    history->browse_run(runs.front());
+    show();
+    QCOMPARE(table->model()->rowCount(), 2);
+    QCOMPARE(history->selected_run()->identity(), runs.front().identity());
+}
+
+void VisualTests::browses_ten_thousand_blob_results()
+{
+    const auto registry = take(app::make_tool_registry());
+    const auto input = key<InputId>("image");
+    Workflow flow{workflow_id, "计数", {key<SchemaId>("test.ui.large_blob"), 1, {{input, "输入", DataType::image()}}},
+        {{blob_id, "Blob分析", ToolConfiguration{key<ToolTypeId>("visionpro.locate.blob_analysis"), 1},
+            {{input, {ScopedInputReference{workflow_id, {}, input, {}}}}, {key<ParameterId>("max_results"), {ConfigValue::integer(10000)}}}}},
+        {}, {}, {blob_id}};
+    const auto source = take(load_solution(fixture, registry));
+    Solution solution{source.solution().id, "批量结果", solution_format_version, 1, {flow}, {}, {}, {}, source.solution().coordinates};
+    auto session = take(WorkflowSession::create(registry));
+    const auto snapshot = take(session->activate(solution));
+    std::vector<std::byte> pixels(200 * 200, std::byte{255});
+    for (int y = 0; y < 200; y += 2) {
+        for (int x = 0; x < 200; x += 2) { pixels[y * 200 + x] = std::byte{0}; }
+    }
+    const auto frame = take(ImageHandle::copy({200, 200, 200, {PixelDepth::UInt8, ChannelOrder::Mono}}, pixels, frame_id));
+    const auto request = take(RunRequest::create(snapshot, WorkflowTarget{workflow_id}, {{input, take(DataValue::image({frame}))}},
+        {TriggerKind::Manual, key<SchemaId>("test.ui.large_blob")}));
+    const auto run = std::get<RunHandle>(session->submit(request));
+    const auto finished = take(run.wait(RunWaitTarget::Quiescence, std::chrono::steady_clock::now() + 30s));
+    QCOMPARE(finished.progress.status, ExecutionStatus::Succeeded);
+    QDockWidget upper, lower;
+    auto* image = new ImagePanel;
+    auto* history = new ModuleHistoryPanel;
+    WorkspaceResults workspace(upper, lower, *image, *history);
+    upper.resize(640, 480); lower.resize(680, 280); upper.show(); lower.show();
+    workspace.result_tabs()->setCurrentIndex(0);
+    auto* table = lower.findChild<QTableView*>("blobResults");
+    auto* view = image->findChild<ImageView*>();
+    const auto editors = table->findChildren<QWidget*>().size();
+    const auto graphics = view->scene()->items().size();
+    history->set_selection(&flow, &flow.nodes.front());
+    history->update_runs(std::array{run});
+    workspace.update(solution, &flow, &flow.nodes.front(), registry, 1, {}, true);
+    take(show_run_image(*image, run, *history->selected_invocation(), {}, &solution));
+    QCOMPARE(table->model()->rowCount(), 10000);
+    table->sortByColumn(0, Qt::DescendingOrder);
+    QCOMPARE(table->model()->index(0, 0).data().toInt(), 9999);
+    QCOMPARE(table->model()->index(9999, 0).data().toInt(), 0);
+    BlobDisplay hidden;
+    hidden.bounds.visible = hidden.centroid.visible = hidden.contours.visible = false;
+    hidden.region.mask.visible = hidden.region.detection.visible = false;
+    solution.layouts.push_back({workflow_id, {{blob_id, 0, 0, {}, {}, hidden}}});
+    take(image->refresh_display(solution));
+    const auto plain = view->viewport()->grab().toImage();
+    table->selectRow(0);
+    QVERIFY(view->viewport()->grab().toImage() != plain);
+    QCOMPARE(table->findChildren<QWidget*>().size(), editors);
+    QCOMPARE(view->scene()->items().size(), graphics);
 }
 
 void VisualTests::displays_binarized_image_and_roi_mask_separately()
@@ -441,6 +626,43 @@ void VisualTests::displays_binarized_image_and_roi_mask_separately()
     QVERIFY(toggle->isVisible() && panel.frame());
     const auto masked_sources = workspace_image_sources(*masked_run, masked_result);
     QVERIFY(std::ranges::none_of(masked_sources, [&](const auto& entry) { return entry.output == mask; }));
+}
+
+void VisualTests::blob_analysis_draft_roi_uses_fixed_inputs()
+{
+    const auto registry = take(app::make_tool_registry());
+    const auto document = take(load_solution(fixture, registry));
+    auto solution = document.solution();
+    const auto image = take(app::read_preview_resource(solution, image_resource, frame_id, true, fixture));
+    auto& flow = *std::ranges::find(solution.workflows, workflow_id, &Workflow::id);
+    auto& blob = *std::ranges::find(flow.nodes, blob_id, &Node::id);
+    blob.configuration = ToolConfiguration{key<ToolTypeId>("visionpro.locate.blob_analysis"), 1};
+    const auto unit = MeasurementUnit::Pixel;
+    RegionDefinition roi = region(solution, blob_id);
+    roi.source = RegionPrimitive{frame_id, unit, AxisAlignedRect{0,0,3,1}};
+    roi.exclusions.clear();
+    auto shield = roi;
+    shield.exclusions.emplace_back(RegionPrimitive{frame_id, unit, AxisAlignedRect{1,0,1,1}});
+    const auto shield_id = key<InputId>("shield_source"), transform = key<InputId>("placement");
+    const Transform2D move{frame_id, frame_id, unit, unit, TransformModel::Affine, {0,-1,5, 1,0,1, 0,0,1}};
+    blob.bindings = {{shield_id, {take(ConfigValue::string(take(encode_shield_regions(shield))))}},
+                     {transform, {ConfigValue::some(take(ConfigValue::transform2d(move)))}}};
+    const auto preview = [&] { return app::preview_roi(image, solution, workflow_id, blob.id, roi_id, roi, fixture); };
+    const QList<QPoint> expected{{5,1}, {5,3}};
+    QCOMPARE(members(take(preview()).mask), expected);
+    blob.bindings.back().sources = {take(ConfigValue::transform2d(move))};
+    blob.bindings.back().conversion = ConversionKind::WrapOptional;
+    QCOMPARE(members(take(preview()).mask), expected);
+    const OutputReference dynamic{workflow_id, reader_id, key<OutputId>("value"), {}};
+    blob.bindings.back().sources = {dynamic};
+    auto diagnostic = std::get<Diagnostic>(preview());
+    QCOMPARE(diagnostic.code, ErrorCode::InputUnavailable);
+    QVERIFY(diagnostic.location.input == transform);
+    blob.bindings.pop_back();
+    blob.bindings.front().sources = {dynamic};
+    diagnostic = std::get<Diagnostic>(preview());
+    QCOMPARE(diagnostic.code, ErrorCode::InputUnavailable);
+    QVERIFY(diagnostic.location.input == shield_id);
 }
 
 void VisualTests::fixed_geometry_matches_s4_outputs()

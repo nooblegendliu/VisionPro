@@ -533,9 +533,9 @@ core::Result<RoiEvaluation> evaluate_roi(const core::ImageHandle& image, const c
 
 core::Result<RoiEvaluation> evaluate_roi_preview(const core::ImageHandle& image, const core::RegionDefinition& region,
     const core::ToolValueTarget& binding, const core::RegionDefinition* inherited_source,
-    std::span<const core::InvocationResourceLease> resources)
+    std::span<const core::InvocationResourceLease> resources, const std::optional<Transform2D>& placement)
 {
-    if (auto checked = validate_target(image, region, binding); auto* failure = std::get_if<Diagnostic>(&checked)) {
+    if (auto checked = validate_target(image, region, binding, placement); auto* failure = std::get_if<Diagnostic>(&checked)) {
         return std::move(*failure);
     }
     const auto fail = [&](ErrorCode code, std::string message) {
@@ -552,7 +552,7 @@ core::Result<RoiEvaluation> evaluate_roi_preview(const core::ImageHandle& image,
             return fail(ErrorCode::UnsupportedRegion, "Preview source must have a self-contained primary shape.");
         }
     }
-    return evaluate_layers(image, region, binding, inherited_source, {}, resources);
+    return evaluate_layers(image, region, binding, inherited_source, {}, resources, placement);
 }
 
 } // namespace visionpro::tools::vision

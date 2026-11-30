@@ -35,10 +35,13 @@ bool supports_current_threshold(std::span<const ToolDescriptor> tools)
     });
 }
 
-bool uses_threshold_image_roi(const Node& node)
+bool uses_image_roi(const Node& node)
 {
     const auto* tool = std::get_if<ToolConfiguration>(&node.configuration);
-    if (!tool || tool->type.text() != tool_id || tool->config_version != threshold_config_version) { return false; }
+    if (!tool) { return false; }
+    const bool threshold = tool->type.text() == tool_id && tool->config_version == threshold_config_version;
+    const bool blob = tool->type.text() == "visionpro.locate.blob_analysis" && tool->config_version == 1;
+    if (!threshold && !blob) { return false; }
     const auto choice = [&](std::string_view id) -> std::string_view {
         const auto found = std::ranges::find(node.bindings, BindingTarget{key<ParameterId>(id)}, &Binding::target);
         if (found == node.bindings.end() || found->sources.size() != 1) { return {}; }
@@ -49,9 +52,9 @@ bool uses_threshold_image_roi(const Node& node)
 }
 
 namespace {
-Result<std::monostate> project_threshold_image_roi(Node& node)
+Result<std::monostate> project_image_roi(Node& node)
 {
-    if (!uses_threshold_image_roi(node)) { return std::monostate{}; }
+    if (!uses_image_roi(node)) { return std::monostate{}; }
     const auto roi = std::ranges::find(node.bindings, BindingTarget{key<ParameterId>("roi")}, &Binding::target);
     bool uses_mask_file = false;
     if (roi != node.bindings.end()) {
@@ -139,11 +142,11 @@ void upgrade(Node& node)
 }
 } // namespace
 
-Result<std::monostate> project_threshold_image_rois(Solution& solution)
+Result<std::monostate> project_image_rois(Solution& solution)
 {
     for (auto& workflow : solution.workflows) {
         for (auto& node : workflow.nodes) {
-            auto projected = project_threshold_image_roi(node);
+            auto projected = project_image_roi(node);
             if (auto* failure = std::get_if<Diagnostic>(&projected)) { return std::move(*failure); }
         }
     }

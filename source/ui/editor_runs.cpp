@@ -1,4 +1,5 @@
 #include "editor_window.hpp"
+#include "editor_inspector.hpp"
 
 #include "control_scene.hpp"
 #include "image_panel.hpp"
@@ -408,6 +409,15 @@ void EditorWindow::refresh_workspace_statistics()
     const auto run = module_history_->selected_run();
     const auto* result_flow = run ? find_workflow(run->request().snapshot().solution(), run->identity().workflow) : flow;
     const auto* node = result_flow && display.node ? find_node(*result_flow, *display.node) : nullptr;
+    if (inspector_) {
+        std::optional<NodeResult> selected;
+        const auto call = module_history_->selected_invocation();
+        if (is_blob_analysis(node) && run && call && call->node == node->id) {
+            const auto found = run->lookup(*call);
+            if (const auto* record = std::get_if<std::optional<NodeResult>>(&found)) { selected = *record; }
+        }
+        inspector_->set_blob_preview(selected, [&] { return blob_input_image(*run, *call); });
+    }
     QStringList source;
     if (run) {
         const auto generation = display.capture_generations.find(run->identity().snapshot);

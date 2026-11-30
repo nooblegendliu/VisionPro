@@ -9,6 +9,7 @@
 
 #include <visionpro/core/id_factory.hpp>
 #include <visionpro/workflow/threshold_migration.hpp>
+#include <visionpro/workflow/image_output_migration.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -64,6 +65,12 @@ ControlGraphModel::ControlGraphModel(Solution draft, std::optional<core::Workflo
     const core::ToolRegistry& registry)
     : draft_(std::move(draft)), registry_(registry), workflow_id_(workflow_id)
 {
+    if (workflow::supports_current_image_output(registry_.descriptors())) {
+        const auto migrated = workflow::migrate_image_outputs(draft_);
+        if (const auto* failure = std::get_if<core::Diagnostic>(&migrated)) {
+            throw std::invalid_argument(failure->message);
+        }
+    }
     if (workflow::supports_current_threshold(registry_.descriptors())) {
         const auto migrated = workflow::migrate_thresholds(draft_);
         if (const auto* failure = std::get_if<core::Diagnostic>(&migrated)) {

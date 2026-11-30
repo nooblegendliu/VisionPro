@@ -35,6 +35,7 @@ struct RoiEvaluation {
 [[nodiscard]] core::Result<RoiEvaluation> evaluate_roi_preview(const core::ImageHandle& image,
     const core::RegionDefinition& region, const core::ToolValueTarget& binding,
     const core::RegionDefinition* inherited_source,
-    std::span<const core::InvocationResourceLease> resources = {});
+    std::span<const core::InvocationResourceLease> resources = {},
+    const std::optional<core::Transform2D>& placement = {});
 
 } // namespace visionpro::tools::vision

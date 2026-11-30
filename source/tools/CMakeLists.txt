@@ -38,8 +38,10 @@ if(VISIONPRO_WITH_OPENCV)
         vision/read_file.cpp vision/read_file.hpp
         vision/roi.cpp vision/roi.hpp
         vision/roi_mask.cpp vision/roi_mask.hpp
-        vision/threshold.cpp vision/threshold.hpp vision/threshold_geometry.cpp vision/threshold_geometry.hpp
+        vision/threshold.cpp vision/threshold.hpp vision/region_geometry.cpp vision/region_geometry.hpp
         vision/blob.cpp vision/blob.hpp
+        vision/blob_analysis.cpp vision/blob_analysis_model.cpp vision/blob_analysis_results.cpp
+        vision/blob_analysis_algorithm.cpp vision/blob_analysis_contours.cpp vision/segmentation_roi.cpp
     )
     target_include_directories(visionpro_vision_tools PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>")
     target_include_directories(visionpro_vision_tools SYSTEM PRIVATE "${PROJECT_SOURCE_DIR}/third_party/nlohmann_json/include")

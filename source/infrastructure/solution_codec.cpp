@@ -2,6 +2,7 @@
 #include "solution_image_source.hpp"
 #include <visionpro/infrastructure/solution_file.hpp>
 #include <visionpro/workflow/threshold_migration.hpp>
+#include <visionpro/workflow/image_output_migration.hpp>
 #include "resource_codec.hpp"
 #include "value_codec.hpp"
 
@@ -246,16 +247,18 @@ Json encode_binding_policy(const BindingPolicy& policy)
         {"cardinality", write_enum(policy.cardinality)}, {"time", write_enum(policy.time)},
         {"allowed_conversions", write_array(policy.allowed_conversions, write_enum<ConversionKind>)}};
     if (policy.allow_dynamic_index) { result["allow_dynamic_index"] = true; }
+    if (!policy.allow_bound_none) { result["allow_bound_none"] = false; }
     return result;
 }
 
 BindingPolicy decode_binding_policy(const Reader& reader)
 {
-    reader.object({"allowed_sources", "cardinality", "time", "allowed_conversions", "allow_dynamic_index"});
+    reader.object({"allowed_sources", "cardinality", "time", "allowed_conversions", "allow_dynamic_index", "allow_bound_none"});
     return {read_array<BindingSourceKind>(reader.field("allowed_sources"), read_enum<BindingSourceKind>),
         read_enum<BindingCardinality>(reader.field("cardinality")), read_enum<BindingTime>(reader.field("time")),
         read_array<ConversionKind>(reader.field("allowed_conversions"), read_enum<ConversionKind>),
-        reader.contains("allow_dynamic_index") && reader.field("allow_dynamic_index").boolean()};
+        reader.contains("allow_dynamic_index") && reader.field("allow_dynamic_index").boolean(),
+        !reader.contains("allow_bound_none") || reader.field("allow_bound_none").boolean()};
 }
 
 Json encode_constraints(const ValueConstraints& constraints)
@@ -487,6 +490,10 @@ Json encode_node(const Node& original)
         migrated = original;
         auto converted = migrate_threshold(*migrated);
         if (auto* failure = std::get_if<Diagnostic>(&converted)) { throw CodecError{std::move(*failure)}; }
+    } else if (needs_image_output_migration(original)) {
+        migrated = original;
+        auto converted = migrate_image_output(*migrated);
+        if (auto* failure = std::get_if<Diagnostic>(&converted)) { throw CodecError{std::move(*failure)}; }
     }
     const auto& node = migrated ? *migrated : original;
     Json result{{"id", write_id(node.id)}, {"name", node.name}, {"configuration", encode_configuration(node.configuration)},
@@ -659,6 +666,57 @@ DataQueueDefinition decode_queue(const Reader& reader)
             read_enum<QueueConsumerPolicy>(receive.field("consumers")), read_enum<QueueBatchPolicy>(receive.field("batch"))}};
 }
 
+Json encode_layer(const OverlayLayer& entry)
+{
+    const auto& style = entry.style;
+    return {{"visible", entry.visible}, {"color", style.color}, {"ok_color", style.ok_color},
+        {"ng_color", style.ng_color}, {"opacity", style.opacity}, {"thickness", style.thickness}};
+}
+
+Json encode_region_display(const RegionDisplay& display)
+{
+    Json settings{{"detection", encode_layer(display.detection)}, {"shields", encode_layer(display.shields)},
+        {"mask", encode_layer(display.mask)}, {"text", encode_layer(display.text)}, {"caption", display.caption},
+        {"font_size", display.font_size}, {"text_x", display.text_x}, {"text_y", display.text_y}};
+    const auto coordinate = [&](const char* name, const std::optional<IndexOutputReference>& source) {
+        if (source) { settings[name] = encode_output_reference(std::get<OutputReference>(index_binding_source(*source))); }
+    };
+    coordinate("text_x_source", display.text_x_source);
+    coordinate("text_y_source", display.text_y_source);
+    return settings;
+}
+
+int display_integer(const Reader& field, std::uint32_t minimum, std::uint32_t maximum) {
+    const auto value = field.u32();
+    if (value < minimum || value > maximum) { field.fail(ErrorCode::ConstraintViolation, "Display setting exceeds its range."); }
+    return static_cast<int>(value);
+}
+
+OverlayLayer decode_layer(const Reader& row) {
+    row.object({"visible", "color", "ok_color", "ng_color", "opacity", "thickness"});
+    DisplayItemStyle style{std::string(row.field("ok_color").text()), std::string(row.field("ng_color").text()),
+        display_integer(row.field("opacity"), 0, 100), display_integer(row.field("thickness"), 1, 64), std::string(row.field("color").text())};
+    if (!style.valid()) { row.fail(ErrorCode::ConstraintViolation, "Invalid overlay color."); }
+    return OverlayLayer{row.field("visible").boolean(), std::move(style)};
+}
+
+RegionDisplay decode_region_display(const Reader& entry)
+{
+    entry.object({"detection", "shields", "mask", "text", "caption", "font_size", "text_x", "text_y",
+        "text_x_source", "text_y_source"});
+    RegionDisplay display{decode_layer(entry.field("detection")), decode_layer(entry.field("shields")),
+        decode_layer(entry.field("mask")), decode_layer(entry.field("text")), std::string(entry.field("caption").text()),
+        display_integer(entry.field("font_size"), 1, 512), display_integer(entry.field("text_x"), 0, std::numeric_limits<int>::max()),
+        display_integer(entry.field("text_y"), 0, std::numeric_limits<int>::max())};
+    if (entry.contains("text_x_source")) {
+        display.text_x_source = decode_output_reference<FixedSelectionStep>(entry.field("text_x_source"));
+    }
+    if (entry.contains("text_y_source")) {
+        display.text_y_source = decode_output_reference<FixedSelectionStep>(entry.field("text_y_source"));
+    }
+    return display;
+}
+
 Json encode_placement(const NodePlacement& placement)
 {
     Json result{{"node", write_id(placement.node)}, {"x", placement.x}, {"y", placement.y}};
@@ -669,29 +727,19 @@ Json encode_placement(const NodePlacement& placement)
         }
         result["class_palette"] = std::move(entries);
     }
-    if (placement.threshold_display) {
-        const auto& display = *placement.threshold_display;
-        const auto layer = [](const OverlayLayer& entry) {
-            const auto& style = entry.style;
-            return Json{{"visible", entry.visible}, {"color", style.color}, {"ok_color", style.ok_color},
-                {"ng_color", style.ng_color}, {"opacity", style.opacity}, {"thickness", style.thickness}};
-        };
-        result["threshold_display"] = {{"detection", layer(display.detection)}, {"shields", layer(display.shields)},
-            {"mask", layer(display.mask)}, {"text", layer(display.text)}, {"caption", display.caption},
-            {"font_size", display.font_size}, {"text_x", display.text_x}, {"text_y", display.text_y}};
-        auto& settings = result["threshold_display"];
-        const auto coordinate = [&](const char* name, const std::optional<IndexOutputReference>& source) {
-            if (source) { settings[name] = encode_output_reference(std::get<OutputReference>(index_binding_source(*source))); }
-        };
-        coordinate("text_x_source", display.text_x_source);
-        coordinate("text_y_source", display.text_y_source);
+    if (placement.threshold_display) { result["threshold_display"] = encode_region_display(*placement.threshold_display); }
+    if (placement.blob_display) {
+        const auto& d = *placement.blob_display;
+        result["blob_display"] = {{"version", 1}, {"region", encode_region_display(d.region)},
+            {"bounds", encode_layer(d.bounds)}, {"rotated_box", encode_layer(d.rotated_box)}, {"centroid", encode_layer(d.centroid)},
+            {"contours", encode_layer(d.contours)}, {"labels", encode_layer(d.labels)}, {"label_template", d.label_template}};
     }
     return result;
 }
 
 NodePlacement decode_placement(const Reader& reader)
 {
-    reader.object({"node", "x", "y", "class_palette", "threshold_display"});
+    reader.object({"node", "x", "y", "class_palette", "threshold_display", "blob_display"});
     NodePlacement placement{read_id<NodeId>(reader.field("node")), reader.field("x").number(), reader.field("y").number()};
     if (reader.contains("class_palette")) {
         const auto entries = reader.field("class_palette");
@@ -710,32 +758,14 @@ NodePlacement decode_placement(const Reader& reader)
             }
         }
     }
-    if (reader.contains("threshold_display")) {
-        const auto entry = reader.field("threshold_display");
-        entry.object({"detection", "shields", "mask", "text", "caption", "font_size", "text_x", "text_y",
-            "text_x_source", "text_y_source"});
-        const auto integer = [](const Reader& field, std::uint32_t minimum, std::uint32_t maximum) {
-            const auto value = field.u32();
-            if (value < minimum || value > maximum) { field.fail(ErrorCode::ConstraintViolation, "Display setting exceeds its range."); }
-            return static_cast<int>(value);
-        };
-        const auto layer = [&](const Reader& row) {
-            row.object({"visible", "color", "ok_color", "ng_color", "opacity", "thickness"});
-            DisplayItemStyle style{std::string(row.field("ok_color").text()), std::string(row.field("ng_color").text()),
-                integer(row.field("opacity"), 0, 100), integer(row.field("thickness"), 1, 64), std::string(row.field("color").text())};
-            if (!style.valid()) { row.fail(ErrorCode::ConstraintViolation, "Invalid overlay color."); }
-            return OverlayLayer{row.field("visible").boolean(), std::move(style)};
-        };
-        placement.threshold_display = ThresholdDisplay{layer(entry.field("detection")), layer(entry.field("shields")),
-            layer(entry.field("mask")), layer(entry.field("text")), std::string(entry.field("caption").text()),
-            integer(entry.field("font_size"), 1, 512), integer(entry.field("text_x"), 0, std::numeric_limits<int>::max()),
-            integer(entry.field("text_y"), 0, std::numeric_limits<int>::max())};
-        if (entry.contains("text_x_source")) {
-            placement.threshold_display->text_x_source = decode_output_reference<FixedSelectionStep>(entry.field("text_x_source"));
-        }
-        if (entry.contains("text_y_source")) {
-            placement.threshold_display->text_y_source = decode_output_reference<FixedSelectionStep>(entry.field("text_y_source"));
-        }
+    if (reader.contains("threshold_display")) { placement.threshold_display = decode_region_display(reader.field("threshold_display")); }
+    if (reader.contains("blob_display")) {
+        const auto d = reader.field("blob_display");
+        d.object({"version", "region", "bounds", "rotated_box", "centroid", "contours", "labels", "label_template"});
+        if (d.field("version").u32() != 1) { d.fail(ErrorCode::InvalidSolutionManifest, "Unknown Blob display version."); }
+        placement.blob_display = BlobDisplay{decode_region_display(d.field("region")), decode_layer(d.field("bounds")),
+            decode_layer(d.field("rotated_box")), decode_layer(d.field("centroid")), decode_layer(d.field("contours")),
+            decode_layer(d.field("labels")), std::string{d.field("label_template").text()}};
     }
     return placement;
 }

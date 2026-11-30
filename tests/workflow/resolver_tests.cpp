@@ -389,6 +389,11 @@ void resolver_values()
         check(!result->value.optional_value() && result->sources.size() == 1 && !result->sources[0].accepted_absence,
             "published None is distinguished from an accepted missing source");
     }
+    f.input().binding.allow_bound_none = false;
+    Harness requires_value(f);
+    requires_value.put(DataValue::none(DataType::integer()));
+    check(std::get<BindingFailure>(requires_value.resolve()).diagnostic.code == ErrorCode::InputUnavailable,
+        "A target requiring a value rejects an upstream Optional None.");
 
     f = fixture();
     auto parameter = ParameterDescriptor{key<ParameterId>("threshold"), "Threshold", DataType::integer()};
@@ -417,6 +422,12 @@ void resolver_availability()
         check(result->value.type() == f.input().type && !result->value.optional_value(), "absence is a correctly typed None");
         check(result->sources.size() == 1 && result->sources[0].accepted_absence == MissingReason::NotSelected, "accepted absence preserves its reason");
     }
+    auto strict = f;
+    strict.input().binding.allow_bound_none = false;
+    Harness strict_absence(strict);
+    strict_absence.context.sources[0].state = MissingReason::NotSelected;
+    check(std::get<BindingFailure>(strict_absence.resolve()).diagnostic.code == ErrorCode::InputUnavailable,
+        "Accepting absence cannot supply a None to a binding that requires a present value.");
     for (const auto cause : {UpstreamFailure::Failed, UpstreamFailure::TimedOut}) {
         absent.context.sources[0].state = cause;
         const auto binding = absent.resolve();

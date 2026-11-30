@@ -195,6 +195,7 @@ class InspectorTests final : public QObject {
 private Q_SLOTS:
     void edits_threshold_inline_then_binds_output();
     void configures_binarization_methods_and_default_roi();
+    void configures_blob_analysis();
     void preserves_full_width_values_and_defaults();
     void locates_diagnostic_field_data();
     void locates_diagnostic_field();
@@ -664,6 +665,95 @@ void InspectorTests::configures_binarization_methods_and_default_roi()
     QTRY_VERIFY(inspector.findChild<QPushButton*>("thresholdTextX.fixed"));
     inspector.findChild<QPushButton*>("thresholdTextX.fixed")->click();
     QTRY_VERIFY(!display()->text_x_source);
+}
+
+void InspectorTests::configures_blob_analysis()
+{
+    auto tools = take(app::make_tool_registry());
+    const auto type = key<ToolTypeId>("visionpro.locate.blob_analysis");
+    if (!tools.find_descriptor(type)) { QSKIP("Blob analysis requires OpenCV."); }
+    auto draft = canvas_example();
+    const auto flow = draft.workflows.front().id;
+    ControlGraphModel model(std::move(draft), flow, tools);
+    ControlScene canvas(model);
+    QVERIFY(canvas.add_tool(type, {50, 50}));
+    const auto node = canvas.selected_nodes().front();
+    EditorInspector inspector(model, canvas, tools);
+    inspector.resize(480, 620);
+    inspector.pin(NodeTarget{flow, node});
+    inspector.show();
+    auto* tabs = inspector.findChild<QTabBar*>("moduleConfigTabs");
+    QCOMPARE(tabs->tabText(1), QStringLiteral("运行参数"));
+    QCOMPARE(tabs->tabText(2), QStringLiteral("结果显示"));
+    QVERIFY(binding_button(inspector, "image"));
+    QVERIFY(inspector.findChild<QPushButton*>("editRegion"));
+    const auto choose = [&](const char* field, const QString& text) {
+        auto* combo = constant_editor<QComboBox>(inspector, field);
+        if (!combo || !select_choice(*combo, text)) { return false; }
+        combo->activated(combo->currentIndex());
+        return true;
+    };
+    const auto edit_region = [&] { return inspector.findChild<QPushButton*>("editRegion"); };
+    const int before_roi = canvas.undoStack().index();
+    const auto cancelled_roi = exercise_dialog(inspector, *edit_region(), {[](QDialog& dialog) {
+        return dialog.findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Cancel);
+    }});
+    QVERIFY2(cancelled_roi.isEmpty(), qPrintable(cancelled_roi));
+    QCOMPARE(canvas.undoStack().index(), before_roi);
+    const auto accepted_roi = exercise_dialog(inspector, *edit_region(), {[](QDialog& dialog) {
+        auto* frames = dialog.findChild<QComboBox*>("roiFrame");
+        if (!frames || frames->count() == 0) { return static_cast<QPushButton*>(nullptr); }
+        frames->setCurrentIndex(0);
+        return accept_button(dialog);
+    }});
+    QVERIFY2(accepted_roi.isEmpty(), qPrintable(accepted_roi));
+    QCOMPARE(canvas.undoStack().index(), before_roi + 1);
+    canvas.undoStack().undo();
+    QCoreApplication::processEvents();
+    QVERIFY(choose("roi_mode", QStringLiteral("图像")));
+    QTRY_VERIFY(binding_button(inspector, "mask_source") && binding_button(inspector, "mask_source")->isVisible());
+    QVERIFY(!binding_button(inspector, "placement"));
+    tabs->setCurrentIndex(1);
+    QVERIFY(constant_editor<QSpinBox>(inspector, "low_threshold"));
+    QVERIFY(choose("threshold_method", QStringLiteral("双阈值")));
+    QTRY_VERIFY(constant_editor<QSpinBox>(inspector, "high_threshold"));
+    QVERIFY(!constant_editor<QComboBox>(inspector, "polarity"));
+    QVERIFY(choose("threshold_method", QStringLiteral("自动阈值")));
+    QTRY_VERIFY(inspector.findChild<QLabel*>("blobAutomaticThreshold"));
+    QVERIFY(!constant_editor<QSpinBox>(inspector, "low_threshold"));
+    QVERIFY(!constant_editor<QComboBox>(inspector, "connectivity"));
+    inspector.findChild<QToolButton*>("blobAdvanced")->click();
+    QVERIFY(constant_editor<QComboBox>(inspector, "connectivity"));
+    QVERIFY(choose("sort_key", QStringLiteral("扫描顺序")));
+    QTRY_VERIFY(!constant_editor<QComboBox>(inspector, "sort_direction"));
+    QVERIFY(constant_editor<QComboBox>(inspector, "connectivity"));
+    tabs->setCurrentIndex(2);
+    QVERIFY(choose("judge_count_enabled", QStringLiteral("是")));
+    QTRY_VERIFY(constant_editor<QSpinBox>(inspector, "judge_count_min"));
+    auto* bounds = inspector.findChild<QCheckBox*>("blobBounds");
+    QVERIFY(bounds && bounds->isChecked());
+    bounds->click();
+    const auto* placement = find_placement(model.draft(), flow, node);
+    QVERIFY(placement && placement->blob_display && !placement->blob_display->bounds.visible);
+    canvas.undoStack().undo();
+    QTRY_VERIFY(inspector.findChild<QCheckBox*>("blobBounds")->isChecked());
+    const auto style = [&] { return inspector.findChild<QPushButton*>("blobBounds.style"); };
+    const auto edit_style = [](QDialogButtonBox::StandardButton button) {
+        return [button](QDialog& dialog) {
+            dialog.findChild<QSpinBox*>("layerThickness")->setValue(4);
+            return dialog.findChild<QDialogButtonBox*>()->button(button);
+        };
+    };
+    const int before_style = canvas.undoStack().index();
+    const auto cancel = exercise_dialog(inspector, *style(), {edit_style(QDialogButtonBox::Cancel)});
+    QVERIFY2(cancel.isEmpty(), qPrintable(cancel));
+    QCOMPARE(canvas.undoStack().index(), before_style);
+    const auto apply = exercise_dialog(inspector, *style(), {edit_style(QDialogButtonBox::Ok)});
+    QVERIFY2(apply.isEmpty(), qPrintable(apply));
+    QCOMPARE(canvas.undoStack().index(), before_style + 1);
+    QCOMPARE(find_placement(model.draft(), flow, node)->blob_display->bounds.style.thickness, 4);
+    canvas.undoStack().undo();
+    QVERIFY(!find_placement(model.draft(), flow, node)->blob_display);
 }
 
 void InspectorTests::preserves_full_width_values_and_defaults()

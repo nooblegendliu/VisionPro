@@ -741,7 +741,7 @@ Pending 保持等待，来源错误进入失败路径。
 | 情况 | 解析与执行要求 |
 |---|---|
 | 已提交值为 0、false 或空集合 | 有效值；访问空集合 [0] 仍报错 |
-| 显式 Optional None，或已确定 NotSelected 且目标声明接受 | 按声明得到 None/合并缺项，不自动取历史值 |
+| 显式 Optional None，或已确定 NotSelected 且目标声明接受 | 按声明得到 None/合并缺项。若目标设置 `BindingPolicy.allow_bound_none=false`，已配置的绑定解析成 None 时报告 InputUnavailable。未配置时仍使用声明的默认值。 |
 | 成功调用按输出元数据合法地 NotProduced | 保留源输出的缺失原因；目标仅在显式接受该原因时得到 None/合并缺项，否则 InputUnavailable |
 | 必需值确定不可用 | 在准备阶段报告 InputUnavailable，按错误策略结束等待，节点无工具调用 |
 | 来源仍 Pending/执行中 | 不提前转成 None；仅等待已激活或可在合法控制路径激活且无等待环的生产者 |
@@ -1076,7 +1076,9 @@ Mono/RGB/BGR/RGBA/BGRA 通道顺序，行内交错、本机字节序。其他编
 
 当前工具目录发布 `visionpro.image.source` v1。下文 S4.2、S6.10 中的工具 ID 用于识别旧方案。新节点按固定来源和取帧方式选择有效输入、资源、执行副作用及重试策略。本地使用文件、序列或订阅目录，主动相机使用设备租约，已交付相机帧与 SDK 使用本轮 Image 输入。单个节点的主图输出始终是 `image`。[完整参数和输出](design/image-origin-node.md)
 
-`visionpro.image.output` v1 通过本轮绑定取得底图、前项显示项和触发判定。输出 `image` 持有合成像素，图像宽、高和像素格式分别为 `image_width`、`image_height`、`pixel_format`。归档返回的目录、文件名及包路径只在本次有相应收据时产生。成功调用的 `module_status` 为 1，技术失败由执行状态和诊断记录。启用实际存图的配置具有外部副作用，禁用执行器自动重试。[结果字段与开关组合](design/image-output-node.md#81-手册未明确规定时的-visionpro-行为)
+`visionpro.locate.blob_analysis` v1 以 `items` 发布本轮逐体记录。面积为 Real（px²），像素数量为 Integer。轮廓与稳定方向按 Optional 表达缺值；筛选、截断和业务判断各自独立。[Blob 分析的类型与结果](design/blob-analysis-node.md)
+
+`visionpro.image.output` v2 通过本轮绑定取得底图、前项显示项和触发判定。新版可订阅 Blob 分析的质心、轴对齐框、旋转框和轮廓，v1 配置沿既有入口自动迁移。输出 `image` 持有合成像素，图像宽、高和像素格式分别为 `image_width`、`image_height`、`pixel_format`。归档返回的目录、文件名及包路径只在本次有相应收据时产生。成功调用的 `module_status` 为 1，技术失败由执行状态和诊断记录。启用实际存图的配置具有外部副作用，禁用执行器自动重试。[结果字段与开关组合](design/image-output-node.md#81-手册未明确规定时的-visionpro-行为)
 
 方案可选 `image_archive` 保存结构化目录 `directory` 和每包张数 `images_per_file`。旧方案省略该字段时沿用各节点的存图目录。按调用取得的写入租约、包内图像、FTP 待补传文件和密码均由运行环境管理。另存为或创建独立副本时，方案内部的归档目录从空目录开始。[方案编解码](../source/infrastructure/solution_codec.cpp) · [资源迁移](../source/infrastructure/solution_transfer.cpp)
 

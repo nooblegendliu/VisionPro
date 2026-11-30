@@ -3,6 +3,7 @@
 
 #include <visionpro/core/schema_id_factory.hpp>
 #include <visionpro/workflow/validation.hpp>
+#include <visionpro/workflow/image_output_migration.hpp>
 
 #include <algorithm>
 #include <limits>
@@ -99,9 +100,10 @@ void specialize(ToolDescriptor& tool, std::span<const FixedToolParameter> fixed,
 core::ToolDescriptor image_output_descriptor()
 {
     using namespace core;
-    constexpr std::string_view id = "visionpro.image.output";
+    constexpr auto tool_id = workflow::image_output_id;
+    constexpr auto version = workflow::image_output_config_version;
     ToolDescriptor tool{
-        key<ToolTypeId>(id), "输出图像", 1, {key<SchemaId>(id), 1, {}}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}};
+        key<ToolTypeId>(tool_id), "输出图像", version, {key<SchemaId>(tool_id), version, {}}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}};
     const auto add = [&](std::string_view name, ConfigValue value, bool dynamic = false) -> ParameterDescriptor& {
         ParameterDescriptor p{key<ParameterId>(name), std::string(name), value.type(), false, value, {}, {}, {}};
         p.binding.time = dynamic ? BindingTime::BeforeInvocation : BindingTime::SnapshotBuild;
@@ -178,6 +180,9 @@ core::ToolDescriptor image_output_descriptor()
     tool.inputs.back().binding.allowed_sources.push_back(BindingSourceKind::Constant);
     for (auto id : {"bounds", "centroids"}) {
         input(id, DataType::list(blob_component_type()), true);
+    }
+    for (auto id : {"blob_centroids", "blob_aabbs", "blob_boxes", "blob_contours"}) {
+        input(id, DataType::list(blob_analysis_item_type()), true);
     }
     input("masks", DataType::raster_mask(), true);
     input("regions", DataType::region2d(), true);

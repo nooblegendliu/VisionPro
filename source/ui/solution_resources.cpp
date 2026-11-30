@@ -341,7 +341,7 @@ void EditorWindow::map_source_variable(WorkflowId flow_id, NodeId source_id, Out
     if (!writable() || busy_) { return; }
     const auto* flow = find_workflow(draft(), flow_id);
     const auto* source = flow ? find_node(*flow, source_id) : nullptr;
-    if (!is_image_source(source) && !is_image_output(source) && !is_image_threshold(source)) {
+    if (!is_image_source(source) && !is_image_output(source) && !is_image_threshold(source) && !is_blob_analysis(source)) {
         show_status(tr("当前草稿中没有对应的图像节点")); return;
     }
     const auto* descriptor = registry_.find_descriptor(std::get<ToolConfiguration>(source->configuration).type);

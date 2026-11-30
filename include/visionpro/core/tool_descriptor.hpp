@@ -35,6 +35,10 @@ struct BindingPolicy {
     BindingTime time{BindingTime::BeforeInvocation};
     std::vector<ConversionKind> allowed_conversions{ConversionKind::Exact, ConversionKind::WrapOptional};
     bool allow_dynamic_index{false};
+    // An unbound input can still use its declared None default.
+    bool allow_bound_none{true};
+    [[nodiscard]] bool accepts_bound_value(const DataValue& value) const
+    { return allow_bound_none || value.type().kind() != TypeKind::Optional || value.optional_value(); }
 };
 
 struct IntegerRange { std::int64_t minimum; std::int64_t maximum; };

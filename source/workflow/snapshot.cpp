@@ -1,5 +1,6 @@
 #include <visionpro/workflow/snapshot.hpp>
 #include <visionpro/workflow/threshold_migration.hpp>
+#include <visionpro/workflow/image_output_migration.hpp>
 
 #include <algorithm>
 #include <set>
@@ -33,12 +34,16 @@ core::Result<ConfigSnapshot> ConfigSnapshot::capture(const Solution& solution,
     // Copy mutable containers even for rvalue arguments. Shared ConfigValue nodes
     // already enforce read-only ownership, so their payloads need no further copy.
     Storage storage{solution, std::vector<core::ToolDescriptor>(tools.begin(), tools.end()), identity, {}};
+    if (supports_current_image_output(tools)) {
+        auto upgraded = migrate_image_outputs(storage.solution);
+        if (auto* failure = std::get_if<core::Diagnostic>(&upgraded)) { return std::move(*failure); }
+    }
     if (supports_current_threshold(tools)) {
         auto converted = migrate_thresholds(storage.solution);
         if (auto* failure = std::get_if<core::Diagnostic>(&converted)) { return std::move(*failure); }
-        auto projected = project_threshold_image_rois(storage.solution);
-        if (auto* failure = std::get_if<core::Diagnostic>(&projected)) { return std::move(*failure); }
     }
+    auto projected = project_image_rois(storage.solution);
+    if (auto* failure = std::get_if<core::Diagnostic>(&projected)) { return std::move(*failure); }
     for (const auto& flow : storage.solution.workflows) {
         for (const auto& node : flow.nodes) {
             const auto* config = std::get_if<ToolConfiguration>(&node.configuration);

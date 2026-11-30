@@ -9,6 +9,8 @@
 #include "class_palette.hpp"
 
 #include <visionpro/core/schema_id_factory.hpp>
+#include <visionpro/core/id_factory.hpp>
+#include <visionpro/infrastructure/region_text.hpp>
 #include <visionpro/workflow/run.hpp>
 
 #include <QHBoxLayout>
@@ -301,6 +303,7 @@ Result<std::monostate> ImagePanel::set_pixels(const ImageHandle& image, const st
     if (!std::holds_alternative<Diagnostic>(shown)) {
         source_ = source;
         threshold_presentation_.reset();
+        blob_result_.reset();
         roi_toggle_->hide();
         view_->set_roi_visible(true);
     }
@@ -368,7 +371,23 @@ Result<std::monostate> ImagePanel::refresh_display(const workflow::Solution& dra
     thumbnail_delegate_->invalidate();
     if (threshold_presentation_ && source_) {
         const auto* placement = workflow::find_placement(draft, source_->workflow, source_->node);
-        const auto display = placement && placement->threshold_display ? *placement->threshold_display : workflow::ThresholdDisplay{};
+        auto display = placement && placement->threshold_display ? *placement->threshold_display : workflow::ThresholdDisplay{};
+        if (blob_result_) {
+            auto& graphics = view_->blob_graphics();
+            graphics.display = placement && placement->blob_display ? *placement->blob_display : workflow::BlobDisplay{};
+            display = graphics.display.region;
+            auto caption = QString::fromStdString(display.caption);
+            const auto* count = output_value(*blob_result_, key<OutputId>("count"));
+            const auto* area = output_value(*blob_result_, key<OutputId>("total_area"));
+            const auto* judgement = output_value(*blob_result_, key<OutputId>("judgement_text"));
+            if (count && area && judgement) {
+                caption.replace("{count}", QString::number(*count->as_int64()))
+                    .replace("{total_area}", QString::number(*area->as_float64()))
+                    .replace("{judgement}", QString::fromStdString(*judgement->as_string()));
+                display.caption = caption.toStdString();
+            } else { display.caption.clear(); }
+            view_->viewport()->update();
+        }
         std::optional<QPointF> position;
         if (display.text.visible && !display.caption.empty()) {
             const auto axis = [&](int fixed, const std::optional<workflow::IndexOutputReference>& bound) -> std::optional<double> {
@@ -388,6 +407,39 @@ Result<std::monostate> ImagePanel::refresh_display(const workflow::Solution& dra
     palette_ = std::move(colors);
     color_legend();
     return std::monostate{};
+}
+
+Result<std::monostate> ImagePanel::set_blob_display(const workflow::Solution& draft,
+    const workflow::NodeResult& result, CoordinateReader coordinate)
+{
+    auto& graphics = view_->blob_graphics();
+    auto loaded = graphics.load(result, frame_->coordinate_frame());
+    if (std::holds_alternative<Diagnostic>(loaded)) { return loaded; }
+    if (!output_value(result, key<OutputId>("effective_roi"))) {
+        const auto* shields = output_value(result, key<OutputId>("shield_string"));
+        if (shields && !shields->as_string()->empty()) {
+            const auto frame = frame_->coordinate_frame();
+            auto id = IdFactory::generate<RegionId>();
+            if (const auto* failure = std::get_if<Diagnostic>(&id)) { return *failure; }
+            RegionDefinition region{std::get<RegionId>(id), frame, MeasurementUnit::Pixel,
+                RegionPrimitive{frame, MeasurementUnit::Pixel, FullImageRegion{}}};
+            auto decoded = infrastructure::append_shield_regions(*shields->as_string(), region);
+            if (const auto* failure = std::get_if<Diagnostic>(&decoded)) { return *failure; }
+            auto shown = view_->set_shields(region.exclusions);
+            if (std::holds_alternative<Diagnostic>(shown)) { return shown; }
+        }
+    }
+    blob_result_ = result;
+    graphics.select(selected_blob_result_, selected_blob_row_);
+    return set_threshold_display(draft, result.data().judgement != workflow::Judgement::NG, std::move(coordinate));
+}
+
+void ImagePanel::select_blob(std::optional<workflow::ResultIdentity> identity, int row)
+{
+    selected_blob_result_ = std::move(identity);
+    selected_blob_row_ = row;
+    view_->blob_graphics().select(selected_blob_result_, row);
+    view_->viewport()->update();
 }
 
 Result<std::monostate> ImagePanel::set_overlays(const std::optional<RegionDefinition>& region,
@@ -452,6 +504,9 @@ Result<std::monostate> ImagePanel::append_graphic(const NodeResult& source,Outpu
 {
     const auto* value = output_value(source,port);
     if (!value) { return issue(ErrorCode::InputUnavailable,"The selected graphic was not produced."); }
+    if (item.text() == "blob_centroids" || item.text() == "blob_aabbs" || item.text() == "blob_boxes" || item.text() == "blob_contours") {
+        return view_->append_blob_layer(source, item.text());
+    }
     if (item.text() == "bounds" || item.text() == "centroids") {
         auto blobs = read_blobs(source,port);
         if (auto* error = std::get_if<Diagnostic>(&blobs)) { return *error; }
@@ -490,6 +545,8 @@ void ImagePanel::set_manual_view(bool manual)
 
 void ImagePanel::clear_overlays()
 {
+    blob_result_.reset();
+    view_->clear_blob_layers();
     if (frame_) { (void)view_->set_overlays({}, {}); }
     if (threshold_presentation_) {
         threshold_presentation_.reset();
@@ -504,6 +561,7 @@ void ImagePanel::clear_frame(bool retain_view)
     view_->clear_image(retain_view);
     roi_toggle_->hide();
     frame_.reset();
+    blob_result_.reset();
     threshold_presentation_.reset();
     if (!retain_view) { source_.reset(); }
     class_producer_.reset();

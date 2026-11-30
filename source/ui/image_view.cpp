@@ -422,6 +422,44 @@ core::Result<std::monostate> ImageView::append_geometry(const DataValue& value)
     return error(ErrorCode::CoordinateMismatch,"The graphic does not use the selected image's pixel frame.");
 }
 
+Result<std::monostate> ImageView::set_shields(std::span<const RegionSource> shields)
+{
+    QPainterPath exclusions;
+    for (const auto& shield : shields) {
+        auto path = outline(shield, *image_);
+        if (const auto* failure = std::get_if<Diagnostic>(&path)) { return *failure; }
+        exclusions.addPath(std::get<QPainterPath>(path));
+    }
+    exclusions_item_->setPath(exclusions);
+    return std::monostate{};
+}
+
+Result<std::monostate> ImageView::append_blob_layer(const workflow::NodeResult& result, std::string_view layer)
+{
+    auto found = std::ranges::find(extra_blobs_, std::optional{result.data().identity}, &BlobGraphics::identity);
+    if (found == extra_blobs_.end()) {
+        BlobGraphics overlay;
+        auto loaded = overlay.load(result, image_->coordinate_frame());
+        if (std::holds_alternative<Diagnostic>(loaded)) { return loaded; }
+        overlay.display.bounds.visible = overlay.display.centroid.visible = overlay.display.contours.visible = false;
+        extra_blobs_.push_back(std::move(overlay));
+        found = std::prev(extra_blobs_.end());
+    }
+    if (layer == "blob_centroids") { found->display.centroid.visible = true; }
+    else if (layer == "blob_aabbs") { found->display.bounds.visible = true; }
+    else if (layer == "blob_boxes") { found->display.rotated_box.visible = true; }
+    else if (layer == "blob_contours") { found->display.contours.visible = true; }
+    viewport()->update();
+    return std::monostate{};
+}
+
+void ImageView::clear_blob_layers()
+{
+    blob_graphics_.clear();
+    extra_blobs_.clear();
+    viewport()->update();
+}
+
 void ImageView::clear_image(bool retain_view)
 {
     image_.reset();
@@ -519,6 +557,8 @@ std::optional<ImagePixel> ImageView::read_pixel(const QPoint& local) const
 void ImageView::drawForeground(QPainter* painter, const QRectF& rect)
 {
     QGraphicsView::drawForeground(painter, rect);
+    blob_graphics_.draw(*painter, rect, palette().color(QPalette::Highlight));
+    for (const auto& overlay : extra_blobs_) { overlay.draw(*painter, rect, {}); }
     painter->save();
     if (!blob_centroids_.isEmpty()) {
         auto pen = overlay_pen(QColor(123, 194, 255), 5);
@@ -681,6 +721,7 @@ void ImageView::clear_overlays()
     exclusions_item_->setPath({});
     blob_bounds_item_->setPath({});
     blob_centroids_.clear();
+    clear_blob_layers();
     viewport()->update();
 }
 

@@ -42,6 +42,7 @@
 #include <QProcess>
 #include <QProcessEnvironment>
 #include <QScrollArea>
+#include <QScopeGuard>
 #include <QScreen>
 #include <QSet>
 #include <QSettings>
@@ -49,6 +50,7 @@
 #include <QSplitter>
 #include <QStyleHints>
 #include <QTabBar>
+#include <QTableView>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QToolBar>
@@ -267,6 +269,7 @@ private slots:
     void workspace_visual_states();
     void toolbar_icons_keep_transparent_margins();
     void five_lane_selection_and_history();
+    void blob_analysis_workspace_layout();
     void panels_float_and_redock();
     void properties_dialog_reuses_selection_and_clears_on_replacement();
     void format_image_sources_data();
@@ -560,7 +563,7 @@ void WorkspaceTests::toolbox_category_grid_and_search()
     QCOMPARE(catalog_view->currentText(), QStringLiteral("标准"));
     search_button->click();
     QSet<QString> standard{QStringLiteral("@group"), QStringLiteral("@loop"), QStringLiteral("visionpro.image.source"),
-        QStringLiteral("visionpro.image.output"), QStringLiteral("visionpro.image.threshold")};
+        QStringLiteral("visionpro.image.output"), QStringLiteral("visionpro.image.threshold"), QStringLiteral("visionpro.locate.blob_analysis")};
     QCOMPARE(visible_types(), standard);
     for (auto* header : toolbox->findChildren<QToolButton*>()) {
         if (header->property("toolCategory").toString() == QStringLiteral("逻辑工具")) {
@@ -789,6 +792,72 @@ void WorkspaceTests::remembers_and_resets_workspace_layout()
         QVERIFY(!control<QToolButton>(recovered, "pinToolDrawer")->isChecked());
         QVERIFY(control<QAction>(recovered, "showResultPanel")->isChecked());
     }
+}
+
+void WorkspaceTests::blob_analysis_workspace_layout()
+{
+    const auto registry = take(app::make_tool_registry());
+    const auto package = fs::path(QString::fromUtf8(VISIONPRO_S69_DIRECTORY).toStdU16String()).parent_path() / "blob-analysis";
+    const auto document = take(infrastructure::load_solution(package, registry));
+    EditorWindow window(document.solution(), registry);
+    const auto& flow = document.solution().workflows.front();
+    const auto node = std::ranges::find_if(flow.nodes, [](const auto& entry) { return is_blob_analysis(&entry); });
+    QVERIFY(node != flow.nodes.end());
+    window.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&window));
+    auto* canvas = control<QGraphicsView>(window, "workflowCanvas");
+    auto* scene = dynamic_cast<ControlScene*>(canvas->scene());
+    QVERIFY(scene && scene->select_workflow(flow.id) && scene->reveal_node(node->id));
+    auto* results = control<QTabBar>(window, "workspaceResultTabs");
+    results->setCurrentIndex(0);
+    auto& appearance = WorkspaceAppearance::instance();
+    const auto restore = qScopeGuard([&appearance, mode = appearance.mode()] { appearance.setMode(mode); });
+    for (const auto size : {QSize{1280,720}, QSize{1440,800}}) {
+        appearance.setMode(size.width() == 1280 ? AppearanceMode::Light : AppearanceMode::Dark);
+        window.resize(size);
+        QTRY_COMPARE(window.size(), size);
+        auto* table = control<QTableView>(window, "blobResults");
+        QTRY_VERIFY(table->viewport()->visibleRegion().boundingRect().width() >= 120);
+        QVERIFY(table->viewport()->visibleRegion().boundingRect().height() > 16);
+        control<QAction>(window, "showProperties")->trigger();
+        auto* dialog = visible_properties(window);
+        QVERIFY(dialog && dialog->windowTitle().contains(QString::fromStdString(node->name)));
+        QCOMPARE(dialog->palette().window().color(), window.palette().window().color());
+        auto* tabs = control<QTabBar>(*dialog, "moduleConfigTabs");
+        tabs->setFocus();
+        QTest::keyClick(tabs, Qt::Key_Right);
+        QCOMPARE(tabs->currentIndex(), 1);
+        auto* advanced = control<QToolButton>(*dialog, "blobAdvanced");
+        auto* scroll = dialog->findChild<QScrollArea*>();
+        QVERIFY(scroll);
+        scroll->ensureWidgetVisible(advanced);
+        advanced->setFocus();
+        if (advanced->isChecked()) { QTest::keyClick(advanced, Qt::Key_Space); }
+        QTest::keyClick(advanced, Qt::Key_Space);
+        QVERIFY(advanced->isChecked());
+        QVERIFY(!advanced->visibleRegion().isEmpty());
+        auto* ok = dialog->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Close);
+        QVERIFY(ok && ok->text() == QStringLiteral("确定") && !ok->visibleRegion().isEmpty());
+        ok->setFocus();
+        QTest::keyClick(ok, Qt::Key_Space);
+        QTRY_VERIFY(!visible_properties(window));
+    }
+    control<QTabBar>(window, "workspaceOutputTabs")->setCurrentIndex(2);
+    auto* mapping = control<QPushButton>(window, "mapResultVariable.total_area");
+    bool mapped = false;
+    QTimer::singleShot(0, [&] {
+        auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+        if (!dialog) { return; }
+        auto* choices = control<QComboBox>(*dialog, "resultVariableTarget");
+        choices->setCurrentIndex(choices->findData("new"));
+        control<QLineEdit>(*dialog, "resultVariableName")->setText("Measured area");
+        mapped = true;
+        dialog->accept();
+    });
+    mapping->click();
+    QVERIFY(mapped);
+    const auto area = std::ranges::find(window.draft().variables, "Measured area", &GlobalVariableDefinition::name);
+    QVERIFY(area != window.draft().variables.end() && area->type == DataType::real());
 }
 
 void WorkspaceTests::five_lane_selection_and_history()

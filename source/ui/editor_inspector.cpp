@@ -1,4 +1,5 @@
 #include "editor_inspector.hpp"
+#include "collapsible_form.hpp"
 #include "image_source_fields.hpp"
 #include "image_output_settings.hpp"
 #include "threshold_display_settings.hpp"
@@ -1100,6 +1101,7 @@ struct InspectorContext {
     const bool& refresh_pending;
     const std::optional<NodeTarget>& pin;
     const std::function<void()>& camera_manager;
+    const EditorInspector* inspector{};
 
     template<class Change>
     bool edit_flow(const WorkflowId& id, const QString& label, const Change& change) const
@@ -1519,11 +1521,12 @@ void open_binding(const InspectorContext& context, const WorkflowId& id, const N
     const auto found = std::ranges::find(node->bindings, binding_id, &Binding::target);
     const auto* existing = found == node->bindings.end() ? nullptr : &*found;
     const auto* tool = metadata(context.registry, *node);
-    const auto preview_image = context.preview_image;
+    const auto preview_image = is_blob_analysis(node) && context.inspector
+        ? context.inspector->blob_input(selected) : context.preview_image;
     const RoiEditContext roi{solution, context.registry, flow, node,
         tool && tool->region_capabilities ? &*tool->region_capabilities : nullptr, target.semantics,
         preview_image ? &*preview_image : nullptr,
-        is_image_threshold(node) && source_enum(*node, "roi_mode", "Geometry") == "Image"};
+        (is_image_threshold(node) || is_blob_analysis(node)) && source_enum(*node, "roi_mode", "Geometry") == "Image"};
     const auto edited = region_only ? edit_region_binding(context.owner, roi, target, existing)
         : edit_binding(context.owner, roi, target, existing);
     if (!edited || (!existing && !edited->binding)) { return; }
@@ -2617,6 +2620,24 @@ void output_settings(QVBoxLayout& basic, QVBoxLayout& render, QVBoxLayout& layer
     image_output_settings(basic, render, layers, context.model.draft(), flow, node, context.registry, descriptor, actions);
 }
 
+void roi_field(QFormLayout& form, const InspectorContext& context, const Workflow& flow, const Node& node,
+    const ParameterDescriptor& field)
+{
+    if (source_enum(node, "roi_mode", "Geometry") == "Image") {
+        auto* draw = action(form.parentWidget(), QObject::tr("绘制…"), "editRegion",
+            [context, id = flow.id, selected = node.id, field] { open_binding(context, id, selected, field, true); });
+        draw->setProperty("bindingTarget", id_text(field.id));
+        draw->setProperty("bindingIsParameter", true);
+        const auto prior = std::ranges::find(node.bindings, BindingTarget{field.id}, &Binding::target);
+        draw->setEnabled(prior == node.bindings.end() || source_value(node, "roi"));
+        draw->setAccessibleName(QObject::tr("绘制屏蔽区"));
+        if (!draw->isEnabled()) { draw->setToolTip(QObject::tr("检测区域已绑定外部来源，可在下方继承屏蔽区。")); }
+        form.addRow(QObject::tr("屏蔽区创建"), draw);
+    } else {
+        binding_row(form, form.parentWidget(), context, flow, node, field);
+    }
+}
+
 void threshold_settings(QVBoxLayout& basic, QVBoxLayout& settings, const InspectorContext& context,
     const Workflow& flow, const Node& node, const ToolDescriptor& descriptor)
 {
@@ -2636,23 +2657,9 @@ void threshold_settings(QVBoxLayout& basic, QVBoxLayout& settings, const Inspect
         binding_row(form, form.parentWidget(), context, flow, node, field);
     };
     input_row(*inputs, "image", "输入源");
-    const bool image_roi = source_enum(node, "roi_mode", "Geometry") == "Image";
     const auto add_field = [&](QFormLayout& form, const ParameterDescriptor& field) {
         if (field.id.text() == "roi") {
-            if (image_roi) {
-                const auto original = *std::ranges::find(descriptor.parameters, field.id, &ParameterDescriptor::id);
-                auto* draw = action(form.parentWidget(), QObject::tr("绘制…"), "editRegion",
-                    [context, id = flow.id, selected = node.id, original] { open_binding(context, id, selected, original, true); });
-                draw->setProperty("bindingTarget", id_text(field.id));
-                draw->setProperty("bindingIsParameter", true);
-                const auto prior = std::ranges::find(node.bindings, BindingTarget{field.id}, &Binding::target);
-                draw->setEnabled(prior == node.bindings.end() || source_value(node, "roi"));
-                draw->setAccessibleName(QObject::tr("绘制屏蔽区"));
-                if (!draw->isEnabled()) { draw->setToolTip(QObject::tr("检测区域已绑定外部来源，可在下方继承屏蔽区。")); }
-                form.addRow(QObject::tr("屏蔽区创建"), draw);
-            } else {
-                binding_row(form, form.parentWidget(), context, flow, node, field);
-            }
+            roi_field(form, context, flow, node, field);
         } else if (field.id.text() == "output_mask") {
             auto* box = checkbox(form.parentWidget(), source_flag(node, "output_mask", true), "thresholdOutputMask",
                 [context, id = flow.id, selected = node.id](bool enabled) {
@@ -2725,6 +2732,91 @@ void threshold_settings(QVBoxLayout& basic, QVBoxLayout& settings, const Inspect
              "gaussian_kernel", "sigma", "comparison", "offset", "k", "r", "polarity", "sauvola_width", "sauvola_height",
              "mode", "threshold"}) {
         parameter_row(*parameters, id);
+    }
+    for (const auto& resource : active.resources) {
+        resource_row(*region, region->parentWidget(), context, flow, node, resource, QObject::tr("掩膜资源"));
+    }
+}
+
+QString blob_input_description(const std::optional<ImageHandle>& image)
+{
+    if (!image) { return QObject::tr("需要 Mono8 · 尚无当前输入"); }
+    const bool mono = image->format() == PixelFormat{PixelDepth::UInt8, ChannelOrder::Mono};
+    return QObject::tr("%1 · %2 × %3").arg(mono ? QObject::tr("Mono8") : QObject::tr("格式不支持，需要 Mono8"))
+        .arg(image->width()).arg(image->height());
+}
+
+void blob_settings(QVBoxLayout& basic, QVBoxLayout& run, QVBoxLayout& result, const InspectorContext& context,
+    const Workflow& flow, const Node& node, const ToolDescriptor& descriptor, bool& expanded, bool& judge_open,
+    const std::optional<std::int64_t>& threshold)
+{
+    const auto active = specialize_tool(descriptor, node);
+    const auto form = [](QWidget* parent) {
+        auto* layout = new QFormLayout(parent);
+        layout->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+        layout->setRowWrapPolicy(QFormLayout::WrapLongRows);
+        return layout;
+    };
+    auto* input = form(section(basic, QObject::tr("图像输入")));
+    auto* region = form(section(basic, QObject::tr("ROI 区域")));
+    auto* main = form(section(run, QObject::tr("分割与查找")));
+    auto* advanced = collapsible_form(run, QObject::tr("高级参数"), "blobAdvanced", expanded);
+    auto* judgement = collapsible_form(result, QObject::tr("结果判断"), "blobJudgement", judge_open);
+    judgement->addRow(new QLabel(QObject::tr("判断标记 OK / NG，保留所有已输出目标。")));
+    const auto image_port = std::ranges::find(active.inputs, source_key<InputId>("image"), &InputDescriptor::id);
+    binding_row(*input, input->parentWidget(), context, flow, node, *image_port);
+    auto* format = new QLabel(input->parentWidget());
+    format->setObjectName("blobInputFormat");
+    format->setText(blob_input_description(context.inspector->blob_input(node.id)));
+    input->addRow(QObject::tr("输入格式"), format);
+    const auto field_row = [&](QFormLayout& target, const ParameterDescriptor& field) {
+        if (field.id.text() == "roi") { roi_field(target, context, flow, node, field); return; }
+        if (field.binding.time == BindingTime::SnapshotBuild) {
+            const auto prior = std::ranges::find(node.bindings, BindingTarget{field.id}, &Binding::target);
+            if (auto* editor = constant_field(target.parentWidget(), context, flow.id, node.id, field,
+                    prior == node.bindings.end() ? nullptr : &*prior)) {
+                auto* value = editor->focusProxy();
+                value->setAccessibleName(qtext(field.display_name));
+                value->setProperty("bindingTarget", id_text(field.id));
+                value->setProperty("bindingIsParameter", true);
+                target.addRow(value->accessibleName(), editor);
+                return;
+            }
+        }
+        binding_row(target, target.parentWidget(), context, flow, node, field);
+    };
+    const auto region_port = [&](std::string_view id) {
+        const auto port = std::ranges::find(active.inputs, source_key<InputId>(id), &InputDescriptor::id);
+        if (port != active.inputs.end()) { binding_row(*region, region->parentWidget(), context, flow, node, *port); }
+    };
+    const auto region_parameter = [&](std::string_view id) {
+        field_row(*region, *std::ranges::find(active.parameters, source_key<ParameterId>(id), &ParameterDescriptor::id));
+    };
+    region_parameter("roi_mode");
+    region_port("mask_source");
+    region_parameter("roi");
+    region_port("shield_source");
+    region_port("placement");
+    const auto group_judge = [](std::string_view id) { return id.starts_with("judge_count") || id.starts_with("judge_total_area"); };
+    for (const auto& field : active.parameters) {
+        if (group_judge(field.id.text())) { field_row(*judgement, field); }
+    }
+    for (const auto& field : active.parameters) {
+        const auto id = field.id.text();
+        if (id == "roi_mode" || id == "roi" || group_judge(id)) { continue; }
+        if (id.starts_with("judge_")) { field_row(*judgement, field); }
+        else if (id == "threshold_method" || id == "polarity" || id == "low_threshold" || id == "high_threshold"
+            || id == "max_results" || id == "hole_fill_max_area" || id.starts_with("area_")) {
+            field_row(*main, field);
+            if (id == "hole_fill_max_area") {
+                main->addRow(new QLabel(QObject::tr("填充面积 ≤ 此值的封闭孔洞；0 表示不填充。")));
+            }
+        } else { field_row(*advanced, field); }
+    }
+    if (source_enum(node, "threshold_method", "Single") == "Otsu") {
+        auto* value = new QLabel(threshold ? QString::number(*threshold) : QObject::tr("待执行"), main->parentWidget());
+        value->setObjectName("blobAutomaticThreshold");
+        main->addRow(QObject::tr("所选调用的自动阈值"), value);
     }
     for (const auto& resource : active.resources) {
         resource_row(*region, region->parentWidget(), context, flow, node, resource, QObject::tr("掩膜资源"));
@@ -3294,6 +3386,31 @@ void EditorInspector::set_preview_image(std::optional<ImageHandle> image)
     preview_image_ = std::move(image);
 }
 
+std::optional<ImageHandle> EditorInspector::blob_input(const NodeId& node) const
+{
+    return blob_result_ && blob_result_->invocation.node == node ? blob_input_ : std::nullopt;
+}
+
+void EditorInspector::set_blob_preview(const std::optional<NodeResult>& result,
+    const std::function<std::optional<ImageHandle>()>& read_input)
+{
+    const auto id = result ? std::optional{result->data().identity} : std::nullopt;
+    if (id == blob_result_) { return; }
+    blob_result_ = id;
+    blob_input_ = result ? read_input() : std::nullopt;
+    blob_threshold_.reset();
+    const auto* slot = result ? result->output(source_key<OutputId>("automatic_threshold")) : nullptr;
+    const auto* value = slot ? std::get_if<DataValue>(&slot->content) : nullptr;
+    if (value && value->optional_value()) { blob_threshold_ = *value->optional_value()->as_int64(); }
+    const bool matching = id && id->invocation.node == displayed_node_;
+    if (auto* label = findChild<QLabel*>("blobInputFormat")) {
+        label->setText(blob_input_description(matching ? blob_input_ : std::nullopt));
+    }
+    if (auto* label = findChild<QLabel*>("blobAutomaticThreshold")) {
+        label->setText(matching && blob_threshold_ ? QString::number(*blob_threshold_) : tr("待执行"));
+    }
+}
+
 void EditorInspector::edit_workflow_trigger(QWidget* owner, WorkflowId flow)
 {
     edit_trigger({model_, scene_, registry_, owner, preview_image_, hash_file_, refresh_pending_, pinned_, camera_manager_}, flow);
@@ -3337,10 +3454,11 @@ void EditorInspector::refresh()
             }
         }
     }
+    if (!same_node) { blob_advanced_ = false; blob_sections_ = {true, true, false}; }
     displayed_node_ = node_id;
     auto content = std::make_unique<QWidget>();
     auto* layout = new QVBoxLayout(content.get());
-    const InspectorContext context{model_, scene_, registry_, this, preview_image_, hash_file_, refresh_pending_, pinned_,camera_manager_};
+    const InspectorContext context{model_, scene_, registry_, this, preview_image_, hash_file_, refresh_pending_, pinned_, camera_manager_, this};
     const auto flow_id = pinned_ ? std::optional{pinned_->workflow} : model_.workflow_id();
     const auto* flow = flow_id ? find_workflow(model_.draft(), *flow_id) : nullptr;
     tabs_->setVisible(pinned_ && flow && find_node(*flow, pinned_->node));
@@ -3353,16 +3471,17 @@ void EditorInspector::refresh()
             const bool source = is_image_source(node);
             const bool output = is_image_output(node) && metadata(registry_,*node);
             const bool threshold = is_image_threshold(node) && metadata(registry_, *node);
+            const bool blob = is_blob_analysis(node) && metadata(registry_, *node);
             const auto source_type = source ? source_enum(*node, "source_type", "Local") : std::string_view{};
             const bool connection_tab = source && source_type != "Local";
             const bool threshold_display = threshold && source_enum(*node, "method", "Hard") != "Legacy";
-            const bool show_tabs = output || threshold_display || connection_tab || (pinned_ && !source);
+            const bool show_tabs = blob || output || threshold_display || connection_tab || (pinned_ && !source);
             tabs_->setVisible(show_tabs);
             if (show_tabs) {
                 if (!same_node) { tabs_->setCurrentIndex(0); }
                 tabs_->setTabText(1, output ? tr("渲染参数") : source ? (source_type == "Camera" ? tr("相机接入") : tr("SDK 接入"))
-                    : threshold ? tr("运行参数") : tr("运行设置"));
-                tabs_->setTabText(2, output ? tr("渲染设置") : threshold_display ? tr("结果显示") : tr("输出说明"));
+                    : threshold || blob ? tr("运行参数") : tr("运行设置"));
+                tabs_->setTabText(2, output ? tr("渲染设置") : threshold_display || blob ? tr("结果显示") : tr("输出说明"));
                 auto* pages = new QStackedWidget(content.get());
                 layout->addWidget(pages);
                 const auto add_page = [pages] {
@@ -3385,7 +3504,7 @@ void EditorInspector::refresh()
                 const auto* outputs = tool ? &tool->outputs : group ? &group->interface.outputs : nullptr;
                 const bool has_outputs = !source && outputs && !outputs->empty();
                 tabs_->setTabVisible(2, has_outputs);
-                if (output || threshold_display) { layers = add_page(); }
+                if (output || threshold_display || blob) { layers = add_page(); }
                 else if (has_outputs) {
                     auto* list = section(*add_page(), tr("声明输出"));
                     auto* form = new QFormLayout(list);
@@ -3398,7 +3517,7 @@ void EditorInspector::refresh()
                 pages->setCurrentIndex(tabs_->currentIndex());
                 connect(tabs_, &QTabBar::currentChanged, pages, &QStackedWidget::setCurrentIndex);
             }
-            if (!source && !output && !threshold) { node_properties(*basic, context, *flow, *node, settings); }
+            if (!source && !output && !threshold && !blob) { node_properties(*basic, context, *flow, *node, settings); }
             if (const auto* configuration = std::get_if<GroupConfiguration>(&node->configuration)) {
                 if (!configuration->interface.inputs.empty()) {
                     auto* group = section(*basic, tr("输入"));
@@ -3411,6 +3530,23 @@ void EditorInspector::refresh()
                 boundary_controls(*basic, context, *flow, node->id);
             } else if (output) {
                 output_settings(*basic,*settings,*layers,context,*flow,*node,*metadata(registry_,*node));
+            } else if (blob) {
+                blob_settings(*basic, *settings, *layers, context, *flow, *node, *metadata(registry_, *node), blob_advanced_, blob_sections_[0],
+                    blob_result_ && blob_result_->invocation.node == node->id ? blob_threshold_ : std::nullopt);
+                const auto* placement = find_placement(model_.draft(), flow->id, node->id);
+                const auto display = placement && placement->blob_display ? *placement->blob_display : BlobDisplay{};
+                const auto edit = [this, id = flow->id, selected = node->id](const BlobDisplayChange& change) {
+                    if (!refresh_pending_) { scene_.edit_blob_display(id, selected, change); }
+                };
+                threshold_display_settings(*layers, display.region, source_enum(*node, "roi_mode", "Geometry") == "Geometry",
+                    [this, id = flow->id, selected = node->id](QWidget* owner, const auto& prior) {
+                        const auto* current = find_workflow(model_.draft(), id);
+                        return current ? choose_caption_coordinate(owner, *current, selected, registry_, prior) : std::nullopt;
+                    },
+                    [this](const IndexOutputReference& ref) { return source_text(model_.draft(), index_binding_source(ref)); },
+                    [edit](const ThresholdDisplayChange& change) { edit([&](BlobDisplay& d) { change(d.region); }); },
+                    &display, edit, &blob_sections_);
+                node_properties(*basic, context, *flow, *node);
             } else if (threshold) {
                 threshold_settings(*basic, settings ? *settings : *basic, context, *flow, *node, *metadata(registry_, *node));
                 if (threshold_display) {
@@ -3496,6 +3632,10 @@ bool EditorInspector::focus_diagnostic_field(const DiagnosticLocation& location)
         for (int i = 0; i < pages->count(); ++i) {
             if (pages->widget(i)->isAncestorOf(target)) { tabs_->setCurrentIndex(i); break; }
         }
+    }
+    for (auto* ancestor = target; ancestor && ancestor != content; ancestor = ancestor->parentWidget()) {
+        const auto name = ancestor->property("disclosure").toString();
+        if (!name.isEmpty()) { content->findChild<QToolButton*>(name)->setChecked(true); }
     }
     scroll_->ensureWidgetVisible(target);
     target->setFocus(Qt::OtherFocusReason);

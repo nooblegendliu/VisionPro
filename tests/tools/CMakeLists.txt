@@ -69,7 +69,17 @@ add_test(NAME tools.threshold_geometry COMMAND visionpro_threshold_tests geometr
 add_executable(visionpro_image_output_tests image_output_tests.cpp)
 target_link_libraries(visionpro_image_output_tests PRIVATE visionpro_vision_tools visionpro_workflow visionpro_infrastructure opencv_imgcodecs visionpro_build_options)
 add_test(NAME tools.image_output COMMAND visionpro_image_output_tests)
-set_tests_properties(tools.image_output PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:opencv_core>" TIMEOUT 40)
+add_test(NAME tools.image_output_v2_migration COMMAND visionpro_image_output_tests migration)
+add_test(NAME tools.image_output_blob_analysis COMMAND visionpro_image_output_tests blob_analysis)
+set_tests_properties(tools.image_output tools.image_output_v2_migration tools.image_output_blob_analysis PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:opencv_core>" TIMEOUT 40)
+
+add_executable(visionpro_blob_analysis_algorithm_tests blob_analysis_algorithm_tests.cpp)
+target_link_libraries(visionpro_blob_analysis_algorithm_tests PRIVATE visionpro_vision_tools opencv_core opencv_imgproc visionpro_build_options)
+add_test(NAME tools.blob_analysis_algorithm COMMAND visionpro_blob_analysis_algorithm_tests)
+
+add_executable(visionpro_blob_analysis_runtime_tests blob_analysis_runtime_tests.cpp)
+target_link_libraries(visionpro_blob_analysis_runtime_tests PRIVATE visionpro_vision_tools visionpro_infrastructure visionpro_workflow visionpro_build_options)
+add_test(NAME tools.blob_analysis_runtime COMMAND visionpro_blob_analysis_runtime_tests)
 
 add_executable(visionpro_blob_tests blob_tests.cpp)
 target_link_libraries(visionpro_blob_tests PRIVATE visionpro_vision_tools visionpro_infrastructure visionpro_build_options)
@@ -80,7 +90,8 @@ target_link_libraries(visionpro_judgement_tests PRIVATE visionpro_vision_tools v
 add_test(NAME tools.judgement COMMAND visionpro_judgement_tests)
 
 set_tests_properties(tools.opencv_release_smoke tools.vision_contracts tools.planar_calibration tools.image_bridge tools.image_read
-    tools.roi tools.mask tools.roi_runtime tools.threshold tools.threshold_geometry tools.blob tools.judgement tools.template_and_color tools.class_map PROPERTIES
+    tools.roi tools.mask tools.roi_runtime tools.threshold tools.threshold_geometry tools.blob tools.blob_analysis_algorithm
+    tools.blob_analysis_runtime tools.judgement tools.template_and_color tools.class_map PROPERTIES
     ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:opencv_core>"
     TIMEOUT 30
 )

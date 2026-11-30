@@ -2,6 +2,7 @@
 #include "image_output.hpp"
 #include "opencv_image.hpp"
 #include "roi.hpp"
+#include "vision_tools.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -10,6 +11,7 @@
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 #include <visionpro/core/schema_id_factory.hpp>
+#include <visionpro/tools/blob_overlay.hpp>
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -57,7 +59,7 @@ Result<cv::Scalar> color_value(std::string_view text, bool mono)
     return cv::Scalar(b, g, r);
 }
 
-Result<cv::Point> point(const Point2D& value, const ImageHandle& base)
+Result<cv::Point> point(const Point2D& value, const ImageHandle& base, int fractional_bits = 0)
 {
     double x = value.x, y = value.y;
     if (value.unit != MeasurementUnit::Pixel) {
@@ -70,11 +72,12 @@ Result<cv::Point> point(const Point2D& value, const ImageHandle& base)
         x -= static_cast<double>(base.origin_x());
         y -= static_cast<double>(base.origin_y());
     }
-    constexpr double limit = std::numeric_limits<int>::max() / 4;
+    const double scale = 1 << fractional_bits;
+    const double limit = std::numeric_limits<int>::max() / (4 * scale);
     if (!std::isfinite(x) || !std::isfinite(y) || std::abs(x) > limit || std::abs(y) > limit) {
         return invalid("Annotation coordinate exceeds the rasterizer range.");
     }
-    return cv::Point{cvRound(x), cvRound(y)};
+    return cv::Point{cvRound(x * scale), cvRound(y * scale)};
 }
 
 struct Stroke
@@ -238,15 +241,63 @@ const ResolvedDisplayItem* source_style(const InvocationContextData& call, ToolV
 }
 
 Result<cv::Scalar> item_color(const InvocationContextData& call, const DisplayItemStyle& style,
-                              const ResolvedDisplayItem* source, bool mono)
+                              ToolJudgement judgement, bool mono)
 {
-    if (source && source->judgement == ToolJudgement::OK && !style.ok_color.empty()) {
+    if (judgement == ToolJudgement::OK && !style.ok_color.empty()) {
         return color_value(style.ok_color, mono);
     }
-    if (source && source->judgement == ToolJudgement::NG && !style.ng_color.empty()) {
+    if (judgement == ToolJudgement::NG && !style.ng_color.empty()) {
         return color_value(style.ng_color, mono);
     }
     return color_value(style.color.empty() ? *parameter(call, "color").as_string() : style.color, mono);
+}
+
+template<class Points, class Position>
+Check draw_path(cv::Mat& canvas, const ImageHandle& base, const Points& points, Position position,
+                bool connected, bool closed, const Stroke& stroke)
+{
+    constexpr int fractional_bits = 4;
+    std::vector<cv::Point> vertices;
+    if (connected) { vertices.reserve(points.size()); }
+    for (const auto& entry : points) {
+        auto projected = point(position(entry), base, fractional_bits);
+        if (auto* error = std::get_if<Diagnostic>(&projected)) { return std::move(*error); }
+        const auto p = std::get<cv::Point>(projected);
+        if (connected) { vertices.push_back(p); }
+        else { cv::line(canvas, p, p, stroke.color, stroke.thickness, stroke.line_type, fractional_bits); }
+    }
+    if (!vertices.empty()) {
+        cv::polylines(canvas, vertices, closed, stroke.color, stroke.thickness, stroke.line_type, fractional_bits);
+    }
+    return std::monostate{};
+}
+
+Check draw_blob_layer(cv::Mat& canvas, const ImageHandle& base, std::string_view layer, const DataValue& list,
+                      const InvocationContextData& call, const DisplayItemStyle& style, int thickness, int line_type)
+{
+    static const auto expected = DataType::list(blob_analysis_item_type());
+    if (list.type() != expected) { return invalid("Blob analysis layers require BlobItem v1.", ErrorCode::TypeMismatch); }
+    for (const auto& item : *list.elements()) {
+        const BlobOverlay geometry{item};
+        auto color = item_color(call, style, geometry.judgement(), canvas.channels() == 1);
+        if (auto* error = std::get_if<Diagnostic>(&color)) { return std::move(*error); }
+        const Stroke stroke{std::get<cv::Scalar>(color), thickness, line_type};
+        Check drawn;
+        if (layer == "blob_centroids") {
+            drawn = draw_point(canvas, base, geometry.centroid(), stroke);
+        } else if (layer == "blob_aabbs") {
+            drawn = draw_box(canvas, base, geometry.bounds(), stroke);
+        } else if (layer == "blob_boxes") {
+            drawn = draw_path(canvas, base, geometry.corners(), std::identity{}, true, true, stroke);
+        } else {
+            drawn = visit_blob_contours(geometry.contours(), [&](const auto& points, bool connected, bool closed) {
+                return draw_path(canvas, base, points, [](const DataValue& value) -> const Point2D& { return *value.as_point2d(); },
+                                 connected, closed, stroke);
+            });
+        }
+        if (auto* error = std::get_if<Diagnostic>(&drawn)) { return std::move(*error); }
+    }
+    return std::monostate{};
 }
 
 Check draw_shapes(cv::Mat& canvas, const ImageHandle& base, const InvocationContextData& call, double line_ratio,
@@ -261,16 +312,21 @@ Check draw_shapes(cv::Mat& canvas, const ImageHandle& base, const InvocationCont
             const auto* source = source_style(call, port.id, index);
             const DisplayItemStyle defaults{{}, {}, port.id.text() == "masks" ? 35 : 100, 1};
             const auto& style = source && source->style ? *source->style : defaults;
-            auto color = item_color(call, style, source, canvas.channels() == 1);
-            if (const auto* error = std::get_if<Diagnostic>(&color)) {
-                return *error;
-            }
             const int thickness = std::clamp(cvRound(line_ratio * style.thickness), 1, 255);
-            // Legacy masks use the original mask boundary at every global line scale.
-            const Stroke stroke{std::get<cv::Scalar>(color),
-                                port.id.text() == "masks" && style.thickness == 1 ? 1 : thickness, line_type};
             cv::Mat layer = style.opacity == 100 ? canvas : canvas.clone();
-            auto drawn = draw_item(layer, base, port.id.text(), (*sources)[index], stroke);
+            const auto& value = (*sources)[index];
+            Check drawn;
+            if (port.id.text().starts_with("blob_")) {
+                drawn = draw_blob_layer(layer, base, port.id.text(), value, call, style, thickness, line_type);
+            } else {
+                auto color = item_color(call, style, source ? source->judgement : ToolJudgement::NotEvaluated,
+                                        canvas.channels() == 1);
+                if (const auto* error = std::get_if<Diagnostic>(&color)) { return *error; }
+                // Legacy masks use the original mask boundary at every global line scale.
+                const Stroke stroke{std::get<cv::Scalar>(color),
+                                    port.id.text() == "masks" && style.thickness == 1 ? 1 : thickness, line_type};
+                drawn = draw_item(layer, base, port.id.text(), value, stroke);
+            }
             if (const auto* error = std::get_if<Diagnostic>(&drawn)) {
                 return *error;
             }
@@ -396,7 +452,8 @@ core::Result<core::ImageFrame> render(const core::InvocationContextData& call, c
                                       *parameter(call, "text_ng_color").as_string(), number("text_opacity"),
                                       number("text_thickness"), *parameter(call, "text_color").as_string()};
     const auto text_id = std::get<ParameterId>(SchemaIdFactory::parse<ParameterId>("text"));
-    auto color = item_color(call, text_style, source_style(call, text_id, 0), mono);
+    const auto* text_source = source_style(call, text_id, 0);
+    auto color = item_color(call, text_style, text_source ? text_source->judgement : ToolJudgement::NotEvaluated, mono);
     if (auto* error = std::get_if<Diagnostic>(&color)) {
         return *error;
     }

@@ -144,7 +144,7 @@ struct OverlayLayer {
     core::DisplayItemStyle style;
     bool operator==(const OverlayLayer&) const = default;
 };
-struct ThresholdDisplay {
+struct RegionDisplay {
     OverlayLayer detection{true, {{}, {}, 100, 2, "#FFD155"}};
     OverlayLayer shields{true, {{}, {}, 100, 2, "#FB7C87"}};
     OverlayLayer mask{true, {{}, {}, 39, 1, "#10D3A6"}};
@@ -152,7 +152,18 @@ struct ThresholdDisplay {
     std::string caption;
     int font_size{16}, text_x{}, text_y{};
     std::optional<IndexOutputReference> text_x_source{}, text_y_source{};
-    bool operator==(const ThresholdDisplay&) const = default;
+    bool operator==(const RegionDisplay&) const = default;
+};
+using ThresholdDisplay = RegionDisplay;
+struct BlobDisplay {
+    RegionDisplay region{};
+    OverlayLayer bounds{true, {{}, {}, 100, 1, "#7BC2FF"}};
+    OverlayLayer rotated_box{false, {{}, {}, 100, 1, "#FFD155"}};
+    OverlayLayer centroid{true, {{}, {}, 100, 2, "#7BC2FF"}};
+    OverlayLayer contours{true, {{}, {}, 100, 1, "#10D3A6"}};
+    OverlayLayer labels{false, {{}, {}, 100, 1, "#FFFFFF"}};
+    std::string label_template{"{ordinal} · {area} px²"};
+    bool operator==(const BlobDisplay&) const = default;
 };
 struct NodePlacement {
     core::NodeId node;
@@ -160,7 +171,18 @@ struct NodePlacement {
     double y;
     ClassPalette class_palette{};
     std::optional<ThresholdDisplay> threshold_display{};
+    std::optional<BlobDisplay> blob_display{};
 };
+template<class Visitor>
+void visit_display_coordinates(NodePlacement& placement, Visitor visit)
+{
+    const auto coordinates = [&](RegionDisplay& display) {
+        if (display.text_x_source) { visit(*display.text_x_source); }
+        if (display.text_y_source) { visit(*display.text_y_source); }
+    };
+    if (placement.threshold_display) { coordinates(*placement.threshold_display); }
+    if (placement.blob_display) { coordinates(placement.blob_display->region); }
+}
 struct WorkflowLayout { core::WorkflowId workflow; std::vector<NodePlacement> nodes; };
 inline constexpr std::uint32_t solution_graph_manifest_version = 2;
 struct WorkflowControlLink {

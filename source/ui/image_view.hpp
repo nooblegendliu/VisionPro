@@ -1,4 +1,5 @@
 #pragma once
+#include "blob_graphics.hpp"
 
 #include <visionpro/core/geometry.hpp>
 #include <visionpro/core/value.hpp>
@@ -54,6 +55,10 @@ public:
         bool bounds = true, bool centers = true);
     [[nodiscard]] core::Result<std::monostate> append_geometry(const core::DataValue& value);
     void set_roi_visible(bool visible);
+    BlobGraphics& blob_graphics() { return blob_graphics_; }
+    core::Result<std::monostate> append_blob_layer(const workflow::NodeResult& result, std::string_view layer);
+    void clear_blob_layers();
+    core::Result<std::monostate> set_shields(std::span<const core::RegionSource> shields);
     [[nodiscard]] core::Result<std::monostate> set_threshold_display(const workflow::ThresholdDisplay& display, bool ok,
         std::optional<QPointF> caption_position = {});
     void clear_image(bool retain_view = false);
@@ -117,6 +122,8 @@ private:
     bool roi_visible_{true};
     bool display_ok_{true};
     QPolygonF blob_centroids_;
+    BlobGraphics blob_graphics_;
+    std::vector<BlobGraphics> extra_blobs_;
     bool fit_on_resize_{true};
     double fitted_scale_{1};
     std::optional<QPoint> sampled_pixel_;

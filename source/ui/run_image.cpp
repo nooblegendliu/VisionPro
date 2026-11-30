@@ -310,6 +310,13 @@ std::optional<double> caption_coordinate(const RunHandle& run, const InvocationK
 }
 } // namespace
 
+std::optional<ImageHandle> blob_input_image(const RunHandle& run, const InvocationKey& invocation)
+{
+    const auto traced = traced_input_image(run, invocation, "image");
+    const auto* input = std::get_if<TracedImage>(&traced);
+    return input ? std::optional{input->image} : std::nullopt;
+}
+
 std::vector<WorkspaceImageSource> workspace_image_sources(const RunHandle& run, const NodeResult& selected)
 {
     std::vector<WorkspaceImageSource> sources;
@@ -323,6 +330,17 @@ std::vector<WorkspaceImageSource> workspace_image_sources(const RunHandle& run, 
         auto name = QString::fromStdString(node->name);
         if (upstream) { name.prepend(QStringLiteral("来源图 · ")); }
         const auto* tool = std::get_if<ToolConfiguration>(&node->configuration);
+        if (is_blob_analysis(node) && !referenced) {
+            sources.push_back({result.identity, {}, name + QObject::tr(" · 实际输入"), upstream});
+            for (const auto& [id, label] : {std::pair{"binary_image", "二值图"}, {"blob_image", "Blob 图"}, {"mask_image", "区域掩膜"}}) {
+                const auto port = source_key<OutputId>(id);
+                const auto* slot = record.output(port);
+                const auto published = slot && std::holds_alternative<DataValue>(slot->content);
+                sources.push_back({result.identity, port, name + QStringLiteral(" · ") + QObject::tr(label)
+                    + (published ? QString{} : QObject::tr("（未启用或未产出）")), upstream});
+            }
+            return;
+        }
         if (version_one_tool(tool, "visionpro.image.blob") || version_one_tool(tool, "visionpro.measure.color_mean")) {
             sources.push_back({result.identity, {}, name + QStringLiteral(" · 检测图"), upstream});
             return;
@@ -398,7 +416,8 @@ Result<QImage> workspace_thumbnail(const RunHandle& run, const WorkspaceImageSou
         const bool blob = version_one_tool(tool, "visionpro.image.blob");
         auto traced = traced_input_image(run, source.result.invocation, blob ? "binary" : "image");
         if (const auto* error = std::get_if<Diagnostic>(&traced)) { return *error; }
-        return sample_thumbnail(std::get<TracedImage>(traced).image, blob ? nullptr : mask(), nullptr);
+        const bool analysis = version_one_tool(tool, "visionpro.locate.blob_analysis");
+        return sample_thumbnail(std::get<TracedImage>(traced).image, blob || analysis ? nullptr : mask(), nullptr);
     }
     const auto available = available_output(record->output(*source.output));
     if (const auto* error = std::get_if<Diagnostic>(&available)) { return *error; }
@@ -434,6 +453,30 @@ Result<std::monostate> show_run_image(ImagePanel& panel, const RunHandle& run, c
     const auto& selected = std::get<std::optional<NodeResult>>(queried);
     if (!selected) { return issue(ErrorCode::InputUnavailable, "The selected invocation has no published result."); }
     const auto* tool = run_tool(run, invocation.node);
+    if (version_one_tool(tool, "visionpro.locate.blob_analysis") && (!exact_port || output)) {
+        Result<std::monostate> shown;
+        if (!output) {
+            const auto input = traced_input_image(run, invocation, "image");
+            if (const auto* failure = std::get_if<Diagnostic>(&input)) { return *failure; }
+            const auto& traced = std::get<TracedImage>(input);
+            shown = panel.present_image(traced.image,
+                {run.identity().snapshot.session, run.identity().workflow, invocation.node, traced.source}, &*selected, nullptr);
+        } else if (output->text() == "roi_mask") {
+            const auto mask = available_output(selected->output(*output));
+            if (const auto* failure = std::get_if<Diagnostic>(&mask)) { return *failure; }
+            const auto& pixels = std::get<DataValue>(mask).as_raster_mask()->pixels;
+            shown = panel.present_image(pixels, {run.identity().snapshot.session, run.identity().workflow, invocation.node, *output}, &*selected, nullptr);
+        } else {
+            if (!selected->output(*output)) { return issue(ErrorCode::InputUnavailable, "此调用未启用所选图像输出。"); }
+            shown = panel.present_result(*selected, *output, &*selected, nullptr);
+        }
+        if (std::holds_alternative<Diagnostic>(shown)) { return shown; }
+        const auto& layout = display_config ? *display_config : run.request().snapshot().solution();
+        return panel.set_blob_display(layout, *selected,
+            [run, invocation, frame = panel.frame()->coordinate_frame()](const IndexOutputReference& source) {
+                return caption_coordinate(run, invocation, source, frame);
+            });
+    }
     const bool blob = version_one_tool(tool, "visionpro.image.blob");
     if (!exact_port && (blob || version_one_tool(tool, "visionpro.measure.color_mean"))) {
         if (output) {

@@ -327,6 +327,13 @@ ModuleHistoryPanel::RunSummary ModuleHistoryPanel::summarize(const RunHandle& ru
                             else if (out.id.text() == "file_name" && v->as_string()) { data << QString::fromUtf8(*v->as_string()); }
                         }
                         row.cells[Summary] = data.isEmpty() ? execution_status_text(published.status) : data.join(QStringLiteral(" · "));
+                    } else if (is_blob_analysis(definition) && published.status == ExecutionStatus::Succeeded) {
+                        const auto integer = [&](std::string_view name) {
+                            const auto* slot = (*record)->output(source_key<OutputId>(name));
+                            return *std::get<DataValue>(slot->content).as_int64();
+                        };
+                        row.cells[Summary] = tr("候选 %1 · 筛选通过 %2 · 输出 %3")
+                            .arg(integer("candidate_count")).arg(integer("eligible_count")).arg(integer("count"));
                     } else if (is_image_output(definition)) {
                         QStringList files;
                         for (const auto& out : published.outputs) {

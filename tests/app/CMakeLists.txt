@@ -37,7 +37,10 @@ if(Python3_Interpreter_FOUND)
         add_test(NAME app.image_binarization_save COMMAND "${Python3_EXECUTABLE}" -B
             "${CMAKE_CURRENT_SOURCE_DIR}/image_binarization_tests.py"
             $<TARGET_FILE:visionpro_cli> "${PROJECT_SOURCE_DIR}/samples/image-binarization")
-        set_tests_properties(app.image_binarization_save PROPERTIES TIMEOUT 90
+        add_test(NAME app.blob_analysis COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/blob_analysis_tests.py"
+            $<TARGET_FILE:visionpro_cli> "${PROJECT_SOURCE_DIR}/samples/blob-analysis")
+        set_tests_properties(app.image_binarization_save app.blob_analysis PROPERTIES TIMEOUT 90
             ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:opencv_core>")
         foreach(mode IN ITEMS local package ftp)
             add_test(NAME app.image_output_${mode} COMMAND "${Python3_EXECUTABLE}" -B

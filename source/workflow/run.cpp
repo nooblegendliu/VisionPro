@@ -69,12 +69,14 @@ Result<RunRequest> RunRequest::create(const ConfigSnapshot& snapshot, RunTarget 
         return contextualize(std::move(*failure));
     }
     const PublicInterface* public_interface = &workflow->interface;
+    const Node* independent_node = nullptr;
     const std::vector<core::InputDescriptor>* schema = &public_interface->inputs;
     if (const auto* node_target = std::get_if<NodeTarget>(&target)) {
         const auto* node = find_node(*workflow, node_target->node);
         if (!node || !node->enabled) {
             return contextualize(error(ErrorCode::InvalidRunRequest, "Independent target node is absent or disabled."));
         }
+        independent_node = node;
         // Disabled containing groups cannot be bypassed by targeting a child.
         auto child = node->id;
         std::set<core::NodeId> ancestors{child};
@@ -139,6 +141,13 @@ Result<RunRequest> RunRequest::create(const ConfigSnapshot& snapshot, RunTarget 
             auto* failure = std::get_if<Diagnostic>(&checked)) {
             failure->location.input = declaration.id;
             return contextualize(*failure);
+        }
+        if (!declaration.binding.accepts_bound_value(*value)
+            && (origin == InputOrigin::Provided || (independent_node && std::ranges::find(independent_node->bindings,
+                BindingTarget{declaration.id}, &Binding::target) != independent_node->bindings.end()))) {
+            auto failure = error(ErrorCode::InputUnavailable, "The bound input requires a value for this run.");
+            failure.location.input = declaration.id;
+            return contextualize(std::move(failure));
         }
         fixed.push_back({declaration.id, *value, origin});
     }

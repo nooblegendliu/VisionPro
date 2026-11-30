@@ -24,6 +24,12 @@ inline bool is_image_output(const workflow::Node* node)
     return tool && tool->type.text() == "visionpro.image.output";
 }
 
+inline bool is_blob_analysis(const workflow::Node* node)
+{
+    const auto* tool = node ? std::get_if<workflow::ToolConfiguration>(&node->configuration) : nullptr;
+    return tool && tool->type.text() == "visionpro.locate.blob_analysis" && tool->config_version == 1;
+}
+
 inline bool is_image_threshold(const workflow::ToolConfiguration* tool)
 {
     return tool && tool->type.text() == "visionpro.image.threshold"

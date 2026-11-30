@@ -45,6 +45,9 @@ public:
     using CoordinateReader = std::function<std::optional<double>(const workflow::IndexOutputReference&)>;
     [[nodiscard]] core::Result<std::monostate> set_threshold_display(const workflow::Solution& draft, bool ok,
         CoordinateReader coordinate);
+    [[nodiscard]] core::Result<std::monostate> set_blob_display(const workflow::Solution& draft,
+        const workflow::NodeResult& result, CoordinateReader coordinate);
+    void select_blob(std::optional<workflow::ResultIdentity> identity, int row);
     [[nodiscard]] core::Result<std::monostate> set_overlays(const std::optional<core::RegionDefinition>& region,
         const std::optional<core::RasterMask>& mask);
     [[nodiscard]] core::Result<std::monostate> present_result(const workflow::NodeResult& image_result,
@@ -88,6 +91,9 @@ private:
     std::optional<std::pair<core::WorkflowId, core::NodeId>> class_producer_;
     struct ThresholdPresentation { bool ok; CoordinateReader coordinate; };
     std::optional<ThresholdPresentation> threshold_presentation_;
+    std::optional<workflow::NodeResult> blob_result_;
+    std::optional<workflow::ResultIdentity> selected_blob_result_;
+    int selected_blob_row_{-1};
     workflow::ClassPalette palette_;
     std::optional<core::ImageHandle> frame_;
     std::optional<RunImageSource> source_;

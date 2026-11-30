@@ -622,6 +622,9 @@ template<class Target> BindingResolution Resolution::resolve(const Target& descr
         ? DataValue::list(*descriptor.type.element_type(), values) : Result<DataValue>{values.front()};
     if (const auto* diagnostic = std::get_if<Diagnostic>(&result)) { return failure({*diagnostic, {}}); }
     const auto& value = std::get<DataValue>(result);
+    if (!defaulted && !descriptor.binding.accepts_bound_value(value)) {
+        return failure({error(ErrorCode::InputUnavailable, "The configured binding requires a value in this invocation."), {}});
+    }
     for (auto checked : {detail::validate_runtime_value(descriptor.type, descriptor.constraints, value),
         detail::validate_runtime_domain(value, snapshot_.solution(), descriptor.semantics, tool_, true)}) {
         if (const auto* diagnostic = std::get_if<Diagnostic>(&checked)) { return failure({*diagnostic, {}}); }
