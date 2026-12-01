@@ -49,6 +49,7 @@
 #include <QSpinBox>
 #include <QStatusBar>
 #include <QTabBar>
+#include <QTableView>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QTimer>
@@ -196,6 +197,7 @@ private Q_SLOTS:
     void edits_threshold_inline_then_binds_output();
     void configures_binarization_methods_and_default_roi();
     void configures_blob_analysis();
+    void edits_and_subscribes_condition_rows();
     void preserves_full_width_values_and_defaults();
     void locates_diagnostic_field_data();
     void locates_diagnostic_field();
@@ -665,6 +667,113 @@ void InspectorTests::configures_binarization_methods_and_default_roi()
     QTRY_VERIFY(inspector.findChild<QPushButton*>("thresholdTextX.fixed"));
     inspector.findChild<QPushButton*>("thresholdTextX.fixed")->click();
     QTRY_VERIFY(!display()->text_x_source);
+}
+
+void InspectorTests::edits_and_subscribes_condition_rows()
+{
+    auto tools = take(app::make_tool_registry());
+    auto draft = canvas_example();
+    auto& flow = draft.workflows.front();
+    const auto flow_id = flow.id;
+    flow.interface.inputs.push_back({key<InputId>("counts"), "多项计数", DataType::list(DataType::integer())});
+    flow.interface.inputs.push_back({key<InputId>("reading"), "浮点测量", DataType::optional(DataType::real())});
+    ControlGraphModel model(std::move(draft), flow_id, tools);
+    ControlScene canvas(model);
+    QVERIFY(canvas.add_tool(key<ToolTypeId>("visionpro.logic.condition_detection"), {50, 50}));
+    const auto node_id = canvas.selected_nodes().front();
+    EditorInspector inspector(model, canvas, tools);
+    inspector.resize(520, 610);
+    inspector.pin(NodeTarget{flow_id, node_id});
+    inspector.show();
+    auto* tabs = inspector.findChild<QTabBar*>("moduleConfigTabs");
+    QCOMPARE(tabs->tabText(0), QStringLiteral("基本参数"));
+    QCOMPARE(tabs->tabText(1), QStringLiteral("结果显示"));
+    QVERIFY(!tabs->isTabVisible(2));
+    const auto current = [&] { return inspector.findChild<QTableView*>("conditionTable"); };
+    const auto add = [&] { inspector.findChild<QPushButton*>("conditionAdd")->click(); };
+    const auto sync = [&] {
+        QCoreApplication::processEvents(); // Qt queues commitData after Return in an item delegate.
+        inspector.refresh();               // Read back the command's persisted draft.
+    };
+    const auto edit = [&](int row, int column, const QString& text) {
+        auto* table = current();
+        const auto index = table->model()->index(row, column);
+        table->setCurrentIndex(index);
+        table->edit(index);
+        auto* field = table->findChild<QLineEdit*>();
+        if (!field) { return false; }
+        field->setText(text);
+        QTest::keyClick(field, Qt::Key_Return);
+        sync();
+        return current()->model()->index(row, column).data().toString() == text;
+    };
+    const auto subscribe = [&](const QString& name, const QString& path) {
+        return exercise_dialog(inspector, *inspector.findChild<QPushButton*>("conditionSubscribe"), {[&](QDialog& dialog) {
+            auto* source = dialog.findChild<QComboBox*>("bindingSource");
+            if (!source || !select_choice(*source, name, true)) { return static_cast<QPushButton*>(nullptr); }
+            dialog.findChild<QLineEdit*>("bindingSelector")->setText(path);
+            return accept_button(dialog);
+        }});
+    };
+    QCOMPARE(current()->model()->rowCount(), 0);
+    add();
+    QTRY_COMPARE(current()->model()->rowCount(), 1);
+    const auto id = current()->model()->index(0, 0).data(Qt::UserRole).toString();
+    const auto integer = key<InputId>(id.toStdString());
+    QVERIFY(edit(0, 1, QStringLiteral("检测计数")));
+    QVERIFY(edit(0, 4, QStringLiteral("9223372036854775807")));
+    QVERIFY(edit(0, 3, QStringLiteral("9007199254740993")));
+    const auto count = subscribe(QStringLiteral("多项计数"), QStringLiteral("0"));
+    QVERIFY2(count.isEmpty(), qPrintable(count));
+    sync();
+    const auto* binding = binding_for(model, node_id, integer);
+    QVERIFY(binding && binding->conversion == ConversionKind::WrapOptional);
+    const auto& input = std::get<ScopedInputReference>(binding->sources.front());
+    QCOMPARE(input.input.text(), std::string_view("counts"));
+    QCOMPARE(std::get<ElementSelection>(input.selector.at(0)).index, std::size_t{0});
+
+    inspector.findChild<QComboBox*>("conditionType")->setCurrentIndex(1);
+    add();
+    QTRY_COMPARE(current()->model()->rowCount(), 2);
+    QCOMPARE(current()->currentIndex().row(), 1);
+    const auto real = key<InputId>(current()->currentIndex().data(Qt::UserRole).toString().toStdString());
+    QVERIFY(edit(1, 4, QStringLiteral("1.0000000000000002")));
+    const auto reading = subscribe(QStringLiteral("浮点测量"), {});
+    QVERIFY2(reading.isEmpty(), qPrintable(reading));
+    sync();
+    const auto* optional = binding_for(model, node_id, real);
+    QVERIFY(optional && optional->conversion == ConversionKind::Exact);
+
+    inspector.findChild<QComboBox*>("conditionMode")->setCurrentIndex(1);
+    sync();
+    QCOMPARE(source_enum(*find_node(model.draft().workflows.front(), node_id), "judge_mode", "All"), std::string_view("Any"));
+    QVERIFY(inspector.focus_condition(id));
+    const int before_delete = canvas.undoStack().index();
+    inspector.findChild<QPushButton*>("conditionRemove")->click();
+    QTRY_COMPARE(current()->model()->rowCount(), 1);
+    QCOMPARE(canvas.undoStack().index(), before_delete + 1);
+    QVERIFY(!binding_for(model, node_id, integer));
+    QVERIFY(binding_for(model, node_id, real));
+    canvas.undoStack().undo();
+    QTRY_COMPARE(current()->model()->rowCount(), 2);
+    QVERIFY(binding_for(model, node_id, integer));
+    QCOMPARE(current()->model()->index(0, 3).data().toString(), QStringLiteral("9007199254740993"));
+    const auto type_cell = current()->model()->index(0, 0);
+    QVERIFY(current()->model()->setData(type_cell, QStringLiteral("float")));
+    sync();
+    QCOMPARE(current()->model()->index(0, 0).data(Qt::UserRole).toString(), id);
+    QCOMPARE(current()->model()->index(0, 1).data().toString(), QStringLiteral("检测计数"));
+    QCOMPARE(current()->model()->index(0, 4).data().toString(), QStringLiteral("0"));
+    QVERIFY(!binding_for(model, node_id, integer));
+    canvas.undoStack().undo();
+    sync();
+    QVERIFY(binding_for(model, node_id, integer));
+    tabs->setCurrentIndex(1);
+    auto* check = inspector.findChild<QCheckBox*>("conditionText");
+    QVERIFY(check->isVisible() && check->isChecked());
+    check->click();
+    const auto* placement = find_placement(model.draft(), flow_id, node_id);
+    QVERIFY(placement && placement->condition_display && !placement->condition_display->text.visible);
 }
 
 void InspectorTests::configures_blob_analysis()

@@ -43,6 +43,38 @@ void layer(QFormLayout& form, const QString& label, const QString& id, const Dis
 
 }
 
+void condition_display_settings(QVBoxLayout& page, const workflow::ConditionDisplay& display,
+    const std::function<void(const ConditionDisplayChange&)>& edit)
+{
+    using workflow::ConditionDisplay;
+    auto* group = new QGroupBox(QObject::tr("文本显示"), page.parentWidget());
+    auto* form = new QFormLayout(group);
+    form->setRowWrapPolicy(QFormLayout::WrapLongRows);
+    page.addWidget(group);
+    layer(*form, QObject::tr("综合结果"), "conditionText", display, &ConditionDisplay::text, false, edit);
+    auto* prefix = new QLineEdit(QString::fromStdString(display.prefix), group);
+    prefix->setObjectName("conditionPrefix");
+    form->addRow(QObject::tr("文本前缀"), prefix);
+    QObject::connect(prefix, &QLineEdit::editingFinished, prefix, [prefix, edit] {
+        if (!prefix->isModified()) { return; }
+        prefix->setModified(false);
+        edit([&](ConditionDisplay& target) { target.prefix = prefix->text().toStdString(); });
+    });
+    const auto number = [&](const QString& label, int ConditionDisplay::*member, int minimum, int maximum) {
+        auto* field = new QSpinBox(group);
+        field->setKeyboardTracking(false);
+        field->setRange(minimum, maximum);
+        field->setValue(display.*member);
+        form->addRow(label, field);
+        QObject::connect(field, &QSpinBox::valueChanged, field, [edit, member](int value) {
+            edit([&](ConditionDisplay& target) { target.*member = value; });
+        });
+    };
+    number(QObject::tr("字号"), &ConditionDisplay::font_size, 1, 512);
+    number(QObject::tr("位置 X（px）"), &ConditionDisplay::text_x, 0, std::numeric_limits<int>::max());
+    number(QObject::tr("位置 Y（px）"), &ConditionDisplay::text_y, 0, std::numeric_limits<int>::max());
+}
+
 void threshold_display_settings(QVBoxLayout& page, const workflow::ThresholdDisplay& display, bool geometry_roi,
     const CoordinatePicker& pick, const std::function<QString(const workflow::IndexOutputReference&)>& source_label,
     const std::function<void(const ThresholdDisplayChange&)>& edit, const workflow::BlobDisplay* blob,

@@ -31,6 +31,7 @@ public:
     const std::optional<workflow::NodeTarget>& pinned_node() const noexcept { return pinned_; }
     void refresh();
     bool focus_diagnostic_field(const core::DiagnosticLocation& location);
+    bool focus_condition(const QString& input);
 
 private:
     void queue_refresh();

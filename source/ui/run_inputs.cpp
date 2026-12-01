@@ -147,6 +147,15 @@ void image_controls(InputControls& field, QWidget* owner, QVBoxLayout& layout, c
     }
 }
 
+TypeKind editor_kind(const DataType& type)
+{
+    if (type.kind() == TypeKind::Optional) {
+        const auto element = type.element_type()->kind();
+        if (element == TypeKind::Int64 || element == TypeKind::Float64) { return element; }
+    }
+    return type.kind();
+}
+
 InputControls add_input(QWidget* parent, QFormLayout& form, const workflow::Solution& solution,
     const InputDescriptor& input, std::span<const PixelFormat> formats, bool sdk_sample)
 {
@@ -158,7 +167,7 @@ InputControls add_input(QWidget* parent, QFormLayout& form, const workflow::Solu
     auto* editors = new QVBoxLayout(entry);
     editors->setContentsMargins(0, 0, 0, 0);
 
-    const auto kind = input.type.kind();
+    const auto kind = editor_kind(input.type);
     const auto name = QStringLiteral("runInputValue.") + text(input.id.text());
     if (kind == TypeKind::Image) {
         image_controls(field, entry, *editors, solution, formats, sdk_sample);
@@ -222,15 +231,21 @@ Result<DataValue> checked_scalar(const InputDescriptor& input, T value, ConfigFa
 {
     Result<ConfigValue> configured = configure(value);
     if (const auto* failure = std::get_if<Diagnostic>(&configured)) { return *failure; }
-    auto checked = validate_input_value(input, std::get<ConfigValue>(configured));
+    auto scalar = std::get<ConfigValue>(std::move(configured));
+    const bool optional = input.type.kind() == TypeKind::Optional;
+    auto checked = validate_input_value(input, optional ? ConfigValue::some(scalar) : scalar);
     if (const auto* failure = std::get_if<Diagnostic>(&checked)) { return *failure; }
-    return materialize(value);
+    Result<DataValue> data = materialize(value);
+    if (optional) {
+        if (auto* actual = std::get_if<DataValue>(&data)) { return DataValue::some(*actual); }
+    }
+    return data;
 }
 
 Result<DataValue> scalar_input(const InputControls& field)
 {
     const auto& input = field.descriptor;
-    switch (input.type.kind()) {
+    switch (editor_kind(input.type)) {
     case TypeKind::Bool: {
         auto* widget = static_cast<QComboBox*>(field.value);
         if (widget->currentIndex() < 0) { return invalid_input("请选择布尔值。"); }

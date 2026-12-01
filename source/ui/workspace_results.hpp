@@ -14,11 +14,13 @@ class QDockWidget;
 class QLabel;
 class QMenu;
 class QTabBar;
+class QTableView;
 class QTreeWidget;
 
 namespace visionpro::ui {
 
 class BlobResultModel;
+class ConditionResultModel;
 class ImagePanel;
 class ImageComparison;
 class ModuleHistoryPanel;
@@ -37,6 +39,7 @@ signals:
     void view_changed();
     void source_preview_requested(const core::OutputId& output);
     void source_variable_requested(core::WorkflowId flow, core::NodeId node, core::OutputId output, QString field_name);
+    void condition_requested(core::WorkflowId flow, core::NodeId node, QString condition_id);
 
 private:
     using Port = std::pair<core::NodeId, core::OutputId>;
@@ -53,8 +56,11 @@ private:
     QLabel* current_;
     QWidget* blob_controls_;
     BlobResultModel* blob_model_;
+    ConditionResultModel* condition_model_;
+    QTableView* condition_table_;
     QLabel* help_;
     bool blob_outputs_{};
+    bool condition_outputs_{};
     QLabel* output_origin_;
     QTreeWidget* outputs_;
     QMenu* camera_variable_menu_;

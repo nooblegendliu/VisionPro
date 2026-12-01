@@ -734,12 +734,17 @@ Json encode_placement(const NodePlacement& placement)
             {"bounds", encode_layer(d.bounds)}, {"rotated_box", encode_layer(d.rotated_box)}, {"centroid", encode_layer(d.centroid)},
             {"contours", encode_layer(d.contours)}, {"labels", encode_layer(d.labels)}, {"label_template", d.label_template}};
     }
+    if (placement.condition_display) {
+        const auto& d = *placement.condition_display;
+        result["condition_display"] = {{"version", 1}, {"text", encode_layer(d.text)}, {"prefix", d.prefix},
+            {"font_size", d.font_size}, {"text_x", d.text_x}, {"text_y", d.text_y}};
+    }
     return result;
 }
 
 NodePlacement decode_placement(const Reader& reader)
 {
-    reader.object({"node", "x", "y", "class_palette", "threshold_display", "blob_display"});
+    reader.object({"node", "x", "y", "class_palette", "threshold_display", "blob_display", "condition_display"});
     NodePlacement placement{read_id<NodeId>(reader.field("node")), reader.field("x").number(), reader.field("y").number()};
     if (reader.contains("class_palette")) {
         const auto entries = reader.field("class_palette");
@@ -766,6 +771,14 @@ NodePlacement decode_placement(const Reader& reader)
         placement.blob_display = BlobDisplay{decode_region_display(d.field("region")), decode_layer(d.field("bounds")),
             decode_layer(d.field("rotated_box")), decode_layer(d.field("centroid")), decode_layer(d.field("contours")),
             decode_layer(d.field("labels")), std::string{d.field("label_template").text()}};
+    }
+    if (reader.contains("condition_display")) {
+        const auto d = reader.field("condition_display");
+        d.object({"version", "text", "prefix", "font_size", "text_x", "text_y"});
+        if (d.field("version").u32() != 1) { d.fail(ErrorCode::InvalidSolutionManifest, "Unknown condition display version."); }
+        placement.condition_display = ConditionDisplay{decode_layer(d.field("text")), std::string{d.field("prefix").text()},
+            display_integer(d.field("font_size"), 1, 512), display_integer(d.field("text_x"), 0, std::numeric_limits<int>::max()),
+            display_integer(d.field("text_y"), 0, std::numeric_limits<int>::max())};
     }
     return placement;
 }

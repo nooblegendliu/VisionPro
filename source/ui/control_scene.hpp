@@ -23,6 +23,7 @@ public:
     bool set_class_palette(const core::NodeId& node, workflow::ClassPalette palette);
     bool edit_threshold_display(core::WorkflowId flow, core::NodeId node, const std::function<void(workflow::ThresholdDisplay&)>& change);
     bool edit_blob_display(core::WorkflowId flow, core::NodeId node, const std::function<void(workflow::BlobDisplay&)>& change);
+    bool edit_condition_display(core::WorkflowId flow, core::NodeId node, const std::function<void(workflow::ConditionDisplay&)>& change);
     void set_editing_enabled(bool enabled);
     bool show_available_ports(const QtNodes::NodeGraphicsObject& node) const;
     bool add_workflow(std::string name);

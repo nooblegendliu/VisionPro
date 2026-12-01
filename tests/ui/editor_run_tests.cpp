@@ -1,4 +1,5 @@
 #include "control_scene.hpp"
+#include "condition_detection.hpp"
 #include "editor_window.hpp"
 #include "module_history_panel.hpp"
 #include "run_controller.hpp"
@@ -155,6 +156,7 @@ private slots:
     void runs_linked_solution_and_shows_delivery();
     void overview_links_only_its_own_children();
     void publishes_draft_and_isolates_debug();
+    void debugs_dynamic_condition_inputs();
     void runs_unsaved_absolute_resources();
     void selects_each_iteration_of_the_same_node();
     void runs_and_debugs_selected_group_with_public_inputs();
@@ -548,6 +550,37 @@ void EditorRunTests::selects_each_iteration_of_the_same_node()
             .arg(selected->scope.value()).arg(selected->invocation.value())));
         QVERIFY(details.toPlainText().contains(QStringLiteral("value = %1").arg(10 + i)));
     }
+}
+
+void EditorRunTests::debugs_dynamic_condition_inputs()
+{
+    const auto node = id<NodeId>();
+    const auto integer = key<InputId>("part_count"), real = key<InputId>("area");
+    const std::vector<tools::condition_detection::Row> rows{
+        {integer, "Int0", {}, IntegerRange{3, 3}}, {real, "Float0", {}, RealRange{60, 65}}};
+    Node condition{node, "条件检测", ToolConfiguration{key<ToolTypeId>(tools::condition_detection::tool_id), 1},
+        {{key<ParameterId>("conditions"), {take(tools::condition_detection::encode_rows(rows))}}}};
+    Workflow flow{id<WorkflowId>(), "Debug", {key<SchemaId>("test.condition.debug"), 1}, {condition}, {}, {}, {node}};
+    Solution draft{id<SolutionId>(), "Debug", infrastructure::solution_format_version, 1, {std::move(flow)}};
+    EditorWindow window(draft, take(app::make_tool_registry()));
+    window.show();
+    QVERIFY(scene(window).reveal_node(node));
+    QVERIFY(submit_dialog(action(window, "debugSelectedNode"), [](QDialog& dialog, QPushButton&) {
+        auto* count = dialog.findChild<QLineEdit*>("runInputValue.part_count");
+        auto* area = dialog.findChild<QLineEdit*>("runInputValue.area");
+        if (!count || !area) { return false; }
+        count->setText(QStringLiteral("3"));
+        area->setText(QStringLiteral("65.00000000000001"));
+        return true;
+    }));
+    auto& controller = *window.findChild<RunController*>();
+    QTRY_VERIFY(controller.can_start() && controller.runs().size() == 1);
+    const auto run = controller.runs().front();
+    QVERIFY(run.request().debug_state() == DebugStatePolicy::Isolated);
+    const auto result = take(run.inspect());
+    QVERIFY(result.status == ExecutionStatus::Succeeded && result.call_order == std::vector{node});
+    QCOMPARE(integer_output(run, node, key<OutputId>("module_status")), 1);
+    QCOMPARE(integer_output(run, node, key<OutputId>("result_int")), 0);
 }
 
 void EditorRunTests::publishes_draft_and_isolates_debug()

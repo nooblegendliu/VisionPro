@@ -48,6 +48,7 @@ public:
     [[nodiscard]] core::Result<std::monostate> set_blob_display(const workflow::Solution& draft,
         const workflow::NodeResult& result, CoordinateReader coordinate);
     void select_blob(std::optional<workflow::ResultIdentity> identity, int row);
+    void set_condition_result(const std::optional<workflow::NodeResult>& result, const workflow::Solution& layout);
     [[nodiscard]] core::Result<std::monostate> set_overlays(const std::optional<core::RegionDefinition>& region,
         const std::optional<core::RasterMask>& mask);
     [[nodiscard]] core::Result<std::monostate> present_result(const workflow::NodeResult& image_result,
@@ -63,7 +64,7 @@ public:
     void set_manual_view(bool manual);
     void clear_overlays();
     [[nodiscard]] core::Result<std::monostate> append_graphic(const workflow::NodeResult& source,
-        core::OutputId port, core::SchemaId item);
+        core::OutputId port, core::SchemaId item, const workflow::Solution& snapshot);
     void clear_frame(bool retain_view = false);
     void reset_view_source() { source_.reset(); }
 
@@ -75,6 +76,7 @@ signals:
 private:
     void describe_frame(const core::ImageHandle& image);
     void color_legend();
+    void update_condition_display(const workflow::Solution& layout);
     [[nodiscard]] core::Result<std::monostate> set_pixels(const core::ImageHandle& image,
         const std::optional<RunImageSource>& source, const QList<QRgb>& palette = {});
 
@@ -91,6 +93,8 @@ private:
     std::optional<std::pair<core::WorkflowId, core::NodeId>> class_producer_;
     struct ThresholdPresentation { bool ok; CoordinateReader coordinate; };
     std::optional<ThresholdPresentation> threshold_presentation_;
+    struct ConditionPresentation { workflow::NodeTarget target; bool ok; };
+    std::optional<ConditionPresentation> condition_presentation_;
     std::optional<workflow::NodeResult> blob_result_;
     std::optional<workflow::ResultIdentity> selected_blob_result_;
     int selected_blob_row_{-1};

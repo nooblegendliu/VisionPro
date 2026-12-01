@@ -5,6 +5,7 @@
 #include <cmath>
 #include <map>
 #include <set>
+#include <type_traits>
 #include <utility>
 
 namespace visionpro::core {
@@ -260,7 +261,26 @@ Check parameter_flags(const ParameterDescriptor& descriptor)
     if (descriptor.structural && descriptor.binding.time != BindingTime::SnapshotBuild) {
         return error(ErrorCode::InvalidDescriptor, "Structural parameters must be fixed while building the snapshot.");
     }
+    if (descriptor.validate_value && descriptor.binding.time != BindingTime::SnapshotBuild) {
+        return error(ErrorCode::InvalidDescriptor, "A configuration value validator requires a snapshot-time parameter.");
+    }
     return std::monostate{};
+}
+
+template <class Target>
+Check check_target_value(const Target& descriptor, const ConfigValue& value)
+{
+    auto checked = value_check(descriptor.type, descriptor.constraints, value);
+    if constexpr (std::is_same_v<Target, ParameterDescriptor>) {
+        if (std::holds_alternative<std::monostate>(checked) && descriptor.validate_value) {
+            checked = descriptor.validate_value(value);
+        }
+    }
+    if (auto* diagnostic = std::get_if<Diagnostic>(&checked)) {
+        if constexpr (std::is_same_v<Target, ParameterDescriptor>) { diagnostic->location.parameter = descriptor.id; }
+        else { diagnostic->location.input = descriptor.id; }
+    }
+    return checked;
 }
 
 template <class Target>
@@ -277,11 +297,7 @@ Check target_check(const Target& descriptor)
         return error(ErrorCode::InvalidDescriptor, "Required targets must not have defaults; non-required targets must declare defaults.", location(descriptor));
     }
     if (descriptor.default_value) {
-        auto result = value_check(descriptor.type, descriptor.constraints, *descriptor.default_value);
-        if (auto* diagnostic = std::get_if<Diagnostic>(&result)) {
-            diagnostic->location = location(descriptor);
-            return result;
-        }
+        return check_target_value(descriptor, *descriptor.default_value);
     }
     return std::monostate{};
 }
@@ -294,8 +310,7 @@ Result<ConfigValue> configured_value(const Target& descriptor, const std::option
     if (!selected) {
         return error(ErrorCode::MissingRequiredValue, "Target has no configured source; Optional type does not make its binding optional.", location(descriptor));
     }
-    if (auto checked = value_check(descriptor.type, descriptor.constraints, *selected); auto* failure = std::get_if<Diagnostic>(&checked)) {
-        failure->location = location(descriptor);
+    if (auto checked = check_target_value(descriptor, *selected); auto* failure = std::get_if<Diagnostic>(&checked)) {
         return *failure;
     }
     if (configured && !descriptor.binding.allow_bound_none && selected->type().kind() == TypeKind::Optional && !selected->optional_value()) {

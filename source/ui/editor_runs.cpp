@@ -518,6 +518,10 @@ void EditorWindow::present_workspace_image()
             empty(QString::fromStdString(failure->message));
             return;
         }
+        const auto* selected_flow = find_workflow(run->request().snapshot().solution(), run->identity().workflow);
+        if (selected_flow && is_condition_detection(find_node(*selected_flow, selected->data().identity.invocation.node))) {
+            images_->set_condition_result(selected, draft());
+        }
         showing_run_image_ = true;
         images_->set_provenance(QStringLiteral("轮次 %1 · 快照 %2 · %3 · 调用 %4")
             .arg(run->identity().run.value()).arg(run->identity().snapshot.snapshot.value())
@@ -542,7 +546,7 @@ void EditorWindow::start_run(std::optional<DebugStatePolicy> debug, std::optiona
     std::span<const PixelFormat> formats;
     const bool independent = debug.has_value();
     const bool isolated = debug == DebugStatePolicy::Isolated;
-    std::optional<ToolDescriptor> source_descriptor;
+    std::optional<ToolDescriptor> selected_descriptor;
     bool sdk_sample = false, delivered_frame = false;
     bool group_target = false;
     if (independent) {
@@ -560,9 +564,11 @@ void EditorWindow::start_run(std::optional<DebugStatePolicy> debug, std::optiona
                 report_error(QStringLiteral("The selected node requires an available tool and its exact configuration version."));
                 return;
             }
+            if (is_image_source(node) || is_condition_detection(node)) {
+                selected_descriptor = specialize_tool(*descriptor, *node);
+                descriptor = &*selected_descriptor;
+            }
             if (is_image_source(node)) {
-                source_descriptor = specialize_tool(*descriptor, *node);
-                descriptor = &*source_descriptor;
                 const auto source = source_enum(*node, "source_type", "Local");
                 sdk_sample = source == "SDK";
                 delivered_frame = source == "Camera" && source_enum(*node, "camera_input", "Acquire") == "Delivered";

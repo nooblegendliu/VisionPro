@@ -65,7 +65,8 @@ bool same_state(const std::optional<NodeStateDefinition>& left, const std::optio
 bool same_contract(const ToolDescriptor& left, const ToolDescriptor& right)
 {
     const auto same_parameter = [](const ParameterDescriptor& a, const ParameterDescriptor& b) {
-        return same_target(a, b) && a.subscribable == b.subscribable && a.structural == b.structural;
+        return same_target(a, b) && a.subscribable == b.subscribable && a.structural == b.structural
+            && a.validate_value == b.validate_value;
     };
     const auto same_resource = [](const ResourceRequirement& a, const ResourceRequirement& b) {
         return a.slot == b.slot && a.kind == b.kind && a.required == b.required && a.exclusive == b.exclusive;

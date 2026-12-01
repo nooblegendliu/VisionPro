@@ -384,7 +384,8 @@ void ControlScene::display_run(const std::optional<RunHandle>& run, std::optiona
                 label = call.skip_reason == NodeSkipReason::Disabled ? tr("已禁用") : execution_status_text(call.status);
                 const auto* flow = find_workflow(run->request().snapshot().solution(), run->identity().workflow);
                 const auto* definition = flow ? find_node(*flow, call.node) : nullptr;
-                if (is_image_output(definition) || is_blob_analysis(definition) || (is_image_threshold(definition)
+                if (is_image_output(definition) || is_blob_analysis(definition)
+                    || (is_condition_detection(definition) && call.status == ExecutionStatus::Succeeded) || (is_image_threshold(definition)
                         && source_enum(*definition, "method", "Hard") != "Legacy")) {
                     badge.completion = module_completion_code(call.status);
                     if (badge.completion) { label += tr(" · 状态 %1").arg(*badge.completion); }
@@ -466,6 +467,11 @@ bool ControlScene::edit_threshold_display(core::WorkflowId flow, core::NodeId no
 bool ControlScene::edit_blob_display(core::WorkflowId flow, core::NodeId node, const std::function<void(workflow::BlobDisplay&)>& change)
 {
     return edit_display(tr("修改 Blob 结果显示"), flow, node, &workflow::NodePlacement::blob_display, change);
+}
+
+bool ControlScene::edit_condition_display(core::WorkflowId flow, core::NodeId node, const std::function<void(workflow::ConditionDisplay&)>& change)
+{
+    return edit_display(tr("修改条件检测结果显示"), flow, node, &workflow::NodePlacement::condition_display, change);
 }
 
 template<class Display>

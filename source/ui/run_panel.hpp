@@ -15,6 +15,8 @@ namespace visionpro::ui {
 QString shared_value_text(const core::DataValue& value);
 QString shared_value_text(const core::ConfigValue& value);
 QString run_diagnostic_text(const core::Diagnostic& diagnostic);
+QString run_source_text(const workflow::SourceTrace& source);
+QString run_source_label(const workflow::SourceTrace& source, const workflow::Workflow* flow);
 QString execution_status_text(workflow::ExecutionStatus status);
 
 class RunPanel final : public QWidget {

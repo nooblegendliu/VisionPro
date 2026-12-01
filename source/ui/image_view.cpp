@@ -313,6 +313,40 @@ core::Result<std::monostate> ImageView::set_threshold_display(const workflow::Th
     return std::monostate{};
 }
 
+void ImageView::set_condition_display(const workflow::ConditionDisplay& display, std::optional<bool> ok)
+{
+    if (!image_ || !display.text.visible || !ok.has_value()) {
+        delete condition_caption_;
+        condition_caption_ = nullptr;
+        return;
+    }
+    if (!condition_caption_) {
+        condition_caption_ = scene()->addSimpleText({});
+        condition_caption_->setZValue(5);
+    }
+    style_condition_caption(*condition_caption_, display, *ok);
+}
+
+void ImageView::append_condition_display(const workflow::ConditionDisplay& display, bool ok)
+{
+    if (!image_ || !display.text.visible) { return; }
+    auto* label = scene()->addSimpleText({});
+    extra_captions_.push_back(label);
+    label->setZValue(5);
+    style_condition_caption(*label, display, ok);
+}
+
+void ImageView::style_condition_caption(QGraphicsSimpleTextItem& label, const workflow::ConditionDisplay& display, bool ok)
+{
+    label.setText(QString::fromStdString(display.prefix) + (ok ? QStringLiteral("OK") : QStringLiteral("NG")));
+    label.setBrush(overlay_color(display.text.style, "#FFFFFF", ok));
+    label.setOpacity(display.text.style.opacity / 100.0);
+    auto font = this->font();
+    font.setPixelSize(display.font_size);
+    label.setFont(font);
+    label.setPos(display.text_x + pixel_edge, display.text_y + pixel_edge);
+}
+
 core::Result<std::monostate> ImageView::set_overlays(
     const std::optional<core::RegionDefinition>& effective_region,
     const std::optional<core::RasterMask>& member_mask,
@@ -717,6 +751,9 @@ void ImageView::clear_overlays()
     mask_item_->setPixmap({});
     displayed_mask_.reset();
     (void)set_threshold_display({}, true);
+    set_condition_display({}, {});
+    qDeleteAll(extra_captions_);
+    extra_captions_.clear();
     inclusion_item_->setPath({});
     exclusions_item_->setPath({});
     blob_bounds_item_->setPath({});

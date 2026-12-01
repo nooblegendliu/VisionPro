@@ -165,6 +165,12 @@ struct BlobDisplay {
     std::string label_template{"{ordinal} · {area} px²"};
     bool operator==(const BlobDisplay&) const = default;
 };
+struct ConditionDisplay {
+    OverlayLayer text{true, {"#45B887", "#E85C61", 100, 1, {}}};
+    std::string prefix{"结果："};
+    int font_size{16}, text_x{}, text_y{};
+    bool operator==(const ConditionDisplay&) const = default;
+};
 struct NodePlacement {
     core::NodeId node;
     double x;
@@ -172,6 +178,7 @@ struct NodePlacement {
     ClassPalette class_palette{};
     std::optional<ThresholdDisplay> threshold_display{};
     std::optional<BlobDisplay> blob_display{};
+    std::optional<ConditionDisplay> condition_display{};
 };
 template<class Visitor>
 void visit_display_coordinates(NodePlacement& placement, Visitor visit)

@@ -1,5 +1,6 @@
 #include "workspace_results.hpp"
 #include "blob_result_model.hpp"
+#include "condition_result_model.hpp"
 #include "image_source_fields.hpp"
 
 #include "coordinate_text.hpp"
@@ -309,7 +310,7 @@ WorkspaceResults::WorkspaceResults(QDockWidget& upper, QDockWidget& lower, Image
     output_layout->addLayout(ref);
     connect(copy_ref, &QPushButton::clicked, this, [this] { QApplication::clipboard()->setText(reference_->text()); });
     connect(outputs_, &QTreeWidget::currentItemChanged, this, [this, copy_ref](QTreeWidgetItem* row) {
-        if (blob_outputs_ && row && row->parent()) {
+        if ((blob_outputs_ || condition_outputs_) && row && row->parent()) {
             QString path;
             for (auto* part = row; part && part->parent(); part = part->parent()) {
                 const auto key = part->data(0, Qt::UserRole).toString();
@@ -409,6 +410,32 @@ WorkspaceResults::WorkspaceResults(QDockWidget& upper, QDockWidget& lower, Image
     blob_layout->addWidget(table, 1);
     current_layout->addWidget(blob_controls_, 1);
     blob_controls_->hide();
+    condition_table_ = new QTableView(current_page);
+    condition_table_->setObjectName("conditionResults");
+    condition_table_->setAccessibleName(tr("所选调用的逐项条件结果"));
+    condition_table_->setToolTip(tr("双击或按 Enter 定位当前配置中的条件"));
+    condition_table_->setSelectionBehavior(QAbstractItemView::SelectRows);
+    condition_table_->setSelectionMode(QAbstractItemView::SingleSelection);
+    condition_table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    condition_table_->verticalHeader()->hide();
+    condition_model_ = new ConditionResultModel(condition_table_);
+    auto* condition_sort = new QSortFilterProxyModel(condition_table_);
+    condition_sort->setSortRole(Qt::UserRole);
+    condition_sort->setSourceModel(condition_model_);
+    condition_table_->setModel(condition_sort);
+    condition_table_->setSortingEnabled(true);
+    condition_table_->sortByColumn(-1, Qt::AscendingOrder);
+    condition_table_->horizontalHeader()->setDefaultSectionSize(80);
+    condition_table_->horizontalHeader()->setStretchLastSection(true);
+    connect(condition_table_, &QTableView::activated, this, [this, condition_sort](const QModelIndex& index) {
+        const auto id = condition_model_->condition_id(condition_sort->mapToSource(index).row());
+        if (!id.isEmpty() && condition_model_->result()) {
+            const auto& result = condition_model_->result()->data().identity;
+            emit condition_requested(result.run.workflow, result.invocation.node, id);
+        }
+    });
+    current_layout->addWidget(condition_table_, 1);
+    condition_table_->hide();
     pages->addWidget(current_page);
     pages->addWidget(&history);
     help_ = text_page(pages);
@@ -424,6 +451,7 @@ WorkspaceResults::WorkspaceResults(QDockWidget& upper, QDockWidget& lower, Image
 void WorkspaceResults::reset_document()
 {
     blob_model_->set_result({});
+    condition_model_->set_result({}, nullptr);
     if (comparison_) { comparison_->reset_document(); }
     const QSignalBlocker block(compare_mode_);
     compare_mode_->setChecked(false);
@@ -463,23 +491,27 @@ void WorkspaceResults::update(const Solution& draft, const Workflow* draft_flow,
     const bool image_output = is_image_output(node);
     const bool threshold = is_image_threshold(node);
     const bool blob = is_blob_analysis(node);
-    std::optional<NodeResult> blob_result;
+    const bool condition = is_condition_detection(node);
+    std::optional<NodeResult> detail_result;
     const auto call = history_.selected_invocation();
-    if (blob && run && call && call->node == node->id) {
+    if ((blob || condition) && run && call && call->node == node->id) {
         const auto found = run->lookup(*call);
-        if (const auto* record = std::get_if<std::optional<NodeResult>>(&found)) { blob_result = *record; }
+        if (const auto* record = std::get_if<std::optional<NodeResult>>(&found)) { detail_result = *record; }
     }
-    blob_model_->set_result(std::move(blob_result));
+    blob_model_->set_result(blob ? detail_result : std::nullopt);
+    condition_model_->set_result(condition ? detail_result : std::nullopt, run ? &*run : nullptr);
     blob_controls_->setVisible(blob);
+    condition_table_->setVisible(condition);
     if (blob && result_tabs_->currentIndex() == 0) { current_->setText(blob_model_->summary()); }
-    const bool image_results = image_source || image_output || threshold || blob;
+    const bool image_results = image_source || image_output || threshold || blob || condition;
     std::optional<ToolDescriptor> projected;
-    if (!run && (image_source || threshold || blob) && tool) { projected = specialize_tool(*tool, *node); tool = &*projected; }
+    if (!run && (image_source || threshold || blob || condition) && tool) { projected = specialize_tool(*tool, *node); tool = &*projected; }
     source_node_ = image_results ? std::optional{NodeTarget{flow->id,node->id}} : std::nullopt;
-    if (blob != blob_outputs_ || source_page_ != image_results || reference_->property("imageSource").toBool() != image_source
+    if (blob != blob_outputs_ || condition != condition_outputs_ || source_page_ != image_results || reference_->property("imageSource").toBool() != image_source
         || !reference_->property("initialized").toBool()) {
         source_page_ = image_results;
         blob_outputs_ = blob;
+        condition_outputs_ = condition;
         reference_->setProperty("imageSource", image_source);
         reference_->setProperty("initialized", true);
         image_tabs_->setTabText(0, image_source ? tr("图像") : tr("模块图像"));
@@ -491,7 +523,7 @@ void WorkspaceResults::update(const Solution& draft, const Workflow* draft_flow,
         reference_->parentWidget()->findChild<QPushButton*>("copySourceReference")->setVisible(image_results);
         outputs_->setHeaderLabels({image_results ? tr("结果名称") : tr("输出"), tr("类型"),
             image_results ? tr("当前值") : tr("值 / 状态"), tr("单位"), tr("变量管理")});
-        outputs_->setColumnHidden(1,image_results && !blob); outputs_->setColumnHidden(3,image_results); outputs_->setColumnHidden(4,!image_results);
+        outputs_->setColumnHidden(1,image_results && !blob && !condition); outputs_->setColumnHidden(3,image_results); outputs_->setColumnHidden(4,!image_results);
         output_origin_->setVisible(!image_source);
         outputs_->header()->resizeSection(0,image_results ? 185 : 100);
         if (image_results) { outputs_->header()->resizeSection(4,120); }
@@ -499,6 +531,7 @@ void WorkspaceResults::update(const Solution& draft, const Workflow* draft_flow,
     if (result_tabs_->currentIndex() == 2) {
         help_->setText(image_source ? tr("图像源为流程提供本轮图像。双击节点编辑来源和触发设置，在图像页导入本地图片。模块结果列出当前调用的输出，选择历史记录可回看该轮。")
             : image_output ? tr("输出图像订阅底图和前序检测结果，生成本次调用的结果图。存图按配置独立执行，历史结果可查看当时的图像及归档路径。")
+            : condition ? tr("条件检测逐项比较订阅的数值和有效范围。在历史结果中选择调用，可回看当时的范围、实测值和判定。在流程图像页选择底图，可叠加本次综合结果。")
             : blob ? tr("Blob分析 · 基础版\n无二值化取非零像素。单阈值亮目标 ≥ L，暗目标 < L。双阈值取闭区间，反向端点选两端，相等时仅取等值。Otsu 只统计有效区域，亮目标 > T。\n孔洞面积 ≤ 上限时填充，屏蔽区保持排除。面积按像素计，周长按外露像素边计；RECT 宽高为轴对齐框，长短轴取最小旋转框。\n筛选与排序决定输出集合，判断只标记 OK / NG。选择表格行可高亮图像中的同轮目标。软阈值、最大内接矩形、原厂分数和像素超界仍待对照。")
             : threshold ? tr("输出图像显示本轮像素分类结果，输出掩膜显示检测区扣除屏蔽区后的范围。双击模块可调整检测区和二值化参数。")
             : tool ? tr("%1\n输入 %2 项　参数 %3 项　输出 %4 项\n双击模块可查看其输入绑定、参数和输出定义。")
@@ -509,7 +542,10 @@ void WorkspaceResults::update(const Solution& draft, const Workflow* draft_flow,
     const bool comparing = image_tabs_->currentIndex() == 1 && compare_mode_->isChecked() && comparison_;
     if (comparing) { comparison_->update_run(flow,registry,run,history_.selected_scope()); }
     else if (comparison_) { comparison_->suspend(); }
-    if (image_tabs_->currentIndex() == 1 && !comparing) { update_flow_image(flow, registry, run, edit_generation); }
+    if (image_tabs_->currentIndex() == 1 && !comparing) {
+        update_flow_image(flow, registry, run, edit_generation);
+        flow_image_->set_condition_result(condition_model_->result(), draft);
+    }
     else if (rendered_image_) { flow_image_->clear_frame(true); rendered_image_.reset(); }
     if (image_tabs_->currentIndex() == 2) {
         update_outputs(node, tool, run, history_.selection_message(), draft, edit_generation, editable);
@@ -727,9 +763,10 @@ void WorkspaceResults::update_outputs(const Node* node, const ToolDescriptor* to
             if (expanded.contains(id)) { row->setExpanded(true); }
         } else { outputs_->addTopLevelItem(row); }
     };
-    if (root && (is_image_output(node) || is_image_threshold(node) || is_blob_analysis(node))) {
+    if (root && (is_image_output(node) || is_image_threshold(node) || is_blob_analysis(node) || condition_outputs_)) {
         for (const auto& port : ports) {
             const auto key = port.id.text();
+            if (condition_outputs_ && key == "details") { continue; }
             if (is_blob_analysis(node) && (key.starts_with("binary_") || key.starts_with("blob_") || key.starts_with("mask_"))
                 && !key.ends_with("_image")) { continue; }
             if (key == "image_width" || key == "image_height" || key == "pixel_format") { continue; }

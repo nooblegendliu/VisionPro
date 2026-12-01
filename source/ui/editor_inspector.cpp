@@ -1,4 +1,5 @@
 #include "editor_inspector.hpp"
+#include "condition_editor.hpp"
 #include "collapsible_form.hpp"
 #include "image_source_fields.hpp"
 #include "image_output_settings.hpp"
@@ -52,6 +53,7 @@
 #include <QTimer>
 #include <QToolButton>
 #include <QTabBar>
+#include <QTableView>
 #include <QStackedWidget>
 #include <QUndoStack>
 #include <QVBoxLayout>
@@ -61,6 +63,7 @@
 #include <functional>
 #include <exception>
 #include <limits>
+#include <map>
 #include <memory>
 
 namespace visionpro::ui {
@@ -2440,6 +2443,147 @@ void image_source_settings(QVBoxLayout& panel, QVBoxLayout* connection, const In
     }
 }
 
+void choose_condition_source(const InspectorContext& context, WorkflowId flow_id, NodeId node_id, InputId input)
+{
+    const auto& solution = context.model.draft();
+    const auto* flow = find_workflow(solution, flow_id);
+    const auto* node = flow ? find_node(*flow, node_id) : nullptr;
+    const auto* descriptor = node ? metadata(context.registry, *node) : nullptr;
+    if (!descriptor) { return; }
+    const auto projected = specialize_tool(*descriptor, *node);
+    const auto target = std::ranges::find(projected.inputs, input, &InputDescriptor::id);
+    if (target == projected.inputs.end()) { return; }
+    const auto binding = std::ranges::find(node->bindings, BindingTarget{input}, &Binding::target);
+    const auto* current = binding != node->bindings.end() && binding->sources.size() == 1 ? &binding->sources.front() : nullptr;
+    const auto previous = preceding_nodes(*flow, node_id);
+    const auto choices = [&](const BindingSource* prior) {
+        Choices<TypedSource> options;
+        for (const auto kind : target->binding.allowed_sources) {
+            for (auto& option : binding_choices(solution, *flow, node_id, context.registry, kind, prior)) {
+                if (const auto* ref = std::get_if<OutputReference>(&option.second.source); ref && !previous.contains(ref->node)) { continue; }
+                options.push_back(std::move(option));
+            }
+        }
+        return options;
+    };
+    const auto conversion = [](const DataType& type) {
+        return type.kind() == TypeKind::Optional ? ConversionKind::Exact : ConversionKind::WrapOptional;
+    };
+    PickIndex pick_index;
+    if (target->binding.allow_dynamic_index) {
+        pick_index = [&](QWidget* owner, const IndexSource* prior) -> std::optional<IndexSource> {
+            const auto index = prior ? std::optional{index_binding_source(*prior)} : std::nullopt;
+            const auto* reference = index ? &*index : nullptr;
+            const auto selected = choose_reference(owner, choices(reference), reference,
+                [](BindingSourceKind, const DataType& type, const ValueSemantics&) -> Check {
+                    if (type == DataType::integer()) { return std::monostate{}; }
+                    return error(ErrorCode::TypeMismatch, "请选择整数下标。");
+                });
+            if (!selected) { return {}; }
+            const auto source = make_index_source(selected->source);
+            if (const auto* valid = std::get_if<IndexSource>(&source)) { return *valid; }
+            return {};
+        };
+    }
+    const auto selected = choose_reference(context.owner, choices(current), current,
+        [&](BindingSourceKind kind, const DataType& type, const ValueSemantics&) -> Check {
+            return validate_binding(*target, kind, type, conversion(type));
+        }, pick_index, &solution);
+    if (!selected || (current && selected->source == *current && binding->conversion == conversion(selected->type))) { return; }
+    context.edit_node(flow_id, node_id, QObject::tr("订阅条件来源"), [&](Solution&, Workflow&, Node& draft) -> Check {
+        replace_binding(draft, input, Binding{input, {selected->source}, BindingCardinality::SingleSource, conversion(selected->type)});
+        return std::monostate{};
+    });
+}
+
+void condition_pages(QVBoxLayout& basic, QVBoxLayout& display_page, const InspectorContext& context,
+    const Workflow& flow, const Node& node, const ToolDescriptor& descriptor)
+{
+    using namespace tools::condition_detection;
+    auto rows = std::vector<ConditionRow>{};
+    if (const auto* configured = source_value(node, "conditions")) {
+        auto parsed = decode_rows(*configured);
+        if (const auto* failure = std::get_if<Diagnostic>(&parsed)) {
+            basic.addWidget(new QLabel(qtext(failure->message), basic.parentWidget()));
+            return;
+        }
+        rows = std::get<std::vector<ConditionRow>>(std::move(parsed));
+    }
+    std::map<InputId, const BindingSource*> bound;
+    for (const auto& binding : node.bindings) {
+        if (const auto* input = std::get_if<InputId>(&binding.target); input && binding.sources.size() == 1) {
+            bound.emplace(*input, &binding.sources.front());
+        }
+    }
+    std::map<std::pair<NodeId, OutputId>, MeasurementUnit> output_units;
+    std::map<InputId, MeasurementUnit> input_units;
+    if (!bound.empty()) {
+        for (const auto& [_, output] : outputs_in(flow, context.registry, parent_of(flow, node.id), node.id)) {
+            const auto& ref = std::get<OutputReference>(output.source);
+            if (const auto* port = std::get_if<OutputId>(&ref.output); port && output.semantics.unit != MeasurementUnit::Unspecified) {
+                output_units.emplace(std::make_pair(ref.node, *port), output.semantics.unit);
+            }
+        }
+        for (const auto& [_, input] : binding_choices(context.model.draft(), flow, node.id, context.registry, BindingSourceKind::PublicInput, nullptr)) {
+            if (input.semantics.unit != MeasurementUnit::Unspecified) {
+                input_units.emplace(std::get<ScopedInputReference>(input.source).input, input.semantics.unit);
+            }
+        }
+    }
+    QStringList sources;
+    for (const auto& row : rows) {
+        const auto found = bound.find(row.id);
+        if (found == bound.end()) {
+            sources.append(QObject::tr("选择来源…"));
+            continue;
+        }
+        const auto& reference = *found->second;
+        auto label = source_text(context.model.draft(), reference);
+        if (const auto* ref = std::get_if<OutputReference>(&reference)) {
+            if (const auto* port = std::get_if<OutputId>(&ref->output)) {
+                if (const auto unit = output_units.find({ref->node, *port}); unit != output_units.end()) {
+                    label += QStringLiteral(" (%1)").arg(unit_symbol(unit->second));
+                }
+            }
+        } else if (const auto* input = std::get_if<ScopedInputReference>(&reference)) {
+            if (const auto unit = input_units.find(input->input); unit != input_units.end()) {
+                label += QStringLiteral(" (%1)").arg(unit_symbol(unit->second));
+            }
+        }
+        sources.append(label);
+    }
+    const auto mode = std::ranges::find(descriptor.parameters, source_key<ParameterId>("judge_mode"), &ParameterDescriptor::id);
+    if (mode == descriptor.parameters.end()) { return; }
+    const auto id = flow.id;
+    const auto selected = node.id;
+    condition_settings(basic, std::move(rows), std::move(sources), source_enum(node, "judge_mode", "All") == "Any",
+        [context, id, selected, type = mode->type](bool any) {
+            if (context.refresh_pending) { return; }
+            context.edit_node(id, selected, QObject::tr("修改判断方式"), [&](Solution&, Workflow&, Node& draft) -> Check {
+                auto value = ConfigValue::enumeration(type, source_key<EnumMemberId>(any ? "Any" : "All"));
+                if (const auto* issue = std::get_if<Diagnostic>(&value)) { return *issue; }
+                set_source_value(draft, "judge_mode", std::get<ConfigValue>(std::move(value)));
+                return std::monostate{};
+            });
+        },
+        [context, id, selected](const std::vector<ConditionRow>& next, std::optional<InputId> clear_binding) {
+            if (context.refresh_pending) { return false; }
+            return context.edit_node(id, selected, QObject::tr("编辑判断条件"), [&](Solution&, Workflow&, Node& draft) -> Check {
+                auto value = encode_rows(next);
+                if (const auto* issue = std::get_if<Diagnostic>(&value)) { return *issue; }
+                set_source_value(draft, "conditions", std::get<ConfigValue>(std::move(value)));
+                if (clear_binding) { replace_binding(draft, *clear_binding, std::nullopt); }
+                return std::monostate{};
+            });
+        },
+        [context, id, selected](InputId input) { choose_condition_source(context, id, selected, input); });
+    const auto* placement = find_placement(context.model.draft(), id, selected);
+    condition_display_settings(display_page, placement && placement->condition_display ? *placement->condition_display : ConditionDisplay{},
+        [context, id, selected](const ConditionDisplayChange& change) {
+            if (!context.refresh_pending) { context.scene.edit_condition_display(id, selected, change); }
+        });
+}
+
 void output_settings(QVBoxLayout& basic, QVBoxLayout& render, QVBoxLayout& layers, const InspectorContext& context,
     const Workflow& flow, const Node& node, const ToolDescriptor& descriptor)
 {
@@ -3443,6 +3587,17 @@ void EditorInspector::refresh()
         : selected.size() == 1 ? std::optional{selected.front()} : std::nullopt;
     const bool same_node = node_id && displayed_node_ == node_id;
     const int scroll_position = scroll_->verticalScrollBar()->value();
+    QString condition_id;
+    int condition_row = -1, condition_column = 0, condition_count = 0;
+    bool condition_focus = false;
+    if (auto* table = scroll_->widget() ? scroll_->widget()->findChild<QTableView*>("conditionTable") : nullptr; same_node && table) {
+        const auto index = table->currentIndex();
+        condition_count = table->model()->rowCount();
+        condition_id = index.data(Qt::UserRole).toString();
+        condition_row = index.row();
+        condition_column = std::max(0, index.column());
+        condition_focus = table->hasFocus() || table->isAncestorOf(QApplication::focusWidget());
+    }
     QString focused_binding;
     bool focused_parameter = false;
     if (auto* focused = QApplication::focusWidget(); same_node && focused && isAncestorOf(focused)) {
@@ -3472,15 +3627,16 @@ void EditorInspector::refresh()
             const bool output = is_image_output(node) && metadata(registry_,*node);
             const bool threshold = is_image_threshold(node) && metadata(registry_, *node);
             const bool blob = is_blob_analysis(node) && metadata(registry_, *node);
+            const bool condition = is_condition_detection(node) && metadata(registry_, *node);
             const auto source_type = source ? source_enum(*node, "source_type", "Local") : std::string_view{};
             const bool connection_tab = source && source_type != "Local";
             const bool threshold_display = threshold && source_enum(*node, "method", "Hard") != "Legacy";
-            const bool show_tabs = blob || output || threshold_display || connection_tab || (pinned_ && !source);
+            const bool show_tabs = condition || blob || output || threshold_display || connection_tab || (pinned_ && !source);
             tabs_->setVisible(show_tabs);
             if (show_tabs) {
                 if (!same_node) { tabs_->setCurrentIndex(0); }
                 tabs_->setTabText(1, output ? tr("渲染参数") : source ? (source_type == "Camera" ? tr("相机接入") : tr("SDK 接入"))
-                    : threshold || blob ? tr("运行参数") : tr("运行设置"));
+                    : condition ? tr("结果显示") : threshold || blob ? tr("运行参数") : tr("运行设置"));
                 tabs_->setTabText(2, output ? tr("渲染设置") : threshold_display || blob ? tr("结果显示") : tr("输出说明"));
                 auto* pages = new QStackedWidget(content.get());
                 layout->addWidget(pages);
@@ -3502,7 +3658,7 @@ void EditorInspector::refresh()
                 }
                 const auto* group = std::get_if<GroupConfiguration>(&node->configuration);
                 const auto* outputs = tool ? &tool->outputs : group ? &group->interface.outputs : nullptr;
-                const bool has_outputs = !source && outputs && !outputs->empty();
+                const bool has_outputs = !condition && !source && outputs && !outputs->empty();
                 tabs_->setTabVisible(2, has_outputs);
                 if (output || threshold_display || blob) { layers = add_page(); }
                 else if (has_outputs) {
@@ -3517,7 +3673,7 @@ void EditorInspector::refresh()
                 pages->setCurrentIndex(tabs_->currentIndex());
                 connect(tabs_, &QTabBar::currentChanged, pages, &QStackedWidget::setCurrentIndex);
             }
-            if (!source && !output && !threshold && !blob) { node_properties(*basic, context, *flow, *node, settings); }
+            if (!source && !output && !threshold && !blob && !condition) { node_properties(*basic, context, *flow, *node, settings); }
             if (const auto* configuration = std::get_if<GroupConfiguration>(&node->configuration)) {
                 if (!configuration->interface.inputs.empty()) {
                     auto* group = section(*basic, tr("输入"));
@@ -3530,6 +3686,9 @@ void EditorInspector::refresh()
                 boundary_controls(*basic, context, *flow, node->id);
             } else if (output) {
                 output_settings(*basic,*settings,*layers,context,*flow,*node,*metadata(registry_,*node));
+            } else if (condition) {
+                condition_pages(*basic, *settings, context, *flow, *node, *metadata(registry_, *node));
+                node_properties(*basic, context, *flow, *node);
             } else if (blob) {
                 blob_settings(*basic, *settings, *layers, context, *flow, *node, *metadata(registry_, *node), blob_advanced_, blob_sections_[0],
                     blob_result_ && blob_result_->invocation.node == node->id ? blob_threshold_ : std::nullopt);
@@ -3580,6 +3739,13 @@ void EditorInspector::refresh()
     }
     scroll_->setWidget(content.release());
     if (same_node) { scroll_->verticalScrollBar()->setValue(scroll_position); }
+    if (auto* table = scroll_->widget()->findChild<QTableView*>("conditionTable"); same_node && table && table->model()->rowCount()) {
+        const int count = table->model()->rowCount();
+        if (count > condition_count || !select_condition(*table, condition_id, condition_column)) {
+            table->setCurrentIndex(table->model()->index(count > condition_count ? count - 1 : std::clamp(condition_row, 0, count - 1), condition_column));
+        }
+        if (condition_focus) { table->setFocus(Qt::OtherFocusReason); }
+    }
     if (!focused_binding.isEmpty()) {
         for (auto* field : scroll_->widget()->findChildren<QWidget*>(QStringLiteral("inlineConstant"))) {
             if (field->property("bindingIsParameter").toBool() == focused_parameter
@@ -3591,6 +3757,17 @@ void EditorInspector::refresh()
     }
 }
 
+bool EditorInspector::focus_condition(const QString& input)
+{
+    if (refresh_pending_) { refresh(); }
+    auto* table = scroll_->widget() ? scroll_->widget()->findChild<QTableView*>("conditionTable") : nullptr;
+    if (!table || !select_condition(*table, input)) { return false; }
+    tabs_->setCurrentIndex(0);
+    scroll_->ensureWidgetVisible(table);
+    table->setFocus(Qt::OtherFocusReason);
+    return true;
+}
+
 bool EditorInspector::focus_diagnostic_field(const DiagnosticLocation& location)
 {
     // Revealing a node queues a rebuild. Focus the new form before returning to the event loop.
@@ -3598,9 +3775,23 @@ bool EditorInspector::focus_diagnostic_field(const DiagnosticLocation& location)
     tabs_->setCurrentIndex(0);
     auto* content = scroll_->widget();
     if (!content || (!location.input && !location.parameter)) { return false; }
+    if (location.node && location.input && focus_condition(id_text(*location.input))) { return true; }
     const bool parameter = location.parameter.has_value();
     const auto field = parameter ? id_text(*location.parameter) : id_text(*location.input);
     QWidget* target = nullptr;
+    if (location.node && parameter && field == QStringLiteral("conditions")) {
+        target = content->findChild<QWidget*>("conditionAdd");
+        if (auto* table = content->findChild<QTableView*>("conditionTable"); table && !location.path.empty()) {
+            const auto* index = std::get_if<DiagnosticElementIndex>(&location.path.front());
+            if (index && index->value < static_cast<std::size_t>(table->model()->rowCount())) {
+                const auto row = table->model()->index(static_cast<int>(index->value), 0);
+                table->setCurrentIndex(row);
+                table->scrollTo(row);
+                target = table;
+            }
+        }
+    }
+    if (location.node && parameter && field == QStringLiteral("judge_mode")) { target = content->findChild<QWidget*>("conditionMode"); }
     if (location.node) {
         for (const auto& editor : {QStringLiteral("inlineConstant"), QStringLiteral("editBinding"),
                  QStringLiteral("thresholdOutputMask"), QStringLiteral("editRegion")}) {

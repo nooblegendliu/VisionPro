@@ -1,4 +1,5 @@
 #include "image_panel.hpp"
+#include "image_source_fields.hpp"
 #include "workspace_style.hpp"
 #include <QComboBox>
 #include <QCache>
@@ -303,6 +304,7 @@ Result<std::monostate> ImagePanel::set_pixels(const ImageHandle& image, const st
     if (!std::holds_alternative<Diagnostic>(shown)) {
         source_ = source;
         threshold_presentation_.reset();
+        condition_presentation_.reset();
         blob_result_.reset();
         roi_toggle_->hide();
         view_->set_roi_visible(true);
@@ -369,6 +371,7 @@ Result<std::monostate> ImagePanel::refresh_display(const workflow::Solution& dra
 {
     // A draft edit can recolor a thumbnail even when another source occupies the main view.
     thumbnail_delegate_->invalidate();
+    if (condition_presentation_) { update_condition_display(draft); }
     if (threshold_presentation_ && source_) {
         const auto* placement = workflow::find_placement(draft, source_->workflow, source_->node);
         auto display = placement && placement->threshold_display ? *placement->threshold_display : workflow::ThresholdDisplay{};
@@ -432,6 +435,26 @@ Result<std::monostate> ImagePanel::set_blob_display(const workflow::Solution& dr
     blob_result_ = result;
     graphics.select(selected_blob_result_, selected_blob_row_);
     return set_threshold_display(draft, result.data().judgement != workflow::Judgement::NG, std::move(coordinate));
+}
+
+void ImagePanel::set_condition_result(const std::optional<workflow::NodeResult>& result, const workflow::Solution& layout)
+{
+    using workflow::ExecutionStatus;
+    using workflow::Judgement;
+    condition_presentation_.reset();
+    if (frame_ && result && result->data().status == ExecutionStatus::Succeeded && result->data().judgement != Judgement::NotEvaluated) {
+        const auto& id = result->data().identity;
+        condition_presentation_ = ConditionPresentation{{id.run.workflow, id.invocation.node}, result->data().judgement == Judgement::OK};
+    }
+    update_condition_display(layout);
+}
+
+void ImagePanel::update_condition_display(const workflow::Solution& layout)
+{
+    if (!condition_presentation_) { view_->set_condition_display({}, {}); return; }
+    const auto& [target, ok] = *condition_presentation_;
+    const auto* placement = workflow::find_placement(layout, target.workflow, target.node);
+    view_->set_condition_display(placement && placement->condition_display ? *placement->condition_display : workflow::ConditionDisplay{}, ok);
 }
 
 void ImagePanel::select_blob(std::optional<workflow::ResultIdentity> identity, int row)
@@ -500,10 +523,20 @@ void ImagePanel::set_provenance(const QString& text)
     provenance_->setVisible(!text.isEmpty());
 }
 
-Result<std::monostate> ImagePanel::append_graphic(const NodeResult& source,OutputId port,SchemaId item)
+Result<std::monostate> ImagePanel::append_graphic(const NodeResult& source, OutputId port, SchemaId item, const workflow::Solution& snapshot)
 {
     const auto* value = output_value(source,port);
     if (!value) { return issue(ErrorCode::InputUnavailable,"The selected graphic was not produced."); }
+    if (item.text() == "text" && port.text() == "result_text" && value->as_string()) {
+        const auto& identity = source.data().identity;
+        const auto* flow = workflow::find_workflow(snapshot, identity.run.workflow);
+        if (flow && is_condition_detection(workflow::find_node(*flow, identity.invocation.node))) {
+            const auto* placement = workflow::find_placement(snapshot, flow->id, identity.invocation.node);
+            const auto style = placement && placement->condition_display ? *placement->condition_display : workflow::ConditionDisplay{};
+            view_->append_condition_display(style, source.data().judgement == workflow::Judgement::OK);
+            return std::monostate{};
+        }
+    }
     if (item.text() == "blob_centroids" || item.text() == "blob_aabbs" || item.text() == "blob_boxes" || item.text() == "blob_contours") {
         return view_->append_blob_layer(source, item.text());
     }
@@ -546,6 +579,8 @@ void ImagePanel::set_manual_view(bool manual)
 void ImagePanel::clear_overlays()
 {
     blob_result_.reset();
+    condition_presentation_.reset();
+    view_->set_condition_display({}, {});
     view_->clear_blob_layers();
     if (frame_) { (void)view_->set_overlays({}, {}); }
     if (threshold_presentation_) {
@@ -562,6 +597,7 @@ void ImagePanel::clear_frame(bool retain_view)
     roi_toggle_->hide();
     frame_.reset();
     blob_result_.reset();
+    condition_presentation_.reset();
     threshold_presentation_.reset();
     if (!retain_view) { source_.reset(); }
     class_producer_.reset();

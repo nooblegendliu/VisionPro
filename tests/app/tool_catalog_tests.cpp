@@ -50,11 +50,12 @@ void product_catalog(const ToolRegistry& registry)
     check(demo == std::set<std::string_view>{"visionpro.sim.file_byte", "visionpro.sim.add", "visionpro.sim.select",
         "visionpro.sim.collect", "visionpro.sim.deliver", "visionpro.sim.call_count"}, "Unexpected simulation catalog.");
 #ifdef VISIONPRO_WITH_OPENCV
-    check(registry.descriptors().size() == 42 && standard == std::set<std::string_view>{
-        "visionpro.image.source", "visionpro.image.output", "visionpro.image.threshold", "visionpro.locate.blob_analysis"},
+    check(registry.descriptors().size() == 43 && standard == std::set<std::string_view>{
+        "visionpro.image.source", "visionpro.image.output", "visionpro.image.threshold", "visionpro.locate.blob_analysis",
+        "visionpro.logic.condition_detection"},
         "Unexpected OpenCV product catalog.");
 #else
-    check(registry.descriptors().size() == 31 && standard == std::set<std::string_view>{"visionpro.image.source"},
+    check(registry.descriptors().size() == 32 && standard == std::set<std::string_view>{"visionpro.image.source", "visionpro.logic.condition_detection"},
         "Unexpected product catalog without OpenCV.");
 #endif
     for (const auto id : {"visionpro.image.read_file", "visionpro.camera.acquire", "visionpro.camera.frame", "test.unknown"}) {

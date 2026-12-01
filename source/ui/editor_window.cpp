@@ -642,6 +642,15 @@ void EditorWindow::create_docks()
     history->setTitleBarWidget(panel_header(new QLabel(tr("结果"), history), results_->result_tabs()));
     connect(results_, &WorkspaceResults::view_changed, this, &EditorWindow::refresh_workspace_statistics);
     connect(results_, &WorkspaceResults::source_variable_requested, this, &EditorWindow::map_source_variable);
+    connect(results_, &WorkspaceResults::condition_requested, this, [this](WorkflowId flow, NodeId node, const QString& id) {
+        const bool selected = model_->workflow_id() == flow && scene_->selected_nodes() == std::vector<NodeId>{node};
+        if (!selected && (!scene_->select_workflow(flow) || !scene_->reveal_node(node))) {
+            show_status(tr("当前方案中找不到该条件检测节点。"));
+            return;
+        }
+        show_properties();
+        if (!inspector_->focus_condition(id)) { show_status(tr("该历史条件已从当前配置中移除。")); }
+    });
     connect(results_, &WorkspaceResults::source_preview_requested, this, [this](const OutputId& output) {
         auto& display = *workspace_image_selection_;
         display.mode = WorkspaceImageSelection::Mode::Follow;

@@ -550,6 +550,17 @@ Check detail::validate_layouts(const Solution& solution)
                     return result;
                 }
             }
+            if (placement.condition_display) {
+                const auto& d = *placement.condition_display;
+                if (!d.text.style.valid() || d.font_size < 1 || d.font_size > 512
+                    || d.text_x < 0 || d.text_y < 0 || !core::is_valid_utf8(d.prefix)) {
+                    auto result = error(core::ErrorCode::ConstraintViolation, "Invalid condition display style or text placement.");
+                    result.location.solution = solution.id;
+                    result.location.workflow = layout.workflow;
+                    result.location.node = placement.node;
+                    return result;
+                }
+            }
         }
     }
     return std::monostate{};

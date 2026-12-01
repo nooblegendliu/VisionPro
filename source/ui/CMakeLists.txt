@@ -5,6 +5,8 @@ add_library(visionpro_ui STATIC
     class_palette.cpp class_palette.hpp
     blob_result_model.cpp blob_result_model.hpp blob_graphics.cpp blob_graphics.hpp
     display_style_editor.cpp display_style_editor.hpp
+    condition_editor.cpp condition_editor.hpp
+    condition_result_model.cpp condition_result_model.hpp
     threshold_display_settings.cpp threshold_display_settings.hpp
     control_graph_model.cpp control_graph_model.hpp
     control_scene.cpp control_scene.hpp
@@ -36,7 +38,7 @@ set_target_properties(visionpro_ui PROPERTIES AUTOMOC ON)
 target_include_directories(visionpro_ui PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>")
 target_link_libraries(visionpro_ui
     PUBLIC visionpro_workflow Qt6::Widgets QtNodes::QtNodes
-    PRIVATE visionpro_build_options visionpro_infrastructure
+    PRIVATE visionpro_build_options visionpro_infrastructure visionpro_logic_tools
 )
 if(VISIONPRO_WITH_OPENCV)
     target_compile_definitions(visionpro_ui PRIVATE VISIONPRO_WITH_OPENCV)

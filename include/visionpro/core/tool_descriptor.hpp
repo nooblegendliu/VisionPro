@@ -64,6 +64,8 @@ struct ParameterDescriptor {
     ValueSemantics semantics;
     bool subscribable{false};
     bool structural{false};
+    // Additional invariants of a typed configuration value, e.g. ordered bounds in a record.
+    Result<std::monostate> (*validate_value)(const ConfigValue&){};
 };
 
 struct InputDescriptor {

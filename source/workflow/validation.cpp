@@ -937,13 +937,23 @@ Check Validator::node(const Node& value)
     const auto* tool = descriptor(value);
     const bool injected = independent_target() && independent_target()->node == value.id;
     const auto* catalog = tool && tool->specialize ? tools_by_id_.at(tool->id) : tool;
+    // Diagnose an invalid port definition before looking up the ports it would generate.
+    if (tool) {
+        for (const auto& parameter : tool->parameters) {
+            if (parameter.structural && parameter.validate_value) {
+                if (auto checked = target(value, parameter); failed(checked)) { return checked; }
+            }
+        }
+    }
     for (const auto& binding : value.bindings) {
         if (injected && std::holds_alternative<InputId>(binding.target)) { continue; }
         bool known = false;
         auto where = location(value.id);
         if (const auto* id = std::get_if<InputId>(&binding.target)) {
-            const std::span<const InputDescriptor> declared = catalog ? std::span<const InputDescriptor>{catalog->inputs} : inputs(value);
-            known = std::ranges::find(declared, *id, &InputDescriptor::id) != declared.end(); where.input = *id;
+            const auto active = inputs(value);
+            known = std::ranges::find(active, *id, &InputDescriptor::id) != active.end()
+                || (catalog && catalog != tool && std::ranges::find(catalog->inputs, *id, &InputDescriptor::id) != catalog->inputs.end());
+            where.input = *id;
         } else {
             const auto parameter_id = std::get<ParameterId>(binding.target); where.parameter = parameter_id;
             known = catalog && find(catalog->parameters, parameter_id);
@@ -960,7 +970,10 @@ Check Validator::node(const Node& value)
                 return contextualize(std::move(checked), where);
             }
         }
-        for (const auto& parameter : tool->parameters) { if (auto checked = target(value, parameter); failed(checked)) { return checked; } }
+        for (const auto& parameter : tool->parameters) {
+            if (parameter.structural && parameter.validate_value) { continue; }
+            if (auto checked = target(value, parameter); failed(checked)) { return checked; }
+        }
     }
     for (const auto& output : outputs(value)) {
         auto where = location(value.id); where.output = output.id;

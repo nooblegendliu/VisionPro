@@ -367,7 +367,8 @@ std::vector<WorkspaceImageSource> workspace_image_sources(const RunHandle& run, 
         }
     };
     append(selected, nullptr, false);
-    if (is_image_output(find_node(*flow, identity.invocation.node))) { return sources; }
+    const auto* consumer = find_node(*flow, identity.invocation.node);
+    if (is_image_output(consumer)) { return sources; }
     if (!sources.empty()) { return sources; }
     const auto inspected = run.inspect();
     const auto* progress = std::get_if<RunProgress>(&inspected);
@@ -385,7 +386,10 @@ std::vector<WorkspaceImageSource> workspace_image_sources(const RunHandle& run, 
             const auto* found = std::get_if<std::optional<NodeResult>>(&producer);
             if (!found || !*found || (*found)->data().identity.attempt != *trace->attempt) { continue; }
             const auto* slot = (*found)->output(*output);
-            if (slot && std::holds_alternative<DataValue>(slot->content)) { append(**found, slot, true); }
+            if (slot && std::holds_alternative<DataValue>(slot->content)) {
+                // A numeric condition's source refers to a measurement on this exact producer call.
+                append(**found, is_condition_detection(consumer) ? nullptr : slot, true);
+            }
         }
     }
     // A producer can supply several measured scalars to the same judgement.

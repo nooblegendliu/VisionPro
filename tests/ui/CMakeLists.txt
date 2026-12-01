@@ -33,7 +33,7 @@ add_test(NAME visionpro_image_view_tests COMMAND visionpro_image_view_tests -pla
 add_executable(visionpro_editor_run_tests editor_run_tests.cpp)
 set_target_properties(visionpro_editor_run_tests PROPERTIES AUTOMOC ON)
 target_link_libraries(visionpro_editor_run_tests PRIVATE
-    visionpro_ui visionpro_app_tools visionpro_infrastructure visionpro_build_options Qt6::Test
+    visionpro_ui visionpro_app_tools visionpro_logic_tools visionpro_infrastructure visionpro_build_options Qt6::Test
 )
 target_compile_definitions(visionpro_editor_run_tests PRIVATE
     "VISIONPRO_S63_DIRECTORY=\"${PROJECT_SOURCE_DIR}/samples/s6-calculation\""

@@ -95,18 +95,22 @@ QString selector_text(const Selector& selector)
 template<class... Visitors>
 struct Overload : Visitors... { using Visitors::operator()...; };
 
+QString referenced_port(const OutputReference& reference)
+{
+    return std::visit(Overload{
+        [](const OutputId& output) { return id_text(output); },
+        [](SystemField field) { return enum_text(field, std::array{"ExecutionStatus", "Judgement", "Diagnostics", "Elapsed"}); }
+    }, reference.output) + selector_text(reference.selector);
+}
+
 QString source_text(const SourceTrace& source)
 {
     const auto origin = std::visit(Overload{
         [](ConstantTrace value) { return value.defaulted ? QStringLiteral("Constant (Default)") : QStringLiteral("Constant"); },
         [](const ResultTrace& trace) {
             const auto& ref = trace.reference;
-            const auto port = std::visit(Overload{
-                [](const OutputId& output) { return id_text(output); },
-                [](SystemField field) { return enum_text(field, std::array{"ExecutionStatus", "Judgement", "Diagnostics", "Elapsed"}); }
-            }, ref.output);
-            return QStringLiteral("Result %1%2 · Node %3 · Scope %4 · Invocation %5 · Attempt %6\n    %7")
-                .arg(port, selector_text(ref.selector), id_text(ref.node), id_text(trace.scope),
+            return QStringLiteral("Result %1 · Node %2 · Scope %3 · Invocation %4 · Attempt %5\n    %6")
+                .arg(referenced_port(ref), id_text(ref.node), id_text(trace.scope),
                     id_text(trace.invocation), id_text(trace.attempt), run_identity_text(trace.run));
         },
         [](const PublicInputTrace& trace) {
@@ -293,6 +297,26 @@ QString execution_status_text(workflow::ExecutionStatus status)
 QString shared_value_text(const core::DataValue& value) { return shared_summary(value); }
 QString shared_value_text(const core::ConfigValue& value) { return shared_summary(value); }
 QString run_diagnostic_text(const core::Diagnostic& diagnostic) { return diagnostic_text(diagnostic); }
+QString run_source_text(const workflow::SourceTrace& source) { return source_text(source); }
+QString run_source_label(const workflow::SourceTrace& source, const workflow::Workflow* flow)
+{
+    return std::visit(Overload{
+        [flow](const ResultTrace& trace) {
+            const auto* producer = flow ? find_node(*flow, trace.reference.node) : nullptr;
+            const auto name = producer ? QString::fromStdString(producer->name) : id_text(trace.reference.node);
+            return name + u'.' + referenced_port(trace.reference);
+        },
+        [](const PublicInputTrace& trace) {
+            return QObject::tr("输入 · %1").arg(id_text(trace.reference.input) + selector_text(trace.reference.selector));
+        },
+        [](const IndependentInputTrace& trace) { return QObject::tr("独立调试 · %1").arg(id_text(trace.input)); },
+        [](const GlobalReadTrace& trace) {
+            return QObject::tr("变量 · %1").arg(id_text(trace.variable) + selector_text(trace.selector));
+        },
+        [](const ConstantTrace&) { return QObject::tr("常量"); },
+        [](const ResourceReference& ref) { return resource_text(ref); }
+    }, source.origin);
+}
 
 void RunPanel::set_camera_status(const QString& status)
 {

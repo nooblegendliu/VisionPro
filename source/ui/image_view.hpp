@@ -61,6 +61,8 @@ public:
     core::Result<std::monostate> set_shields(std::span<const core::RegionSource> shields);
     [[nodiscard]] core::Result<std::monostate> set_threshold_display(const workflow::ThresholdDisplay& display, bool ok,
         std::optional<QPointF> caption_position = {});
+    void set_condition_display(const workflow::ConditionDisplay& display, std::optional<bool> ok);
+    void append_condition_display(const workflow::ConditionDisplay& display, bool ok);
     void clear_image(bool retain_view = false);
     void fit_image();
     void zoom_by(double factor);
@@ -97,6 +99,7 @@ private:
     void update_pixel(const QPoint& viewport_position);
     [[nodiscard]] std::optional<ImagePixel> read_pixel(const QPoint& local) const;
     void describe_pixel(const std::optional<ImagePixel>& pixel);
+    void style_condition_caption(QGraphicsSimpleTextItem& label, const workflow::ConditionDisplay& display, bool ok);
     void zoom_at(double scale, const QPoint& viewport_position);
     void finish_gesture();
     void update_cursor();
@@ -117,6 +120,8 @@ private:
     QGraphicsPathItem* blob_bounds_item_;
     QGraphicsRectItem* drawing_item_;
     QGraphicsSimpleTextItem* caption_item_;
+    QGraphicsSimpleTextItem* condition_caption_{};
+    std::vector<QGraphicsSimpleTextItem*> extra_captions_;
     std::optional<core::RasterMask> displayed_mask_;
     workflow::ThresholdDisplay display_;
     bool roi_visible_{true};

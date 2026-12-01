@@ -1,4 +1,5 @@
 #include "logic_tools.hpp"
+#include "condition_detection.hpp"
 
 #include <visionpro/core/schema_id_factory.hpp>
 
@@ -291,6 +292,7 @@ std::vector<core::ToolRegistration> logic_registrations()
 
     return {registration(std::move(calc), arithmetic), registration(std::move(accumulator), accumulate),
         registration(std::move(logic), conjunction), registration(std::move(branch), condition),
+        condition_detection::registration(),
         formatter("visionpro.format.int64_list", "Format integer list", integer),
         formatter("visionpro.format.float64_list", "Format measurements", DataType::real())};
 }

@@ -28,6 +28,7 @@
 #include <QDir>
 #include <QFontInfo>
 #include <QGraphicsPixmapItem>
+#include <QGraphicsSimpleTextItem>
 #include <QGridLayout>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -270,6 +271,7 @@ private slots:
     void toolbar_icons_keep_transparent_margins();
     void five_lane_selection_and_history();
     void blob_analysis_workspace_layout();
+    void condition_detection_history_and_overlay();
     void panels_float_and_redock();
     void properties_dialog_reuses_selection_and_clears_on_replacement();
     void format_image_sources_data();
@@ -563,11 +565,12 @@ void WorkspaceTests::toolbox_category_grid_and_search()
     QCOMPARE(catalog_view->currentText(), QStringLiteral("标准"));
     search_button->click();
     QSet<QString> standard{QStringLiteral("@group"), QStringLiteral("@loop"), QStringLiteral("visionpro.image.source"),
-        QStringLiteral("visionpro.image.output"), QStringLiteral("visionpro.image.threshold"), QStringLiteral("visionpro.locate.blob_analysis")};
+        QStringLiteral("visionpro.image.output"), QStringLiteral("visionpro.image.threshold"), QStringLiteral("visionpro.locate.blob_analysis"),
+        QStringLiteral("visionpro.logic.condition_detection")};
     QCOMPARE(visible_types(), standard);
     for (auto* header : toolbox->findChildren<QToolButton*>()) {
         if (header->property("toolCategory").toString() == QStringLiteral("逻辑工具")) {
-            QCOMPARE(header->toolTip(), QStringLiteral("逻辑工具（2 个节点）"));
+            QCOMPARE(header->toolTip(), QStringLiteral("逻辑工具（3 个节点）"));
         }
     }
     search->setText(QStringLiteral("visionpro.image.blob"));
@@ -858,6 +861,113 @@ void WorkspaceTests::blob_analysis_workspace_layout()
     QVERIFY(mapped);
     const auto area = std::ranges::find(window.draft().variables, "Measured area", &GlobalVariableDefinition::name);
     QVERIFY(area != window.draft().variables.end() && area->type == DataType::real());
+}
+
+void WorkspaceTests::condition_detection_history_and_overlay()
+{
+    const auto original = fs::path(QString::fromUtf8(VISIONPRO_S69_DIRECTORY).toStdU16String()).parent_path() / "condition-detection";
+    QTemporaryDir scratch;
+    QVERIFY(scratch.isValid());
+    const auto package = fs::path(scratch.path().toStdU16String()) / "condition";
+    fs::copy(original, package, fs::copy_options::recursive);
+    const auto registry = take(app::make_tool_registry());
+    const auto document = take(infrastructure::load_solution(package, registry));
+    const auto& flow = document.solution().workflows.front();
+    const auto node = std::ranges::find_if(flow.nodes, [](const Node& n) { return is_condition_detection(&n); });
+    QVERIFY(node != flow.nodes.end());
+    EditorWindow window(document.solution(), registry);
+    window.show();
+    window.open_document(package);
+    QTRY_VERIFY_WITH_TIMEOUT(!window.file_busy(), 10000);
+    auto& scene = dynamic_cast<ControlScene&>(*control<QGraphicsView>(window, "workflowCanvas")->scene());
+    QVERIFY(scene.reveal_node(node->id));
+    auto* controller = window.findChild<RunController*>();
+    auto* history = window.findChild<ModuleHistoryPanel*>();
+    auto* run = control<QAction>(window, "runWorkflow");
+    run->trigger();
+    QTRY_VERIFY_WITH_TIMEOUT(controller->can_start() && controller->runs().size() == 1, 10000);
+    const auto first = controller->runs().front();
+    control<QTabBar>(window, "workspaceResultTabs")->setCurrentIndex(0);
+    auto* table = control<QTableView>(window, "conditionResults");
+    auto* model = table->model();
+    QTRY_COMPARE(model->rowCount(), 2);
+    QCOMPARE(model->index(0, 3).data().toString(), "3");
+    QCOMPARE(model->index(1, 3).data().toString(), "62");
+    QVERIFY(model->index(1, 7).data().toString().contains("total_area"));
+    auto* outputs = control<QTabBar>(window, "workspaceOutputTabs");
+    outputs->setCurrentIndex(2);
+    auto* tree = control<QTreeWidget>(window, "moduleOutputTree");
+    auto* root = tree->topLevelItem(0);
+    QVERIFY(root && root->childCount() == 6);
+    QCOMPARE(root->child(2)->text(2), "OK");
+    root->child(4)->setExpanded(true);
+    QCOMPARE(root->child(4)->childCount(), 2);
+    QCOMPARE(root->child(4)->child(1)->text(2), "OK");
+
+    outputs->setCurrentIndex(1);
+    auto* pane = control<ImagePanel>(window, "flowImagePanel");
+    auto* sources = control<QComboBox>(window, "flowImageChannel");
+    QVERIFY(!pane->frame());
+    sources->setCurrentIndex(1);
+    QTRY_VERIFY(pane->frame());
+    const auto find_caption = [](ImagePanel& panel, const QString& text) -> QGraphicsSimpleTextItem* {
+        for (auto* item : panel.findChild<ImageView*>()->scene()->items()) {
+            auto* label = qgraphicsitem_cast<QGraphicsSimpleTextItem*>(item);
+            if (label && label->isVisible() && label->text() == text) { return label; }
+        }
+        return nullptr;
+    };
+    const auto caption = [&](const QString& text) { return find_caption(*pane, text); };
+    QTRY_VERIFY(caption(QStringLiteral("结果：OK")));
+    auto* comparison = control<QCheckBox>(window, "flowImageComparison");
+    comparison->setChecked(true);
+    auto* compare_image = control<ImagePanel>(window, "comparisonImage1");
+    control<QComboBox>(window, "comparisonSource1")->setCurrentIndex(1);
+    auto* graphics = control<QToolButton>(window, "comparisonGraphics1")->menu();
+    const auto conditions = graphics->actions();
+    const auto text_layer = std::ranges::find_if(conditions, [](const QAction* action) {
+        return action->text() == QStringLiteral("条件检测 / 文本");
+    });
+    QVERIFY(text_layer != conditions.end());
+    (*text_layer)->setChecked(true);
+    QVERIFY(find_caption(*compare_image, QStringLiteral("结果：OK")));
+    comparison->setChecked(false);
+    QVERIFY(scene.edit_condition_display(flow.id, node->id, [](ConditionDisplay& style) {
+        style.prefix = "检测 ";
+        style.text.style.ng_color = "#C03365";
+        style.font_size = 23;
+        style.text_x = 7;
+        style.text_y = 9;
+    }));
+    QTRY_VERIFY(caption(QStringLiteral("检测 OK")));
+    table->sortByColumn(0, Qt::AscendingOrder);
+    QCOMPARE(model->index(0, 0).data().toString(), "Float0");
+    table->setCurrentIndex(model->index(0, 0));
+    table->setFocus();
+    QTest::keyClick(table, Qt::Key_Return);
+    QTRY_VERIFY(visible_properties(window));
+    auto* edit = control<QTableView>(*visible_properties(window), "conditionTable");
+    QCOMPARE(edit->currentIndex().data(Qt::UserRole).toString(), "condition_area");
+    QVERIFY(edit->model()->setData(edit->model()->index(edit->currentIndex().row(), 4), "61", Qt::EditRole));
+    visible_properties(window)->close();
+    QCOMPARE(model->index(0, 5).data().toString(), "65");
+    QVERIFY(control<QLabel>(window, "resultContext")->text().contains(QStringLiteral("此前配置")));
+    run->trigger();
+    QTRY_VERIFY_WITH_TIMEOUT(controller->can_start() && controller->runs().size() == 2, 10000);
+    QTRY_COMPARE(model->index(0, 6).data().toString(), "NG");
+    QCOMPARE(model->index(0, 5).data().toString(), "61");
+    QTRY_VERIFY(caption(QStringLiteral("检测 NG")));
+    const auto* ng = caption(QStringLiteral("检测 NG"));
+    QCOMPARE(ng->brush().color(), QColor("#C03365"));
+    QCOMPARE(ng->font().pixelSize(), 23);
+    QCOMPARE(ng->pos(), QPointF(6.5, 8.5));
+    history->browse_run(first);
+    QTRY_COMPARE(model->index(0, 5).data().toString(), "65");
+    QCOMPARE(model->index(0, 6).data().toString(), "OK");
+    QVERIFY(caption(QStringLiteral("检测 OK")));
+    QVERIFY(scene.edit_condition_display(flow.id, node->id, [](ConditionDisplay& style) { style.text.visible = false; }));
+    QTRY_VERIFY(!caption(QStringLiteral("检测 OK")));
+    QCOMPARE(model->index(0, 6).data().toString(), "OK");
 }
 
 void WorkspaceTests::five_lane_selection_and_history()

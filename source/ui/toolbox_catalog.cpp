@@ -111,6 +111,7 @@ constexpr Tool tools[] = {
     {"visionpro.judge.integer_range", Category::Logic, "整数范围判断", Glyph::Range, "123"},
     {"visionpro.logic.and", Category::Logic, "逻辑与", Glyph::And},
     {"visionpro.logic.condition", Category::Logic, "条件分支", Glyph::Branch},
+    {"visionpro.logic.condition_detection", Category::Logic, "条件检测", Glyph::Range, "✓"},
     {"visionpro.format.float64_list", Category::Logic, "浮点数格式化", Glyph::Text, ".0"},
     {"visionpro.format.int64_list", Category::Logic, "整数格式化", Glyph::Text, "12"},
     {"visionpro.shared.global_read_int64", Category::Logic, "读取全局整数", Glyph::Read, "V"},

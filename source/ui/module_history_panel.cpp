@@ -334,6 +334,15 @@ ModuleHistoryPanel::RunSummary ModuleHistoryPanel::summarize(const RunHandle& ru
                         };
                         row.cells[Summary] = tr("候选 %1 · 筛选通过 %2 · 输出 %3")
                             .arg(integer("candidate_count")).arg(integer("eligible_count")).arg(integer("count"));
+                    } else if (is_condition_detection(definition) && published.status == ExecutionStatus::Succeeded) {
+                        const auto* slot = (*record)->output(source_key<OutputId>("condition_statuses"));
+                        const auto* value = slot ? std::get_if<DataValue>(&slot->content) : nullptr;
+                        if (const auto* list = value ? value->elements() : nullptr) {
+                            const auto passed = std::ranges::count_if(*list, [](const DataValue& item) {
+                                return item.as_int64() && *item.as_int64() == 1;
+                            });
+                            row.cells[Summary] = tr("模块状态 1 · %1/%2 项通过").arg(passed).arg(list->size());
+                        }
                     } else if (is_image_output(definition)) {
                         QStringList files;
                         for (const auto& out : published.outputs) {
