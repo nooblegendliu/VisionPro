@@ -1,6 +1,7 @@
 #include "control_scene.hpp"
 #include "condition_detection.hpp"
 #include "editor_window.hpp"
+#include "integer_branch.hpp"
 #include "module_history_panel.hpp"
 #include "run_controller.hpp"
 #include "run_panel.hpp"
@@ -157,6 +158,7 @@ private slots:
     void overview_links_only_its_own_children();
     void publishes_draft_and_isolates_debug();
     void debugs_dynamic_condition_inputs();
+    void replays_integer_branch_choices_by_run();
     void runs_unsaved_absolute_resources();
     void selects_each_iteration_of_the_same_node();
     void runs_and_debugs_selected_group_with_public_inputs();
@@ -550,6 +552,88 @@ void EditorRunTests::selects_each_iteration_of_the_same_node()
             .arg(selected->scope.value()).arg(selected->invocation.value())));
         QVERIFY(details.toPlainText().contains(QStringLiteral("value = %1").arg(10 + i)));
     }
+}
+
+void EditorRunTests::replays_integer_branch_choices_by_run()
+{
+    namespace branch = tools::integer_branch;
+    const auto flow = id<WorkflowId>();
+    const auto choose = id<NodeId>(), accept = id<NodeId>('2'), inspect = id<NodeId>('3');
+    const auto flags = key<InputId>("flags");
+    const auto pass = key<ControlOutputId>("pass"), review = key<ControlOutputId>("review");
+    std::vector<branch::Route> routes{{pass, "合格", 1}, {review, "复核", 0}};
+    const Node decision{choose, "按值分支", ToolConfiguration{key<ToolTypeId>(branch::tool_id), 1},
+        {{key<ParameterId>("routes"), {take(branch::encode_routes(routes))}},
+         {key<InputId>("value"), {ScopedInputReference{flow, {}, flags, {ElementSelection{0}}}}}}};
+    const ToolConfiguration check{key<ToolTypeId>("visionpro.logic.condition"), 1};
+    const std::vector<Binding> bindings{{key<InputId>("condition"), {ConfigValue::boolean(true)}}};
+    Workflow workflow{flow, "Inspection", {key<SchemaId>("test.branch.history"), 1,
+        {{flags, "Flags", DataType::list(DataType::integer())}}},
+        {decision, {accept, "Accept", check, bindings}, {inspect, "Inspect", check, bindings}},
+        {{id<ControlLinkId>(), choose, pass, accept}, {id<ControlLinkId>('2'), choose, review, inspect}}, {}, {choose}};
+    Solution draft{id<SolutionId>(), "Inspection", infrastructure::solution_format_version, 1, {std::move(workflow)}};
+    EditorWindow window(std::move(draft), take(app::make_tool_registry()));
+    window.show();
+    auto& canvas = scene(window);
+    const auto& graph = static_cast<const ControlGraphModel&>(canvas.graphModel());
+    const auto badge = [&](NodeId node) { return canvas.node_badge(graph.canvas_id(node)); };
+    QVERIFY(canvas.reveal_node(choose));
+    auto& controller = *window.findChild<RunController*>();
+    auto& history = *window.findChild<ModuleHistoryPanel*>();
+    auto* table = history.findChild<QTreeWidget*>(QStringLiteral("moduleHistoryTable"));
+    const auto submit = [&](std::vector<DataValue> elements) {
+        controller.start(window.draft(), {}, {WorkflowTarget{flow}, {{flags, take(DataValue::list(DataType::integer(), elements))}},
+            {TriggerKind::Manual, key<SchemaId>("test.manual")}}, {});
+    };
+    QVERIFY(badge(choose).branch_ports.empty());
+    submit({DataValue::integer(1)});
+    QTRY_VERIFY(controller.can_start() && history.current_result().contains(QStringLiteral("选中「合格」 · 传输标志 1")));
+    const auto first = controller.runs().front();
+    QVERIFY(badge(choose).branch_ports.at(pass).selected);
+    QVERIFY(!badge(choose).branch_ports.at(review).selected);
+    QCOMPARE(badge(accept).status, ExecutionStatus::Succeeded);
+    QCOMPARE(badge(inspect).text, QStringLiteral("已跳过（分路未选中）"));
+
+    routes[0].name = "复测通过";
+    routes[1].name = "人工检验";
+    QVERIFY(canvas.edit_draft(QStringLiteral("Rename routes"), [&](Solution& edited) -> Result<std::monostate> {
+        edited.workflows[0].nodes[0].bindings[0].sources = {take(branch::encode_routes(routes))};
+        return std::monostate{};
+    }));
+    QVERIFY(canvas.reveal_node(choose));
+    submit({DataValue::integer(0)});
+    QTRY_VERIFY(controller.can_start() && history.current_result().contains(QStringLiteral("选中「人工检验」 · 传输标志 0")));
+    QVERIFY(!badge(choose).branch_ports.at(pass).selected);
+    QVERIFY(badge(choose).branch_ports.at(review).selected);
+    QCOMPARE(badge(accept).text, QStringLiteral("已跳过（分路未选中）"));
+    QCOMPARE(badge(inspect).status, ExecutionStatus::Succeeded);
+
+    submit({DataValue::integer(-1)});
+    QTRY_VERIFY(controller.can_start() && history.current_result().contains(QStringLiteral("未匹配分路 · 传输标志 -1")));
+    QVERIFY(!badge(choose).branch_ports.at(pass).selected && !badge(choose).branch_ports.at(review).selected);
+    QCOMPARE(badge(accept).status, ExecutionStatus::Skipped);
+    QCOMPARE(badge(inspect).status, ExecutionStatus::Skipped);
+    submit({});
+    QTRY_VERIFY(controller.can_start() && controller.runs().size() == 4 && badge(choose).status == ExecutionStatus::Failed);
+    const auto failed = controller.runs().back();
+    QVERIFY(history.current_result().contains(QStringLiteral("失败")));
+    QVERIFY(history.current_result().contains(QStringLiteral("input value")));
+    QVERIFY(!history.current_result().contains(QStringLiteral("传输标志")));
+    QVERIFY(badge(choose).branch_ports.empty());
+    QCOMPARE(badge(accept).status, ExecutionStatus::Skipped);
+    QCOMPARE(badge(inspect).status, ExecutionStatus::Skipped);
+
+    history.browse_run(first);
+    QTRY_VERIFY(history.current_result().contains(QStringLiteral("选中「合格」 · 传输标志 1")));
+    QCOMPARE(badge(choose).branch_ports.at(pass).name, QStringLiteral("合格"));
+    QCOMPARE(badge(choose).branch_ports.at(review).name, QStringLiteral("复核"));
+    QVERIFY(badge(choose).branch_ports.at(pass).selected);
+    QVERIFY(!badge(choose).branch_ports.at(review).selected);
+    QCOMPARE(table->topLevelItemCount(), 4);
+    QVERIFY(table->currentItem()->text(3).contains(QStringLiteral("选中「合格」 · 传输标志 1")));
+    history.browse_run(failed);
+    QTRY_VERIFY(badge(choose).branch_ports.empty());
+    QVERIFY(!history.current_result().contains(QStringLiteral("选中「")));
 }
 
 void EditorRunTests::debugs_dynamic_condition_inputs()

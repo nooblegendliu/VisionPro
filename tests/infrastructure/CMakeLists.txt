@@ -26,7 +26,8 @@ add_test(NAME infrastructure.file_draft_publication COMMAND visionpro_solution_f
 
 add_executable(visionpro_solution_save_tests solution_save_tests.cpp)
 target_compile_definitions(visionpro_solution_save_tests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_link_libraries(visionpro_solution_save_tests PRIVATE visionpro_infrastructure visionpro_build_options Threads::Threads)
+target_include_directories(visionpro_solution_save_tests SYSTEM PRIVATE "${PROJECT_SOURCE_DIR}/third_party/nlohmann_json/include")
+target_link_libraries(visionpro_solution_save_tests PRIVATE visionpro_infrastructure visionpro_logic_tools visionpro_build_options Threads::Threads)
 add_test(NAME infrastructure.solution_save_failures COMMAND visionpro_solution_save_tests failures)
 add_test(NAME infrastructure.solution_save_conflict COMMAND visionpro_solution_save_tests conflict)
 add_test(NAME infrastructure.solution_save_cleanup COMMAND visionpro_solution_save_tests cleanup)
@@ -34,6 +35,7 @@ add_test(NAME infrastructure.external_solution_save_failures COMMAND visionpro_s
 add_test(NAME infrastructure.external_solution_save_conflict COMMAND visionpro_solution_save_tests external-conflict)
 add_test(NAME infrastructure.solution_transfer COMMAND visionpro_solution_save_tests transfer)
 add_test(NAME infrastructure.subgraph_package COMMAND visionpro_solution_save_tests subgraph)
+add_test(NAME infrastructure.integer_branch_subgraph COMMAND visionpro_solution_save_tests branch-subgraph)
 
 set_tests_properties(infrastructure.solution_roundtrip infrastructure.file_resource_execution infrastructure.dynamic_file_resources
     infrastructure.solution_diagnostic_loading infrastructure.solution_save_failures
@@ -41,7 +43,7 @@ set_tests_properties(infrastructure.solution_roundtrip infrastructure.file_resou
     infrastructure.external_file_resource_execution infrastructure.external_solution_diagnostic_loading
     infrastructure.file_draft_publication
     infrastructure.external_solution_save_failures infrastructure.external_solution_save_conflict
-    infrastructure.solution_transfer infrastructure.subgraph_package PROPERTIES TIMEOUT 30)
+    infrastructure.solution_transfer infrastructure.subgraph_package infrastructure.integer_branch_subgraph PROPERTIES TIMEOUT 30)
 
 if(VISIONPRO_WITH_MVS)
     add_executable(visionpro_mvs_inventory_tests mvs_inventory_tests.cpp)

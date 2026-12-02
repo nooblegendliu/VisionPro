@@ -247,6 +247,7 @@ ModuleHistoryPanel::RunSummary ModuleHistoryPanel::summarize(const RunHandle& ru
     if (definition) {
         summary.node_name = QString::fromStdString(definition->name);
         summary.range_judge = is_range_judge(*definition);
+        summary.integer_branch = is_integer_branch(definition);
     }
     auto inspected = run.inspect();
     if (const auto* failure = std::get_if<Diagnostic>(&inspected)) {
@@ -296,7 +297,16 @@ ModuleHistoryPanel::RunSummary ModuleHistoryPanel::summarize(const RunHandle& ru
             else if (call.scope->value() != 0) { label += QStringLiteral(" · 域 %1").arg(call.scope->value()); }
         }
         Row row{call.scope, call.invocation, false,
-            {label, execution_status_text(call.status), dash(), dash(), dash(), dash(), dash()}, tooltip, dash()};
+            {label, node_execution_text(call), dash(), dash(), dash(), dash(), dash()}, tooltip, dash()};
+        if (summary.integer_branch && call.status == ExecutionStatus::Failed && !call.invocation) {
+            // An unhandled preparation failure stops the run before the call receives an address.
+            // Recovered failures for earlier calls are also retained, with their invocation attached.
+            const auto failed = std::ranges::find_if(progress.diagnostics, [&](const Diagnostic& issue) {
+                return issue.location.node == call.node && !issue.location.invocation && issue.severity == Severity::Error;
+            });
+            row.cells[Summary] = failed == progress.diagnostics.end() ? tr("分支执行失败，没有选中路线")
+                : tr("分支执行失败 · %1").arg(run_diagnostic_text(*failed));
+        }
         if (call.invocation) {
             row.tooltip += QStringLiteral(" · 调用 %1").arg(call.invocation->invocation.value());
             if (call.status != ExecutionStatus::Pending && call.status != ExecutionStatus::Running) {
@@ -313,6 +323,9 @@ ModuleHistoryPanel::RunSummary ModuleHistoryPanel::summarize(const RunHandle& ru
                         if (minimum != dash() || maximum != dash()) {
                             row.cells[Range] = QStringLiteral("[%1, %2]").arg(minimum, maximum);
                         }
+                    } else if (summary.integer_branch) {
+                        const auto choice = integer_branch_result_text(**record);
+                        if (!choice.isEmpty()) { row.cells[Summary] = choice; }
                     } else if (is_image_source(definition)) {
                         const auto millis = std::chrono::duration_cast<std::chrono::milliseconds>(published.recorded_at.time_since_epoch()).count();
                         row.cells[Execution] = QDateTime::fromMSecsSinceEpoch(millis).toString(QStringLiteral("yyyy-MM-dd HH:mm:ss.zzz"));
@@ -411,6 +424,7 @@ void ModuleHistoryPanel::refresh()
     selected_run_ = pinned_run_;
     if (!selected_run_ && !visible.empty()) { selected_run_ = visible.front(); }
     selected_call_.reset();
+    selected_integer_branch_ = false;
     statistics_ = QStringLiteral("等待运行");
     details_.clear();
     message_ = node_ ? QStringLiteral("此流程尚无运行记录") : QStringLiteral("请选择一个模块查看输出");
@@ -435,6 +449,7 @@ void ModuleHistoryPanel::refresh()
         }
         const bool selected = selected_run_->identity() == id;
         if (selected) {
+            selected_integer_branch_ = summary.integer_branch;
             if (!summary.node_name.isEmpty()) { title = summary.node_name; }
             const auto round = QStringLiteral("第 %1 轮").arg(id.run.value());
             round_caption = (pinned_run_ ? QStringLiteral("历史 · ") : QStringLiteral("最新 · ")) + round;
@@ -493,7 +508,7 @@ void ModuleHistoryPanel::refresh()
     table_->headerItem()->setText(Round, image_source_ ? tr("执行序号") : tr("轮次"));
     table_->headerItem()->setText(Execution, image_source_ ? tr("时间") : tr("执行"));
     table_->headerItem()->setText(Summary, image_source_ ? tr("模块数据") : tr("结果摘要"));
-    table_->setColumnHidden(Verdict, image_source_);
+    table_->setColumnHidden(Verdict, image_source_ || selected_integer_branch_);
     if (image_source_) { table_->setColumnHidden(Elapsed, true); }
     const auto mode = show_summary ? QHeaderView::ResizeToContents : QHeaderView::Stretch;
     for (const auto col : {Execution, Verdict, Measured}) {
@@ -524,6 +539,9 @@ QString ModuleHistoryPanel::current_result() const
 {
     const auto* row = table_->currentItem();
     if (!row || !selected_call_) { return message_; }
+    if (selected_integer_branch_) {
+        return tr("%1 · %2\n执行 %3\n%4").arg(module_->text(), row->text(Round), row->text(Execution), row->text(Summary));
+    }
     const auto verdict = row->text(Verdict);
     QStringList lines{QStringLiteral("%1 · %2").arg(module_->text(), row->text(Round)),
         tr("执行 %1　判定 %2").arg(row->text(Execution), verdict == dash() ? tr("不适用") : verdict)};

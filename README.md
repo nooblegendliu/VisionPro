@@ -11,7 +11,7 @@ VisionPro 是一个采用 C++20、Qt、OpenCV 和 CMake 的桌面视觉算法软
 
 ## 当前状态
 
-工具箱首次打开使用「标准」目录。启用 OpenCV 的桌面版提供图像源、输出图像、图像二值化、Blob分析和条件检测，以及工具组和循环两个结构入口。在工具抽屉切换为「开发」，或勾选「视图 → 开发工具目录」，即可搜索当前构建注册的实验和演示工具。工作台记住这个偏好，两种目录都能编辑、订阅和运行旧方案中的节点。[目录与兼容性验收](docs/acceptance/node-design-foundation.md)
+工具箱首次打开使用「标准」目录。启用 OpenCV 的桌面版提供图像源、输出图像、图像二值化、Blob分析、条件检测和分支模块，以及工具组和循环两个结构入口。在工具抽屉切换为「开发」，或勾选「视图 → 开发工具目录」，即可搜索当前构建注册的实验和演示工具。工作台记住这个偏好，两种目录都能编辑、订阅和运行旧方案中的节点。[目录与兼容性验收](docs/acceptance/node-design-foundation.md)
 
 采集工具箱使用「图像源」统一读取本地图像、采集相机帧或接收 SDK 图像。双击节点设置来源，单击节点后在工作台右上导入本地图片、查看当前图和模块结果，右下可回看历史。结果表可将本轮输出绑定到全局或局部变量，运行详情记录作用域和尝试次数。早期方案中的三个采集工具会在加载时迁移，保存后写入新工具类型。[参数与工作台设计](docs/design/image-origin-node.md)
 
@@ -22,6 +22,8 @@ VisionPro 是一个采用 C++20、Qt、OpenCV 和 CMake 的桌面视觉算法软
 「定位 → Blob分析」可在 Mono8 图像的有效区域内分割和测量目标，按特征筛选、排序和判定。逐体结果可订阅到下游，质心、框和轮廓可随渲染图归档。[节点契约](docs/design/blob-analysis-node.md) · [三个可运行的样例流程](samples/blob-analysis/README.md)
 
 「逻辑工具 → 条件检测」可订阅多个整数和浮点测量值，逐项检查有效范围，再按“全部”或“任意”输出 OK／NG。工作台可回看各项实测值和当时的阈值。示例将 Blob 的目标数和总面积用于判定，按结论分目录保存标注图。[可运行方案](samples/condition-detection/solution.json) · [参数与使用方法](docs/design/condition-detection-node.md)
+
+「逻辑工具 → 分支模块」按整数值选择命名路线。示例订阅条件检测的 `result_int`，合格时复测目标位置，不合格时保存带标注的复核图。随附的回放还包括越界输入，可核对本轮错误和两条路线的关闭原因。[样例方案](samples/integer-branch/solution.json) · [使用方法与回放命令](docs/design/integer-branch-node.md) · [条件检测验收](docs/acceptance/condition-detection.md)
 
 工作台顶栏运行或取消整方案，流程页使用 `F5` 单次运行，模块配置窗口可单独调试所显示的模块。方案总览可定位最近一次方案运行的子流程。右侧可切换模块图像、流程图像和完整输出，锁定历史后可在同一迭代内比较不同模块。[工作台操作](docs/architecture.md#42-参考-visionmaster-的桌面工作区改版方案) · [工作台验收](docs/ui-workbench-acceptance.md)
 

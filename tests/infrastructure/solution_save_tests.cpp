@@ -1,8 +1,12 @@
 #include "../../source/infrastructure/solution_save.hpp"
+#include "integer_branch.hpp"
+#include "logic_tools.hpp"
 
 #include <visionpro/core/id_factory.hpp>
 #include <visionpro/core/schema_id_factory.hpp>
 #include <visionpro/infrastructure/subgraph_package.hpp>
+#include <visionpro/workflow/copy.hpp>
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <array>
@@ -962,6 +966,90 @@ void reusable_packages()
     }
     check(completed.progress.status == ExecutionStatus::Succeeded, "The imported Group still runs after moving the source and both packages.");
 }
+void named_branch_packages()
+{
+    namespace branch = visionpro::tools::integer_branch;
+    ScratchDirectory scratch;
+    const auto tools = take(ToolRegistry::create(visionpro::tools::logic_registrations()));
+    const auto flow_id = id<WorkflowId>(), host_flow = id<WorkflowId>('9');
+    const auto group = id<NodeId>(), choose = id<NodeId>('2'), a = id<NodeId>('3'), b = id<NodeId>('4');
+    const std::array<branch::Route, 2> routes{{{key<ControlOutputId>("route.accept"), "通过", 1},
+                                               {key<ControlOutputId>("route.review"), "复核", 0}}};
+    const auto fixed_routes = take(branch::encode_routes(routes));
+    const auto action = [&](NodeId node, std::string name) {
+        return Node{node, std::move(name), ToolConfiguration{key<ToolTypeId>("visionpro.calc.int64"), 1},
+            {{key<InputId>("left"), {ConfigValue::integer(1)}}, {key<InputId>("right"), {ConfigValue::integer(2)}}}};
+    };
+    const Workflow source{flow_id, "Inspection", {key<SchemaId>("test.host"), 1},
+        {{group, "Branch Group", GroupConfiguration{{key<SchemaId>("test.branch_group"), 1}, {choose}}},
+         {choose, "Choice", ToolConfiguration{key<ToolTypeId>(branch::tool_id), 1},
+          {{key<ParameterId>("routes"), {fixed_routes}}, {key<InputId>("value"), {ConfigValue::integer(1)}}}},
+         action(a, "Accept"), action(b, "Review")},
+        {{id<ControlLinkId>('5'), choose, routes[0].id, a}, {id<ControlLinkId>('6'), choose, routes[1].id, b}},
+        {{group, choose}, {group, a}, {group, b}}, {group}};
+    const Solution draft{id<SolutionId>(), "Source", 1, 1, {source}};
+
+    // The canvas clipboard uses clone_subgraph and inserts its detached fragment in this workflow.
+    const auto fragment = take(clone_subgraph(source, std::array{group}, ExternalReferencePolicy::Preserve));
+    check(fragment.nodes.size() == 4 && fragment.control_links.size() == routes.size(), "Copy must include both named branch edges.");
+    for (const auto& old : source.control_links) {
+        const auto mapped = std::ranges::find(fragment.control_links, fragment.identities.control_links.at(old.id), &ControlLink::id);
+        check(mapped != fragment.control_links.end() && mapped->id != old.id && mapped->source != old.source && mapped->target != old.target
+              && mapped->source == fragment.identities.nodes.at(old.source) && mapped->target == fragment.identities.nodes.at(old.target)
+              && mapped->output == old.output, "Copy must remap both endpoints and preserve the exact named output.");
+    }
+    auto pasted = source;
+    pasted.nodes.insert(pasted.nodes.end(), fragment.nodes.begin(), fragment.nodes.end());
+    pasted.containment.insert(pasted.containment.end(), fragment.containment.begin(), fragment.containment.end());
+    pasted.control_links.insert(pasted.control_links.end(), fragment.control_links.begin(), fragment.control_links.end());
+    pasted.entries = {fragment.identities.nodes.at(group)};
+    auto with_copy = draft;
+    with_copy.workflows.front() = std::move(pasted);
+    const auto package = scratch.path / "branch-package";
+    take(export_subgraph_package(package, with_copy, flow_id, with_copy.workflows.front().entries.front(), tools));
+
+    const Solution host{id<SolutionId>('8'), "Host", 1, 1, {{host_flow, "Main", {key<SchemaId>("test.import"), 1}}}};
+    auto imported = take(import_subgraph_package(package, host, host_flow, {}, tools));
+    auto& flow = imported.solution.workflows.front();
+    check(imported.group && flow.nodes.size() == 4 && flow.control_links.size() == 2, "Expected an imported Group with two branch edges.");
+    flow.entries = {*imported.group};
+    const auto* imported_group = find_node(flow, *imported.group);
+    const auto& entries = std::get<GroupConfiguration>(imported_group->configuration).entries;
+    const auto* decision = find_node(flow, entries.at(0));
+    const auto config = std::ranges::find(decision->bindings, BindingTarget{key<ParameterId>("routes")}, &Binding::target);
+    check(config != decision->bindings.end() && std::get<ConfigValue>(config->sources.front()) == fixed_routes,
+          "The imported decision must keep its route IDs, names and match values.");
+    for (const auto& route : routes) {
+        const auto edge = std::ranges::find(flow.control_links, std::optional{route.id}, &ControlLink::output);
+        const auto old = std::ranges::find(fragment.control_links, std::optional{route.id}, &ControlLink::output);
+        check(edge != flow.control_links.end() && edge->id != old->id && edge->source == decision->id && edge->source != old->source
+              && edge->target != old->target && find_node(flow, edge->target)->name == (route.value ? "Accept" : "Review"),
+              "Package import must allocate new endpoints and edge IDs without losing the named route.");
+    }
+    const auto path = scratch.path / "imported";
+    take(write_new_solution(path, imported.solution));
+    auto execution = take(open_solution_execution(take(load_solution(path, tools)), tools));
+    const auto run = start(execution, host_flow);
+    const auto done = take(run.wait(RunWaitTarget::Quiescence, std::chrono::steady_clock::now() + 5s));
+    const auto& order = done.progress.call_order;
+    check(done.progress.status == ExecutionStatus::Succeeded && std::ranges::find(order, decision->id) != order.end(),
+          "The reloaded pasted branch must run in the imported Group.");
+    for (const auto& edge : flow.control_links) {
+        check((std::ranges::find(order, edge.target) != order.end()) == (edge.output == routes[0].id),
+              "Reloading must execute only the matched named destination.");
+    }
+
+    const auto manifest = package / subgraph_manifest_name;
+    auto file = nlohmann::json::parse(read(manifest));
+    auto& persisted_edge = file.at("model").at("workflows").at(0).at("control_links").at(0);
+    persisted_edge.at("output") = nullptr;
+    write(manifest, file.dump());
+    const auto bad = import_subgraph_package(package, host, host_flow, {}, tools);
+    rejected(bad, ErrorCode::InvalidControlLink, "An unnamed persisted success edge must be rejected during import.");
+    const auto offending = std::get<Diagnostic>(bad).location.control_link;
+    check(offending && offending->to_string() == persisted_edge.at("id").get<std::string>(),
+          "The import diagnostic must identify the offending edge in the package.");
+}
 } // namespace
 
 int main(int argc, char** argv)
@@ -974,6 +1062,7 @@ int main(int argc, char** argv)
         else if (group == "external-failures") { failures(PayloadStorage::External); }
         else if (group == "external-conflict") { conflict(PayloadStorage::External); }
         else if (group == "subgraph") { reusable_packages(); reusable_result_variable_mappings(); }
+        else if (group == "branch-subgraph") { named_branch_packages(); }
         else if (group == "transfer") {
             transfer_packages();
             transfer_failures_and_explicit_copy();

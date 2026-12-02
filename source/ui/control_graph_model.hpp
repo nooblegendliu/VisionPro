@@ -22,6 +22,12 @@ struct CanvasMove {
 
 using DraftEdit = std::function<core::Result<std::monostate>(workflow::Solution&)>;
 
+struct ControlPort {
+    std::optional<core::ControlOutputId> id;
+    QString name;
+};
+std::vector<ControlPort> control_ports(const workflow::Node& node, const core::ToolRegistry& registry);
+
 // Canvas IDs are stable view addresses within this draft, including when a
 // workflow is hidden or a node is brought back by undo.
 class ControlGraphModel final : public QtNodes::AbstractGraphModel {
@@ -33,7 +39,7 @@ public:
     std::optional<core::WorkflowId> workflow_id() const noexcept { return workflow_id_; }
     QtNodes::NodeId canvas_id(const core::NodeId& id) const;
     std::optional<core::NodeId> domain_node(QtNodes::NodeId id) const;
-    std::span<const core::ControlOutputDescriptor> named_control_outlets(QtNodes::NodeId id) const;
+    std::span<const ControlPort> ports(QtNodes::NodeId id) const;
     std::optional<core::NodeId> scope() const noexcept { return scope_; }
     QString scope_path() const;
     Qt::Orientation layout_orientation() const;
@@ -68,7 +74,7 @@ private:
 
     struct ProjectedNode {
         std::size_t source_index;
-        std::vector<core::ControlOutputDescriptor> outlets;
+        std::vector<ControlPort> outlets;
         std::optional<core::NodeId> parent;
         QPointF default_position;
         QSize size{0, 0};

@@ -135,6 +135,7 @@ private:
     Check check_control_endpoints(const ControlLink& link);
     Check add_control_link(const ControlLink& link);
     Check node(const Node& value);
+    Check structural_parameters(const Node& value, const ToolDescriptor& tool);
     Check public_interface(const PublicInterface& interface, DiagnosticLocation where);
     Check exports(const PublicInterface& interface, const std::vector<OutputMapping>& outputs,
         const std::vector<ControlOutputMapping>& controls, Scope scope);
@@ -527,12 +528,13 @@ Check Validator::check_control_endpoints(const ControlLink& link)
 
 Check Validator::add_control_link(const ControlLink& link)
 {
-    auto where = location(link.target); where.control_link = link.id;
     const auto& source = *find_node(*flow_, link.source);
-    if (link.output != source.execution_policy.error_output) {
-        if (auto checked = contextualize(control_outlet(source, link.output), where); failed(checked)) { return checked; }
+    if (!link.output || link.output != source.execution_policy.error_output) {
+        auto origin = location(source.id); origin.control_link = link.id;
+        if (auto checked = contextualize(control_outlet(source, link.output), origin); failed(checked)) { return checked; }
     }
     if (path(control_, link.target, link.source)) {
+        auto where = location(link.target); where.control_link = link.id;
         return error(ErrorCode::ControlCycle, "Ordinary control links cannot form a cycle.", where);
     }
     control_[link.source].push_back(link.target);
@@ -713,7 +715,15 @@ Check Validator::fixed_inputs(std::span<const InputDescriptor> declarations, con
 
 Check Validator::control_outlet(const Node& source, const std::optional<ControlOutputId>& outlet)
 {
+    const auto* tool = descriptor(source);
+    if (!outlet && tool && tool->named_success_only) {
+        return error(ErrorCode::InvalidControlLink, "Select a named route for this node's success link or export.", location(source.id));
+    }
     if (outlet && std::ranges::find(outlets(source), *outlet, &ControlOutputDescriptor::id) == outlets(source).end()) {
+        // Invalid route definitions can prevent specialization from publishing any outlets.
+        if (tool && tool->named_success_only) {
+            if (auto checked = structural_parameters(source, *tool); failed(checked)) { return checked; }
+        }
         return error(ErrorCode::InvalidControlLink, "Named control outlet is not declared by its source.");
     }
     return std::monostate{};
@@ -932,6 +942,16 @@ template<class Target> Check Validator::target(const Node& node, const Target& d
     return std::monostate{};
 }
 
+Check Validator::structural_parameters(const Node& value, const ToolDescriptor& tool)
+{
+    for (const auto& parameter : tool.parameters) {
+        if (parameter.structural && parameter.validate_value) {
+            if (auto checked = target(value, parameter); failed(checked)) { return checked; }
+        }
+    }
+    return std::monostate{};
+}
+
 Check Validator::node(const Node& value)
 {
     const auto* tool = descriptor(value);
@@ -939,11 +959,7 @@ Check Validator::node(const Node& value)
     const auto* catalog = tool && tool->specialize ? tools_by_id_.at(tool->id) : tool;
     // Diagnose an invalid port definition before looking up the ports it would generate.
     if (tool) {
-        for (const auto& parameter : tool->parameters) {
-            if (parameter.structural && parameter.validate_value) {
-                if (auto checked = target(value, parameter); failed(checked)) { return checked; }
-            }
-        }
+        if (auto checked = structural_parameters(value, *tool); failed(checked)) { return checked; }
     }
     for (const auto& binding : value.bindings) {
         if (injected && std::holds_alternative<InputId>(binding.target)) { continue; }

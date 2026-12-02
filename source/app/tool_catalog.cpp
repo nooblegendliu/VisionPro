@@ -42,6 +42,7 @@ constexpr Classification classifications[] = {
     {"visionpro.logic.and", ToolMaturity::Experimental},
     {"visionpro.logic.condition", ToolMaturity::Experimental},
     {"visionpro.logic.condition_detection", ToolMaturity::Production},
+    {"visionpro.logic.branch", ToolMaturity::Production},
     {"visionpro.format.int64_list", ToolMaturity::Experimental},
     {"visionpro.format.float64_list", ToolMaturity::Experimental},
     {"visionpro.shared.global_read_int64", ToolMaturity::Experimental},

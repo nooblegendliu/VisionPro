@@ -29,22 +29,6 @@ Workflow* editable_workflow(Solution& draft, const core::WorkflowId& workflow)
     return found == draft.workflows.end() ? nullptr : &*found;
 }
 
-std::vector<core::ControlOutputDescriptor> control_outlets(const Node& node, const core::ToolRegistry& registry)
-{
-    if (const auto* group = std::get_if<GroupConfiguration>(&node.configuration)) {
-        return group->interface.control_outputs;
-    }
-    const auto& tool = std::get<ToolConfiguration>(node.configuration);
-    const auto* descriptor = registry.find_descriptor(tool.type);
-    if (!descriptor || descriptor->config_version != tool.config_version) { return {}; }
-    auto outlets = descriptor->control_outputs;
-    const auto& error_output = node.execution_policy.error_output;
-    if (error_output && std::ranges::find(outlets, *error_output, &core::ControlOutputDescriptor::id) == outlets.end()) {
-        outlets.push_back({*error_output, "Error (" + std::string(error_output->text()) + ")"});
-    }
-    return outlets;
-}
-
 // Swapping the command's stored value with the draft preserves exact ordering,
 // identities and absent layout entries across undo and redo.
 class CanvasEdit final : public QUndoCommand {
@@ -60,6 +44,29 @@ private:
 };
 
 } // namespace
+
+std::vector<ControlPort> control_ports(const workflow::Node& node, const core::ToolRegistry& registry)
+{
+    std::vector<ControlPort> ports{{std::nullopt, QObject::tr("正常完成")}};
+    const auto append = [&](const auto& declared) {
+        for (const auto& port : declared) { ports.push_back({port.id, QString::fromStdString(port.display_name)}); }
+    };
+    if (const auto* group = std::get_if<workflow::GroupConfiguration>(&node.configuration)) {
+        append(group->interface.control_outputs);
+        return ports;
+    }
+    const auto& tool = std::get<workflow::ToolConfiguration>(node.configuration);
+    const auto* descriptor = registry.find_descriptor(tool.type);
+    if (!descriptor || descriptor->config_version != tool.config_version) { return ports; }
+    if (descriptor->named_success_only) { ports.clear(); }
+    if (descriptor->specialize) { append(specialize_tool(*descriptor, node).control_outputs); }
+    else { append(descriptor->control_outputs); }
+    const auto& error = node.execution_policy.error_output;
+    if (error && std::ranges::find(ports, error, &ControlPort::id) == ports.end()) {
+        ports.push_back({error, QStringLiteral("Error (%1)").arg(QString::fromUtf8(error->text()))});
+    }
+    return ports;
+}
 
 ControlGraphModel::ControlGraphModel(Solution draft, std::optional<core::WorkflowId> workflow_id,
     const core::ToolRegistry& registry)
@@ -124,7 +131,7 @@ ControlGraphModel::ProjectedNodes ControlGraphModel::project_nodes(const Workflo
             throw std::runtime_error("Canvas node addresses are exhausted.");
         }
         const auto entry = ids_.try_emplace(node.id, static_cast<NodeId>(ids_.size())).first;
-        projected.emplace(entry->second, ProjectedNode{index, control_outlets(node, registry_), {}, {}});
+        projected.emplace(entry->second, ProjectedNode{index, control_ports(node, registry_), {}, {}});
     }
     for (const auto& relation : flow->containment) {
         const auto child_id = ids_.find(relation.child);
@@ -242,7 +249,7 @@ bool ControlGraphModel::nodeExists(NodeId node) const
     return nodes_.contains(node);
 }
 
-std::span<const core::ControlOutputDescriptor> ControlGraphModel::named_control_outlets(NodeId id) const
+std::span<const ControlPort> ControlGraphModel::ports(NodeId id) const
 {
     const auto found = nodes_.find(id);
     if (found == nodes_.end()) { return {}; }
@@ -269,12 +276,10 @@ std::optional<ConnectionId> ControlGraphModel::project(const ControlLink& link) 
     const auto source = canvas_id(link.source);
     const auto target = canvas_id(link.target);
     if (!visible(source) || !visible(target)) { return std::nullopt; }
-    if (!link.output) { return ConnectionId{source, 0, target, 0}; }
-
     const auto& outlets = nodes_.at(source).outlets;
-    const auto found = std::ranges::find(outlets, *link.output, &core::ControlOutputDescriptor::id);
+    const auto found = std::ranges::find(outlets, link.output, &ControlPort::id);
     if (found == outlets.end()) { return std::nullopt; }
-    const auto port = static_cast<PortIndex>(found - outlets.begin()) + 1;
+    const auto port = static_cast<PortIndex>(found - outlets.begin());
     return ConnectionId{source, port, target, 0};
 }
 
@@ -311,7 +316,7 @@ bool ControlGraphModel::connectionExists(ConnectionId connection) const
 bool ControlGraphModel::connectionPossible(ConnectionId connection) const
 {
     const auto [source, outlet, target, inlet] = connection;
-    if (!visible(source) || !visible(target) || inlet != 0 || outlet > nodes_.at(source).outlets.size()
+    if (!visible(source) || !visible(target) || inlet != 0 || outlet >= nodes_.at(source).outlets.size()
         || source == target || connectionExists(connection)) {
         return false;
     }
@@ -387,7 +392,7 @@ QVariant ControlGraphModel::nodeData(NodeId node, NodeRole role) const
     }
     case NodeRole::CaptionVisible: return true;
     case NodeRole::InPortCount: return PortCount{1};
-    case NodeRole::OutPortCount: return 1 + static_cast<PortCount>(nodes_.at(node).outlets.size());
+    case NodeRole::OutPortCount: return static_cast<PortCount>(nodes_.at(node).outlets.size());
     case NodeRole::Position: return position(node);
     case NodeRole::Size: return nodes_.at(node).size;
     case NodeRole::Style: return paint_style_;
@@ -408,15 +413,15 @@ bool ControlGraphModel::setNodeData(NodeId node, NodeRole role, QVariant value)
 QVariant ControlGraphModel::portData(NodeId node, PortType type, PortIndex index, PortRole role) const
 {
     if (!nodeExists(node) || type == PortType::None || (type == PortType::In && index != 0)
-        || (type == PortType::Out && index > nodes_.at(node).outlets.size())) {
+        || (type == PortType::Out && index >= nodes_.at(node).outlets.size())) {
         return {};
     }
+    const auto outputs = ports(node);
+    const bool labels = type == PortType::Out && (outputs.size() > 1 || outputs[index].id);
     switch (role) {
     case PortRole::Caption:
-        if (type == PortType::In || nodes_.at(node).outlets.empty()) { return QString{}; }
-        return index == 0 ? tr("正常完成")
-                          : QString::fromStdString(nodes_.at(node).outlets[index - 1].display_name);
-    case PortRole::CaptionVisible: return type == PortType::Out && !nodes_.at(node).outlets.empty();
+        return labels ? outputs[index].name : QString{};
+    case PortRole::CaptionVisible: return labels;
     case PortRole::ConnectionPolicyRole: return QVariant::fromValue(ConnectionPolicy::Many);
     case PortRole::DataType:
         return QVariant::fromValue(NodeDataType{QStringLiteral("visionpro.control"), QString{}});
@@ -494,10 +499,7 @@ core::Result<bool> ControlGraphModel::connect_control(QUndoStack& history, Conne
     if (!connectionPossible(connection)) { return false; }
     const auto generated = core::IdFactory::generate<core::ControlLinkId>();
     if (const auto* failure = std::get_if<core::Diagnostic>(&generated)) { return *failure; }
-    std::optional<core::ControlOutputId> outlet;
-    if (connection.outPortIndex != 0) {
-        outlet = nodes_.at(connection.outNodeId).outlets[connection.outPortIndex - 1].id;
-    }
+    const auto outlet = nodes_.at(connection.outNodeId).outlets[connection.outPortIndex].id;
     auto next = active_workflow()->control_links;
     const ControlLink changed{std::get<core::ControlLinkId>(generated), *domain_node(connection.outNodeId),
         outlet, *domain_node(connection.inNodeId)};

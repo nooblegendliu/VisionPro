@@ -49,6 +49,7 @@ private:
     struct RunSummary {
         bool complete{};
         bool range_judge{};
+        bool integer_branch{};
         QString flow_name;
         QString node_name;
         QString run_statistics;
@@ -82,6 +83,7 @@ private:
     std::map<workflow::RunIdentity, RunSummary> summaries_;
     std::optional<workflow::RunHandle> selected_run_;
     std::optional<core::InvocationKey> selected_call_;
+    bool selected_integer_branch_{};
     QString statistics_;
     QString details_;
     QString message_;

@@ -59,7 +59,7 @@ public:
         const int ports = out_count(id);
         const int port_width = widest_label(id);
         const int width = vertical_ ? ports * slot_width(port_width) : port_width + 2 * padding;
-        const int port_height = vertical_ ? (port_width ? port_metrics_.height() + 3 : 0) : ports * row_height();
+        const int port_height = vertical_ ? (port_width ? port_metrics_.height() + 3 : 0) : std::max(1, ports) * row_height();
         const int name_width = title_metrics_.horizontalAdvance(_graphModel.nodeData<QString>(id, NodeRole::Caption));
         const int title_width = std::clamp(name_width + 2 * padding + icon_space, 110, 134);
         return {std::max(width, title_width), header_height() + 2 * padding + port_height};
@@ -162,16 +162,25 @@ public:
         painter->drawText(status_box, title_flags, QFontMetrics(geometry.port_font).elidedText(badge.text, Qt::ElideRight, int(caption.width())));
         node.setToolTip(Qt::convertFromPlainText(ordinal + QStringLiteral("  ") + name + u'\n' + badge.text + badge.elapsed));
         painter->setPen(style.FontColor);
-        if (show_ports) {
+        if (show_ports && badge.branch_ports.empty()) {
             drawEntryLabels(painter, node);
         } else {
-            // The ordinary continuation is implicit. Keep only wired branch labels visible.
-            const auto count = model.nodeData<PortCount>(id, NodeRole::OutPortCount);
-            for (PortIndex port = 1; port < count; ++port) {
-                if (!model.connections(id, PortType::Out, port).empty()) {
-                    painter->drawText(geometry.portTextPosition(id, PortType::Out, port),
-                        model.portData<QString>(id, PortType::Out, port, PortRole::Caption));
+            const auto ports = static_cast<const ControlGraphModel&>(model).ports(id);
+            for (PortIndex port = 0; port < ports.size(); ++port) {
+                if (!ports[port].id) { continue; }
+                const auto recorded = badge.branch_ports.find(*ports[port].id);
+                if (!show_ports && recorded == badge.branch_ports.end() && model.connections(id, PortType::Out, port).empty()) { continue; }
+                auto label = ports[port].name;
+                auto font = geometry.port_font;
+                painter->setPen(style.FontColor);
+                if (recorded != badge.branch_ports.end()) {
+                    font.setUnderline(recorded->second.selected);
+                    painter->setPen(recorded->second.selected ? colors.accent : style.FontColorFaded);
+                    const QFontMetrics metrics(font);
+                    label = metrics.elidedText(recorded->second.name, Qt::ElideRight, metrics.horizontalAdvance(label));
                 }
+                painter->setFont(font);
+                painter->drawText(geometry.portTextPosition(id, PortType::Out, port), label);
             }
         }
         drawValidationIcon(painter, node);
@@ -381,7 +390,7 @@ void ControlScene::display_run(const std::optional<RunHandle>& run, std::optiona
                 auto& badge = item->second;
                 badge.status = call.status;
                 auto& label = badge.text;
-                label = call.skip_reason == NodeSkipReason::Disabled ? tr("已禁用") : execution_status_text(call.status);
+                label = node_execution_text(call);
                 const auto* flow = find_workflow(run->request().snapshot().solution(), run->identity().workflow);
                 const auto* definition = flow ? find_node(*flow, call.node) : nullptr;
                 if (is_image_output(definition) || is_blob_analysis(definition)
@@ -395,6 +404,19 @@ void ControlScene::display_run(const std::optional<RunHandle>& run, std::optiona
                     if (const auto* result = std::get_if<std::optional<NodeResult>>(&lookup); result && *result) {
                         const auto& data = (*result)->data();
                         badge.judgement = data.judgement;
+                        if (is_integer_branch(definition)) {
+                            const auto choice = integer_branch_result_text(**result);
+                            if (!choice.isEmpty()) {
+                                label = choice + QStringLiteral(" · ") + label;
+                                const auto* descriptor = run->request().snapshot().find_tool(*definition);
+                                if (descriptor) {
+                                    for (const auto& port : descriptor->control_outputs) {
+                                        const bool selected = std::ranges::find(data.selected_control_outputs, port.id) != data.selected_control_outputs.end();
+                                        badge.branch_ports.emplace(port.id, NodeBadge::BranchPort{QString::fromStdString(port.display_name), selected});
+                                    }
+                                }
+                            }
+                        }
                         if (data.elapsed) {
                             badge.elapsed = tr(" · 耗时 %1 ms").arg(std::chrono::duration<double, std::milli>(*data.elapsed).count(), 0, 'f', 2);
                         }

@@ -187,6 +187,8 @@ struct ToolDescriptor {
     bool uses_display_item_styles{};
     // Product discovery metadata. It does not participate in the execution contract.
     ToolCatalogMetadata catalog{};
+    // Every successful control link or export from this tool must name a declared outlet.
+    bool named_success_only{};
 };
 
 [[nodiscard]] constexpr bool is_tool_discoverable(ToolMaturity maturity, ToolCatalogView view) noexcept

@@ -1,0 +1,20 @@
+[
+  {
+    "workflow": "8b440f4a-8171-4909-ad77-000000000100",
+    "inputs": {
+      "part_index": "0"
+    }
+  },
+  {
+    "workflow": "8b440f4a-8171-4909-ad77-000000000100",
+    "inputs": {
+      "part_index": "1"
+    }
+  },
+  {
+    "workflow": "8b440f4a-8171-4909-ad77-000000000100",
+    "inputs": {
+      "part_index": "99"
+    }
+  }
+]

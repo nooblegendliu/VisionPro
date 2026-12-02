@@ -6,6 +6,7 @@ add_library(visionpro_ui STATIC
     blob_result_model.cpp blob_result_model.hpp blob_graphics.cpp blob_graphics.hpp
     display_style_editor.cpp display_style_editor.hpp
     condition_editor.cpp condition_editor.hpp
+    branch_editor.cpp branch_editor.hpp
     condition_result_model.cpp condition_result_model.hpp
     threshold_display_settings.cpp threshold_display_settings.hpp
     control_graph_model.cpp control_graph_model.hpp

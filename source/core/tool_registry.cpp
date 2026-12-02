@@ -87,7 +87,8 @@ bool same_contract(const ToolDescriptor& left, const ToolDescriptor& right)
         && left.may_end_continuous == right.may_end_continuous && left.message_filter == right.message_filter
         && left.state_in_admission_order == right.state_in_admission_order
         && left.module_status_output == right.module_status_output
-        && left.uses_display_item_styles == right.uses_display_item_styles;
+        && left.uses_display_item_styles == right.uses_display_item_styles
+        && left.named_success_only == right.named_success_only;
 }
 
 } // namespace

@@ -198,6 +198,7 @@ private Q_SLOTS:
     void configures_binarization_methods_and_default_roi();
     void configures_blob_analysis();
     void edits_and_subscribes_condition_rows();
+    void edits_integer_branch_routes();
     void preserves_full_width_values_and_defaults();
     void locates_diagnostic_field_data();
     void locates_diagnostic_field();
@@ -667,6 +668,127 @@ void InspectorTests::configures_binarization_methods_and_default_roi()
     QTRY_VERIFY(inspector.findChild<QPushButton*>("thresholdTextX.fixed"));
     inspector.findChild<QPushButton*>("thresholdTextX.fixed")->click();
     QTRY_VERIFY(!display()->text_x_source);
+}
+
+void InspectorTests::edits_integer_branch_routes()
+{
+    const auto tools = take(app::make_tool_registry());
+    auto draft = canvas_example();
+    auto& definition = draft.workflows.front();
+    const auto flow_id = definition.id;
+    const auto good = node_named(definition, "Left check").id;
+    const auto bad = node_named(definition, "Right check").id;
+    const auto fault_target = node_named(definition, "Finish").id;
+    ControlGraphModel model(std::move(draft), flow_id, tools);
+    ControlScene scene(model);
+    QVERIFY(scene.add_tool(key<ToolTypeId>("visionpro.logic.branch"), {50, 50}));
+    const auto branch = scene.selected_nodes().front();
+    const auto card = model.canvas_id(branch);
+    QVERIFY(model.ports(card).empty());
+    QVERIFY(!model.connectionPossible({card, 0, model.canvas_id(good), 0}));
+    EditorInspector inspector(model, scene, tools);
+    inspector.pin(NodeTarget{flow_id, branch});
+    inspector.resize(600, 680);
+    inspector.show();
+    const auto table = [&] { return inspector.findChild<QTreeWidget*>("branchRoutes"); };
+    const auto button = [&](const char* name) { return inspector.findChild<QPushButton*>(name); };
+    const auto sync = [&] { QCoreApplication::processEvents(); inspector.refresh(); };
+    const auto links = [&](NodeId source) {
+        std::vector<ControlLink> found;
+        for (const auto& link : model.draft().workflows.front().control_links) {
+            if (link.source == source) { found.push_back(link); }
+        }
+        return found;
+    };
+    const auto edit = [&](const char* action, const QString& id, const QString& name, const QString& value, const QString& target) {
+        return exercise_dialog(inspector, *button(action), {[&](QDialog& dialog) -> QPushButton* {
+            auto* port = dialog.findChild<QLineEdit*>("branchRouteId");
+            if (!port || (port->isReadOnly() && port->text() != id)) { return nullptr; }
+            if (!port->isReadOnly()) { port->setText(id); }
+            dialog.findChild<QLineEdit*>("branchRouteName")->setText(name);
+            dialog.findChild<QLineEdit*>("branchRouteValue")->setText(value);
+            auto* targets = dialog.findChild<QListWidget*>("branchRouteTargets");
+            const auto choices = targets->findItems(target, Qt::MatchExactly);
+            if (choices.size() != 1) { return nullptr; }
+            choices.front()->setCheckState(Qt::Checked);
+            return accept_button(dialog);
+        }});
+    };
+    QVERIFY(binding_button(inspector, "value"));
+    QVERIFY(edit("branchAdd", "accepted", "合格", "9223372036854775807", "Left check").isEmpty());
+    sync();
+    QVERIFY(edit("branchAdd", "rejected", "复核", "-9223372036854775808", "Right check").isEmpty());
+    sync();
+    QCOMPARE(table()->topLevelItemCount(), 2);
+    const auto accepted = key<ControlOutputId>("accepted");
+    const auto rejected = key<ControlOutputId>("rejected");
+    const auto fault = key<ControlOutputId>("fault");
+    const auto initial = links(branch);
+    QVERIFY(initial.size() == 2 && initial[0].output == accepted && initial[0].target == good
+        && initial[1].output == rejected && initial[1].target == bad);
+    QVERIFY(model.connectionExists({card, 0, model.canvas_id(good), 0}));
+    QVERIFY(model.connectionExists({card, 1, model.canvas_id(bad), 0}));
+    table()->setCurrentItem(table()->topLevelItem(0));
+    QVERIFY(edit("branchEdit", "accepted", "送检", "3", "Left check").isEmpty());
+    sync();
+    QCOMPARE(links(branch)[0].id, initial[0].id);
+    QCOMPARE(model.portData(card, QtNodes::PortType::Out, 0, QtNodes::PortRole::Caption).toString(), QStringLiteral("送检"));
+
+    QVERIFY(scene.edit_draft("configure error outlet", [&](Solution& candidate) -> Result<std::monostate> {
+        auto& nodes = candidate.workflows.front().nodes;
+        std::ranges::find(nodes, branch, &Node::id)->execution_policy.error_output = fault;
+        return std::monostate{};
+    }));
+    QVERIFY(scene.connect_control({card, 2, model.canvas_id(fault_target), 0}));
+    sync();
+    const auto error_edge = links(branch).back().id;
+    table()->setCurrentItem(table()->topLevelItem(0));
+    const auto before = scene.undoStack().index();
+    button("branchRemove")->click(); sync();
+    QCOMPARE(scene.undoStack().index(), before + 1);
+    QVERIFY(links(branch).size() == 2 && links(branch).front().id == initial[1].id && links(branch).back().id == error_edge);
+    QVERIFY(model.connectionExists({card, 0, model.canvas_id(bad), 0}));
+    scene.undoStack().undo(); sync();
+    QCOMPARE(links(branch).front().id, initial[0].id);
+    scene.undoStack().redo(); sync();
+    QCOMPARE(table()->topLevelItemCount(), 1);
+    scene.undoStack().undo(); sync();
+    scene.clearSelection();
+    for (const auto id : {branch, good, bad}) { scene.nodeGraphicsObject(model.canvas_id(id))->setSelected(true); }
+    QVERIFY(scene.copy_selected_nodes() && scene.paste_nodes());
+    const auto& copied = model.draft().workflows.front().nodes;
+    const auto clone = std::ranges::find_if(copied, [&](const Node& n) { return n.id != branch && is_integer_branch(&n); });
+    QVERIFY(clone != copied.end());
+    const auto cloned = links(clone->id);
+    QVERIFY(cloned.size() == 2 && cloned[0].output == accepted && cloned[1].output == rejected
+        && cloned[0].target != good && cloned[1].target != bad);
+
+    const auto invalid = take(IdFactory::generate<ControlLinkId>());
+    QVERIFY(scene.edit_draft("load invalid ordinary edge and public export", [&](Solution& candidate) -> Result<std::monostate> {
+        auto& flow = candidate.workflows.front();
+        flow.control_links.push_back({invalid, branch, {}, good});
+        const auto published = key<ControlOutputId>("quality");
+        flow.interface.control_outputs.push_back({published, "质量"});
+        flow.control_exports.push_back({published, branch, accepted});
+        return std::monostate{};
+    }));
+    sync();
+    DiagnosticLocation where;
+    where.workflow = flow_id; where.node = branch; where.control_link = invalid;
+    QVERIFY(inspector.focus_diagnostic_field(where));
+    QVERIFY(button("branchRemoveInvalidLink"));
+    button("branchRemoveInvalidLink")->click(); sync();
+    QVERIFY(!button("branchRemoveInvalidLink"));
+    QVERIFY(links(branch).size() == 3 && links(branch).front().id == initial.front().id);
+    QSignalSpy failed(&scene, &ControlScene::edit_failed);
+    table()->setCurrentItem(table()->topLevelItem(0));
+    const auto index = scene.undoStack().index();
+    button("branchRemove")->click(); sync();
+    QCOMPARE(failed.count(), 1);
+    QVERIFY(failed.front().front().toString().contains("quality"));
+    QCOMPARE(scene.undoStack().index(), index);
+    QCOMPARE(table()->topLevelItemCount(), 2);
+    QCOMPARE(links(branch).size(), std::size_t{3});
 }
 
 void InspectorTests::edits_and_subscribes_condition_rows()

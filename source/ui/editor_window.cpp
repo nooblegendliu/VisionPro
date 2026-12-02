@@ -902,11 +902,10 @@ void EditorWindow::choose_control_connection()
     const auto update_outlets = [&] {
         const QSignalBlocker blocker(outlet);
         outlet->clear();
-        outlet->addItem(tr("正常完成"));
-        for (const auto& port : model_->named_control_outlets(source->currentData().toUInt())) {
-            const auto id = QString::fromUtf8(port.id.text());
-            const auto name = QString::fromStdString(port.display_name);
-            outlet->addItem(name.isEmpty() || name == id ? id : tr("%1 [%2]").arg(name, id));
+        for (const auto& port : model_->ports(source->currentData().toUInt())) {
+            if (!port.id) { outlet->addItem(port.name); continue; }
+            const auto id = QString::fromUtf8(port.id->text());
+            outlet->addItem(port.name.isEmpty() || port.name == id ? id : tr("%1 [%2]").arg(port.name, id));
         }
     };
     const auto connection = [&] {
@@ -918,7 +917,8 @@ void EditorWindow::choose_control_connection()
         const bool possible = model_->connectionPossible(link);
         confirm->setEnabled(possible);
         if (!possible) {
-            if (link.outNodeId == link.inNodeId) { issue->setText(tr("请选择不同的起点和终点。")); }
+            if (outlet->count() == 0) { issue->setText(tr("请先在模块属性中添加分路。")); }
+            else if (link.outNodeId == link.inNodeId) { issue->setText(tr("请选择不同的起点和终点。")); }
             else if (model_->connectionExists(link)) { issue->setText(tr("所选出口已连接到此终点。")); }
             else { issue->setText(tr("此连线会形成循环，请选择其他步骤。")); }
         }
@@ -1416,7 +1416,9 @@ void EditorWindow::locate_diagnostic(QListWidgetItem* item)
     } else {
         return;
     }
-    if (location.input || location.parameter) {
+    const auto* flow = location.workflow ? find_workflow(draft(), *location.workflow) : nullptr;
+    const auto* node = flow && location.node ? find_node(*flow, *location.node) : nullptr;
+    if (location.input || location.parameter || (location.control_link && is_integer_branch(node))) {
         show_properties();
         if (!inspector_->focus_diagnostic_field(location)) {
             show_status(tr("当前属性中找不到此诊断对应的字段。"));

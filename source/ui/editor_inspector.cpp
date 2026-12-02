@@ -1,5 +1,6 @@
 #include "editor_inspector.hpp"
 #include "condition_editor.hpp"
+#include "branch_editor.hpp"
 #include "collapsible_form.hpp"
 #include "image_source_fields.hpp"
 #include "image_output_settings.hpp"
@@ -54,6 +55,7 @@
 #include <QToolButton>
 #include <QTabBar>
 #include <QTableView>
+#include <QTreeWidget>
 #include <QStackedWidget>
 #include <QUndoStack>
 #include <QVBoxLayout>
@@ -1428,7 +1430,11 @@ void node_properties(QVBoxLayout& panel, const InspectorContext& context, const 
             const auto policy = node.execution_policy;
             form->addRow(QObject::tr("执行策略"),
                 action(group, QObject::tr("超时、重试与错误出口…"), "editNodeExecutionPolicy",
-                    [context, id, selected, tool, policy] { edit_execution_policy(context, id, selected, *tool, policy); }));
+                    [context, id, selected, tool, policy] {
+                        const auto* current_flow = find_workflow(context.model.draft(), id);
+                        const auto* current_node = current_flow ? find_node(*current_flow, selected) : nullptr;
+                        if (current_node) { edit_execution_policy(context, id, selected, specialize_tool(*tool, *current_node), policy); }
+                    }));
         }
     }
     form->addRow(QObject::tr("启用"), checkbox(group, node.enabled, "nodeEnabled", [context, id, selected](bool enabled) {
@@ -2496,6 +2502,71 @@ void choose_condition_source(const InspectorContext& context, WorkflowId flow_id
     });
 }
 
+void branch_settings(QVBoxLayout& basic, const InspectorContext& context, const Workflow& flow,
+    const Node& node, const ToolDescriptor& descriptor, const QString& selected)
+{
+    using namespace tools::integer_branch;
+    auto* group = section(basic, QObject::tr("输入"));
+    auto* form = new QFormLayout(group);
+    binding_row(*form, group, context, flow, node, descriptor.inputs.front());
+    std::vector<BranchRoute> routes;
+    if (const auto* configured = source_value(node, "routes")) {
+        auto parsed = decode_routes(*configured);
+        if (const auto* issue = std::get_if<Diagnostic>(&parsed)) {
+            basic.addWidget(new QLabel(qtext(issue->message), basic.parentWidget()));
+            return;
+        }
+        routes = std::get<std::vector<BranchRoute>>(std::move(parsed));
+    }
+    for (const auto& link : flow.control_links) {
+        if (link.source != node.id || (link.output && (link.output == node.execution_policy.error_output
+            || std::ranges::find(routes, *link.output, &BranchRoute::id) != routes.end()))) { continue; }
+        const auto* target = find_node(flow, link.target);
+        const auto port = link.output ? QObject::tr("已缺失的出口 %1").arg(id_text(*link.output)) : QObject::tr("不支持的普通完成出口");
+        auto* remove = action(group, QObject::tr("移除连线"), "branchRemoveInvalidLink",
+            [context, id = flow.id, selected = node.id, key = link.id] {
+                context.edit_node(id, selected, QObject::tr("移除无效分支连线"), [&](Solution&, Workflow& draft, Node&) -> Check {
+                    std::erase_if(draft.control_links, [&](const ControlLink& item) { return item.id == key; });
+                    return std::monostate{};
+                });
+            });
+        remove->setProperty("controlLinkId", QString::fromStdString(link.id.to_string()));
+        form->addRow(QObject::tr("%1 → %2").arg(port, target ? qtext(target->name) : short_id(link.target)), remove);
+    }
+    branch_route_editor(basic, flow, node, routes, [context, id = flow.id, branch = node.id](
+        const std::vector<BranchRoute>& next, ControlOutputId port, const RouteTargets& targets) {
+        if (context.refresh_pending) { return; }
+        context.edit_node(id, branch, QObject::tr("编辑整数分路"), [&](Solution&, Workflow& workflow, Node& draft) -> Check {
+            auto configured = encode_routes(next);
+            if (const auto* issue = std::get_if<Diagnostic>(&configured)) { return *issue; }
+            set_source_value(draft, "routes", std::get<ConfigValue>(std::move(configured)));
+            auto new_targets = targets;
+            std::erase_if(workflow.control_links, [&](const ControlLink& link) {
+                if (link.source != branch || link.output != port) { return false; }
+                if (targets.contains(link.target)) { new_targets.erase(link.target); return false; }
+                return true;
+            });
+            for (const auto& target : new_targets) {
+                auto generated = IdFactory::generate<ControlLinkId>();
+                if (const auto* issue = std::get_if<Diagnostic>(&generated)) { return *issue; }
+                workflow.control_links.push_back({std::get<ControlLinkId>(generated), branch, port, target});
+            }
+            if (std::ranges::find(next, port, &BranchRoute::id) == next.end()) {
+                const auto uses_route = [&](const ControlOutputMapping& e) { return e.source == branch && e.source_output == port; };
+                const auto parent = parent_of(workflow, branch);
+                const auto* g = group_at(workflow, parent);
+                const auto& exports = g ? g->control_exports : workflow.control_exports;
+                if (const auto mapping = std::ranges::find_if(exports, uses_route); mapping != exports.end()) {
+                    const auto owner = g ? find_node(workflow, *parent)->name : workflow.name;
+                    return error(ErrorCode::InvalidControlLink, utf8(QObject::tr("分路已映射到“%1”的公开出口 %2。请先在其公开接口中修改或移除该映射。")
+                        .arg(qtext(owner), id_text(mapping->output))));
+                }
+            }
+            return std::monostate{};
+        });
+    }, selected);
+}
+
 void condition_pages(QVBoxLayout& basic, QVBoxLayout& display_page, const InspectorContext& context,
     const Workflow& flow, const Node& node, const ToolDescriptor& descriptor)
 {
@@ -3245,10 +3316,9 @@ void public_control(const InspectorContext& context, const Workflow& flow, const
         const auto* config = std::get_if<GroupConfiguration>(&node.configuration);
         const auto* tool = metadata(context.registry, node);
         if (!config && !tool) { continue; }
-        add(QStringLiteral("%1 → Success").arg(title), node.id, std::nullopt);
-        const auto& outlets = config ? config->interface.control_outputs : tool->control_outputs;
-        for (const auto& outlet : outlets) {
-            add(QStringLiteral("%1 → %2").arg(title, qtext(outlet.display_name)), node.id, outlet.id);
+        for (const auto& port : control_ports(node, context.registry)) {
+            if (port.id && port.id == node.execution_policy.error_output) { continue; }
+            add(QStringLiteral("%1 → %2").arg(title, port.id ? port.name : QStringLiteral("Success")), node.id, port.id);
         }
     }
     const auto source = choose(context.owner, QStringLiteral("Public control outlet"), QStringLiteral("Source outlet"),
@@ -3521,6 +3591,11 @@ EditorInspector::EditorInspector(ControlGraphModel& model, ControlScene& scene, 
     layout->addWidget(scroll_);
     connect(&scene_, &QGraphicsScene::selectionChanged, this, [this] { if (!pinned_) { queue_refresh(); } });
     connect(&model_, &QtNodes::AbstractGraphModel::modelReset, this, [this] { if (!pinned_) { queue_refresh(); } });
+    const auto refresh_branch_links = [this] {
+        if (scroll_->widget() && scroll_->widget()->findChild<QTreeWidget*>("branchRoutes")) { queue_refresh(); }
+    };
+    connect(&model_, &QtNodes::AbstractGraphModel::connectionCreated, this, refresh_branch_links);
+    connect(&model_, &QtNodes::AbstractGraphModel::connectionDeleted, this, refresh_branch_links);
     connect(&scene_.undoStack(), &QUndoStack::indexChanged, this, [this] { if (pinned_) { queue_refresh(); } });
     refresh();
 }
@@ -3586,6 +3661,14 @@ void EditorInspector::refresh()
     const auto node_id = pinned_ ? std::optional{pinned_->node}
         : selected.size() == 1 ? std::optional{selected.front()} : std::nullopt;
     const bool same_node = node_id && displayed_node_ == node_id;
+    QString selected_route;
+    if (same_node && scroll_->widget()) {
+        const auto* routes = scroll_->widget()->findChild<QTreeWidget*>("branchRoutes");
+        if (routes) {
+            selected_route = routes->property("selectedRoute").toString();
+            if (selected_route.isEmpty() && routes->currentItem()) { selected_route = routes->currentItem()->data(0, Qt::UserRole).toString(); }
+        }
+    }
     const int scroll_position = scroll_->verticalScrollBar()->value();
     QString condition_id;
     int condition_row = -1, condition_column = 0, condition_count = 0;
@@ -3628,6 +3711,7 @@ void EditorInspector::refresh()
             const bool threshold = is_image_threshold(node) && metadata(registry_, *node);
             const bool blob = is_blob_analysis(node) && metadata(registry_, *node);
             const bool condition = is_condition_detection(node) && metadata(registry_, *node);
+            const bool branch = is_integer_branch(node) && metadata(registry_, *node);
             const auto source_type = source ? source_enum(*node, "source_type", "Local") : std::string_view{};
             const bool connection_tab = source && source_type != "Local";
             const bool threshold_display = threshold && source_enum(*node, "method", "Hard") != "Legacy";
@@ -3673,7 +3757,7 @@ void EditorInspector::refresh()
                 pages->setCurrentIndex(tabs_->currentIndex());
                 connect(tabs_, &QTabBar::currentChanged, pages, &QStackedWidget::setCurrentIndex);
             }
-            if (!source && !output && !threshold && !blob && !condition) { node_properties(*basic, context, *flow, *node, settings); }
+            if (!source && !output && !threshold && !blob && !condition && !branch) { node_properties(*basic, context, *flow, *node, settings); }
             if (const auto* configuration = std::get_if<GroupConfiguration>(&node->configuration)) {
                 if (!configuration->interface.inputs.empty()) {
                     auto* group = section(*basic, tr("输入"));
@@ -3686,6 +3770,9 @@ void EditorInspector::refresh()
                 boundary_controls(*basic, context, *flow, node->id);
             } else if (output) {
                 output_settings(*basic,*settings,*layers,context,*flow,*node,*metadata(registry_,*node));
+            } else if (branch) {
+                branch_settings(*basic, context, *flow, *node, *metadata(registry_, *node), selected_route);
+                node_properties(*basic, context, *flow, *node, settings);
             } else if (condition) {
                 condition_pages(*basic, *settings, context, *flow, *node, *metadata(registry_, *node));
                 node_properties(*basic, context, *flow, *node);
@@ -3774,6 +3861,15 @@ bool EditorInspector::focus_diagnostic_field(const DiagnosticLocation& location)
     if (refresh_pending_) { refresh(); }
     tabs_->setCurrentIndex(0);
     auto* content = scroll_->widget();
+    if (content && location.control_link) {
+        for (auto* remove : content->findChildren<QPushButton*>("branchRemoveInvalidLink")) {
+            if (remove->property("controlLinkId").toString() == QString::fromStdString(location.control_link->to_string())) {
+                scroll_->ensureWidgetVisible(remove);
+                remove->setFocus(Qt::OtherFocusReason);
+                return true;
+            }
+        }
+    }
     if (!content || (!location.input && !location.parameter)) { return false; }
     if (location.node && location.input && focus_condition(id_text(*location.input))) { return true; }
     const bool parameter = location.parameter.has_value();
@@ -3792,6 +3888,16 @@ bool EditorInspector::focus_diagnostic_field(const DiagnosticLocation& location)
         }
     }
     if (location.node && parameter && field == QStringLiteral("judge_mode")) { target = content->findChild<QWidget*>("conditionMode"); }
+    if (location.node && parameter && field == QStringLiteral("routes")) {
+        target = content->findChild<QWidget*>("branchAdd");
+        if (auto* table = content->findChild<QTreeWidget*>("branchRoutes"); table && !location.path.empty()) {
+            if (const auto* row = std::get_if<DiagnosticElementIndex>(&location.path.front());
+                row && row->value < static_cast<std::size_t>(table->topLevelItemCount())) {
+                table->setCurrentItem(table->topLevelItem(static_cast<int>(row->value)));
+                target = table;
+            }
+        }
+    }
     if (location.node) {
         for (const auto& editor : {QStringLiteral("inlineConstant"), QStringLiteral("editBinding"),
                  QStringLiteral("thresholdOutputMask"), QStringLiteral("editRegion")}) {

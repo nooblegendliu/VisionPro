@@ -1,0 +1,237 @@
+#include "integer_branch.hpp"
+#include "logic_tools.hpp"
+
+#include <visionpro/core/id_factory.hpp>
+#include <visionpro/core/runtime_id_factory.hpp>
+#include <visionpro/core/schema_id_factory.hpp>
+#include <visionpro/workflow/validation.hpp>
+#include <visionpro/workflow/workflow_engine.hpp>
+
+#include <algorithm>
+#include <chrono>
+#include <condition_variable>
+#include <iostream>
+#include <limits>
+#include <mutex>
+#include <stdexcept>
+
+namespace {
+using namespace visionpro::core;
+using namespace visionpro::workflow;
+using namespace std::chrono_literals;
+namespace branch = visionpro::tools::integer_branch;
+
+void check(bool ok, std::string_view message)
+{ if (!ok) { throw std::runtime_error(std::string(message)); } }
+template<class T> T take(Result<T> value)
+{
+    if (const auto* issue = std::get_if<Diagnostic>(&value)) { throw std::runtime_error(issue->message); }
+    return std::get<T>(std::move(value));
+}
+template<SchemaIdentity T> T key(std::string_view s) { return take(SchemaIdFactory::parse<T>(s)); }
+template<UuidIdentity T> T fresh() { return take(IdFactory::generate<T>()); }
+
+// Both run slots must enter this tool before either can reach the branch.
+struct Rendezvous { std::mutex mutex; std::condition_variable ready; int arrivals{}; };
+class Gate final : public ToolInstance {
+public:
+    Gate(const ToolExecutionConfiguration& config, std::shared_ptr<Rendezvous> shared)
+        : ToolInstance(config), shared_(std::move(shared)) {}
+private:
+    Result<InvocationStart> begin(std::shared_ptr<const InvocationContext> context, InvocationCompletion) override
+    {
+        std::unique_lock lock(shared_->mutex);
+        ++shared_->arrivals;
+        shared_->ready.notify_all();
+        if (!shared_->ready.wait_for(lock, 5s, [&] { return shared_->arrivals == 2; })) {
+            return Diagnostic{ErrorCode::ExecutionBoundaryFailure, Severity::Error, {}, "Runs did not overlap."};
+        }
+        return InvocationStart{ToolCompletion{context->data().identity, ToolCompletionStatus::Succeeded, ToolJudgement::NotEvaluated, {}, {}}};
+    }
+    std::shared_ptr<Rendezvous> shared_;
+};
+class GateFactory final : public ToolInstanceFactory {
+    std::shared_ptr<Rendezvous> shared_ = std::make_shared<Rendezvous>();
+    Result<std::shared_ptr<ToolInstance>> create(const ToolExecutionConfiguration& config) override
+    { return std::shared_ptr<ToolInstance>{std::make_shared<Gate>(config, shared_)}; }
+};
+
+ToolRegistry registry()
+{
+    auto registrations = visionpro::tools::logic_registrations();
+    ToolDescriptor gate{key<ToolTypeId>("test.gate"), "Concurrency gate", 1, {key<SchemaId>("test.gate"), 1}};
+    registrations.push_back({gate, {gate.schema.id, 1, 1, {}}, std::make_shared<GateFactory>()});
+    return take(ToolRegistry::create(registrations));
+}
+
+struct Fixture {
+    ToolRegistry tools = registry();
+    std::unique_ptr<WorkflowEngine> engine = take(WorkflowEngine::create(tools));
+    SolutionId solution = fresh<SolutionId>();
+    WorkflowId flow = fresh<WorkflowId>();
+    NodeId group = fresh<NodeId>(), choose = fresh<NodeId>(), left = fresh<NodeId>(), right = fresh<NodeId>();
+    InputId flags = key<InputId>("flags"), value = key<InputId>("value");
+    ControlOutputId a = key<ControlOutputId>("route_first"), b = key<ControlOutputId>("route_second");
+    ControlOutputId yes = key<ControlOutputId>("accept"), no = key<ControlOutputId>("review");
+    std::vector<branch::Route> routes{{a, "合格", std::numeric_limits<std::int64_t>::max()}, {b, "复核", -1}};
+    std::uint64_t revision{};
+
+    Solution model(bool gate = false) const
+    {
+        InputDescriptor list{flags, "Flags", DataType::list(DataType::integer())};
+        list.binding.allowed_sources = {BindingSourceKind::PublicInput};
+        Node decision{choose, "按值分支", ToolConfiguration{key<ToolTypeId>(branch::tool_id), 1},
+            {{key<ParameterId>("routes"), {take(branch::encode_routes(routes))}},
+             {value, {ScopedInputReference{flow, group, flags, {ElementSelection{0}}}}}}};
+        GroupConfiguration body{{key<SchemaId>("test.group"), 1, {list}, {}, {{yes, "Accept"}, {no, "Review"}}},
+            {choose}, {}, {{yes, choose, a}, {no, choose, b}}};
+        Node parent{group, "Group", body, {{flags, {ScopedInputReference{flow, {}, flags, {}}}}}};
+        const auto calculation = [&](NodeId id, std::int64_t n) {
+            return Node{id, "Calculation", ToolConfiguration{key<ToolTypeId>("visionpro.calc.int64"), 1},
+                {{key<InputId>("left"), {ConfigValue::integer(n)}}, {key<InputId>("right"), {ConfigValue::integer(2)}}}};
+        };
+        Workflow workflow{flow, "Workflow", {key<SchemaId>("test.flow"), 1, {list}},
+            {parent, decision, calculation(left, 10), calculation(right, 90)},
+            {{fresh<ControlLinkId>(), group, yes, left}, {fresh<ControlLinkId>(), group, no, right}}, {{group, choose}}, {group}};
+        if (gate) {
+            const auto entry = fresh<NodeId>();
+            workflow.nodes.push_back({entry, "Gate", ToolConfiguration{key<ToolTypeId>("test.gate"), 1}});
+            workflow.control_links.push_back({fresh<ControlLinkId>(), entry, {}, group});
+            workflow.entries = {entry};
+            workflow.admission.max_in_flight = 2;
+        }
+        return {solution, "Branch tests", 1, 1, {std::move(workflow)}};
+    }
+
+    ConfigSnapshot capture(bool gate = false)
+    {
+        return take(ConfigSnapshot::capture(model(gate), tools.descriptors(),
+            {engine->session(), take(RuntimeIdFactory::from_value<ConfigSnapshotId>(++revision))}));
+    }
+
+    RunHandle start(const ConfigSnapshot& snapshot, std::optional<std::int64_t> flag)
+    {
+        std::vector<DataValue> elements;
+        if (flag) { elements.push_back(DataValue::integer(*flag)); }
+        auto request = take(RunRequest::create(snapshot, WorkflowTarget{flow},
+            {{flags, take(DataValue::list(DataType::integer(), elements))}}, {TriggerKind::Manual, key<SchemaId>("test.manual")}));
+        auto submitted = engine->submit(request);
+        if (const auto* issue = std::get_if<RunRejected>(&submitted)) { throw std::runtime_error(issue->diagnostic.message); }
+        check(std::holds_alternative<RunHandle>(submitted), "Unexpected branch run admission failure.");
+        return std::get<RunHandle>(std::move(submitted));
+    }
+};
+
+RunProgress wait(const RunHandle& run)
+{
+    auto done = take(run.wait(RunWaitTarget::Quiescence, std::chrono::steady_clock::now() + 10s));
+    check(done.outcome == RunWaitOutcome::Satisfied, "Run failed to quiesce.");
+    return std::move(done.progress);
+}
+
+const RunNodeProgress& node(const RunProgress& progress, NodeId id)
+{
+    const auto found = std::ranges::find(progress.nodes, id, &RunNodeProgress::node);
+    check(found != progress.nodes.end(), "Node missing from run progress.");
+    return *found;
+}
+const DataValue& output(const NodeResult& record, std::string_view name)
+{ return std::get<DataValue>(record.output(key<OutputId>(name))->content); }
+
+void verify(const Fixture& f, const RunHandle& run, std::int64_t expected, const branch::Route* route)
+{
+    const auto progress = wait(run);
+    if (!progress.diagnostics.empty()) { throw std::runtime_error(progress.diagnostics.front().message); }
+    check(progress.status == ExecutionStatus::Succeeded && progress.groups.size() == 1, "Grouped branch did not finish.");
+    const auto& decision = node(progress, f.choose);
+    check(decision.invocation.has_value(), "Expected a branch invocation.");
+    const auto record = *take(run.lookup(*decision.invocation));
+    const auto selected = route ? std::vector{route->id} : std::vector<ControlOutputId>{};
+    check(record.data().identity.run == run.identity() && record.data().selected_control_outputs == selected
+          && record.data().judgement == Judgement::NotEvaluated && record.data().status == ExecutionStatus::Succeeded,
+          "Branch status or selected control output differs from this call.");
+    check(*output(record, "transfer_flag").as_int64() == expected && *output(record, "module_status").as_int64() == 1
+          && *output(record, "branch_route").as_string() == (route ? route->name : ""),
+          "The branch data outputs differ from the selected value and name.");
+    check(record.data().elapsed && *output(record, "elapsed_ms").as_float64() ==
+          std::chrono::duration<double, std::milli>(*record.data().elapsed).count(), "Elapsed output mismatch.");
+    for (auto target : {f.left, f.right}) {
+        const bool hit = route && ((target == f.left && route->id == f.a) || (target == f.right && route->id == f.b));
+        const auto& downstream = node(progress, target);
+        check(downstream.status == (hit ? ExecutionStatus::Succeeded : ExecutionStatus::Skipped),
+              "An incorrect downstream node ran through a Group control export.");
+        if (hit) {
+            const auto post = *take(run.lookup(*downstream.invocation));
+            check(*output(post, "value").as_int64() == (target == f.left ? 12 : 92), "Unexpected downstream result.");
+        }
+    }
+}
+
+void execution(Fixture& f)
+{
+    const auto snapshot = f.capture();
+    const auto previous = f.routes.front();
+    auto first = f.start(snapshot, previous.value);
+    verify(f, first, previous.value, &previous);
+    verify(f, f.start(snapshot, previous.value - 1), previous.value - 1, nullptr);
+    const auto failed = wait(f.start(snapshot, {}));
+    check(failed.status == ExecutionStatus::Failed && !node(failed, f.choose).invocation &&
+          std::ranges::any_of(failed.diagnostics, [&](const auto& d) {
+              return d.code == ErrorCode::IndexOutOfRange && d.location.input == f.value && d.location.node == f.choose;
+          }), "Unavailable runtime data must fail preparation without publishing a branch.");
+    check(node(failed, f.left).status == ExecutionStatus::Skipped && node(failed, f.right).status == ExecutionStatus::Skipped,
+          "Downstream node ran after a missing value.");
+
+    std::ranges::reverse(f.routes);
+    f.routes.back().name = "已复验合格";
+    const auto concurrent = f.capture(true);
+    auto second = f.start(concurrent, f.routes.front().value);
+    auto third = f.start(concurrent, previous.value);
+    verify(f, second, f.routes.front().value, &f.routes.front());
+    verify(f, third, previous.value, &f.routes.back());
+    verify(f, first, previous.value, &previous);
+}
+
+void config_contract(const Fixture& f)
+{
+    const auto& tool = *f.tools.find_descriptor(key<ToolTypeId>(branch::tool_id));
+    const auto& configuration = tool.parameters.front();
+    const auto config = take(branch::encode_routes(f.routes));
+    check(take(branch::decode_routes(config)) == f.routes, "Typed routes lost identity, names or Int64 values.");
+    check(tool.named_success_only && tool.inputs.front().type == DataType::integer() && tool.inputs.front().required
+          && !tool.inputs.front().default_value, "Branch must require a scalar integer.");
+    for (const auto& wrong : {DataType::real(), DataType::boolean(), DataType::string(), DataType::list(DataType::integer()),
+                              DataType::optional(DataType::integer())}) {
+        check(std::holds_alternative<Diagnostic>(validate_binding(tool.inputs.front(), BindingSourceKind::RunOutput, wrong,
+              ConversionKind::Exact)), "Non-integer input was accepted.");
+    }
+    auto routes = f.routes;
+    routes.back().value = routes.front().value;
+    auto duplicate = validate_parameter_value(configuration, take(branch::encode_routes(routes)));
+    const auto& issue = std::get<Diagnostic>(duplicate);
+    check(issue.code == ErrorCode::ConstraintViolation && issue.location.path ==
+          std::vector<DiagnosticPathStep>{DiagnosticElementIndex{1}, key<FieldId>("value")}, "Duplicate match value must identify its row.");
+    check(std::get<Diagnostic>(validate_parameter_value(configuration, take(branch::encode_routes({})))).code ==
+          ErrorCode::MissingRequiredValue, "Empty route table must be diagnosed.");
+    const auto repeated = take(ConfigValue::list(*config.type().element_type(), {config.elements()->front(), config.elements()->front()}));
+    check(std::get<Diagnostic>(validate_parameter_value(configuration, repeated)).code == ErrorCode::DuplicateIdentity,
+          "Duplicate outlet IDs were accepted.");
+    auto invalid = f.model();
+    std::get<GroupConfiguration>(invalid.workflows.front().nodes.front().configuration).control_exports.front().source_output.reset();
+    check(std::get<Diagnostic>(validate_solution(invalid, f.tools.descriptors())).code == ErrorCode::InvalidControlLink,
+          "Unnamed Group success export bypassed chosen-only branch routing.");
+}
+} // namespace
+
+int main()
+{
+    try {
+        Fixture f;
+        config_contract(f);
+        execution(f);
+        std::cout << "Integer branch selection, Group exports and concurrent run isolation passed.\n";
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}

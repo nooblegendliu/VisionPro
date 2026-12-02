@@ -294,6 +294,35 @@ QString execution_status_text(workflow::ExecutionStatus status)
     return QStringLiteral("—");
 }
 
+QString node_execution_text(const workflow::RunNodeProgress& call)
+{
+    using workflow::NodeSkipReason;
+    if (call.skip_reason) {
+        switch (*call.skip_reason) {
+        case NodeSkipReason::Disabled: return QObject::tr("已跳过（模块已禁用）");
+        case NodeSkipReason::NotSelected: return QObject::tr("已跳过（分路未选中）");
+        case NodeSkipReason::UpstreamClosed: return QObject::tr("已跳过（上游已关闭）");
+        case NodeSkipReason::FailFast: return QObject::tr("已跳过（流程失败）");
+        case NodeSkipReason::RunCancelled: return QObject::tr("已跳过（流程已取消）");
+        case NodeSkipReason::RunTimedOut: return QObject::tr("已跳过（流程超时）");
+        }
+    }
+    return execution_status_text(call.status);
+}
+
+QString integer_branch_result_text(const workflow::NodeResult& result)
+{
+    if (result.data().status != workflow::ExecutionStatus::Succeeded) { return {}; }
+    const auto* flag = result.output(source_key<core::OutputId>("transfer_flag"));
+    const auto* route = result.output(source_key<core::OutputId>("branch_route"));
+    const auto* flag_value = flag ? std::get_if<core::DataValue>(&flag->content) : nullptr;
+    const auto* route_value = route ? std::get_if<core::DataValue>(&route->content) : nullptr;
+    if (!flag_value || !flag_value->as_int64() || !route_value || !route_value->as_string()) { return {}; }
+    const auto choice = result.data().selected_control_outputs.empty() ? QObject::tr("未匹配分路")
+        : QObject::tr("选中「%1」").arg(QString::fromUtf8(*route_value->as_string()));
+    return QObject::tr("%1 · 传输标志 %2").arg(choice).arg(*flag_value->as_int64());
+}
+
 QString shared_value_text(const core::DataValue& value) { return shared_summary(value); }
 QString shared_value_text(const core::ConfigValue& value) { return shared_summary(value); }
 QString run_diagnostic_text(const core::Diagnostic& diagnostic) { return diagnostic_text(diagnostic); }
@@ -768,6 +797,10 @@ void RunPanel::refresh_call()
             }
             if (!result.outputs.empty()) { lines.append(QStringLiteral("Outputs")); }
             const auto* definition = flow ? find_node(*flow, result.identity.invocation.node) : nullptr;
+            if (is_integer_branch(definition)) {
+                const auto choice = integer_branch_result_text(*displayed_result_);
+                if (!choice.isEmpty()) { lines.append(choice); }
+            }
             const bool camera = is_image_source(definition) && source_enum(*definition, "source_type", "Local") == "Camera";
             QStringList camera_details;
             for (const auto& output : result.outputs) {

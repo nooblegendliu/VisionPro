@@ -18,6 +18,8 @@ QString run_diagnostic_text(const core::Diagnostic& diagnostic);
 QString run_source_text(const workflow::SourceTrace& source);
 QString run_source_label(const workflow::SourceTrace& source, const workflow::Workflow* flow);
 QString execution_status_text(workflow::ExecutionStatus status);
+QString node_execution_text(const workflow::RunNodeProgress& call);
+QString integer_branch_result_text(const workflow::NodeResult& result);
 
 class RunPanel final : public QWidget {
     Q_OBJECT
