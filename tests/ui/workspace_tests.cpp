@@ -884,12 +884,14 @@ void WorkspaceTests::condition_detection_history_and_overlay()
     auto* controller = window.findChild<RunController*>();
     auto* history = window.findChild<ModuleHistoryPanel*>();
     auto* run = control<QAction>(window, "runWorkflow");
-    run->trigger();
-    QTRY_VERIFY_WITH_TIMEOUT(controller->can_start() && controller->runs().size() == 1, 10000);
-    const auto first = controller->runs().front();
     control<QTabBar>(window, "workspaceResultTabs")->setCurrentIndex(0);
     auto* table = control<QTableView>(window, "conditionResults");
     auto* model = table->model();
+    QCOMPARE(model->rowCount(), 0);
+    QVERIFY(!history->selected_run() && !history->selected_invocation());
+    run->trigger();
+    QTRY_VERIFY_WITH_TIMEOUT(controller->can_start() && controller->runs().size() == 1, 10000);
+    const auto first = controller->runs().front();
     QTRY_COMPARE(model->rowCount(), 2);
     QCOMPARE(model->index(0, 3).data().toString(), "3");
     QCOMPARE(model->index(1, 3).data().toString(), "62");
@@ -961,6 +963,47 @@ void WorkspaceTests::condition_detection_history_and_overlay()
     QCOMPARE(ng->brush().color(), QColor("#C03365"));
     QCOMPARE(ng->font().pixelSize(), 23);
     QCOMPARE(ng->pos(), QPointF(6.5, 8.5));
+
+    // Hold the next round after Blob has published the base image and before detection can run.
+    auto waiting = window.draft();
+    auto& waiting_flow = waiting.workflows.front();
+    const auto gate = take(IdFactory::generate<NodeId>());
+    const auto queue = take(IdFactory::generate<QueueId>());
+    const auto* receive = registry.find_descriptor(source_key<ToolTypeId>("visionpro.shared.queue_receive_text"));
+    QVERIFY(receive && receive->shared_target);
+    waiting.queues.push_back({queue, "Hold detection", receive->shared_target->type, 1, QueueOverflowPolicy::Wait,
+        {EmptyQueuePolicy::Wait, 1, QueueConsumerPolicy::SingleConsumer, QueueBatchPolicy::RequireExact}});
+    waiting_flow.nodes.push_back({gate, "Wait for inspection", ToolConfiguration{receive->id, 1, {queue}}});
+    auto incoming = std::ranges::find(waiting_flow.control_links, node->id, &ControlLink::target);
+    QVERIFY(incoming != waiting_flow.control_links.end());
+    incoming->target = gate;
+    waiting_flow.control_links.push_back({take(IdFactory::generate<ControlLinkId>()), gate, {}, node->id});
+    controller->start(std::move(waiting), {document, package, {}}, {WorkflowTarget{flow.id}, {}, first.request().trigger()}, {});
+    QTRY_COMPARE_WITH_TIMEOUT(controller->runs().size(), 3u, 10000);
+    const auto third = controller->runs().back();
+    const auto at_gate = [&] {
+        const auto progress = take(third.inspect());
+        return std::ranges::find(progress.call_order, gate) != progress.call_order.end();
+    };
+    QTRY_VERIFY(at_gate());
+    QTRY_VERIFY(history->selected_run() && history->selected_run()->identity() == third.identity());
+    QTRY_COMPARE(model->rowCount(), 0);
+    QTRY_VERIFY(pane->frame() && !caption(QStringLiteral("检测 NG")) && !caption(QStringLiteral("检测 OK")));
+    controller->cancel(third);
+    QTRY_VERIFY_WITH_TIMEOUT(controller->can_start(), 10000);
+    const auto cancelled = take(third.inspect());
+    QCOMPARE(cancelled.status, ExecutionStatus::Cancelled);
+    QVERIFY(std::ranges::find(cancelled.call_order, node->id) == cancelled.call_order.end());
+    QVERIFY(!history->selected_invocation());
+    QCOMPARE(model->rowCount(), 0);
+    QVERIFY(!caption(QStringLiteral("检测 NG")) && !caption(QStringLiteral("检测 OK")));
+    outputs->setCurrentIndex(2);
+    auto* current = tree->topLevelItem(0);
+    QVERIFY(current && current->childCount() == 6);
+    QVERIFY(current->child(2)->text(2) != "OK" && current->child(2)->text(2) != "NG");
+    current->child(4)->setExpanded(true);
+    QCOMPARE(current->child(4)->childCount(), 0);
+    outputs->setCurrentIndex(1);
     history->browse_run(first);
     QTRY_COMPARE(model->index(0, 5).data().toString(), "65");
     QCOMPARE(model->index(0, 6).data().toString(), "OK");

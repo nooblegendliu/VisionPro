@@ -58,7 +58,9 @@ def exercise(cli, manifest):
         assert details[1]["integer_values"] is None
         receipt = outputs(report, archive)
         file = Path(receipt["rendered_path"]) / receipt["rendered_name"]
-        assert file.parent == manifest.parent / "results" / verdict and file.is_file(), file
+        expected_dir = manifest.parent / "results" / verdict
+        assert file.is_file(), f"Archive receipt points to a missing image: {file}"
+        assert file.parent.samefile(expected_dir), f"Expected {expected_dir}, saved in {file.parent}"
         return details[1]["real_values"], file.read_bytes()
 
     measurements, ok_image = check("OK", ["OK", "OK"])

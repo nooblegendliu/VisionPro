@@ -118,14 +118,29 @@ void numeric_and_history(Fixture& f)
     const auto old_handle = f.run(all, f.exact, f.endpoint);
     expect(result(old_handle), true, true, true);
     const auto outside = std::nextafter(f.endpoint, 2.);
-    expect(result(f.run(all, f.exact, outside)), false, true, false);
-    expect(result(f.run(any, f.exact, outside)), true, true, false);
-    expect(result(f.run(all, f.exact - 1, -1.)), false, false, true);
-    expect(result(f.run(any, f.exact - 1, -2.)), false, false, false);
-    const auto missing = take(f.run(any, f.exact, {}).inspect());
+    struct Case { std::int64_t integer; double real; bool first, second, all_ok, any_ok; };
+    const Case truth_table[]{
+        {f.exact, f.endpoint, true, true, true, true},
+        {f.exact, outside, true, false, false, true},
+        {f.exact - 1, -1., false, true, false, true},
+        {f.exact - 1, -2., false, false, false, false}
+    };
+    for (const auto& c : truth_table) {
+        expect(result(f.run(all, c.integer, c.real)), c.all_ok, c.first, c.second);
+        expect(result(f.run(any, c.integer, c.real)), c.any_ok, c.first, c.second);
+    }
+    const auto absent = f.run(any, f.exact, {});
+    const auto missing = take(absent.inspect());
     check(missing.status == ExecutionStatus::Failed && std::ranges::any_of(missing.diagnostics, [&](const auto& d) {
         return d.code == ErrorCode::InputUnavailable && d.location.input == f.row2;
     }), "Any must reject a missing second value even when the first row passed.");
+    check(missing.call_order.empty() && !missing.nodes.front().invocation,
+          "A missing required input must not dispatch the detection.");
+    auto call = result(old_handle).data().identity.invocation;
+    const auto wrong_run = absent.lookup(call);
+    check(std::get<Diagnostic>(wrong_run).code == ErrorCode::ResultIdentityMismatch, "A failed run exposed an older call.");
+    call.workflow_run = absent.identity().run;
+    check(!take(absent.lookup(call)), "The failed round unexpectedly published a detection result.");
 
     f.rows.front().range = IntegerRange{0, 0};
     f.rows.front().comment = "更改";
