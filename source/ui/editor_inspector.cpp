@@ -2509,6 +2509,15 @@ void branch_settings(QVBoxLayout& basic, const InspectorContext& context, const 
     auto* group = section(basic, QObject::tr("输入"));
     auto* form = new QFormLayout(group);
     binding_row(*form, group, context, flow, node, descriptor.inputs.front());
+    auto mode = Mode::Value;
+    if (const auto* configured = source_value(node, "mode")) {
+        const auto parsed = decode_mode(*configured);
+        if (const auto* issue = std::get_if<Diagnostic>(&parsed)) {
+            basic.addWidget(new QLabel(qtext(issue->message), basic.parentWidget()));
+            return;
+        }
+        mode = std::get<Mode>(parsed);
+    }
     std::vector<BranchRoute> routes;
     if (const auto* configured = source_value(node, "routes")) {
         auto parsed = decode_routes(*configured);
@@ -2533,7 +2542,14 @@ void branch_settings(QVBoxLayout& basic, const InspectorContext& context, const 
         remove->setProperty("controlLinkId", QString::fromStdString(link.id.to_string()));
         form->addRow(QObject::tr("%1 → %2").arg(port, target ? qtext(target->name) : short_id(link.target)), remove);
     }
-    branch_route_editor(basic, flow, node, routes, [context, id = flow.id, branch = node.id](
+    const auto set_mode = [context, id = flow.id, branch = node.id](Mode next) {
+        if (context.refresh_pending) { return; }
+        context.edit_node(id, branch, QObject::tr("修改分支参数"), [&](Solution&, Workflow&, Node& draft) -> Check {
+            set_source_value(draft, "mode", mode_value(next));
+            return std::monostate{};
+        });
+    };
+    branch_route_editor(basic, flow, node, mode, set_mode, routes, [context, id = flow.id, branch = node.id](
         const std::vector<BranchRoute>& next, ControlOutputId port, const RouteTargets& targets) {
         if (context.refresh_pending) { return; }
         context.edit_node(id, branch, QObject::tr("编辑整数分路"), [&](Solution&, Workflow& workflow, Node& draft) -> Check {
@@ -3715,7 +3731,7 @@ void EditorInspector::refresh()
             const auto source_type = source ? source_enum(*node, "source_type", "Local") : std::string_view{};
             const bool connection_tab = source && source_type != "Local";
             const bool threshold_display = threshold && source_enum(*node, "method", "Hard") != "Legacy";
-            const bool show_tabs = condition || blob || output || threshold_display || connection_tab || (pinned_ && !source);
+            const bool show_tabs = condition || blob || output || threshold_display || connection_tab || (pinned_ && !source && !branch);
             tabs_->setVisible(show_tabs);
             if (show_tabs) {
                 if (!same_node) { tabs_->setCurrentIndex(0); }
@@ -3888,6 +3904,7 @@ bool EditorInspector::focus_diagnostic_field(const DiagnosticLocation& location)
         }
     }
     if (location.node && parameter && field == QStringLiteral("judge_mode")) { target = content->findChild<QWidget*>("conditionMode"); }
+    if (location.node && parameter && field == QStringLiteral("mode")) { target = content->findChild<QWidget*>("branchModeValue"); }
     if (location.node && parameter && field == QStringLiteral("routes")) {
         target = content->findChild<QWidget*>("branchAdd");
         if (auto* table = content->findChild<QTreeWidget*>("branchRoutes"); table && !location.path.empty()) {

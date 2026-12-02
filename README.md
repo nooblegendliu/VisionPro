@@ -23,7 +23,7 @@ VisionPro 是一个采用 C++20、Qt、OpenCV 和 CMake 的桌面视觉算法软
 
 「逻辑工具 → 条件检测」可订阅多个整数和浮点测量值，逐项检查有效范围，再按“全部”或“任意”输出 OK／NG。工作台可回看各项实测值和当时的阈值。示例将 Blob 的目标数和总面积用于判定，按结论分目录保存标注图。[可运行方案](samples/condition-detection/solution.json) · [参数与使用方法](docs/design/condition-detection-node.md)
 
-「逻辑工具 → 分支模块」按整数值选择命名路线。示例订阅条件检测的 `result_int`，合格时复测目标位置，不合格时保存带标注的复核图。随附的回放还包括越界输入，可核对本轮错误和两条路线的关闭原因。[样例方案](samples/integer-branch/solution.json) · [使用方法与回放命令](docs/design/integer-branch-node.md) · [条件检测验收](docs/acceptance/condition-detection.md)
+「逻辑工具 → 分支模块」支持按值索引和按位索引。视觉流程订阅条件检测的 `result_int`，合格时复测位置，不合格时保存复核图。按位示例接收标志 5，同时激活外观和尺寸复核，汇合后工件只计一次。工作台可回看每轮实际选中的路线和目标模块。[样例方案](samples/integer-branch/solution.json) · [使用方法与回放命令](docs/design/integer-branch-node.md) · [条件检测验收](docs/acceptance/condition-detection.md)
 
 工作台顶栏运行或取消整方案，流程页使用 `F5` 单次运行，模块配置窗口可单独调试所显示的模块。方案总览可定位最近一次方案运行的子流程。右侧可切换模块图像、流程图像和完整输出，锁定历史后可在同一迭代内比较不同模块。[工作台操作](docs/architecture.md#42-参考-visionmaster-的桌面工作区改版方案) · [工作台验收](docs/ui-workbench-acceptance.md)
 

@@ -74,6 +74,7 @@ struct Fixture {
     ControlOutputId a = key<ControlOutputId>("route_first"), b = key<ControlOutputId>("route_second");
     ControlOutputId yes = key<ControlOutputId>("accept"), no = key<ControlOutputId>("review");
     std::vector<branch::Route> routes{{a, "合格", std::numeric_limits<std::int64_t>::max()}, {b, "复核", -1}};
+    std::optional<branch::Mode> mode;
     std::uint64_t revision{};
 
     Solution model(bool gate = false) const
@@ -83,6 +84,7 @@ struct Fixture {
         Node decision{choose, "按值分支", ToolConfiguration{key<ToolTypeId>(branch::tool_id), 1},
             {{key<ParameterId>("routes"), {take(branch::encode_routes(routes))}},
              {value, {ScopedInputReference{flow, group, flags, {ElementSelection{0}}}}}}};
+        if (mode) { decision.bindings.push_back({key<ParameterId>("mode"), {branch::mode_value(*mode)}}); }
         GroupConfiguration body{{key<SchemaId>("test.group"), 1, {list}, {}, {{yes, "Accept"}, {no, "Review"}}},
             {choose}, {}, {{yes, choose, a}, {no, choose, b}}};
         Node parent{group, "Group", body, {{flags, {ScopedInputReference{flow, {}, flags, {}}}}}};
@@ -195,7 +197,10 @@ void execution(Fixture& f)
 void config_contract(const Fixture& f)
 {
     const auto& tool = *f.tools.find_descriptor(key<ToolTypeId>(branch::tool_id));
-    const auto& configuration = tool.parameters.front();
+    const auto& configuration = *std::ranges::find(tool.parameters, key<ParameterId>("routes"), &ParameterDescriptor::id);
+    const auto& mode = *std::ranges::find(tool.parameters, key<ParameterId>("mode"), &ParameterDescriptor::id);
+    check(mode.binding.time == BindingTime::SnapshotBuild && mode.default_value &&
+          take(branch::decode_mode(*mode.default_value)) == branch::Mode::Value, "A missing mode must use value indexing.");
     const auto config = take(branch::encode_routes(f.routes));
     check(take(branch::decode_routes(config)) == f.routes, "Typed routes lost identity, names or Int64 values.");
     check(tool.named_success_only && tool.inputs.front().type == DataType::integer() && tool.inputs.front().required
@@ -221,6 +226,63 @@ void config_contract(const Fixture& f)
     check(std::get<Diagnostic>(validate_solution(invalid, f.tools.descriptors())).code == ErrorCode::InvalidControlLink,
           "Unnamed Group success export bypassed chosen-only branch routing.");
 }
+
+void indexing_modes()
+{
+    Fixture f;
+    f.routes = {{f.a, "通过", 1}, {f.b, "复核", 0}};
+    f.mode = branch::Mode::Value;
+    const auto value = f.capture();
+    verify(f, f.start(value, 1), 1, &f.routes[0]);
+    verify(f, f.start(value, 0), 0, &f.routes[1]);
+    verify(f, f.start(value, 2), 2, nullptr);
+
+    f.mode = branch::Mode::Bit;
+    const auto bit1 = key<ControlOutputId>("route_bit1"), sign = key<ControlOutputId>("route_sign");
+    f.routes = {{f.b, "位二", 2}, {f.a, "位零", 0}, {bit1, "位一", 1}, {sign, "符号位", 63}};
+    const auto bits = f.capture();
+    const auto expect = [&](std::int64_t flag, std::vector<ControlOutputId> selected, std::string_view summary) {
+        const auto run = f.start(bits, flag);
+        const auto finished = wait(run);
+        check(finished.status == ExecutionStatus::Succeeded && node(finished, f.choose).invocation,
+              "Bit indexing failed to run.");
+        const auto result = *take(run.lookup(*node(finished, f.choose).invocation));
+        check(result.data().selected_control_outputs == selected && *output(result, "branch_route").as_string() == summary,
+              "Bit indexing must return all configured hits in table order.");
+        check(*output(result, "transfer_flag").as_int64() == flag && *output(result, "module_status").as_int64() == 1 &&
+              result.data().judgement == Judgement::NotEvaluated, "Bit indexing changed the input flag or completion semantics.");
+    };
+    expect(0, {}, "");
+    expect(1, {f.a}, "位零");
+    expect(2, {bit1}, "位一");
+    expect(5, {f.b, f.a}, "位二、位零");
+    expect(7, {f.b, f.a, bit1}, "位二、位零、位一");
+    expect(8, {}, "");
+    expect(std::numeric_limits<std::int64_t>::min(), {sign}, "符号位");
+    expect(-1, {f.b, f.a, bit1, sign}, "位二、位零、位一、符号位");
+    const auto failure = wait(f.start(bits, {}));
+    check(failure.status == ExecutionStatus::Failed && !node(failure, f.choose).invocation,
+          "A missing bit mask must not be treated as zero.");
+
+    for (int index : {-1, 64}) {
+        f.routes.front().value = index;
+        const auto invalid = validate_solution(f.model(), f.tools.descriptors());
+        const auto* diagnostic = std::get_if<Diagnostic>(&invalid);
+        check(diagnostic && diagnostic->code == ErrorCode::ConstraintViolation &&
+              diagnostic->location.parameter == key<ParameterId>("routes") && diagnostic->location.path ==
+              std::vector<DiagnosticPathStep>{DiagnosticElementIndex{0}, key<FieldId>("value")},
+              "An out-of-range bit index must identify its setting before execution.");
+    }
+    // A direct factory caller may supply the base descriptor and reorder the fixed parameters.
+    const auto registration = branch::registration();
+    const auto fixed = take(ToolExecutionConfiguration::create({bits.identity().session, bits.identity().snapshot,
+        f.flow, f.choose, registration.descriptor,
+        {{key<ParameterId>("routes"), take(branch::encode_routes(f.routes))}, {key<ParameterId>("mode"), branch::mode_value(*f.mode)}}, {}}));
+    const auto instance = registration.factory->create(fixed);
+    const auto* rejected = std::get_if<Diagnostic>(&instance);
+    check(rejected && rejected->code == ErrorCode::ConstraintViolation && rejected->location.parameter == key<ParameterId>("routes"),
+          "The factory must reject an invalid bit index independently of specialized descriptor validation.");
+}
 } // namespace
 
 int main()
@@ -229,7 +291,8 @@ int main()
         Fixture f;
         config_contract(f);
         execution(f);
-        std::cout << "Integer branch selection, Group exports and concurrent run isolation passed.\n";
+        indexing_modes();
+        std::cout << "Integer branch value and bit selection, Group exports and run isolation passed.\n";
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

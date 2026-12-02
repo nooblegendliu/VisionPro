@@ -38,17 +38,18 @@ def exercise(cli, root):
     def record(report, node):
         return next(n for n in report["nodes"] if n["id"] == node["id"])
 
-    def check(report, selected, number):
+    def check(report, number, *selected):
         actual = record(report, branch)
         assert actual["status"] == "Succeeded" and actual["judgement"] == "NotEvaluated"
-        assert actual["selected_outputs"] == ([selected] if selected else [])
+        assert actual["selected_outputs"] == list(selected)
         data = outputs(report, branch)
         assert int(data["transfer_flag"]) == number and int(data["module_status"]) == 1 and data["elapsed_ms"] >= 0
-        assert data["branch_route"] == {"pass": "合格", "review": "复核", None: ""}[selected]
+        names = {"pass": "合格", "review": "复核"}
+        assert data["branch_route"] == "、".join(names[route] for route in selected)
         for route, node in (("pass", ok), ("review", review)):
             edge = next(e for e in report["control_links"] if e["id"] == route_links[route])
             trace = record(report, node)
-            if route == selected:
+            if route in selected:
                 assert edge["status"] == "Arrived" and trace["status"] == "Succeeded"
             else:
                 assert (edge["status"], edge["close_reason"]) == ("Closed", "NotSelected")
@@ -58,8 +59,8 @@ def exercise(cli, root):
         reports = command("replay", "--solution", manifest, "--sequence", sequence, error="IndexOutOfRange")["runs"]
         first, second, failed = reports
         assert len({r["run"] for r in reports}) == 3
-        check(first, "pass", 1)
-        check(second, "review", 0)
+        check(first, 1, "pass")
+        check(second, 0, "review")
         assert outputs(first, ok)["passed"] is True
         archived = outputs(second, review)
         image = Path(archived["rendered_path"]) / archived["rendered_name"]
@@ -72,17 +73,75 @@ def exercise(cli, root):
             if edge["id"] in route_links.values():
                 assert (edge["status"], edge["close_reason"]) == ("Closed", "Failed")
 
+    def replay_bits():
+        flags, appearance, dimension, total = model["workflows"][1]["nodes"]
+        reports = command("replay", "--solution", manifest, "--sequence", root / "bit-runs.json")["runs"]
+        expected = [
+            (0, [], "", [None, None, None]),
+            (1, ["appearance"], "外观复核", [1, None, 1]),
+            (4, ["dimension"], "尺寸复核", [None, 1, 2]),
+            (5, ["appearance", "dimension"], "外观复核、尺寸复核", [2, 2, 3]),
+        ]
+        assert len(reports) == len(expected)
+        for report, (number, selected, text, counts) in zip(reports, expected):
+            assert record(report, flags)["selected_outputs"] == selected
+            data = outputs(report, flags)
+            assert (int(data["transfer_flag"]), data["branch_route"]) == (number, text)
+            for n, count in zip((appearance, dimension, total), counts):
+                if count is None:
+                    assert record(report, n)["status"] == "Skipped" and not outputs(report, n)
+                else:
+                    assert report["call_order"].count(n["id"]) == 1 and int(outputs(report, n)["value"]) == count
+            if selected:
+                assert report["call_order"][-1] == total["id"]
+
     replay()
+    replay_bits()
     command("save", "--solution", manifest)
-    replay()
     model = json.loads(manifest.read_bytes())
     flow = model["workflows"][0]
     _, _, condition, branch, ok, review = flow["nodes"]
+    bit_flow = model["workflows"][1]
+    flags, appearance, dimension, total = bit_flow["nodes"]
+    assert value(branch, "mode")["value"] == "Value" and value(flags, "mode")["value"] == "Bit"
+    replay()
+    replay_bits()
+
+    # Two selected outlets feed the same counter. The join consumes the actual output of each postprocessor.
+    shared = {"id": identifier(), "source": flags["id"], "output": "appearance", "target": dimension["id"]}
+    bit_flow["control_links"].append(shared)
+    counter_config, counter_bindings = total["configuration"], total["bindings"]
+    total["configuration"] = {"kind": "tool", "type": "visionpro.calc.int64", "config_version": 1}
+    total["bindings"] = [subscribe(bit_flow["id"], appearance["id"], "value", "left"),
+                         subscribe(bit_flow["id"], dimension["id"], "value", "right")]
+    write()
+    merged = command("run", "--solution", manifest, "--workflow", bit_flow["id"], "--input", "flags=5")
+    assert merged["call_order"].count(dimension["id"]) == 1 and int(outputs(merged, dimension)["value"]) == 1
+    assert merged["call_order"].count(total["id"]) == 1 and merged["call_order"][-1] == total["id"]
+    assert int(outputs(merged, total)["value"]) == 2 and all(e["status"] == "Arrived" for e in merged["control_links"])
+    bit_flow["control_links"].remove(shared)
+    total["configuration"], total["bindings"] = counter_config, counter_bindings
+
     branch_input = next(b for b in branch["bindings"] if b["target"]["id"] == "value")
     override = constant("value", 2)
     override["target"]["kind"] = "input"
     set_fields(branch, override)
-    check(run(), None, 2)
+    check(run(), 2)
+
+    # Reconfigure this inspection branch in place. Both named routes retain their original links.
+    value(branch, "value")["value"] = "5"
+    value(branch, "mode")["value"] = "Bit"
+    routes = value(branch, "routes")["value"]
+    field(routes[0], "value")["value"], field(routes[1], "value")["value"] = "0", "2"
+    both = run()
+    check(both, 5, "pass", "review")
+    assert outputs(both, ok)["passed"] is True
+    image = outputs(both, review)
+    assert (Path(image["rendered_path"]) / image["rendered_name"]).is_file()
+    field(routes[1], "value")["value"] = "64"
+    run("ConstraintViolation")
+    value(branch, "mode")["value"] = "Value"
+    field(routes[0], "value")["value"], field(routes[1], "value")["value"] = "1", "0"
     branch["bindings"].remove(override)
     run("MissingRequiredValue")
     branch["bindings"].append(branch_input)
@@ -167,8 +226,8 @@ def exercise(cli, root):
     index_source["sources"][0]["value"]["selector"][0]["source"]["value"]["group"] = group_id
     write()
     group_reports = command("replay", "--solution", manifest, "--sequence", sequence, error="IndexOutOfRange")["runs"]
-    check(group_reports[0], "pass", 1)
-    check(group_reports[1], "review", 0)
+    check(group_reports[0], 1, "pass")
+    check(group_reports[1], 0, "review")
     assert [record(r, group)["selected_outputs"] for r in group_reports] == [["accepted"], [], []]
     assert record(group_reports[0], branch)["scope"] == group_reports[0]["groups"][0]["scope"]
     group_config["control_exports"][0]["source_output"] = None

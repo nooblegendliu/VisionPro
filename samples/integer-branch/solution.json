@@ -2,7 +2,7 @@
   "format": "visionpro.solution",
   "format_version": 1,
   "id": "8b440f4a-8171-4909-ad77-000000000001",
-  "name": "整数分支按值分流",
+  "name": "整数分支示例",
   "revision": "1",
   "coordinates": [
     {
@@ -1035,6 +1035,38 @@
             {
               "target": {
                 "kind": "parameter",
+                "id": "mode"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "enum",
+                      "schema": "visionpro.logic.branch.Mode",
+                      "version": 1,
+                      "members": [
+                        {
+                          "id": "Value",
+                          "display_name": "按值索引"
+                        },
+                        {
+                          "id": "Bit",
+                          "display_name": "按位索引"
+                        }
+                      ]
+                    },
+                    "value": "Value"
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "parameter",
                 "id": "routes"
               },
               "sources": [
@@ -1537,6 +1569,511 @@
       "containment": [],
       "control_exports": [],
       "outputs": []
+    },
+    {
+      "id": "8b440f4a-8171-4909-ad77-000000000300",
+      "name": "按位选择复核项目",
+      "enabled": true,
+      "interface": {
+        "id": "branch.review_flags",
+        "version": 1,
+        "inputs": [
+          {
+            "binding": {
+              "allowed_conversions": [
+                "exact"
+              ],
+              "allowed_sources": [
+                "constant",
+                "run_output",
+                "public_input"
+              ],
+              "cardinality": "single_source",
+              "time": "before_invocation"
+            },
+            "constraints": {
+              "allowed_values": [],
+              "integer_range": null,
+              "max_length": null,
+              "real_range": null
+            },
+            "default_value": {
+              "type": {
+                "kind": "int64"
+              },
+              "value": "5"
+            },
+            "display_name": "复核标志",
+            "id": "flags",
+            "required": false,
+            "semantics": {
+              "coordinate_system": null,
+              "unit": "unspecified"
+            },
+            "type": {
+              "kind": "int64"
+            }
+          }
+        ],
+        "outputs": [],
+        "control_outputs": []
+      },
+      "entries": [
+        "8b440f4a-8171-4909-ad77-000000000301"
+      ],
+      "nodes": [
+        {
+          "id": "8b440f4a-8171-4909-ad77-000000000301",
+          "name": "选择复核项目",
+          "enabled": true,
+          "join": "all_activated",
+          "configuration": {
+            "kind": "tool",
+            "type": "visionpro.logic.branch",
+            "config_version": 1
+          },
+          "bindings": [
+            {
+              "target": {
+                "kind": "parameter",
+                "id": "mode"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "enum",
+                      "schema": "visionpro.logic.branch.Mode",
+                      "version": 1,
+                      "members": [
+                        {
+                          "id": "Value",
+                          "display_name": "按值索引"
+                        },
+                        {
+                          "id": "Bit",
+                          "display_name": "按位索引"
+                        }
+                      ]
+                    },
+                    "value": "Bit"
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "parameter",
+                "id": "routes"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "list",
+                      "element": {
+                        "kind": "record",
+                        "schema": "visionpro.logic.branch.Route",
+                        "version": 1,
+                        "fields": [
+                          {
+                            "id": "route_id",
+                            "type": {
+                              "kind": "string"
+                            }
+                          },
+                          {
+                            "id": "name",
+                            "type": {
+                              "kind": "string"
+                            }
+                          },
+                          {
+                            "id": "value",
+                            "type": {
+                              "kind": "int64"
+                            }
+                          }
+                        ]
+                      }
+                    },
+                    "value": [
+                      {
+                        "type": {
+                          "kind": "record",
+                          "schema": "visionpro.logic.branch.Route",
+                          "version": 1,
+                          "fields": [
+                            {
+                              "id": "route_id",
+                              "type": {
+                                "kind": "string"
+                              }
+                            },
+                            {
+                              "id": "name",
+                              "type": {
+                                "kind": "string"
+                              }
+                            },
+                            {
+                              "id": "value",
+                              "type": {
+                                "kind": "int64"
+                              }
+                            }
+                          ]
+                        },
+                        "value": [
+                          {
+                            "id": "route_id",
+                            "value": {
+                              "type": {
+                                "kind": "string"
+                              },
+                              "value": "appearance"
+                            }
+                          },
+                          {
+                            "id": "name",
+                            "value": {
+                              "type": {
+                                "kind": "string"
+                              },
+                              "value": "外观复核"
+                            }
+                          },
+                          {
+                            "id": "value",
+                            "value": {
+                              "type": {
+                                "kind": "int64"
+                              },
+                              "value": "0"
+                            }
+                          }
+                        ]
+                      },
+                      {
+                        "type": {
+                          "kind": "record",
+                          "schema": "visionpro.logic.branch.Route",
+                          "version": 1,
+                          "fields": [
+                            {
+                              "id": "route_id",
+                              "type": {
+                                "kind": "string"
+                              }
+                            },
+                            {
+                              "id": "name",
+                              "type": {
+                                "kind": "string"
+                              }
+                            },
+                            {
+                              "id": "value",
+                              "type": {
+                                "kind": "int64"
+                              }
+                            }
+                          ]
+                        },
+                        "value": [
+                          {
+                            "id": "route_id",
+                            "value": {
+                              "type": {
+                                "kind": "string"
+                              },
+                              "value": "dimension"
+                            }
+                          },
+                          {
+                            "id": "name",
+                            "value": {
+                              "type": {
+                                "kind": "string"
+                              },
+                              "value": "尺寸复核"
+                            }
+                          },
+                          {
+                            "id": "value",
+                            "value": {
+                              "type": {
+                                "kind": "int64"
+                              },
+                              "value": "2"
+                            }
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "input",
+                "id": "value"
+              },
+              "sources": [
+                {
+                  "kind": "public_input",
+                  "value": {
+                    "workflow": "8b440f4a-8171-4909-ad77-000000000300",
+                    "group": null,
+                    "input": "flags",
+                    "selector": []
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            }
+          ],
+          "resources": []
+        },
+        {
+          "id": "8b440f4a-8171-4909-ad77-000000000302",
+          "name": "累计外观复核件数",
+          "enabled": true,
+          "join": "all_activated",
+          "configuration": {
+            "kind": "tool",
+            "type": "visionpro.calc.int64_accumulate",
+            "config_version": 1
+          },
+          "bindings": [
+            {
+              "target": {
+                "kind": "input",
+                "id": "value"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "int64"
+                    },
+                    "value": "1"
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "parameter",
+                "id": "mode"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "enum",
+                      "members": [
+                        {
+                          "display_name": "PerRun",
+                          "id": "PerRun"
+                        },
+                        {
+                          "display_name": "Session",
+                          "id": "Session"
+                        }
+                      ],
+                      "schema": "visionpro.calc.int64_accumulate.mode",
+                      "version": 1
+                    },
+                    "value": "Session"
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            }
+          ],
+          "resources": []
+        },
+        {
+          "id": "8b440f4a-8171-4909-ad77-000000000303",
+          "name": "累计尺寸复核件数",
+          "enabled": true,
+          "join": "all_activated",
+          "configuration": {
+            "kind": "tool",
+            "type": "visionpro.calc.int64_accumulate",
+            "config_version": 1
+          },
+          "bindings": [
+            {
+              "target": {
+                "kind": "input",
+                "id": "value"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "int64"
+                    },
+                    "value": "1"
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "parameter",
+                "id": "mode"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "enum",
+                      "members": [
+                        {
+                          "display_name": "PerRun",
+                          "id": "PerRun"
+                        },
+                        {
+                          "display_name": "Session",
+                          "id": "Session"
+                        }
+                      ],
+                      "schema": "visionpro.calc.int64_accumulate.mode",
+                      "version": 1
+                    },
+                    "value": "Session"
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            }
+          ],
+          "resources": []
+        },
+        {
+          "id": "8b440f4a-8171-4909-ad77-000000000304",
+          "name": "累计进入复核的工件数",
+          "enabled": true,
+          "join": "all_activated",
+          "configuration": {
+            "kind": "tool",
+            "type": "visionpro.calc.int64_accumulate",
+            "config_version": 1
+          },
+          "bindings": [
+            {
+              "target": {
+                "kind": "input",
+                "id": "value"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "int64"
+                    },
+                    "value": "1"
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "parameter",
+                "id": "mode"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "enum",
+                      "members": [
+                        {
+                          "display_name": "PerRun",
+                          "id": "PerRun"
+                        },
+                        {
+                          "display_name": "Session",
+                          "id": "Session"
+                        }
+                      ],
+                      "schema": "visionpro.calc.int64_accumulate.mode",
+                      "version": 1
+                    },
+                    "value": "Session"
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            }
+          ],
+          "resources": []
+        }
+      ],
+      "control_links": [
+        {
+          "id": "8b440f4a-8171-4909-ad77-000000000310",
+          "source": "8b440f4a-8171-4909-ad77-000000000301",
+          "output": "appearance",
+          "target": "8b440f4a-8171-4909-ad77-000000000302"
+        },
+        {
+          "id": "8b440f4a-8171-4909-ad77-000000000311",
+          "source": "8b440f4a-8171-4909-ad77-000000000301",
+          "output": "dimension",
+          "target": "8b440f4a-8171-4909-ad77-000000000303"
+        },
+        {
+          "id": "8b440f4a-8171-4909-ad77-000000000312",
+          "source": "8b440f4a-8171-4909-ad77-000000000302",
+          "output": null,
+          "target": "8b440f4a-8171-4909-ad77-000000000304"
+        },
+        {
+          "id": "8b440f4a-8171-4909-ad77-000000000313",
+          "source": "8b440f4a-8171-4909-ad77-000000000303",
+          "output": null,
+          "target": "8b440f4a-8171-4909-ad77-000000000304"
+        }
+      ],
+      "containment": [],
+      "control_exports": [],
+      "outputs": []
     }
   ],
   "layouts": [
@@ -1572,6 +2109,31 @@
           "node": "8b440f4a-8171-4909-ad77-000000000104",
           "x": 165,
           "y": 520
+        }
+      ]
+    },
+    {
+      "workflow": "8b440f4a-8171-4909-ad77-000000000300",
+      "nodes": [
+        {
+          "node": "8b440f4a-8171-4909-ad77-000000000301",
+          "x": 0,
+          "y": 0
+        },
+        {
+          "node": "8b440f4a-8171-4909-ad77-000000000302",
+          "x": -165,
+          "y": 135
+        },
+        {
+          "node": "8b440f4a-8171-4909-ad77-000000000303",
+          "x": 165,
+          "y": 135
+        },
+        {
+          "node": "8b440f4a-8171-4909-ad77-000000000304",
+          "x": 0,
+          "y": 270
         }
       ]
     }

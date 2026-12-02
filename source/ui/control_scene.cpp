@@ -405,7 +405,7 @@ void ControlScene::display_run(const std::optional<RunHandle>& run, std::optiona
                         const auto& data = (*result)->data();
                         badge.judgement = data.judgement;
                         if (is_integer_branch(definition)) {
-                            const auto choice = integer_branch_result_text(**result);
+                            const auto choice = integer_branch_result_text(**result, *flow, *definition);
                             if (!choice.isEmpty()) {
                                 label = choice + QStringLiteral(" · ") + label;
                                 const auto* descriptor = run->request().snapshot().find_tool(*definition);

@@ -1080,7 +1080,7 @@ Mono/RGB/BGR/RGBA/BGRA 通道顺序，行内交错、本机字节序。其他编
 
 `visionpro.logic.condition_detection` v1 的固定参数 `conditions` 保存有序的条件定义，数值范围与类型对应。每个条件的稳定 ID 同时标识该节点的动态输入，来源保存在普通绑定中。综合判定和逐项输出属于当前调用，`details` 保留本次实际参与比较的数值、范围及行标识。[条件检测契约](design/condition-detection-node.md)
 
-`visionpro.logic.branch` v1 读取必需的 Int64 输入 `value`，将命中的稳定路线 ID 写入本次调用的 `selected_control_outputs`。`routes` 只保存路线 ID、显示名和匹配值，后继保存在 `ControlLink` 中。声明 `named_success_only` 的工具，其成功连线和公开控制映射都必须指向已声明的命名出口。未命中的调用正常完成并关闭所有业务路线。[整数分支契约与回放](design/integer-branch-node.md)
+`visionpro.logic.branch` 读取必需的 Int64 输入 `value`。快照参数 `mode` 默认为 `Value`，按整数相等选路；`Bit` 模式将输入视作 64 位无符号位图，按最低位为 0 的位序选路。两种模式共用 `routes` 表，每行仅保存路线 ID、显示名和一个整数。命中出口按表顺序一次性写入当前调用的 `selected_control_outputs`，后继由 `ControlLink` 指定。声明 `named_success_only` 的工具，其业务连线和公开控制映射须引用有效命名出口。没有命中时正常完成并关闭所有业务路线。[整数分支契约与回放](design/integer-branch-node.md)
 
 `visionpro.image.output` v2 通过本轮绑定取得底图、前项显示项和触发判定。新版可订阅 Blob 分析的质心、轴对齐框、旋转框和轮廓，v1 配置沿既有入口自动迁移。输出 `image` 持有合成像素，图像宽、高和像素格式分别为 `image_width`、`image_height`、`pixel_format`。归档返回的目录、文件名及包路径只在本次有相应收据时产生。成功调用的 `module_status` 为 1，技术失败由执行状态和诊断记录。启用实际存图的配置具有外部副作用，禁用执行器自动重试。[结果字段与开关组合](design/image-output-node.md#81-手册未明确规定时的-visionpro-行为)
 

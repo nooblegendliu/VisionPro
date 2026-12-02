@@ -2,6 +2,7 @@
 #include "binary_editor.hpp"
 #include "coordinate_text.hpp"
 #include "image_source_fields.hpp"
+#include "integer_branch.hpp"
 #include "toolbox_catalog.hpp"
 #include <visionpro/core/class_map.hpp>
 
@@ -21,6 +22,7 @@
 #include <algorithm>
 #include <array>
 #include <map>
+#include <set>
 
 namespace visionpro::ui {
 namespace {
@@ -310,7 +312,8 @@ QString node_execution_text(const workflow::RunNodeProgress& call)
     return execution_status_text(call.status);
 }
 
-QString integer_branch_result_text(const workflow::NodeResult& result)
+QString integer_branch_result_text(const workflow::NodeResult& result, const workflow::Workflow& flow,
+    const workflow::Node& branch)
 {
     if (result.data().status != workflow::ExecutionStatus::Succeeded) { return {}; }
     const auto* flag = result.output(source_key<core::OutputId>("transfer_flag"));
@@ -318,9 +321,27 @@ QString integer_branch_result_text(const workflow::NodeResult& result)
     const auto* flag_value = flag ? std::get_if<core::DataValue>(&flag->content) : nullptr;
     const auto* route_value = route ? std::get_if<core::DataValue>(&route->content) : nullptr;
     if (!flag_value || !flag_value->as_int64() || !route_value || !route_value->as_string()) { return {}; }
-    const auto choice = result.data().selected_control_outputs.empty() ? QObject::tr("未匹配分路")
+    const auto& selected = result.data().selected_control_outputs;
+    const auto choice = selected.empty() ? QObject::tr("未匹配分路")
         : QObject::tr("选中「%1」").arg(QString::fromUtf8(*route_value->as_string()));
-    return QObject::tr("%1 · 传输标志 %2").arg(choice).arg(*flag_value->as_int64());
+    using tools::integer_branch::Mode;
+    const auto* configured = source_value(branch, "mode");
+    const auto mode = configured ? tools::integer_branch::decode_mode(*configured) : core::Result<Mode>{Mode::Value};
+    if (const auto* error = std::get_if<core::Diagnostic>(&mode)) { return run_diagnostic_text(*error); }
+    const auto mode_label = std::get<Mode>(mode) == Mode::Bit ? QObject::tr("按位索引") : QObject::tr("按值索引");
+    const QString summary = QObject::tr("%1 · 传输标志 %2 · %3").arg(choice, QString::number(*flag_value->as_int64()), mode_label);
+    if (selected.empty()) { return summary; }
+
+    const std::set<core::ControlOutputId> outlets(selected.begin(), selected.end());
+    std::set<core::NodeId> displayed;
+    QStringList targets;
+    for (const auto& link : flow.control_links) {
+        if (link.source != branch.id || !link.output || !outlets.contains(*link.output) || !displayed.insert(link.target).second) { continue; }
+        if (const auto* target = workflow::find_node(flow, link.target)) {
+            targets.append(QObject::tr("%1（%2）").arg(text(target->name), id_text(target->id)));
+        }
+    }
+    return summary + QObject::tr(" · 目标模块 %1").arg(targets.isEmpty() ? QObject::tr("未连接") : targets.join(QStringLiteral("、")));
 }
 
 QString shared_value_text(const core::DataValue& value) { return shared_summary(value); }
@@ -798,7 +819,7 @@ void RunPanel::refresh_call()
             if (!result.outputs.empty()) { lines.append(QStringLiteral("Outputs")); }
             const auto* definition = flow ? find_node(*flow, result.identity.invocation.node) : nullptr;
             if (is_integer_branch(definition)) {
-                const auto choice = integer_branch_result_text(*displayed_result_);
+                const auto choice = integer_branch_result_text(*displayed_result_, *flow, *definition);
                 if (!choice.isEmpty()) { lines.append(choice); }
             }
             const bool camera = is_image_source(definition) && source_enum(*definition, "source_type", "Local") == "Camera";

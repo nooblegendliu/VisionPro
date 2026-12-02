@@ -558,21 +558,24 @@ void EditorRunTests::replays_integer_branch_choices_by_run()
 {
     namespace branch = tools::integer_branch;
     const auto flow = id<WorkflowId>();
-    const auto choose = id<NodeId>(), accept = id<NodeId>('2'), inspect = id<NodeId>('3');
+    const auto choose = id<NodeId>(), accept = id<NodeId>('2'), inspect = id<NodeId>('3'), shared = id<NodeId>('4');
     const auto flags = key<InputId>("flags");
     const auto pass = key<ControlOutputId>("pass"), review = key<ControlOutputId>("review");
-    std::vector<branch::Route> routes{{pass, "合格", 1}, {review, "复核", 0}};
-    const Node decision{choose, "按值分支", ToolConfiguration{key<ToolTypeId>(branch::tool_id), 1},
+    std::vector<branch::Route> routes{{pass, "合格", 0}, {review, "复核", 2}};
+    const Node decision{choose, "分支", ToolConfiguration{key<ToolTypeId>(branch::tool_id), 1},
         {{key<ParameterId>("routes"), {take(branch::encode_routes(routes))}},
+         {key<ParameterId>("mode"), {branch::mode_value(branch::Mode::Bit)}},
          {key<InputId>("value"), {ScopedInputReference{flow, {}, flags, {ElementSelection{0}}}}}}};
     const ToolConfiguration check{key<ToolTypeId>("visionpro.logic.condition"), 1};
     const std::vector<Binding> bindings{{key<InputId>("condition"), {ConfigValue::boolean(true)}}};
     Workflow workflow{flow, "Inspection", {key<SchemaId>("test.branch.history"), 1,
         {{flags, "Flags", DataType::list(DataType::integer())}}},
-        {decision, {accept, "Accept", check, bindings}, {inspect, "Inspect", check, bindings}},
-        {{id<ControlLinkId>(), choose, pass, accept}, {id<ControlLinkId>('2'), choose, review, inspect}}, {}, {choose}};
+        {decision, {accept, "Accept", check, bindings}, {inspect, "Inspect", check, bindings}, {shared, "Shared", check, bindings}},
+        {{id<ControlLinkId>(), choose, pass, accept}, {id<ControlLinkId>('2'), choose, review, inspect},
+         {id<ControlLinkId>('3'), choose, pass, shared}, {id<ControlLinkId>('4'), choose, review, shared}}, {}, {choose}};
     Solution draft{id<SolutionId>(), "Inspection", infrastructure::solution_format_version, 1, {std::move(workflow)}};
-    EditorWindow window(std::move(draft), take(app::make_tool_registry()));
+    const auto registry = take(app::make_tool_registry());
+    EditorWindow window(std::move(draft), registry);
     window.show();
     auto& canvas = scene(window);
     const auto& graph = static_cast<const ControlGraphModel&>(canvas.graphModel());
@@ -581,56 +584,89 @@ void EditorRunTests::replays_integer_branch_choices_by_run()
     auto& controller = *window.findChild<RunController*>();
     auto& history = *window.findChild<ModuleHistoryPanel*>();
     auto* table = history.findChild<QTreeWidget*>(QStringLiteral("moduleHistoryTable"));
-    const auto submit = [&](std::vector<DataValue> elements) {
-        controller.start(window.draft(), {}, {WorkflowTarget{flow}, {{flags, take(DataValue::list(DataType::integer(), elements))}},
+    const auto submit = [&](const Solution& configuration, std::vector<DataValue> elements) {
+        controller.start(configuration, {}, {WorkflowTarget{flow}, {{flags, take(DataValue::list(DataType::integer(), elements))}},
             {TriggerKind::Manual, key<SchemaId>("test.manual")}}, {});
     };
     QVERIFY(badge(choose).branch_ports.empty());
-    submit({DataValue::integer(1)});
-    QTRY_VERIFY(controller.can_start() && history.current_result().contains(QStringLiteral("选中「合格」 · 传输标志 1")));
+    submit(window.draft(), {DataValue::integer(5)});
+    QTRY_VERIFY(controller.can_start() && history.current_result().contains(QStringLiteral("选中「合格、复核」 · 传输标志 5 · 按位索引")));
     const auto first = controller.runs().front();
+    const auto first_summary = table->currentItem()->text(3);
+    for (const auto& [name, node] : std::vector<std::pair<QString, NodeId>>{{"Accept", accept}, {"Inspect", inspect}, {"Shared", shared}}) {
+        QCOMPARE(first_summary.count(QStringLiteral("%1（%2）").arg(name, QString::fromStdString(node.to_string()))), 1);
+        QCOMPARE(badge(node).status, ExecutionStatus::Succeeded);
+    }
     QVERIFY(badge(choose).branch_ports.at(pass).selected);
-    QVERIFY(!badge(choose).branch_ports.at(review).selected);
-    QCOMPARE(badge(accept).status, ExecutionStatus::Succeeded);
-    QCOMPARE(badge(inspect).text, QStringLiteral("已跳过（分路未选中）"));
-
-    routes[0].name = "复测通过";
-    routes[1].name = "人工检验";
-    QVERIFY(canvas.edit_draft(QStringLiteral("Rename routes"), [&](Solution& edited) -> Result<std::monostate> {
-        edited.workflows[0].nodes[0].bindings[0].sources = {take(branch::encode_routes(routes))};
-        return std::monostate{};
-    }));
-    QVERIFY(canvas.reveal_node(choose));
-    submit({DataValue::integer(0)});
-    QTRY_VERIFY(controller.can_start() && history.current_result().contains(QStringLiteral("选中「人工检验」 · 传输标志 0")));
-    QVERIFY(!badge(choose).branch_ports.at(pass).selected);
     QVERIFY(badge(choose).branch_ports.at(review).selected);
-    QCOMPARE(badge(accept).text, QStringLiteral("已跳过（分路未选中）"));
-    QCOMPARE(badge(inspect).status, ExecutionStatus::Succeeded);
 
-    submit({DataValue::integer(-1)});
-    QTRY_VERIFY(controller.can_start() && history.current_result().contains(QStringLiteral("未匹配分路 · 传输标志 -1")));
+    submit(window.draft(), {DataValue::integer(0)});
+    QTRY_VERIFY(controller.can_start() && history.current_result().contains(QStringLiteral("未匹配分路 · 传输标志 0 · 按位索引")));
+    QVERIFY(!history.current_result().contains(QStringLiteral("目标模块")));
     QVERIFY(!badge(choose).branch_ports.at(pass).selected && !badge(choose).branch_ports.at(review).selected);
     QCOMPARE(badge(accept).status, ExecutionStatus::Skipped);
     QCOMPARE(badge(inspect).status, ExecutionStatus::Skipped);
-    submit({});
-    QTRY_VERIFY(controller.can_start() && controller.runs().size() == 4 && badge(choose).status == ExecutionStatus::Failed);
+    submit(window.draft(), {});
+    QTRY_VERIFY(controller.can_start() && controller.runs().size() == 3 && badge(choose).status == ExecutionStatus::Failed);
     const auto failed = controller.runs().back();
     QVERIFY(history.current_result().contains(QStringLiteral("失败")));
     QVERIFY(history.current_result().contains(QStringLiteral("input value")));
     QVERIFY(!history.current_result().contains(QStringLiteral("传输标志")));
+    QVERIFY(!history.current_result().contains(QStringLiteral("目标模块")));
     QVERIFY(badge(choose).branch_ports.empty());
     QCOMPARE(badge(accept).status, ExecutionStatus::Skipped);
     QCOMPARE(badge(inspect).status, ExecutionStatus::Skipped);
 
+    routes[0].name = "复测通过";
+    routes[1].name = "人工检验";
+    QVERIFY(canvas.edit_draft(QStringLiteral("按值索引并调整复核目标"), [&](Solution& edited) -> Result<std::monostate> {
+        auto& current = edited.workflows[0];
+        current.nodes[0].bindings[0].sources = {take(branch::encode_routes(routes))};
+        current.nodes[0].bindings[1].sources = {branch::mode_value(branch::Mode::Value)};
+        current.nodes[2].name = "Review station";
+        current.control_links.pop_back(); // The review route no longer points to the shared module.
+        return std::monostate{};
+    }));
+    QVERIFY(canvas.reveal_node(choose));
+    submit(window.draft(), {DataValue::integer(2)});
+    QTRY_VERIFY(controller.can_start() && history.current_result().contains(QStringLiteral("选中「人工检验」 · 传输标志 2 · 按值索引")));
+    QVERIFY(history.current_result().contains(QStringLiteral("Review station")));
+    QVERIFY(!history.current_result().contains(QStringLiteral("Shared")));
+    QVERIFY(!badge(choose).branch_ports.at(pass).selected);
+    QVERIFY(badge(choose).branch_ports.at(review).selected);
+    QCOMPARE(badge(accept).text, QStringLiteral("已跳过（分路未选中）"));
+
+    // An empty queue holds a new round before the branch so cancellation is deterministic.
+    auto waiting = window.draft();
+    auto& gated = waiting.workflows.front();
+    const auto gate = id<NodeId>('5');
+    const auto queue = id<QueueId>();
+    const auto* receive = registry.find_descriptor(key<ToolTypeId>("visionpro.shared.queue_receive_text"));
+    QVERIFY(receive && receive->shared_target);
+    waiting.queues.push_back({queue, "Hold branch", receive->shared_target->type, 1, QueueOverflowPolicy::Wait,
+        {EmptyQueuePolicy::Wait, 1, QueueConsumerPolicy::SingleConsumer, QueueBatchPolicy::RequireExact}});
+    gated.nodes.push_back({gate, "Wait", ToolConfiguration{receive->id, 1, {queue}}});
+    gated.entries = {gate};
+    gated.control_links.push_back({id<ControlLinkId>('5'), gate, {}, choose});
+    submit(waiting, {DataValue::integer(2)});
+    QTRY_VERIFY(controller.runs().size() == 5 && badge(choose).status == ExecutionStatus::Pending);
+    QVERIFY(!history.current_result().contains(QStringLiteral("传输标志")));
+    QVERIFY(badge(choose).branch_ports.empty());
+    const auto stopped = controller.runs().back();
+    controller.cancel(stopped);
+    QTRY_VERIFY(controller.can_start() && history.current_result().contains(QStringLiteral("已取消")));
+    QVERIFY(!history.current_result().contains(QStringLiteral("选中「")));
+    QVERIFY(!history.current_result().contains(QStringLiteral("目标模块")));
+    QVERIFY(badge(choose).branch_ports.empty());
+
     history.browse_run(first);
-    QTRY_VERIFY(history.current_result().contains(QStringLiteral("选中「合格」 · 传输标志 1")));
+    QTRY_COMPARE(table->currentItem()->text(3), first_summary);
+    QVERIFY(history.current_result().contains(first_summary));
     QCOMPARE(badge(choose).branch_ports.at(pass).name, QStringLiteral("合格"));
     QCOMPARE(badge(choose).branch_ports.at(review).name, QStringLiteral("复核"));
     QVERIFY(badge(choose).branch_ports.at(pass).selected);
-    QVERIFY(!badge(choose).branch_ports.at(review).selected);
-    QCOMPARE(table->topLevelItemCount(), 4);
-    QVERIFY(table->currentItem()->text(3).contains(QStringLiteral("选中「合格」 · 传输标志 1")));
+    QVERIFY(badge(choose).branch_ports.at(review).selected);
+    QCOMPARE(table->topLevelItemCount(), 5);
     history.browse_run(failed);
     QTRY_VERIFY(badge(choose).branch_ports.empty());
     QVERIFY(!history.current_result().contains(QStringLiteral("选中「")));

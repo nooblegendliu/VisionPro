@@ -324,7 +324,7 @@ ModuleHistoryPanel::RunSummary ModuleHistoryPanel::summarize(const RunHandle& ru
                             row.cells[Range] = QStringLiteral("[%1, %2]").arg(minimum, maximum);
                         }
                     } else if (summary.integer_branch) {
-                        const auto choice = integer_branch_result_text(**record);
+                        const auto choice = integer_branch_result_text(**record, *flow, *definition);
                         if (!choice.isEmpty()) { row.cells[Summary] = choice; }
                     } else if (is_image_source(definition)) {
                         const auto millis = std::chrono::duration_cast<std::chrono::milliseconds>(published.recorded_at.time_since_epoch()).count();
