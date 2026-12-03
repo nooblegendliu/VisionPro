@@ -27,6 +27,11 @@ target_link_libraries(visionpro_integer_branch_tests PRIVATE visionpro_logic_too
 add_test(NAME tools.integer_branch COMMAND visionpro_integer_branch_tests)
 set_tests_properties(tools.integer_branch PROPERTIES TIMEOUT 30)
 
+add_executable(visionpro_formatting_tests formatting_tests.cpp)
+target_link_libraries(visionpro_formatting_tests PRIVATE visionpro_logic_tools visionpro_workflow visionpro_build_options)
+add_test(NAME tools.formatting COMMAND visionpro_formatting_tests)
+set_tests_properties(tools.formatting PROPERTIES TIMEOUT 30)
+
 if(NOT VISIONPRO_WITH_OPENCV)
     return()
 endif()

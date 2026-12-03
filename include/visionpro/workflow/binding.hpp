@@ -50,7 +50,7 @@ using GlobalReference = GlobalReferenceWith<Selector>;
 using BindingTarget = std::variant<core::InputId, core::ParameterId>;
 using BindingSource = std::variant<core::ConfigValue, OutputReference, ScopedInputReference,
     core::ResourceReference, GlobalReference>;
-enum class MissingReason { NotSelected, Disabled, ToolDidNotProduce, ConditionNotMet };
+using core::MissingReason;
 struct AvailabilityPolicy {
     // Empty means require an available value. Pending/errors never become absence.
     std::vector<MissingReason> accepted_absence;
@@ -67,6 +67,8 @@ struct Binding {
 [[nodiscard]] BindingSource index_binding_source(const IndexSource& index);
 [[nodiscard]] const Selector* binding_selector(const BindingSource& source) noexcept;
 [[nodiscard]] core::BindingSourceKind source_kind(const BindingSource& source) noexcept;
+// Materialize a captured constant without resolving bindings or consulting live state.
+[[nodiscard]] core::Result<core::DataValue> materialize_constant(const core::ConfigValue& value);
 // Shape only: metadata, source existence, selectors and dependency graphs are S2.5/S2.6.
 [[nodiscard]] core::Result<std::monostate> validate_binding_shape(const Binding& binding);
 

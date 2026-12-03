@@ -248,3 +248,10 @@ Check validate_runtime_domain(const DataValue& value, const Solution& solution,
 }
 
 } // namespace visionpro::workflow::detail
+
+namespace visionpro::workflow {
+core::Result<core::DataValue> materialize_constant(const core::ConfigValue& value)
+{
+    return detail::materialize_config_value(value);
+}
+} // namespace visionpro::workflow

@@ -7,6 +7,7 @@ add_library(visionpro_ui STATIC
     display_style_editor.cpp display_style_editor.hpp
     condition_editor.cpp condition_editor.hpp
     branch_editor.cpp branch_editor.hpp
+    formatting_editor.cpp formatting_editor.hpp formatting_text.cpp formatting_text.hpp
     condition_result_model.cpp condition_result_model.hpp
     threshold_display_settings.cpp threshold_display_settings.hpp
     control_graph_model.cpp control_graph_model.hpp
@@ -36,6 +37,9 @@ add_library(visionpro_ui STATIC
     run_panel.cpp run_panel.hpp
 )
 set_target_properties(visionpro_ui PROPERTIES AUTOMOC ON)
+if(MSVC)
+    set_property(SOURCE editor_inspector.cpp APPEND PROPERTY COMPILE_OPTIONS /bigobj)
+endif()
 target_include_directories(visionpro_ui PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>")
 target_link_libraries(visionpro_ui
     PUBLIC visionpro_workflow Qt6::Widgets QtNodes::QtNodes

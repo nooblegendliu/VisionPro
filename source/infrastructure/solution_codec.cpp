@@ -248,17 +248,20 @@ Json encode_binding_policy(const BindingPolicy& policy)
         {"allowed_conversions", write_array(policy.allowed_conversions, write_enum<ConversionKind>)}};
     if (policy.allow_dynamic_index) { result["allow_dynamic_index"] = true; }
     if (!policy.allow_bound_none) { result["allow_bound_none"] = false; }
+    if (policy.required_absence_reason) { result["required_absence_reason"] = write_enum(*policy.required_absence_reason); }
     return result;
 }
 
 BindingPolicy decode_binding_policy(const Reader& reader)
 {
-    reader.object({"allowed_sources", "cardinality", "time", "allowed_conversions", "allow_dynamic_index", "allow_bound_none"});
+    reader.object({"allowed_sources", "cardinality", "time", "allowed_conversions", "allow_dynamic_index", "allow_bound_none",
+        "required_absence_reason"});
     return {read_array<BindingSourceKind>(reader.field("allowed_sources"), read_enum<BindingSourceKind>),
         read_enum<BindingCardinality>(reader.field("cardinality")), read_enum<BindingTime>(reader.field("time")),
         read_array<ConversionKind>(reader.field("allowed_conversions"), read_enum<ConversionKind>),
         reader.contains("allow_dynamic_index") && reader.field("allow_dynamic_index").boolean(),
-        !reader.contains("allow_bound_none") || reader.field("allow_bound_none").boolean()};
+        !reader.contains("allow_bound_none") || reader.field("allow_bound_none").boolean(),
+        reader.contains("required_absence_reason") ? std::optional{read_enum<MissingReason>(reader.field("required_absence_reason"))} : std::nullopt};
 }
 
 Json encode_constraints(const ValueConstraints& constraints)

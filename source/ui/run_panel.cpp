@@ -2,6 +2,7 @@
 #include "binary_editor.hpp"
 #include "coordinate_text.hpp"
 #include "image_source_fields.hpp"
+#include "formatting_text.hpp"
 #include "integer_branch.hpp"
 #include "toolbox_catalog.hpp"
 #include <visionpro/core/class_map.hpp>
@@ -818,6 +819,13 @@ void RunPanel::refresh_call()
             }
             if (!result.outputs.empty()) { lines.append(QStringLiteral("Outputs")); }
             const auto* definition = flow ? find_node(*flow, result.identity.invocation.node) : nullptr;
+            if (is_formatting(definition)) {
+                lines.append(node && result.status == ExecutionStatus::Succeeded
+                    ? formatting_snapshot_text(*definition, node->bindings) : formatting_snapshot_text(*definition));
+                if (const auto raw = formatting_output(*displayed_result_)) {
+                    lines.append(tr("格式化结果 · %1 字节\n%2").arg(raw->size()).arg(visible_format_text(QString::fromUtf8(*raw))));
+                }
+            }
             if (is_integer_branch(definition)) {
                 const auto choice = integer_branch_result_text(*displayed_result_, *flow, *definition);
                 if (!choice.isEmpty()) { lines.append(choice); }
@@ -826,6 +834,7 @@ void RunPanel::refresh_call()
             QStringList camera_details;
             for (const auto& output : result.outputs) {
                 const auto key = output.id.text();
+                if (is_formatting(definition) && key == "text" && formatting_output(*displayed_result_)) { continue; }
                 if (camera && std::ranges::find(camera_diagnostic_outputs, key) != camera_diagnostic_outputs.end()) {
                     camera_details.append(output_text(output, camera_diagnostic_name(key)));
                 } else {

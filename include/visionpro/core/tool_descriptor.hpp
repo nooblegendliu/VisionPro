@@ -18,6 +18,7 @@ enum class BindingSourceKind { Constant, RunOutput, PublicInput, Resource, Globa
 enum class BindingCardinality { SingleSource, MultipleSources, CollectionSource };
 enum class BindingTime { SnapshotBuild, BeforeInvocation };
 enum class ConversionKind { Exact, WrapOptional, Int64ToFloat64Explicit };
+enum class MissingReason { NotSelected, Disabled, ToolDidNotProduce, ConditionNotMet };
 
 struct DisplayItemStyle {
     std::string ok_color;
@@ -37,6 +38,8 @@ struct BindingPolicy {
     bool allow_dynamic_index{false};
     // An unbound input can still use its declared None default.
     bool allow_bound_none{true};
+    // Some inputs give an absent value one specific meaning at execution time.
+    std::optional<MissingReason> required_absence_reason{};
     [[nodiscard]] bool accepts_bound_value(const DataValue& value) const
     { return allow_bound_none || value.type().kind() != TypeKind::Optional || value.optional_value(); }
 };

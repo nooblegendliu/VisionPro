@@ -7,6 +7,8 @@
 #include <QFileDialog>
 #include <QFormLayout>
 #include <QHBoxLayout>
+#include <QJsonArray>
+#include <QJsonDocument>
 #include <QLabel>
 #include <QLineEdit>
 #include <QPlainTextEdit>
@@ -36,6 +38,7 @@ struct InputControls {
     QComboBox* frame{};
     QComboBox* decode{};
     QComboBox* image_source{};
+    QComboBox* presence{};
     std::vector<CoordinateSystemId> frames;
     QString unavailable;
 };
@@ -157,7 +160,7 @@ TypeKind editor_kind(const DataType& type)
 }
 
 InputControls add_input(QWidget* parent, QFormLayout& form, const workflow::Solution& solution,
-    const InputDescriptor& input, std::span<const PixelFormat> formats, bool sdk_sample)
+    const InputDescriptor& input, std::span<const PixelFormat> formats, bool sdk_sample, bool formatting)
 {
     InputControls field{.descriptor = input};
     auto* row = new QWidget(parent);
@@ -167,7 +170,21 @@ InputControls add_input(QWidget* parent, QFormLayout& form, const workflow::Solu
     auto* editors = new QVBoxLayout(entry);
     editors->setContentsMargins(0, 0, 0, 0);
 
-    const auto kind = editor_kind(input.type);
+    auto type = input.type;
+    if (formatting && type.kind() == TypeKind::Optional) {
+        field.presence = new QComboBox(row);
+        field.presence->setObjectName(QStringLiteral("runInputPresence.") + text(input.id.text()));
+        field.presence->addItem(QObject::tr("实际输入值"));
+        field.presence->addItem(QObject::tr("分支未选中"));
+        type = *type.element_type();
+        if (type.kind() == TypeKind::Optional) {
+            field.presence->addItem(QObject::tr("来源已执行，测量为空"));
+            type = *type.element_type();
+        }
+        layout->addWidget(field.presence);
+        QObject::connect(field.presence, &QComboBox::currentIndexChanged, entry, [entry](int selected) { entry->setEnabled(selected == 0); });
+    }
+    const auto kind = editor_kind(type);
     const auto name = QStringLiteral("runInputValue.") + text(input.id.text());
     if (kind == TypeKind::Image) {
         image_controls(field, entry, *editors, solution, formats, sdk_sample);
@@ -180,8 +197,9 @@ InputControls add_input(QWidget* parent, QFormLayout& form, const workflow::Solu
         field.value = choice;
     } else if (kind == TypeKind::Int64 || kind == TypeKind::Float64) {
         field.value = new QLineEdit(entry);
-    } else if (kind == TypeKind::String || kind == TypeKind::Binary) {
+    } else if (kind == TypeKind::String || kind == TypeKind::Binary || (field.presence && kind == TypeKind::List)) {
         auto* string = new QPlainTextEdit(entry);
+        if (kind == TypeKind::List) { string->setPlaceholderText(QObject::tr("输入 JSON 数组，例如 [10,20] 或 [\"甲\",\"乙\"]；空数组填 []")); }
         if (kind == TypeKind::Binary) { string->setPlaceholderText(QObject::tr("十六进制字节，例如 41 00 42")); }
         string->setMaximumHeight(76);
         field.value = string;
@@ -213,9 +231,9 @@ InputControls add_input(QWidget* parent, QFormLayout& form, const workflow::Solu
     }
     layout->addWidget(entry);
 
-    const auto type = type_label(kind);
-    auto* label = new QLabel(type.isEmpty() ? text(input.display_name) :
-        QStringLiteral("%1 (%2)").arg(text(input.display_name), type), row);
+    const auto label_type = type_label(kind);
+    auto* label = new QLabel(label_type.isEmpty() ? text(input.display_name) :
+        QStringLiteral("%1 (%2)").arg(text(input.display_name), label_type), row);
     label->setTextFormat(Qt::PlainText);
     label->setToolTip(text(input.id.text()));
     label->setBuddy(field.mode ? static_cast<QWidget*>(field.mode) : field.value);
@@ -283,7 +301,46 @@ QString collect_input(const InputControls& field, EnteredRunInputs& result)
     const auto& input = field.descriptor;
     if (!input.required && input.default_value && (!field.mode || field.mode->currentIndex() == 0)) { return {}; }
     if (!field.unavailable.isEmpty()) { return field.unavailable; }
-    if (input.type.kind() == TypeKind::Image) {
+    if (field.presence) {
+        const auto inner = *input.type.element_type();
+        const bool nullable = inner.kind() == TypeKind::Optional;
+        if (field.presence->currentIndex() == 1) {
+            result.values.push_back({input.id, DataValue::none(inner)});
+            return {};
+        }
+        const auto type = nullable ? *inner.element_type() : inner;
+        if (field.presence->currentIndex() == 2) {
+            result.values.push_back({input.id, DataValue::some(DataValue::none(type))});
+            return {};
+        }
+        auto scalar_field = field;
+        scalar_field.descriptor.type = type;
+        const auto value = [&]() -> Result<DataValue> {
+            if (type.kind() != TypeKind::List) { return scalar_input(scalar_field); }
+            QJsonParseError error;
+            const auto json = QJsonDocument::fromJson(static_cast<QPlainTextEdit*>(field.value)->toPlainText().toUtf8(), &error);
+            if (error.error != QJsonParseError::NoError || !json.isArray()) { return invalid_input("请输入 JSON 数组，空数组填 []。"); }
+            std::vector<DataValue> items;
+            for (const auto item : json.array()) {
+                const auto element = type.element_type()->kind();
+                if (element == TypeKind::Int64 && item.isDouble() && QJsonValue(item.toInteger()) == item) {
+                    items.push_back(DataValue::integer(item.toInteger()));
+                } else if (element == TypeKind::Float64 && item.isDouble()) {
+                    auto real = DataValue::real(item.toDouble());
+                    if (const auto* invalid = std::get_if<Diagnostic>(&real)) { return *invalid; }
+                    items.push_back(std::get<DataValue>(std::move(real)));
+                } else if (element == TypeKind::String && item.isString()) {
+                    auto string = DataValue::string(item.toString().toStdString());
+                    if (const auto* invalid = std::get_if<Diagnostic>(&string)) { return *invalid; }
+                    items.push_back(std::get<DataValue>(std::move(string)));
+                } else { return invalid_input("数组元素与输入类型不符。"); }
+            }
+            return DataValue::list(*type.element_type(), items);
+        }();
+        if (const auto* failure = std::get_if<Diagnostic>(&value)) { return text(failure->message); }
+        auto wrapped = DataValue::some(std::get<DataValue>(value));
+        result.values.push_back({input.id, nullable ? DataValue::some(wrapped) : wrapped});
+    } else if (input.type.kind() == TypeKind::Image) {
         const auto index = field.frame->currentIndex();
         if (index < 0 || field.decode->currentIndex() < 0) { return QObject::tr("请选择像素坐标系和解码方式。"); }
         if (field.image_source && field.image_source->currentData().toBool()) {
@@ -309,7 +366,8 @@ QString collect_input(const InputControls& field, EnteredRunInputs& result)
 } // namespace
 
 std::optional<EnteredRunInputs> choose_run_inputs(QWidget* parent, const workflow::Solution& solution,
-    std::span<const core::InputDescriptor> inputs, bool isolated, std::span<const core::PixelFormat> image_formats, bool group, bool sdk_sample)
+    std::span<const core::InputDescriptor> inputs, bool isolated, std::span<const core::PixelFormat> image_formats, bool group, bool sdk_sample,
+    bool formatting)
 {
     if (inputs.empty()) { return EnteredRunInputs{}; }
     QDialog dialog(parent);
@@ -328,7 +386,7 @@ std::optional<EnteredRunInputs> choose_run_inputs(QWidget* parent, const workflo
 
     std::vector<InputControls> fields;
     fields.reserve(inputs.size());
-    for (const auto& input : inputs) { fields.push_back(add_input(contents, *form, solution, input, image_formats, sdk_sample)); }
+    for (const auto& input : inputs) { fields.push_back(add_input(contents, *form, solution, input, image_formats, sdk_sample, formatting)); }
     auto* error = new QLabel(&dialog);
     error->setObjectName(QStringLiteral("runInputError"));
     error->setTextFormat(Qt::PlainText);

@@ -1,6 +1,7 @@
 #include "editor_inspector.hpp"
 #include "condition_editor.hpp"
 #include "branch_editor.hpp"
+#include "formatting_editor.hpp"
 #include "collapsible_form.hpp"
 #include "image_source_fields.hpp"
 #include "image_output_settings.hpp"
@@ -2449,6 +2450,37 @@ void image_source_settings(QVBoxLayout& panel, QVBoxLayout* connection, const In
     }
 }
 
+Choices<TypedSource> preceding_sources(const InspectorContext& context, const Workflow& flow, NodeId node,
+    const BindingSource* prior, std::span<const BindingSourceKind> kinds)
+{
+    const auto previous = preceding_nodes(flow, node);
+    Choices<TypedSource> options;
+    for (const auto kind : kinds) {
+        for (auto& option : binding_choices(context.model.draft(), flow, node, context.registry, kind, prior)) {
+            if (const auto* ref = std::get_if<OutputReference>(&option.second.source); ref && !previous.contains(ref->node)) { continue; }
+            options.push_back(std::move(option));
+        }
+    }
+    return options;
+}
+
+template<class ChoicesFor> PickIndex index_picker(ChoicesFor choices)
+{
+    return [choices](QWidget* owner, const IndexSource* prior) -> std::optional<IndexSource> {
+        const auto index = prior ? std::optional{index_binding_source(*prior)} : std::nullopt;
+        const auto* reference = index ? &*index : nullptr;
+        const auto selected = choose_reference(owner, choices(reference), reference,
+            [](BindingSourceKind, const DataType& type, const ValueSemantics&) -> Check {
+                if (type == DataType::integer()) { return std::monostate{}; }
+                return error(ErrorCode::TypeMismatch, "请选择整数下标。");
+            });
+        if (!selected) { return {}; }
+        const auto source = make_index_source(selected->source);
+        if (const auto* valid = std::get_if<IndexSource>(&source)) { return *valid; }
+        return {};
+    };
+}
+
 void choose_condition_source(const InspectorContext& context, WorkflowId flow_id, NodeId node_id, InputId input)
 {
     const auto& solution = context.model.draft();
@@ -2461,36 +2493,13 @@ void choose_condition_source(const InspectorContext& context, WorkflowId flow_id
     if (target == projected.inputs.end()) { return; }
     const auto binding = std::ranges::find(node->bindings, BindingTarget{input}, &Binding::target);
     const auto* current = binding != node->bindings.end() && binding->sources.size() == 1 ? &binding->sources.front() : nullptr;
-    const auto previous = preceding_nodes(*flow, node_id);
     const auto choices = [&](const BindingSource* prior) {
-        Choices<TypedSource> options;
-        for (const auto kind : target->binding.allowed_sources) {
-            for (auto& option : binding_choices(solution, *flow, node_id, context.registry, kind, prior)) {
-                if (const auto* ref = std::get_if<OutputReference>(&option.second.source); ref && !previous.contains(ref->node)) { continue; }
-                options.push_back(std::move(option));
-            }
-        }
-        return options;
+        return preceding_sources(context, *flow, node_id, prior, target->binding.allowed_sources);
     };
     const auto conversion = [](const DataType& type) {
         return type.kind() == TypeKind::Optional ? ConversionKind::Exact : ConversionKind::WrapOptional;
     };
-    PickIndex pick_index;
-    if (target->binding.allow_dynamic_index) {
-        pick_index = [&](QWidget* owner, const IndexSource* prior) -> std::optional<IndexSource> {
-            const auto index = prior ? std::optional{index_binding_source(*prior)} : std::nullopt;
-            const auto* reference = index ? &*index : nullptr;
-            const auto selected = choose_reference(owner, choices(reference), reference,
-                [](BindingSourceKind, const DataType& type, const ValueSemantics&) -> Check {
-                    if (type == DataType::integer()) { return std::monostate{}; }
-                    return error(ErrorCode::TypeMismatch, "请选择整数下标。");
-                });
-            if (!selected) { return {}; }
-            const auto source = make_index_source(selected->source);
-            if (const auto* valid = std::get_if<IndexSource>(&source)) { return *valid; }
-            return {};
-        };
-    }
+    const PickIndex pick_index = target->binding.allow_dynamic_index ? index_picker(choices) : PickIndex{};
     const auto selected = choose_reference(context.owner, choices(current), current,
         [&](BindingSourceKind kind, const DataType& type, const ValueSemantics&) -> Check {
             return validate_binding(*target, kind, type, conversion(type));
@@ -2500,6 +2509,118 @@ void choose_condition_source(const InspectorContext& context, WorkflowId flow_id
         replace_binding(draft, input, Binding{input, {selected->source}, BindingCardinality::SingleSource, conversion(selected->type)});
         return std::monostate{};
     });
+}
+
+FormattingEditor* formatting_settings(QVBoxLayout& layout, const InspectorContext& context,
+    const Workflow& flow, const Node& node, FormatSelection selection)
+{
+    using namespace tools::formatting;
+    Configuration config;
+    config.format_combine = source_flag(node, "format_combine");
+    config.zero_fill = source_flag(node, "zero_fill", true);
+    if (const auto* separator = source_value(node, "group_separator"); separator && separator->as_string()) {
+        config.group_separator = *separator->as_string();
+    }
+    if (const auto* stored = source_value(node, "terminator")) {
+        const auto parsed = decode_terminator(*stored);
+        if (const auto* issue = std::get_if<Diagnostic>(&parsed)) {
+            layout.addWidget(new QLabel(qtext(issue->message), layout.parentWidget()));
+            return nullptr;
+        }
+        config.terminator = std::get<Terminator>(parsed);
+    }
+    if (const auto* stored = source_value(node, "groups")) {
+        auto parsed = decode_groups(*stored);
+        if (const auto* issue = std::get_if<Diagnostic>(&parsed)) {
+            layout.addWidget(new QLabel(qtext(issue->message), layout.parentWidget()));
+            return nullptr;
+        }
+        config.groups = std::get<std::vector<Group>>(std::move(parsed));
+    }
+    std::map<InputId, QString> sources;
+    for (const auto& binding : node.bindings) {
+        const auto* input = std::get_if<InputId>(&binding.target);
+        if (input && binding.sources.size() == 1) { sources.emplace(*input, source_text(context.model.draft(), binding.sources.front())); }
+    }
+    const auto save = [context, flow_id = flow.id, node_id = node.id, original = config](const Configuration& next) {
+        if (context.refresh_pending) { return; }
+        auto groups = encode_groups(next.groups);
+        if (const auto* issue = std::get_if<Diagnostic>(&groups)) { warn(context.owner, qtext(issue->message)); return; }
+        const auto& encoded = std::get<ConfigValue>(groups);
+        const bool changed_groups = std::get<ConfigValue>(encode_groups(original.groups)) != encoded;
+        if (!changed_groups && next.format_combine == original.format_combine && next.zero_fill == original.zero_fill
+            && next.terminator == original.terminator && next.group_separator == original.group_separator) { return; }
+        context.edit_node(flow_id, node_id, QObject::tr("编辑格式化规则"), [&](Solution&, Workflow&, Node& draft) -> Check {
+            if (changed_groups) {
+                set_source_value(draft, "groups", encoded);
+                std::map<InputId, DataType> inputs;
+                for (const auto& group : next.groups) {
+                    for (const auto& rule : group.rules) {
+                        if (!rule.constant) { inputs.emplace(rule.id, source_type(rule)); }
+                    }
+                }
+                for (const auto& group : original.groups) {
+                    for (const auto& rule : group.rules) {
+                        if (rule.constant) { continue; }
+                        const auto found = inputs.find(rule.id);
+                        if (found == inputs.end() || found->second != source_type(rule)) { replace_binding(draft, rule.id, {}); }
+                    }
+                }
+            }
+            if (next.format_combine != original.format_combine) { set_source_value(draft, "format_combine", ConfigValue::boolean(next.format_combine)); }
+            if (next.zero_fill != original.zero_fill) { set_source_value(draft, "zero_fill", ConfigValue::boolean(next.zero_fill)); }
+            if (next.terminator != original.terminator) { set_source_value(draft, "terminator", terminator_value(next.terminator)); }
+            if (next.group_separator != original.group_separator) {
+                auto text = ConfigValue::string(next.group_separator);
+                if (const auto* issue = std::get_if<Diagnostic>(&text)) { return *issue; }
+                set_source_value(draft, "group_separator", std::get<ConfigValue>(std::move(text)));
+            }
+            return std::monostate{};
+        });
+    };
+    const auto subscribe = [context, flow_id = flow.id, node_id = node.id, config](InputId input) {
+        const auto& solution = context.model.draft();
+        const auto* current_flow = find_workflow(solution, flow_id);
+        const auto* node = current_flow ? find_node(*current_flow, node_id) : nullptr;
+        if (!node || context.refresh_pending) { return; }
+        auto groups = config.groups;
+        Rule* selected_rule = nullptr;
+        for (auto& group : groups) {
+            const auto found = std::ranges::find(group.rules, input, &Rule::id);
+            if (found != group.rules.end()) { selected_rule = &*found; break; }
+        }
+        if (!selected_rule || selected_rule->constant) { return; }
+        const auto binding = std::ranges::find(node->bindings, BindingTarget{input}, &Binding::target);
+        const auto* prior = binding == node->bindings.end() || binding->sources.size() != 1 ? nullptr : &binding->sources.front();
+        const auto choices = [&](const BindingSource* previous) {
+            constexpr std::array kinds{BindingSourceKind::PublicInput, BindingSourceKind::RunOutput, BindingSourceKind::GlobalRead};
+            return preceding_sources(context, *current_flow, node_id, previous, kinds);
+        };
+        const bool was_optional = selected_rule->optional;
+        selected_rule->optional = false;
+        const auto type = source_type(*selected_rule);
+        const auto selected = choose_reference(context.owner, choices(prior), prior,
+            [&](BindingSourceKind, const DataType& source, const ValueSemantics&) -> Check {
+                if (source == type || source == DataType::optional(type)) { return std::monostate{}; }
+                return error(ErrorCode::TypeMismatch, "请选择与格式项类型一致的来源或字段。");
+            }, index_picker(choices), &solution);
+        if (!selected) { return; }
+        selected_rule->optional = selected->type.kind() == TypeKind::Optional;
+        const AvailabilityPolicy policy{{MissingReason::NotSelected}};
+        if (prior && *prior == selected->source && binding->conversion == ConversionKind::WrapOptional
+            && binding->availability.accepted_absence == policy.accepted_absence
+            && selected_rule->optional == was_optional) { return; }
+        context.edit_node(flow_id, node_id, QObject::tr("订阅格式项"), [&](Solution&, Workflow&, Node& draft) -> Check {
+            auto encoded = encode_groups(groups);
+            if (const auto* issue = std::get_if<Diagnostic>(&encoded)) { return *issue; }
+            set_source_value(draft, "groups", std::get<ConfigValue>(std::move(encoded)));
+            replace_binding(draft, input, Binding{input, {selected->source}, BindingCardinality::SingleSource, ConversionKind::WrapOptional, policy});
+            return std::monostate{};
+        });
+    };
+    auto* editor = new FormattingEditor(std::move(config), std::move(sources), std::move(selection), save, subscribe, layout.parentWidget());
+    layout.addWidget(editor);
+    return editor;
 }
 
 void branch_settings(QVBoxLayout& basic, const InspectorContext& context, const Workflow& flow,
@@ -3668,6 +3789,17 @@ void EditorInspector::queue_refresh()
     });
 }
 
+void EditorInspector::set_format_preview_inputs(FormatPreviewInputs inputs)
+{
+    format_preview_inputs_ = std::move(inputs);
+    auto* editor = scroll_->widget() ? scroll_->widget()->findChild<FormattingEditor*>() : nullptr;
+    if (!editor || !displayed_node_) { return; }
+    const auto flow_id = pinned_ ? std::optional{pinned_->workflow} : model_.workflow_id();
+    const auto* flow = flow_id ? find_workflow(model_.draft(), *flow_id) : nullptr;
+    const auto* node = flow ? find_node(*flow, *displayed_node_) : nullptr;
+    editor->set_preview_inputs(node && format_preview_inputs_ ? format_preview_inputs_(*flow, *node) : std::vector<FixedToolInput>{});
+}
+
 void EditorInspector::refresh()
 {
     // Focus-out on the old form may arrive while its widgets are being replaced.
@@ -3678,7 +3810,9 @@ void EditorInspector::refresh()
         : selected.size() == 1 ? std::optional{selected.front()} : std::nullopt;
     const bool same_node = node_id && displayed_node_ == node_id;
     QString selected_route;
+    FormatSelection format_selection;
     if (same_node && scroll_->widget()) {
+        if (const auto* format = scroll_->widget()->findChild<FormattingEditor*>()) { format_selection = format->selection(); }
         const auto* routes = scroll_->widget()->findChild<QTreeWidget*>("branchRoutes");
         if (routes) {
             selected_route = routes->property("selectedRoute").toString();
@@ -3728,10 +3862,11 @@ void EditorInspector::refresh()
             const bool blob = is_blob_analysis(node) && metadata(registry_, *node);
             const bool condition = is_condition_detection(node) && metadata(registry_, *node);
             const bool branch = is_integer_branch(node) && metadata(registry_, *node);
+            const bool formatting = is_formatting(node) && metadata(registry_, *node);
             const auto source_type = source ? source_enum(*node, "source_type", "Local") : std::string_view{};
             const bool connection_tab = source && source_type != "Local";
             const bool threshold_display = threshold && source_enum(*node, "method", "Hard") != "Legacy";
-            const bool show_tabs = condition || blob || output || threshold_display || connection_tab || (pinned_ && !source && !branch);
+            const bool show_tabs = condition || blob || output || threshold_display || connection_tab || (pinned_ && !source && !branch && !formatting);
             tabs_->setVisible(show_tabs);
             if (show_tabs) {
                 if (!same_node) { tabs_->setCurrentIndex(0); }
@@ -3773,7 +3908,7 @@ void EditorInspector::refresh()
                 pages->setCurrentIndex(tabs_->currentIndex());
                 connect(tabs_, &QTabBar::currentChanged, pages, &QStackedWidget::setCurrentIndex);
             }
-            if (!source && !output && !threshold && !blob && !condition && !branch) { node_properties(*basic, context, *flow, *node, settings); }
+            if (!source && !output && !threshold && !blob && !condition && !branch && !formatting) { node_properties(*basic, context, *flow, *node, settings); }
             if (const auto* configuration = std::get_if<GroupConfiguration>(&node->configuration)) {
                 if (!configuration->interface.inputs.empty()) {
                     auto* group = section(*basic, tr("输入"));
@@ -3786,6 +3921,11 @@ void EditorInspector::refresh()
                 boundary_controls(*basic, context, *flow, node->id);
             } else if (output) {
                 output_settings(*basic,*settings,*layers,context,*flow,*node,*metadata(registry_,*node));
+            } else if (formatting) {
+                if (auto* editor = formatting_settings(*basic, context, *flow, *node, format_selection)) {
+                    editor->set_preview_inputs(format_preview_inputs_ ? format_preview_inputs_(*flow, *node) : std::vector<FixedToolInput>{});
+                }
+                node_properties(*basic, context, *flow, *node);
             } else if (branch) {
                 branch_settings(*basic, context, *flow, *node, *metadata(registry_, *node), selected_route);
                 node_properties(*basic, context, *flow, *node, settings);
@@ -3887,6 +4027,10 @@ bool EditorInspector::focus_diagnostic_field(const DiagnosticLocation& location)
         }
     }
     if (!content || (!location.input && !location.parameter)) { return false; }
+    if (auto* editor = content->findChild<FormattingEditor*>(); location.node && editor && editor->focus_diagnostic(location)) {
+        scroll_->ensureWidgetVisible(editor->focusWidget() ? editor->focusWidget() : editor);
+        return true;
+    }
     if (location.node && location.input && focus_condition(id_text(*location.input))) { return true; }
     const bool parameter = location.parameter.has_value();
     const auto field = parameter ? id_text(*location.parameter) : id_text(*location.input);

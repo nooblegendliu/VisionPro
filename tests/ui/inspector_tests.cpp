@@ -5,6 +5,7 @@
 #include "image_archive_dialogs.hpp"
 #include "image_source_fields.hpp"
 #include "integer_branch.hpp"
+#include "formatting.hpp"
 #include "run_controller.hpp"
 #include "tool_catalog.hpp"
 
@@ -200,6 +201,7 @@ private Q_SLOTS:
     void configures_blob_analysis();
     void edits_and_subscribes_condition_rows();
     void edits_integer_branch_routes();
+    void edits_previews_and_reopens_formatting_rules();
     void preserves_full_width_values_and_defaults();
     void locates_diagnostic_field_data();
     void locates_diagnostic_field();
@@ -669,6 +671,133 @@ void InspectorTests::configures_binarization_methods_and_default_roi()
     QTRY_VERIFY(inspector.findChild<QPushButton*>("thresholdTextX.fixed"));
     inspector.findChild<QPushButton*>("thresholdTextX.fixed")->click();
     QTRY_VERIFY(!display()->text_x_source);
+}
+
+void InspectorTests::edits_previews_and_reopens_formatting_rules()
+{
+    const auto catalog = take(app::make_tool_registry());
+    const auto producer = take(IdFactory::generate<NodeId>()), formatter = take(IdFactory::generate<NodeId>());
+    const auto left = key<InputId>("left"), right = key<InputId>("right");
+    Workflow flow{take(IdFactory::generate<WorkflowId>()), "Message", {key<SchemaId>("test.format.message"), 1},
+        {{producer, "实测", ToolConfiguration{key<ToolTypeId>("visionpro.sim.add"), 1},
+             {{left, {ConfigValue::integer(40)}}, {right, {ConfigValue::integer(2)}}}},
+         {formatter, "格式化", ToolConfiguration{key<ToolTypeId>("visionpro.logic.format"), 1}}},
+        {{take(IdFactory::generate<ControlLinkId>()), producer, {}, formatter}}, {}, {producer}};
+    Solution draft{take(IdFactory::generate<SolutionId>()), "Formatting", 1, 1, {flow}};
+    draft.variables.push_back({take(IdFactory::generate<VariableId>()), "可空测量", DataType::optional(DataType::integer()),
+        ConfigValue::some(ConfigValue::integer(7))});
+    EditorWindow window(draft, catalog);
+    window.show();
+    auto& canvas = scene(window);
+    QVERIFY(canvas.reveal_node(formatter));
+    auto& inspector = properties(window);
+    const auto button = [&](const char* id) { return inspector.findChild<QPushButton*>(id); };
+    const auto table = [&] { return inspector.findChild<QTreeWidget*>("formatRules"); };
+    const auto preview = [&] { return inspector.findChild<QPlainTextEdit*>("formatTextOutput")->toPlainText(); };
+    const auto current = [&]() -> const Node& { return *find_node(window.draft().workflows.front(), formatter); };
+    const auto rules = [&] { return take(tools::formatting::decode_groups(*source_value(current(), "groups"))); };
+    const auto sync = [&] { QCoreApplication::processEvents(); inspector.refresh(); };
+    const auto binding = [&](InputId id) -> const Binding* {
+        const auto& all = current().bindings;
+        const auto found = std::ranges::find(all, BindingTarget{id}, &Binding::target);
+        return found == all.end() ? nullptr : &*found;
+    };
+    QVERIFY(table() && button("formatRuleAdd"));
+    QVERIFY(!inspector.findChild<QTabBar*>("moduleConfigTabs")->isVisible());
+    const auto text = exercise_dialog(inspector, *button("formatRuleAdd"), {[](QDialog& dialog) {
+        dialog.findChild<QPlainTextEdit*>("formatRuleContent")->setPlainText(QStringLiteral("值=\\t"));
+        return accept_button(dialog);
+    }});
+    QVERIFY2(text.isEmpty(), qPrintable(text));
+    sync();
+    QCOMPARE(preview(), QStringLiteral("值=\\t"));
+    button("formatGroupAdd")->click(); sync();
+    const auto split = exercise_dialog(inspector, *button("formatRuleAdd"), {[](QDialog& dialog) {
+        dialog.findChild<QPlainTextEdit*>("formatRuleContent")->setPlainText("A,,B,");
+        dialog.findChild<QCheckBox*>("formatRuleSplit")->setChecked(true);
+        dialog.findChild<QLineEdit*>("formatArraySelection")->setText("0,2,9");
+        dialog.findChild<QLineEdit*>("formatArraySeparator")->setText(QStringLiteral("\\0"));
+        return accept_button(dialog);
+    }});
+    QVERIFY2(split.isEmpty(), qPrintable(split));
+    sync();
+    QCOMPARE(preview(), QStringLiteral("值=\\tA\\0B"));
+    button("formatGroupUp")->click(); sync();
+    QCOMPARE(preview(), QStringLiteral("A\\0B值=\\t"));
+    button("formatGroupRemove")->click(); sync();
+    QCOMPARE(preview(), QStringLiteral("值=\\t"));
+    const auto number = exercise_dialog(inspector, *button("formatRuleAdd"), {[](QDialog& dialog) -> QPushButton* {
+        auto* mode = dialog.findChild<QComboBox*>("formatRuleSource");
+        auto* kind = dialog.findChild<QComboBox*>("formatRuleKind");
+        if (!select_choice(*mode, QStringLiteral("订阅")) || !select_choice(*kind, QStringLiteral("整数"))) { return nullptr; }
+        dialog.findChild<QLineEdit*>("formatRuleSpec")->setText(QStringLiteral("%4d"));
+        return accept_button(dialog);
+    }});
+    QVERIFY2(number.isEmpty(), qPrintable(number));
+    sync();
+    QCOMPARE(table()->topLevelItemCount(), 2);
+    const auto id = rules().front().rules[1].id;
+    QVERIFY(inspector.findChild<QLabel*>("formatPreviewState")->text().contains(QStringLiteral("待输入")));
+    const auto subscribe = [&](const QString& label) {
+        return exercise_dialog(inspector, *button("formatRuleSubscribe"), {[&](QDialog& dialog) -> QPushButton* {
+            auto* source = dialog.findChild<QComboBox*>("bindingSource");
+            return source && select_choice(*source, label, true) ? accept_button(dialog) : nullptr;
+        }});
+    };
+    auto changed = subscribe(QStringLiteral("可空测量"));
+    QVERIFY2(changed.isEmpty(), qPrintable(changed));
+    sync();
+    QVERIFY(rules().front().rules[1].optional);
+    changed = subscribe(QStringLiteral("→ Value"));
+    QVERIFY2(changed.isEmpty(), qPrintable(changed));
+    sync();
+    QVERIFY(!rules().front().rules[1].optional);
+    QVERIFY(binding(id) && binding(id)->conversion == ConversionKind::WrapOptional);
+    const auto reference = binding(id)->sources;
+    QVERIFY(binding(id)->availability.accepted_absence == std::vector{MissingReason::NotSelected});
+    auto& undo = canvas.undoStack();
+    const int before = undo.index();
+    button("formatRuleUp")->click(); sync();
+    QCOMPARE(undo.index(), before + 1);
+    QCOMPARE(rules().front().rules[0].id, id);
+    button("formatRuleRemove")->click(); sync();
+    QCOMPARE(undo.index(), before + 2);
+    QVERIFY(!binding(id));
+    undo.undo(); sync();
+    QVERIFY(binding(id) && binding(id)->sources == reference);
+    undo.undo(); sync();
+    QCOMPARE(rules().front().rules[1].id, id);
+    inspector.findChild<QCheckBox*>("formatCombine")->click(); sync();
+    inspector.findChild<QCheckBox*>("formatCombine")->click(); sync();
+    QVERIFY(binding(id)->sources == reference && binding(id)->availability.accepted_absence == std::vector{MissingReason::NotSelected});
+    inspector.findChild<QComboBox*>("formatTerminator")->setCurrentText("CRLF"); sync();
+    button("formatValidate")->click();
+    QVERIFY(inspector.findChild<QLabel*>("formatValidation")->text().contains(QStringLiteral("通过")));
+    auto* controller = window.findChild<RunController*>();
+    window.findChild<QAction*>("runWorkflow")->trigger();
+    QTRY_VERIFY(controller->can_start() && controller->runs().size() == 1);
+    const auto first = result_for(controller->runs().front(), formatter);
+    const auto output = key<OutputId>("text");
+    const auto raw = [&](const NodeResult& record) { return *std::get<DataValue>(record.output(output)->content).as_string(); };
+    QCOMPARE(raw(first), std::string("值=\t0042\r\n"));
+    QTRY_COMPARE(preview(), QStringLiteral("值=\\t0042\\r\\n"));
+    auto* zero = inspector.findChild<QCheckBox*>("formatZeroFill");
+    QVERIFY(zero);
+    zero->click(); sync();
+    QCOMPARE(preview(), QStringLiteral("值=\\t  42\\r\\n"));
+    QCOMPARE(raw(first), std::string("值=\t0042\r\n"));
+    undo.undo(); sync();
+    QTemporaryDir scratch;
+    const auto path = std::filesystem::path(scratch.path().toStdWString()) / L"formatted-message";
+    window.transfer_document(path, infrastructure::SolutionTransfer::SaveAs);
+    QTRY_VERIFY(!window.file_busy() && std::filesystem::exists(path / "solution.json"));
+    EditorWindow reopened(canvas_example(), catalog);
+    reopened.open_document(path);
+    QTRY_VERIFY(!reopened.file_busy() && reopened.draft().id == draft.id);
+    auto* second = reopened.findChild<RunController*>();
+    reopened.findChild<QAction*>("runWorkflow")->trigger();
+    QTRY_VERIFY(second->can_start() && second->runs().size() == 1);
+    QCOMPARE(raw(result_for(second->runs().front(), formatter)), raw(first));
 }
 
 void InspectorTests::edits_integer_branch_routes()

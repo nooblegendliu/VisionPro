@@ -894,6 +894,10 @@ template<class Target> Check Validator::target(const Node& node, const Target& d
         return check(error(ErrorCode::InvalidBinding, "Configured source cardinality does not match the target metadata."));
     }
     const auto& expected = binding.cardinality == BindingCardinality::MultipleSources ? *descriptor.type.element_type() : descriptor.type;
+    if (const auto reason = descriptor.binding.required_absence_reason;
+        reason && (binding.availability.accepted_absence.size() != 1 || binding.availability.accepted_absence.front() != *reason)) {
+        return check(error(ErrorCode::InvalidBinding, "Accepted absence does not match the target's required missing reason."));
+    }
     if (!binding.availability.accepted_absence.empty() && expected.kind() != TypeKind::Optional
         && binding.cardinality != BindingCardinality::MultipleSources) {
         return check(error(ErrorCode::InvalidBinding, "Accepted absence needs an Optional value or explicit multiple-source collection."));

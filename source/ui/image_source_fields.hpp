@@ -36,6 +36,12 @@ inline bool is_condition_detection(const workflow::Node* node)
     return tool && tool->type.text() == "visionpro.logic.condition_detection" && tool->config_version == 1;
 }
 
+inline bool is_formatting(const workflow::Node* node)
+{
+    const auto* tool = node ? std::get_if<workflow::ToolConfiguration>(&node->configuration) : nullptr;
+    return tool && tool->type.text() == "visionpro.logic.format" && tool->config_version == 1;
+}
+
 inline bool is_integer_branch(const workflow::Node* node)
 {
     const auto* tool = node ? std::get_if<workflow::ToolConfiguration>(&node->configuration) : nullptr;

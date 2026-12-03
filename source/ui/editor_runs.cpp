@@ -417,6 +417,10 @@ void EditorWindow::refresh_workspace_statistics()
             if (const auto* record = std::get_if<std::optional<NodeResult>>(&found)) { selected = *record; }
         }
         inspector_->set_blob_preview(selected, [&] { return blob_input_image(*run, *call); });
+        inspector_->set_format_preview_inputs([run, call](const Workflow& draft_flow, const Node& draft_node) {
+            return run && call && run->identity().workflow == draft_flow.id && call->node == draft_node.id
+                ? formatting_preview_inputs(*run, *call, draft_node) : std::vector<FixedToolInput>{};
+        });
     }
     QStringList source;
     if (run) {
@@ -547,7 +551,7 @@ void EditorWindow::start_run(std::optional<DebugStatePolicy> debug, std::optiona
     const bool independent = debug.has_value();
     const bool isolated = debug == DebugStatePolicy::Isolated;
     std::optional<ToolDescriptor> selected_descriptor;
-    bool sdk_sample = false, delivered_frame = false;
+    bool sdk_sample = false, delivered_frame = false, formatting = false;
     bool group_target = false;
     if (independent) {
         const auto selected = configured ? std::vector<NodeId>{configured->node} : scene_->selected_nodes();
@@ -564,7 +568,8 @@ void EditorWindow::start_run(std::optional<DebugStatePolicy> debug, std::optiona
                 report_error(QStringLiteral("The selected node requires an available tool and its exact configuration version."));
                 return;
             }
-            if (is_image_source(node) || is_condition_detection(node)) {
+            formatting = is_formatting(node);
+            if (is_image_source(node) || is_condition_detection(node) || formatting) {
                 selected_descriptor = specialize_tool(*descriptor, *node);
                 descriptor = &*selected_descriptor;
             }
@@ -580,7 +585,7 @@ void EditorWindow::start_run(std::optional<DebugStatePolicy> debug, std::optiona
         target = NodeTarget{flow->id, node->id};
     }
     auto entered = delivered_frame && !inputs.empty() ? choose_delivered_frame(this, run_controller_->runs(), *flow, inputs.front().id)
-        : choose_run_inputs(this, draft(), inputs, isolated, formats, group_target, sdk_sample);
+        : choose_run_inputs(this, draft(), inputs, isolated, formats, group_target, sdk_sample, formatting);
     if (!entered) { return; }
     if (run_error_) {
         run_error_.reset();

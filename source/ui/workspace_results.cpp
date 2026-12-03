@@ -1,6 +1,7 @@
 #include "workspace_results.hpp"
 #include "blob_result_model.hpp"
 #include "condition_result_model.hpp"
+#include "formatting_text.hpp"
 #include "image_source_fields.hpp"
 
 #include "coordinate_text.hpp"
@@ -25,6 +26,7 @@
 #include <QLabel>
 #include <QMenu>
 #include <QMessageBox>
+#include <QPlainTextEdit>
 #include <QSignalBlocker>
 #include <QPushButton>
 #include <QStackedWidget>
@@ -436,6 +438,17 @@ WorkspaceResults::WorkspaceResults(QDockWidget& upper, QDockWidget& lower, Image
     });
     current_layout->addWidget(condition_table_, 1);
     condition_table_->hide();
+    formatting_text_ = new FormattingTextView(current_page);
+    formatting_text_->setObjectName("formattingRunText");
+    current_layout->addWidget(formatting_text_, 1);
+    formatting_text_->hide();
+    formatting_details_ = new QPlainTextEdit(current_page);
+    formatting_details_->setObjectName("formattingRunDetails");
+    formatting_details_->setAccessibleName(tr("此调用的配置与输入来源"));
+    formatting_details_->setReadOnly(true);
+    formatting_details_->setMaximumHeight(formatting_details_->fontMetrics().lineSpacing() * 5 + 12);
+    current_layout->addWidget(formatting_details_);
+    formatting_details_->hide();
     pages->addWidget(current_page);
     pages->addWidget(&history);
     help_ = text_page(pages);
@@ -450,6 +463,9 @@ WorkspaceResults::WorkspaceResults(QDockWidget& upper, QDockWidget& lower, Image
 
 void WorkspaceResults::reset_document()
 {
+    formatting_text_->set_text({});
+    formatting_details_->clear();
+    formatting_call_.reset();
     blob_model_->set_result({});
     condition_model_->set_result({}, nullptr);
     if (comparison_) { comparison_->reset_document(); }
@@ -492,9 +508,10 @@ void WorkspaceResults::update(const Solution& draft, const Workflow* draft_flow,
     const bool threshold = is_image_threshold(node);
     const bool blob = is_blob_analysis(node);
     const bool condition = is_condition_detection(node);
+    const bool formatting = is_formatting(node);
     std::optional<NodeResult> detail_result;
     const auto call = history_.selected_invocation();
-    if ((blob || condition) && run && call && call->node == node->id) {
+    if ((blob || condition || formatting) && run && call && call->node == node->id) {
         const auto found = run->lookup(*call);
         if (const auto* record = std::get_if<std::optional<NodeResult>>(&found)) { detail_result = *record; }
     }
@@ -502,6 +519,40 @@ void WorkspaceResults::update(const Solution& draft, const Workflow* draft_flow,
     condition_model_->set_result(condition ? detail_result : std::nullopt, run ? &*run : nullptr);
     blob_controls_->setVisible(blob);
     condition_table_->setVisible(condition);
+    formatting_text_->setVisible(formatting);
+    const auto raw = formatting && detail_result ? formatting_output(*detail_result) : std::nullopt;
+    const auto format_id = raw ? std::optional{detail_result->data().identity} : std::nullopt;
+    if (format_id != formatting_call_) {
+        formatting_call_ = format_id;
+        formatting_text_->set_text(raw);
+        QStringList details;
+        if (format_id) {
+            const auto inspected = run->inspect();
+            if (const auto* progress = std::get_if<RunProgress>(&inspected)) {
+                const auto invocation = std::ranges::find(progress->nodes, call, &RunNodeProgress::invocation);
+                if (invocation != progress->nodes.end()) {
+                    details.append(formatting_snapshot_text(*node, invocation->bindings));
+                    for (const auto& binding : invocation->bindings) {
+                        const auto* input = std::get_if<InputId>(&binding.target);
+                        if (!input) { continue; }
+                        for (const auto& source : binding.sources) {
+                            auto label = run_source_label(source, flow);
+                            if (source.accepted_absence == MissingReason::NotSelected) { label += tr("（本轮分支未选中）"); }
+                            details.append(tr("%1 · %2").arg(QString::fromUtf8(input->text()), label));
+                        }
+                    }
+                }
+            }
+            if (details.isEmpty()) { details.append(formatting_snapshot_text(*node)); }
+        }
+        formatting_details_->setPlainText(details.join(u'\n'));
+    }
+    formatting_details_->setVisible(format_id.has_value());
+    if (formatting && raw && result_tabs_->currentIndex() == 0) {
+        current_->setText(tr("格式化结果 · 第 %1 轮 · 快照 %2").arg(run->identity().run.value()).arg(run->identity().snapshot.snapshot.value()));
+    } else if (formatting && detail_result && !detail_result->data().diagnostics.empty() && result_tabs_->currentIndex() == 0) {
+        current_->setText(run_diagnostic_text(detail_result->data().diagnostics.front()));
+    }
     if (blob && result_tabs_->currentIndex() == 0) { current_->setText(blob_model_->summary()); }
     const bool image_results = image_source || image_output || threshold || blob || condition;
     std::optional<ToolDescriptor> projected;
@@ -666,6 +717,10 @@ void WorkspaceResults::update_outputs(const Node* node, const ToolDescriptor* to
         QTreeWidgetItem* row;
         if (value) {
             row = new ValueItem(name, *value, is_image_threshold(node) && key == "shield_polygons");
+            if (is_formatting(node) && key == "text" && value->as_string()) {
+                row->setText(2, visible_format_text(QString::fromUtf8(*value->as_string())));
+                row->setToolTip(2, tr("可见字符 · %1 个 UTF-8 字节").arg(value->as_string()->size()));
+            }
             if (source_page_ && key == "elapsed_ms" && value->as_float64()) {
                 row->setText(2, tr("%1 ms").arg(*value->as_float64(), 0, 'f', 3));
                 row->setToolTip(2, tr("%1 ms").arg(*value->as_float64(), 0, 'g', 16));

@@ -19,7 +19,7 @@ target_link_libraries(visionpro_list_tools PUBLIC visionpro_core PRIVATE visionp
 
 add_library(visionpro_logic_tools STATIC logic_tools.cpp logic_tools.hpp vision/integer_range.cpp vision/integer_range.hpp
     condition_detection.cpp condition_detection.hpp condition_detection_model.cpp condition_detection_model.hpp
-    integer_branch.cpp integer_branch.hpp)
+    integer_branch.cpp integer_branch.hpp formatting.hpp formatting.cpp formatting_model.hpp formatting_model.cpp)
 target_include_directories(visionpro_logic_tools PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>")
 target_link_libraries(visionpro_logic_tools PUBLIC visionpro_core PRIVATE visionpro_build_options)
 

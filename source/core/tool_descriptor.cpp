@@ -207,6 +207,10 @@ Check value_check(const DataType& type, const ValueConstraints& limits, const Co
 
 Check policy_check(const DataType& type, const BindingPolicy& policy)
 {
+    if (policy.required_absence_reason && (policy.time != BindingTime::BeforeInvocation ||
+        (policy.cardinality != BindingCardinality::MultipleSources && type.kind() != TypeKind::Optional))) {
+        return error(ErrorCode::InvalidDescriptor, "A required absence reason needs a runtime Optional or multiple-source input.");
+    }
     if (policy.allowed_sources.empty() || duplicates(policy.allowed_sources)
         || !std::all_of(policy.allowed_sources.begin(), policy.allowed_sources.end(), [](auto value) { return valid(value); })) {
         return error(ErrorCode::InvalidDescriptor, "Binding sources must be nonempty, known and unique.");

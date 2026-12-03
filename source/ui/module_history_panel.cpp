@@ -1,5 +1,6 @@
 #include "module_history_panel.hpp"
 #include "image_source_fields.hpp"
+#include "formatting_text.hpp"
 #include <QDateTime>
 
 #include "run_panel.hpp"
@@ -288,7 +289,8 @@ ModuleHistoryPanel::RunSummary ModuleHistoryPanel::summarize(const RunHandle& ru
         const auto& call = *it;
         if (call.node != definition->id) { continue; }
         auto label = QStringLiteral("#%1").arg(run.identity().run.value());
-        if (is_image_source(definition) && std::holds_alternative<NodeTarget>(run.request().target())) { label += tr(" · 隔离调试"); }
+        if ((is_image_source(definition) || is_formatting(definition))
+            && std::holds_alternative<NodeTarget>(run.request().target())) { label += tr(" · 隔离调试"); }
         auto tooltip = QStringLiteral("快照 %1").arg(run.identity().snapshot.snapshot.value());
         if (call.scope) {
             tooltip += QStringLiteral(" · 作用域 %1").arg(call.scope->value());
@@ -298,14 +300,14 @@ ModuleHistoryPanel::RunSummary ModuleHistoryPanel::summarize(const RunHandle& ru
         }
         Row row{call.scope, call.invocation, false,
             {label, node_execution_text(call), dash(), dash(), dash(), dash(), dash()}, tooltip, dash()};
-        if (summary.integer_branch && call.status == ExecutionStatus::Failed && !call.invocation) {
+        if ((summary.integer_branch || is_formatting(definition)) && call.status == ExecutionStatus::Failed && !call.invocation) {
             // An unhandled preparation failure stops the run before the call receives an address.
             // Recovered failures for earlier calls are also retained, with their invocation attached.
             const auto failed = std::ranges::find_if(progress.diagnostics, [&](const Diagnostic& issue) {
                 return issue.location.node == call.node && !issue.location.invocation && issue.severity == Severity::Error;
             });
-            row.cells[Summary] = failed == progress.diagnostics.end() ? tr("分支执行失败，没有选中路线")
-                : tr("分支执行失败 · %1").arg(run_diagnostic_text(*failed));
+            const auto status = summary.integer_branch ? tr("分支执行失败") : tr("格式化失败");
+            row.cells[Summary] = failed == progress.diagnostics.end() ? status : status + QStringLiteral(" · ") + run_diagnostic_text(*failed);
         }
         if (call.invocation) {
             row.tooltip += QStringLiteral(" · 调用 %1").arg(call.invocation->invocation.value());
@@ -322,6 +324,11 @@ ModuleHistoryPanel::RunSummary ModuleHistoryPanel::summarize(const RunHandle& ru
                         const auto maximum = traced_number(call, "maximum", true);
                         if (minimum != dash() || maximum != dash()) {
                             row.cells[Range] = QStringLiteral("[%1, %2]").arg(minimum, maximum);
+                        }
+                    } else if (is_formatting(definition)) {
+                        if (const auto raw = formatting_output(**record)) {
+                            const auto visible = visible_format_text(QString::fromUtf8(*raw));
+                            row.cells[Summary] = tr("%1 字节 · %2").arg(raw->size()).arg(visible.isEmpty() ? tr("空文本") : visible.left(120));
                         }
                     } else if (summary.integer_branch) {
                         const auto choice = integer_branch_result_text(**record, *flow, *definition);
@@ -411,9 +418,12 @@ void ModuleHistoryPanel::refresh()
     const auto previous_message = message_;
     std::vector<RunHandle> visible;
     for (auto it = retained_.rbegin(); it != retained_.rend(); ++it) {
-        if (it->identity().workflow == workflow_ && std::holds_alternative<WorkflowTarget>(it->request().target())) {
-            visible.push_back(*it);
+        if (it->identity().workflow != workflow_) { continue; }
+        if (const auto* target = std::get_if<NodeTarget>(&it->request().target())) {
+            const auto* flow = find_workflow(it->request().snapshot().solution(), it->identity().workflow);
+            if (target->node != node_ || !flow || !is_formatting(find_node(*flow, target->node))) { continue; }
         }
+        visible.push_back(*it);
     }
     if (pinned_run_ && std::ranges::find(visible, pinned_run_->identity(), &RunHandle::identity) == visible.end()) {
         visible.push_back(*pinned_run_);

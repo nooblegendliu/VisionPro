@@ -2,6 +2,7 @@
 
 #include <visionpro/core/result.hpp>
 #include <visionpro/core/runtime_id.hpp>
+#include <visionpro/core/tool_execution.hpp>
 #include <visionpro/workflow/run.hpp>
 
 #include <optional>
@@ -42,6 +43,8 @@ struct WorkspaceImageSelection {
     const workflow::RunHandle& run, const workflow::NodeResult& selected);
 [[nodiscard]] std::optional<core::ImageHandle> blob_input_image(const workflow::RunHandle& run,
     const core::InvocationKey& invocation);
+[[nodiscard]] std::vector<core::FixedToolInput> formatting_preview_inputs(const workflow::RunHandle& run,
+    const core::InvocationKey& invocation, const workflow::Node& draft_node);
 [[nodiscard]] core::Result<QImage> workspace_thumbnail(const workflow::RunHandle& run,
     const WorkspaceImageSource& source, const workflow::Solution& display_config);
 

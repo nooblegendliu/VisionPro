@@ -47,32 +47,34 @@ struct TracedImage {
     IndexSource source;
 };
 
-Result<TracedImage> selected_image(const DataValue& input, IndexSource source)
+struct TracedValue {
+    DataValue value;
+    IndexSource source;
+};
+
+Result<TracedValue> selected_value(const DataValue& input, IndexSource source)
 {
     // The resolver applies these steps without implicitly unwrapping Optional values.
     const auto& selector = std::visit([](const auto& ref) -> const FixedSelector& { return ref.selector; }, source);
-    const auto* selected = &input;
+    auto selected = std::optional{input};
     for (const auto& step : selector) {
-        if (const auto* field = std::get_if<FieldSelection>(&step)) { selected = selected->field(field->field); }
+        if (const auto* field = std::get_if<FieldSelection>(&step)) { selected = selected->select_field(field->field); }
         else {
             const auto index = std::get<ElementSelection>(step).index;
             const auto* list = selected->elements();
-            selected = list && index < list->size() ? &(*list)[index] : nullptr;
+            selected = list && index < list->size() ? std::optional{(*list)[index]} : std::nullopt;
         }
-        if (!selected) { return issue(ErrorCode::InvalidSelector, "The recorded image selector no longer resolves."); }
+        if (!selected) { return issue(ErrorCode::InvalidSelector, "The recorded input selector no longer resolves."); }
     }
-    const auto* frame = selected->as_image();
-    if (!frame) { return issue(ErrorCode::TypeMismatch, "The recorded input does not select an Image."); }
-    return TracedImage{frame->image, std::move(source)};
+    return TracedValue{*selected, std::move(source)};
 }
 
-Result<TracedImage> produced_image(const RunHandle& run, const ResultTrace& trace, const FixedSelector& path)
+Result<TracedValue> produced_value(const RunHandle& run, const ResultTrace& trace, const FixedSelector& path)
 {
     if (trace.run != run.identity() || trace.reference.workflow != run.identity().workflow) {
         return issue(ErrorCode::ResultIdentityMismatch, "The recorded image comes from another run.");
     }
-    const auto* output = std::get_if<OutputId>(&trace.reference.output);
-    if (!output || !trace.invocation || !trace.attempt) {
+    if (!trace.invocation || !trace.attempt) {
         return issue(ErrorCode::InputUnavailable, "The recorded image has no exact output, invocation and attempt.");
     }
     const InvocationKey producer{trace.run.run, trace.reference.node, trace.scope, *trace.invocation};
@@ -84,18 +86,23 @@ Result<TracedImage> produced_image(const RunHandle& run, const ResultTrace& trac
     if (source->data().identity.attempt != *trace.attempt) {
         return issue(ErrorCode::ResultIdentityMismatch, "The published image does not match the recorded attempt.");
     }
-    const auto value = available_output(source->output(*output));
+    const IndexOutputReference ref{trace.reference.workflow, trace.reference.node, trace.reference.output, path};
+    if (const auto* output = std::get_if<OutputId>(&ref.output)) {
+        const auto* slot = source->output(*output);
+        if (slot) { if (const auto* invalid = std::get_if<InvalidOutput>(&slot->content)) { return invalid->diagnostic; } }
+    }
+    const auto value = project_output_value(*source, std::get<OutputReference>(index_binding_source(ref)));
     if (const auto* failure = std::get_if<Diagnostic>(&value)) { return *failure; }
-    return selected_image(std::get<DataValue>(value), IndexOutputReference{trace.reference.workflow, trace.reference.node, *output, path});
+    return TracedValue{std::get<DataValue>(value), ref};
 }
 
-Result<TracedImage> fixed_image(const RunHandle& run, IndexInputReference source, InputOrigin origin)
+Result<TracedValue> fixed_value(const RunHandle& run, IndexInputReference source, InputOrigin origin)
 {
     const auto* fixed = run.request().input(source.input);
     if (!fixed || fixed->origin != origin) {
         return issue(ErrorCode::InputUnavailable, "The recorded image does not match a fixed run input.");
     }
-    return selected_image(fixed->value, std::move(source));
+    return selected_value(fixed->value, std::move(source));
 }
 
 Result<FixedSelector> traced_selector(const Selector& selector, const RunBindingTrace& binding, std::size_t source_index)
@@ -160,14 +167,10 @@ Result<const SourceTrace*> input_source(const RunNodeProgress& node, const Workf
     return issue(ErrorCode::InputUnavailable, "The selected image has no available source.");
 }
 
-Result<TracedImage> traced_input_image(const RunHandle& run, InvocationKey call, std::string_view port)
+Result<TracedValue> traced_input_value(const RunHandle& run, const RunProgress& progress, InvocationKey call, InputId input)
 {
-    const auto inspected = run.inspect();
-    if (const auto* failure = std::get_if<Diagnostic>(&inspected)) { return *failure; }
-    const auto& progress = std::get<RunProgress>(inspected);
     const auto* flow = find_workflow(run.request().snapshot().solution(), run.identity().workflow);
     if (!flow) { return issue(ErrorCode::UnknownTarget, "The image workflow is absent from the snapshot."); }
-    auto input = std::get<InputId>(SchemaIdFactory::parse<InputId>(port));
     FixedSelector path;
     for (std::size_t depth = 0; depth <= progress.groups.size() + progress.iterations.size(); ++depth) {
         const auto node = std::ranges::find(progress.nodes, std::optional{call}, &RunNodeProgress::invocation);
@@ -175,21 +178,42 @@ Result<TracedImage> traced_input_image(const RunHandle& run, InvocationKey call,
         const auto source = input_source(*node, *flow, input, path);
         if (const auto* failure = std::get_if<Diagnostic>(&source)) { return *failure; }
         const auto& origin = std::get<const SourceTrace*>(source)->origin;
-        if (const auto* result = std::get_if<ResultTrace>(&origin)) { return produced_image(run, *result, path); }
+        if (const auto* constant = std::get_if<ConstantTrace>(&origin)) {
+            const auto* owner = find_node(*flow, node->node);
+            const ConfigValue* fixed = nullptr;
+            if (constant->defaulted && owner) {
+                const auto* tool = run.request().snapshot().find_tool(*owner);
+                if (tool) {
+                    const auto port = std::ranges::find(tool->inputs, input, &InputDescriptor::id);
+                    if (port != tool->inputs.end() && port->default_value) { fixed = &*port->default_value; }
+                }
+            } else if (owner) {
+                const auto binding = std::ranges::find(owner->bindings, BindingTarget{input}, &Binding::target);
+                const auto index = std::get<const SourceTrace*>(source)->source_index;
+                if (binding != owner->bindings.end() && index < binding->sources.size()) {
+                    fixed = std::get_if<ConfigValue>(&binding->sources[index]);
+                }
+            }
+            if (!fixed) { return issue(ErrorCode::InputUnavailable, "The recorded constant is unavailable."); }
+            const auto value = materialize_constant(*fixed);
+            if (const auto* failure = std::get_if<Diagnostic>(&value)) { return *failure; }
+            return selected_value(std::get<DataValue>(value), IndexInputReference{flow->id, call.node, input, path});
+        }
+        if (const auto* result = std::get_if<ResultTrace>(&origin)) { return produced_value(run, *result, path); }
         if (const auto* global = std::get_if<GlobalReadTrace>(&origin)) {
             const auto values = run.request().globals();
             const auto entry = std::ranges::find(values, global->variable, &GlobalVariableEntry::variable);
             if (entry == values.end() || entry->revision != global->revision) {
                 return issue(ErrorCode::ResultIdentityMismatch, "The recorded global image does not match the run's global snapshot.");
             }
-            return selected_image(entry->current_value, IndexGlobalReference{global->variable, {}, path});
+            return selected_value(entry->current_value, IndexGlobalReference{global->variable, {}, path});
         }
         if (const auto* fixed = std::get_if<IndependentInputTrace>(&origin)) {
             const auto* target = std::get_if<NodeTarget>(&run.request().target());
             if (!target || target->node != call.node || fixed->run != run.identity() || fixed->input != input) {
                 return issue(ErrorCode::ResultIdentityMismatch, "The recorded debug image does not match the selected target.");
             }
-            return fixed_image(run, {flow->id, call.node, input, path}, fixed->origin);
+            return fixed_value(run, {flow->id, call.node, input, path}, fixed->origin);
         }
         const auto* capture = std::get_if<PublicInputTrace>(&origin);
         if (!capture) { return issue(ErrorCode::InputUnavailable, "The recorded input source cannot provide a display image."); }
@@ -198,7 +222,7 @@ Result<TracedImage> traced_input_image(const RunHandle& run, InvocationKey call,
         }
         input = capture->reference.input;
         if (!capture->reference.group && std::holds_alternative<WorkflowTarget>(run.request().target())) {
-            return fixed_image(run, {flow->id, {}, input, path}, capture->origin);
+            return fixed_value(run, {flow->id, {}, input, path}, capture->origin);
         }
         const auto group = std::ranges::find(progress.groups, call.scope, &RunGroupCall::scope);
         const auto loop = std::ranges::find(progress.iterations, call.scope, &RunLoopIteration::scope);
@@ -207,6 +231,18 @@ Result<TracedImage> traced_input_image(const RunHandle& run, InvocationKey call,
         else { return issue(ErrorCode::ResultIdentityMismatch, "The public input has no matching enclosing invocation."); }
     }
     return issue(ErrorCode::InvalidContainment, "The recorded image scope path contains a cycle.");
+}
+
+Result<TracedImage> traced_input_image(const RunHandle& run, InvocationKey call, std::string_view port)
+{
+    const auto inspected = run.inspect();
+    if (const auto* failure = std::get_if<Diagnostic>(&inspected)) { return *failure; }
+    const auto traced = traced_input_value(run, std::get<RunProgress>(inspected), call, source_key<InputId>(port));
+    if (const auto* failure = std::get_if<Diagnostic>(&traced)) { return *failure; }
+    const auto& value = std::get<TracedValue>(traced);
+    const auto* frame = value.value.as_image();
+    if (!frame) { return issue(ErrorCode::TypeMismatch, "The recorded input does not select an Image."); }
+    return TracedImage{frame->image, value.source};
 }
 
 const OutputSlot* display_output(const NodeResult& result)
@@ -315,6 +351,42 @@ std::optional<ImageHandle> blob_input_image(const RunHandle& run, const Invocati
     const auto traced = traced_input_image(run, invocation, "image");
     const auto* input = std::get_if<TracedImage>(&traced);
     return input ? std::optional{input->image} : std::nullopt;
+}
+
+std::vector<FixedToolInput> formatting_preview_inputs(const RunHandle& run, const InvocationKey& invocation, const Node& draft_node)
+{
+    std::vector<FixedToolInput> inputs;
+    const auto& snapshot = run.request().snapshot();
+    const auto* flow = find_workflow(snapshot.solution(), run.identity().workflow);
+    const auto* saved = flow ? find_node(*flow, invocation.node) : nullptr;
+    if (!is_formatting(saved) || !is_formatting(&draft_node) || draft_node.id != invocation.node) { return inputs; }
+    const auto inspected = run.inspect();
+    const auto* progress = std::get_if<RunProgress>(&inspected);
+    if (!progress) { return inputs; }
+    const auto call = std::ranges::find(progress->nodes, std::optional{invocation}, &RunNodeProgress::invocation);
+    if (call == progress->nodes.end() || call->status != ExecutionStatus::Succeeded) { return inputs; }
+    const auto* descriptor = snapshot.find_tool(*saved);
+    if (!descriptor) { return inputs; }
+    for (const auto& port : descriptor->inputs) {
+        const BindingTarget target{port.id};
+        const auto before = std::ranges::find(saved->bindings, target, &Binding::target);
+        const auto after = std::ranges::find(draft_node.bindings, target, &Binding::target);
+        if ((before == saved->bindings.end()) != (after == draft_node.bindings.end())) { continue; }
+        if (before != saved->bindings.end() && (before->sources != after->sources || before->conversion != after->conversion
+            || before->cardinality != after->cardinality || before->availability.accepted_absence != after->availability.accepted_absence)) { continue; }
+        const auto binding = std::ranges::find(call->bindings, target, &RunBindingTrace::target);
+        if (binding == call->bindings.end()) { continue; }
+        if (std::ranges::any_of(binding->sources, [](const SourceTrace& s) { return !s.selector_step && s.accepted_absence == MissingReason::NotSelected; })) {
+            inputs.push_back({port.id, DataValue::none(*port.type.element_type())});
+            continue;
+        }
+        const auto traced = traced_input_value(run, *progress, invocation, port.id);
+        const auto* value = std::get_if<TracedValue>(&traced);
+        if (!value) { continue; }
+        if (value->value.type() == *port.type.element_type()) { inputs.push_back({port.id, DataValue::some(value->value)}); }
+        else if (value->value.type() == port.type) { inputs.push_back({port.id, value->value}); }
+    }
+    return inputs;
 }
 
 std::vector<WorkspaceImageSource> workspace_image_sources(const RunHandle& run, const NodeResult& selected)

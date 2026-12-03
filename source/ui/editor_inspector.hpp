@@ -1,6 +1,7 @@
 #pragma once
 
 #include <visionpro/core/image.hpp>
+#include <visionpro/core/tool_execution.hpp>
 #include <visionpro/workflow/run.hpp>
 
 #include <QWidget>
@@ -23,6 +24,8 @@ public:
     EditorInspector(ControlGraphModel& model, ControlScene& scene, const core::ToolRegistry& registry,
         QWidget* parent = nullptr, HashFile hash_file = {}, std::function<void()> camera_manager = {});
     void set_preview_image(std::optional<core::ImageHandle> image);
+    using FormatPreviewInputs = std::function<std::vector<core::FixedToolInput>(const workflow::Workflow&, const workflow::Node&)>;
+    void set_format_preview_inputs(FormatPreviewInputs inputs);
     void set_blob_preview(const std::optional<workflow::NodeResult>& result,
         const std::function<std::optional<core::ImageHandle>()>& read_input);
     std::optional<core::ImageHandle> blob_input(const core::NodeId& node) const;
@@ -44,6 +47,7 @@ private:
     QScrollArea* scroll_;
     QTabBar* tabs_;
     std::optional<core::ImageHandle> preview_image_;
+    FormatPreviewInputs format_preview_inputs_;
     std::optional<workflow::ResultIdentity> blob_result_;
     std::optional<core::ImageHandle> blob_input_;
     std::optional<std::int64_t> blob_threshold_;

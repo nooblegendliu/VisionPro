@@ -2,6 +2,9 @@
 #include "condition_detection.hpp"
 #include "editor_window.hpp"
 #include "integer_branch.hpp"
+#include "formatting.hpp"
+#include "formatting_text.hpp"
+#include "run_image.hpp"
 #include "module_history_panel.hpp"
 #include "run_controller.hpp"
 #include "run_panel.hpp"
@@ -16,6 +19,7 @@
 #include <QDockWidget>
 #include <QApplication>
 #include <QComboBox>
+#include <QClipboard>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QFile>
@@ -26,11 +30,13 @@
 #include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMimeData>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QProcess>
 #include <QSpinBox>
 #include <QStatusBar>
+#include <QTabBar>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QTimer>
@@ -159,6 +165,8 @@ private slots:
     void publishes_draft_and_isolates_debug();
     void debugs_dynamic_condition_inputs();
     void replays_integer_branch_choices_by_run();
+    void replays_formatting_text_and_previews_current_rules();
+    void debugs_formatting_optional_list_and_measurement();
     void runs_unsaved_absolute_resources();
     void selects_each_iteration_of_the_same_node();
     void runs_and_debugs_selected_group_with_public_inputs();
@@ -670,6 +678,147 @@ void EditorRunTests::replays_integer_branch_choices_by_run()
     history.browse_run(failed);
     QTRY_VERIFY(badge(choose).branch_ports.empty());
     QVERIFY(!history.current_result().contains(QStringLiteral("选中「")));
+}
+
+void EditorRunTests::replays_formatting_text_and_previews_current_rules()
+{
+    namespace fmt = tools::formatting;
+    const auto node = id<NodeId>();
+    const auto flow = id<WorkflowId>();
+    const auto message = key<InputId>("message"), incoming = key<InputId>("pieces");
+    fmt::Rule field{message};
+    fmt::Rule suffix{key<InputId>("suffix")};
+    suffix.constant = take(ConfigValue::string("X"));
+    fmt::Rule optional_path{key<InputId>("unselected")};
+    const std::vector<fmt::Group> groups{{key<SchemaId>("source"), "来源组", {field}}, {key<SchemaId>("suffix"), "尾组", {suffix}},
+        {key<SchemaId>("review"), "复核组", {optional_path}}};
+    const Binding binding{message, {ScopedInputReference{flow, {}, incoming, {ElementSelection{0}}}},
+        BindingCardinality::SingleSource, ConversionKind::WrapOptional, {{MissingReason::NotSelected}}};
+    const auto gate = id<NodeId>('2'), producer = id<NodeId>('3');
+    const Binding review_binding{optional_path.id, {OutputReference{flow, producer, key<OutputId>("text"), {}}},
+        BindingCardinality::SingleSource, ConversionKind::WrapOptional, {{MissingReason::NotSelected}}};
+    Node format{node, "格式化", ToolConfiguration{key<ToolTypeId>(fmt::tool_id), 1},
+        {{key<ParameterId>("groups"), {take(fmt::encode_groups(groups))}}, {key<ParameterId>("group_separator"), {take(ConfigValue::string("|"))}},
+         {key<ParameterId>("terminator"), {fmt::terminator_value(fmt::Terminator::CRLF)}},
+         {key<ParameterId>("format_combine"), {ConfigValue::boolean(true)}}, review_binding, binding}};
+    const std::vector<fmt::Group> review_groups{{key<SchemaId>("review_data"), "复核", {suffix}}};
+    Node review{producer, "复核数据", format.configuration, {{key<ParameterId>("groups"), {take(fmt::encode_groups(review_groups))}}}};
+    Node choose{gate, "路由", ToolConfiguration{key<ToolTypeId>("visionpro.logic.condition"), 1},
+        {{key<InputId>("condition"), {ConfigValue::boolean(true)}}}};
+    Workflow workflow{flow, "Messages", {key<SchemaId>("test.format.history"), 1, {{incoming, "Messages", DataType::list(DataType::string())}}},
+        {format, review, choose}, {{id<ControlLinkId>(), gate, key<ControlOutputId>("true"), node},
+        {id<ControlLinkId>('2'), gate, key<ControlOutputId>("false"), producer}, {id<ControlLinkId>('3'), producer, {}, node}}, {}, {gate}};
+    Solution draft{id<SolutionId>(), "Messages", infrastructure::solution_format_version, 1, {workflow}};
+    EditorWindow window(draft, take(app::make_tool_registry()));
+    window.show();
+    QVERIFY(scene(window).reveal_node(node));
+    auto& history = *window.findChild<ModuleHistoryPanel*>();
+    auto& controller = *window.findChild<RunController*>();
+    window.findChild<QTabBar*>("workspaceResultTabs")->setCurrentIndex(0);
+    auto* view = window.findChild<QWidget*>("formattingRunText");
+    auto* shown = view->findChild<QPlainTextEdit*>("formatTextOutput");
+    auto* mode = view->findChild<QComboBox*>("formatTextMode");
+    auto* copy_raw = view->findChild<QPushButton*>("formatCopyRaw");
+    auto* copy_visible = view->findChild<QPushButton*>("formatCopyVisible");
+    auto* bytes = view->findChild<QLabel*>("formatTextBytes");
+    auto* details = window.findChild<QPlainTextEdit*>("formattingRunDetails");
+    QVERIFY(shown && mode && copy_raw && copy_visible && bytes && details);
+    QVERIFY(!copy_raw->isEnabled() && shown->toPlainText().isEmpty());
+    const QString payload = QStringLiteral("C:\\temp\\零\t\r\n\0tail");
+    const auto expected = payload + QStringLiteral("|X\r\n");
+    const auto visible = QStringLiteral("C:\\\\temp\\\\零\\t\\r\\n\\0tail|X\\r\\n");
+    const auto submit = [&](std::vector<DataValue> values) {
+        controller.start(window.draft(), {}, {WorkflowTarget{flow}, {{incoming, take(DataValue::list(DataType::string(), values))}},
+            {TriggerKind::Manual, key<SchemaId>("test.manual")}}, {});
+    };
+    submit({take(DataValue::string(payload.toStdString()))});
+    QTRY_VERIFY(controller.can_start() && shown->toPlainText() == visible);
+    const auto first = controller.runs().front();
+    QVERIFY(details->toPlainText().contains("来源组") && details->toPlainText().contains("pieces[0]"));
+    QVERIFY(details->toPlainText().contains(QStringLiteral("复核组（本轮未选中）")));
+    QVERIFY(!details->toPlainText().contains(QStringLiteral("尾组（本轮未选中）")));
+    QCOMPARE(bytes->text(), QStringLiteral("UTF-8 字节数 %1").arg(expected.toUtf8().size()));
+    mode->setCurrentIndex(2);
+    QCOMPARE(shown->toPlainText(), QStringLiteral("C:\\temp\\零\t\n"));
+    copy_raw->click();
+    QCOMPARE(QApplication::clipboard()->mimeData()->data("text/plain;charset=utf-8"), expected.toUtf8());
+    copy_visible->click();
+    QCOMPARE(QApplication::clipboard()->text(), visible);
+    mode->setCurrentIndex(1);
+
+    QVERIFY(scene(window).edit_draft(QStringLiteral("修改组间分隔符"), [&](Solution& edited) -> Result<std::monostate> {
+        edited.workflows[0].nodes[0].bindings[1].sources = {take(ConfigValue::string("+"))};
+        return std::monostate{};
+    }));
+    QVERIFY(scene(window).reveal_node(node));
+    action(window, "showProperties").trigger();
+    auto* editor = window.findChild<QWidget*>("formattingEditor");
+    QVERIFY(editor);
+    const auto preview = [&] {
+        const auto* active = window.findChild<QWidget*>("formattingEditor");
+        const auto* text = active ? active->findChild<QPlainTextEdit*>("formatTextOutput") : nullptr;
+        return text ? text->toPlainText() : QString{};
+    };
+    QTRY_COMPARE(preview(), visible_format_text(payload + QStringLiteral("+X\r\n")));
+    QCOMPARE(shown->toPlainText(), visible);
+    submit({});
+    QTRY_VERIFY(controller.can_start() && controller.runs().size() == 2);
+    QCOMPARE(take(controller.runs().back().inspect()).status, ExecutionStatus::Failed);
+    QTRY_VERIFY(shown->toPlainText().isEmpty() && !copy_raw->isEnabled() && !copy_visible->isEnabled());
+    QVERIFY(details->toPlainText().isEmpty());
+    QTRY_VERIFY(preview().isEmpty());
+    history.browse_run(first);
+    QTRY_COMPARE(shown->toPlainText(), visible);
+    QVERIFY(details->toPlainText().contains(QStringLiteral("组间分隔符「|」")));
+    QVERIFY(details->toPlainText().contains(QStringLiteral("复核组（本轮未选中）")));
+    QTRY_COMPARE(preview(), visible_format_text(payload + QStringLiteral("+X\r\n")));
+    auto changed = window.draft().workflows[0].nodes[0];
+    std::get<ScopedInputReference>(changed.bindings.back().sources.front()).selector = {ElementSelection{1}};
+    const auto inputs = formatting_preview_inputs(first, *history.selected_invocation(), changed);
+    QVERIFY(std::ranges::none_of(inputs, [&](const FixedToolInput& input) { return input.id == message; }));
+}
+
+void EditorRunTests::debugs_formatting_optional_list_and_measurement()
+{
+    namespace fmt = tools::formatting;
+    const auto node = id<NodeId>();
+    fmt::Rule list{key<InputId>("list"), fmt::Scalar::Integer, true};
+    list.format.conversion = 'd';
+    fmt::Rule measurement{key<InputId>("measurement"), fmt::Scalar::Real, false, true};
+    measurement.format = {'f', 0, 1};
+    const std::vector<fmt::Group> groups{{key<SchemaId>("numbers"), "Numbers", {list}}, {key<SchemaId>("measured"), "Measured", {measurement}}};
+    Node format{node, "格式化", ToolConfiguration{key<ToolTypeId>(fmt::tool_id), 1},
+        {{key<ParameterId>("groups"), {take(fmt::encode_groups(groups))}}, {key<ParameterId>("format_combine"), {ConfigValue::boolean(true)}}}};
+    Workflow flow{id<WorkflowId>(), "Debug", {key<SchemaId>("test.format.debug"), 1}, {format}, {}, {}, {node}};
+    Solution draft{id<SolutionId>(), "Debug", infrastructure::solution_format_version, 1, {flow}};
+    EditorWindow window(draft, take(app::make_tool_registry()));
+    window.show();
+    QVERIFY(scene(window).reveal_node(node));
+    auto& controller = *window.findChild<RunController*>();
+    auto& history = *window.findChild<ModuleHistoryPanel*>();
+    auto* view = window.findChild<QWidget*>("formattingRunText");
+    auto* shown = view->findChild<QPlainTextEdit*>("formatTextOutput");
+    auto* copy = view->findChild<QPushButton*>("formatCopyRaw");
+    const auto debug = [&](const QString& numbers, int presence) {
+        return submit_dialog(action(window, "debugSelectedNode"), [&](QDialog& dialog, QPushButton&) {
+            auto* elements = dialog.findChild<QPlainTextEdit*>("runInputValue.list");
+            auto* state = dialog.findChild<QComboBox*>("runInputPresence.measurement");
+            if (!elements || !state) { return false; }
+            elements->setPlainText(numbers);
+            state->setCurrentIndex(presence);
+            return true;
+        });
+    };
+    QVERIFY(debug("[9007199254740993,2]", 1)); // Outer None is an explicit unselected source.
+    QTRY_VERIFY(controller.can_start() && shown->toPlainText() == "9007199254740993,2");
+    QVERIFY(history.selected_invocation() && history.selected_invocation()->node == node);
+    QVERIFY(debug("[]", 1));
+    QTRY_VERIFY(controller.can_start() && controller.runs().size() == 2 && shown->toPlainText().isEmpty() && copy->isEnabled());
+    QCOMPARE(view->findChild<QLabel*>("formatTextBytes")->text(), QStringLiteral("UTF-8 字节数 0"));
+    QVERIFY(debug("[]", 2)); // Some(None) is a producer with no measurement, even with combining enabled.
+    QTRY_VERIFY(controller.can_start() && controller.runs().size() == 3);
+    QCOMPARE(take(controller.runs().back().inspect()).status, ExecutionStatus::Failed);
+    QTRY_VERIFY(shown->toPlainText().isEmpty() && !copy->isEnabled());
 }
 
 void EditorRunTests::debugs_dynamic_condition_inputs()

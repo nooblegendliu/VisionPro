@@ -12,6 +12,7 @@ class QCheckBox;
 class QDialog;
 class QDockWidget;
 class QLabel;
+class QPlainTextEdit;
 class QMenu;
 class QTabBar;
 class QTableView;
@@ -21,6 +22,7 @@ namespace visionpro::ui {
 
 class BlobResultModel;
 class ConditionResultModel;
+class FormattingTextView;
 class ImagePanel;
 class ImageComparison;
 class ModuleHistoryPanel;
@@ -58,6 +60,9 @@ private:
     BlobResultModel* blob_model_;
     ConditionResultModel* condition_model_;
     QTableView* condition_table_;
+    FormattingTextView* formatting_text_;
+    QPlainTextEdit* formatting_details_;
+    std::optional<workflow::ResultIdentity> formatting_call_;
     QLabel* help_;
     bool blob_outputs_{};
     bool condition_outputs_{};
