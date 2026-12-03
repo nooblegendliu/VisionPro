@@ -22,10 +22,11 @@ class EditorInspector final : public QWidget {
 public:
     using HashFile = std::function<void(const QString&, std::function<void(std::string)>)>;
     EditorInspector(ControlGraphModel& model, ControlScene& scene, const core::ToolRegistry& registry,
-        QWidget* parent = nullptr, HashFile hash_file = {}, std::function<void()> camera_manager = {});
+        QWidget* parent = nullptr, HashFile hash_file = {}, std::function<void()> camera_manager = {}, std::function<void()> resource_manager = {});
     void set_preview_image(std::optional<core::ImageHandle> image);
     using FormatPreviewInputs = std::function<std::vector<core::FixedToolInput>(const workflow::Workflow&, const workflow::Node&)>;
     void set_format_preview_inputs(FormatPreviewInputs inputs);
+    void set_send_result(std::optional<core::NodeId> node, QString text, std::optional<core::DataValue> payload);
     using RegionOutput = std::function<std::optional<core::DataValue>(const core::InheritedRegion&)>;
     void set_roi_preview(const std::optional<workflow::NodeResult>& result,
         const std::function<std::optional<core::ImageHandle>()>& read_input, RegionOutput read_output);
@@ -46,6 +47,10 @@ private:
     const core::ToolRegistry& registry_;
     HashFile hash_file_;
     std::function<void()> camera_manager_;
+    std::function<void()> resource_manager_;
+    std::optional<core::NodeId> send_result_node_;
+    QString send_result_text_;
+    std::optional<core::DataValue> send_result_payload_;
     QScrollArea* scroll_;
     QTabBar* tabs_;
     std::optional<core::ImageHandle> preview_image_;

@@ -241,20 +241,33 @@ Json encode_binding_policy(const BindingPolicy& policy)
         {"allowed_conversions", write_array(policy.allowed_conversions, write_enum<ConversionKind>)}};
     if (policy.allow_dynamic_index) { result["allow_dynamic_index"] = true; }
     if (!policy.allow_bound_none) { result["allow_bound_none"] = false; }
-    if (policy.required_absence_reason) { result["required_absence_reason"] = write_enum(*policy.required_absence_reason); }
+    if (policy.required_absence) {
+        if (policy.required_absence->size() == 1) {
+            result["required_absence_reason"] = write_enum(policy.required_absence->front());
+        } else {
+            result["required_absence"] = write_array(*policy.required_absence, write_enum<MissingReason>);
+        }
+    }
     return result;
 }
 
 BindingPolicy decode_binding_policy(const Reader& reader)
 {
     reader.object({"allowed_sources", "cardinality", "time", "allowed_conversions", "allow_dynamic_index", "allow_bound_none",
-        "required_absence_reason"});
+        "required_absence_reason", "required_absence"});
+    std::optional<std::vector<MissingReason>> reasons;
+    if (reader.contains("required_absence")) {
+        if (reader.contains("required_absence_reason")) { reader.fail(ErrorCode::InvalidBinding, "Conflicting required absence policies."); }
+        reasons = read_array<MissingReason>(reader.field("required_absence"), read_enum<MissingReason>);
+    } else if (reader.contains("required_absence_reason")) {
+        reasons = std::vector{read_enum<MissingReason>(reader.field("required_absence_reason"))};
+    }
     return {read_array<BindingSourceKind>(reader.field("allowed_sources"), read_enum<BindingSourceKind>),
         read_enum<BindingCardinality>(reader.field("cardinality")), read_enum<BindingTime>(reader.field("time")),
         read_array<ConversionKind>(reader.field("allowed_conversions"), read_enum<ConversionKind>),
         reader.contains("allow_dynamic_index") && reader.field("allow_dynamic_index").boolean(),
         !reader.contains("allow_bound_none") || reader.field("allow_bound_none").boolean(),
-        reader.contains("required_absence_reason") ? std::optional{read_enum<MissingReason>(reader.field("required_absence_reason"))} : std::nullopt};
+        std::move(reasons)};
 }
 
 Json encode_constraints(const ValueConstraints& constraints)

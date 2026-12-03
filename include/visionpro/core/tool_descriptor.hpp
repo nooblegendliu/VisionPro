@@ -39,7 +39,7 @@ struct BindingPolicy {
     // An unbound input can still use its declared None default.
     bool allow_bound_none{true};
     // Some inputs give an absent value one specific meaning at execution time.
-    std::optional<MissingReason> required_absence_reason{};
+    std::optional<std::vector<MissingReason>> required_absence{};
     [[nodiscard]] bool accepts_bound_value(const DataValue& value) const
     { return allow_bound_none || value.type().kind() != TypeKind::Optional || value.optional_value(); }
 };
@@ -147,6 +147,8 @@ struct SharedTargetRequirement {
     SharedTargetKind kind;
     DataType type;
     bool multiple{false};
+    // An explicit writer owns this destination; result-variable mappings may not also write it.
+    bool writes{false};
     bool operator==(const SharedTargetRequirement&) const = default;
 };
 
@@ -192,6 +194,12 @@ struct ToolDescriptor {
     ToolCatalogMetadata catalog{};
     // Every successful control link or export from this tool must name a declared outlet.
     bool named_success_only{};
+    // Ordered one-to-one contracts for heterogeneous shared targets.
+    std::vector<SharedTargetRequirement> shared_target_specs{};
+    [[nodiscard]] bool has_shared_targets() const noexcept
+    { return shared_target.has_value() || !shared_target_specs.empty(); }
+    [[nodiscard]] const SharedTargetRequirement& shared_requirement(std::size_t index) const
+    { return shared_target ? *shared_target : shared_target_specs.at(index); }
 };
 
 [[nodiscard]] constexpr bool is_tool_discoverable(ToolMaturity maturity, ToolCatalogView view) noexcept

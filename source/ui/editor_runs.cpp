@@ -8,6 +8,7 @@
 #include "module_history_panel.hpp"
 #include "workspace_results.hpp"
 #include "run_controller.hpp"
+#include "send_data_editor.hpp"
 #include "run_image.hpp"
 #include "run_panel.hpp"
 #include "solution_run_actions.hpp"
@@ -416,6 +417,20 @@ void EditorWindow::refresh_workspace_statistics()
             const auto found = run->lookup(*call);
             if (const auto* record = std::get_if<std::optional<NodeResult>>(&found)) { selected = *record; }
         }
+        QString send_receipt;
+        std::optional<DataValue> send_payload;
+        if (is_send_data(node) && run) {
+            if (call && call->node == node->id) {
+                const auto found = run->lookup(*call);
+                const auto* record = std::get_if<std::optional<NodeResult>>(&found);
+                if (record && *record) {
+                    send_receipt = send_result_text(**record);
+                    send_payload = send_result_payload(**record);
+                }
+            }
+            if (send_receipt.isEmpty()) { send_receipt = module_history_->current_result(); }
+        }
+        inspector_->set_send_result(is_send_data(node) ? std::optional{node->id} : std::nullopt, std::move(send_receipt), std::move(send_payload));
         inspector_->set_roi_preview(selected, [&] { return invocation_input_image(*run, *call); },
             [run, call](const InheritedRegion& source) { return inherited_preview_output(*run, *call, source); });
         inspector_->set_format_preview_inputs([run, call](const Workflow& draft_flow, const Node& draft_node) {
@@ -556,6 +571,8 @@ void EditorWindow::start_run(std::optional<DebugStatePolicy> debug, std::optiona
     const bool independent = debug.has_value();
     const bool isolated = debug == DebugStatePolicy::Isolated;
     std::optional<ToolDescriptor> selected_descriptor;
+    std::vector<FixedToolInput> constants;
+    std::vector<InputDescriptor> send_inputs;
     bool sdk_sample = false, delivered_frame = false, formatting = false;
     bool group_target = false;
     if (independent) {
@@ -573,7 +590,7 @@ void EditorWindow::start_run(std::optional<DebugStatePolicy> debug, std::optiona
                 report_error(QStringLiteral("The selected node requires an available tool and its exact configuration version."));
                 return;
             }
-            formatting = is_formatting(node);
+            formatting = is_formatting(node) || is_send_data(node);
             if (is_image_source(node) || is_condition_detection(node) || formatting) {
                 selected_descriptor = specialize_tool(*descriptor, *node);
                 descriptor = &*selected_descriptor;
@@ -585,6 +602,20 @@ void EditorWindow::start_run(std::optional<DebugStatePolicy> debug, std::optiona
                 if (isolated) { debug = DebugStatePolicy::IsolatedSession; }
             }
             inputs = descriptor->inputs;
+            if (is_send_data(node)) {
+                constants = send_constant_inputs(*node, *descriptor);
+                for (size_t i = 0; i < inputs.size(); ++i) {
+                    const auto& port = inputs[i];
+                    if (std::ranges::find(constants, port.id, &FixedToolInput::id) != constants.end()) { continue; }
+                    auto& field = send_inputs.emplace_back(port);
+                    const auto* variable = i < tool.shared_targets.size() ? std::get_if<VariableId>(&tool.shared_targets[i]) : nullptr;
+                    if (variable) {
+                        const auto definition = std::ranges::find(draft().variables, *variable, &GlobalVariableDefinition::id);
+                        if (definition != draft().variables.end()) { field.display_name = definition->name; }
+                    }
+                }
+                inputs = send_inputs;
+            }
             formats = descriptor->image_formats;
         }
         target = NodeTarget{flow->id, node->id};
@@ -592,6 +623,7 @@ void EditorWindow::start_run(std::optional<DebugStatePolicy> debug, std::optiona
     auto entered = delivered_frame && !inputs.empty() ? choose_delivered_frame(this, run_controller_->runs(), *flow, inputs.front().id)
         : choose_run_inputs(this, draft(), inputs, isolated, formats, group_target, sdk_sample, formatting);
     if (!entered) { return; }
+    for (const auto& input : constants) { entered->values.push_back({input.id, input.value}); }
     if (run_error_) {
         run_error_.reset();
         render_diagnostics();

@@ -42,6 +42,12 @@ inline bool is_formatting(const workflow::Node* node)
     return tool && tool->type.text() == "visionpro.logic.format" && tool->config_version == 1;
 }
 
+inline bool is_send_data(const workflow::Node* node)
+{
+    const auto* tool = node ? std::get_if<workflow::ToolConfiguration>(&node->configuration) : nullptr;
+    return tool && tool->type.text() == "visionpro.communication.send_data" && tool->config_version == 1;
+}
+
 inline bool is_integer_branch(const workflow::Node* node)
 {
     const auto* tool = node ? std::get_if<workflow::ToolConfiguration>(&node->configuration) : nullptr;

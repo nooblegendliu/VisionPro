@@ -154,7 +154,7 @@ void specialize(ToolDescriptor& tool, std::span<const FixedToolParameter> params
             input.binding.allowed_sources = {BindingSourceKind::RunOutput, BindingSourceKind::PublicInput,
                                             BindingSourceKind::GlobalRead, BindingSourceKind::Constant};
             input.binding.allowed_conversions = {ConversionKind::WrapOptional};
-            input.binding.required_absence_reason = MissingReason::NotSelected;
+            input.binding.required_absence = std::vector{MissingReason::NotSelected};
             input.binding.allow_bound_none = combine && combine->as_bool() && *combine->as_bool();
             input.binding.allow_dynamic_index = true;
             tool.inputs.push_back(std::move(input));

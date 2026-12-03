@@ -1,0 +1,33 @@
+[
+  {
+    "workflow": "0c657a6e-bcb1-4b5c-8a11-414be2b8df34",
+    "inputs": {
+      "sn": "000123"
+    }
+  },
+  {
+    "workflow": "0c657a6e-bcb1-4b5c-8a11-414be2b8df34",
+    "inputs": {
+      "sn": "000124"
+    }
+  },
+  {
+    "workflow": "d0f81a11-eda7-4e56-8a47-262fe65546dc",
+    "inputs": {
+      "sn": "000123"
+    }
+  },
+  {
+    "workflow": "ed6ff385-bd8c-4639-8f67-e65ee5623d38",
+    "inputs": {
+      "sn": "000123"
+    }
+  },
+  {
+    "workflow": "0c657a6e-bcb1-4b5c-8a11-414be2b8df34",
+    "inputs": {
+      "sn": "000125",
+      "min_area": "99"
+    }
+  }
+]

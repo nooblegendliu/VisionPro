@@ -9,6 +9,7 @@
 #include <QHBoxLayout>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
 #include <QPlainTextEdit>
@@ -197,9 +198,10 @@ InputControls add_input(QWidget* parent, QFormLayout& form, const workflow::Solu
         field.value = choice;
     } else if (kind == TypeKind::Int64 || kind == TypeKind::Float64) {
         field.value = new QLineEdit(entry);
-    } else if (kind == TypeKind::String || kind == TypeKind::Binary || (field.presence && kind == TypeKind::List)) {
+    } else if (kind == TypeKind::String || kind == TypeKind::Binary || (field.presence && (kind == TypeKind::List || kind == TypeKind::Record))) {
         auto* string = new QPlainTextEdit(entry);
         if (kind == TypeKind::List) { string->setPlaceholderText(QObject::tr("输入 JSON 数组，例如 [10,20] 或 [\"甲\",\"乙\"]；空数组填 []")); }
+        if (kind == TypeKind::Record) { string->setPlaceholderText(QObject::tr("输入包含全部字段的 JSON 对象")); }
         if (kind == TypeKind::Binary) { string->setPlaceholderText(QObject::tr("十六进制字节，例如 41 00 42")); }
         string->setMaximumHeight(76);
         field.value = string;
@@ -296,6 +298,34 @@ Result<DataValue> scalar_input(const InputControls& field)
     }
 }
 
+Result<DataValue> send_json_input(const QJsonValue& json, const DataType& type)
+{
+    if (type.kind() == TypeKind::Int64 && json.isDouble() && QJsonValue(json.toInteger()) == json) { return DataValue::integer(json.toInteger()); }
+    if (type.kind() == TypeKind::Float64 && json.isDouble()) { return DataValue::real(json.toDouble()); }
+    if (type.kind() == TypeKind::String && json.isString()) { return DataValue::string(json.toString().toStdString()); }
+    if (type.kind() == TypeKind::List && json.isArray()) {
+        std::vector<DataValue> values;
+        for (const auto& item : json.toArray()) {
+            auto child = send_json_input(item, *type.element_type());
+            if (const auto* issue = std::get_if<Diagnostic>(&child)) { return *issue; }
+            values.push_back(std::get<DataValue>(std::move(child)));
+        }
+        return DataValue::list(*type.element_type(), values);
+    }
+    if (type.kind() == TypeKind::Record && json.isObject()) {
+        const auto object = json.toObject();
+        if (object.size() != static_cast<qsizetype>(type.fields().size())) { return invalid_input("消息字段与队列定义不一致。"); }
+        std::vector<DataFieldValue> fields;
+        for (const auto& field : type.fields()) {
+            auto child = send_json_input(object.value(QString::fromUtf8(field.id.text())), field.type);
+            if (const auto* issue = std::get_if<Diagnostic>(&child)) { return *issue; }
+            fields.push_back({field.id, std::get<DataValue>(std::move(child))});
+        }
+        return DataValue::record(type, fields);
+    }
+    return invalid_input("输入值与字段类型不符。");
+}
+
 QString collect_input(const InputControls& field, EnteredRunInputs& result)
 {
     const auto& input = field.descriptor;
@@ -315,27 +345,14 @@ QString collect_input(const InputControls& field, EnteredRunInputs& result)
         }
         auto scalar_field = field;
         scalar_field.descriptor.type = type;
+        // Absence belongs to the outer Optional input. The editor validates its present value here.
+        scalar_field.descriptor.binding.required_absence.reset();
         const auto value = [&]() -> Result<DataValue> {
-            if (type.kind() != TypeKind::List) { return scalar_input(scalar_field); }
+            if (type.kind() != TypeKind::List && type.kind() != TypeKind::Record) { return scalar_input(scalar_field); }
             QJsonParseError error;
             const auto json = QJsonDocument::fromJson(static_cast<QPlainTextEdit*>(field.value)->toPlainText().toUtf8(), &error);
-            if (error.error != QJsonParseError::NoError || !json.isArray()) { return invalid_input("请输入 JSON 数组，空数组填 []。"); }
-            std::vector<DataValue> items;
-            for (const auto item : json.array()) {
-                const auto element = type.element_type()->kind();
-                if (element == TypeKind::Int64 && item.isDouble() && QJsonValue(item.toInteger()) == item) {
-                    items.push_back(DataValue::integer(item.toInteger()));
-                } else if (element == TypeKind::Float64 && item.isDouble()) {
-                    auto real = DataValue::real(item.toDouble());
-                    if (const auto* invalid = std::get_if<Diagnostic>(&real)) { return *invalid; }
-                    items.push_back(std::get<DataValue>(std::move(real)));
-                } else if (element == TypeKind::String && item.isString()) {
-                    auto string = DataValue::string(item.toString().toStdString());
-                    if (const auto* invalid = std::get_if<Diagnostic>(&string)) { return *invalid; }
-                    items.push_back(std::get<DataValue>(std::move(string)));
-                } else { return invalid_input("数组元素与输入类型不符。"); }
-            }
-            return DataValue::list(*type.element_type(), items);
+            if (error.error != QJsonParseError::NoError) { return invalid_input("请输入合法的 JSON 数组或记录。"); }
+            return send_json_input(json.isObject() ? QJsonValue(json.object()) : QJsonValue(json.array()), type);
         }();
         if (const auto* failure = std::get_if<Diagnostic>(&value)) { return text(failure->message); }
         auto wrapped = DataValue::some(std::get<DataValue>(value));

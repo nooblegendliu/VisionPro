@@ -16,7 +16,6 @@ using namespace std::chrono_literals;
 using Check = Result<std::monostate>;
 using Bytes = std::vector<std::uint8_t>;
 using Clock = std::chrono::steady_clock;
-constexpr std::size_t max_frame = 64 * 1024;
 constexpr std::string_view tcp = "visionpro.tcp";
 constexpr std::string_view modbus = "visionpro.modbus.tcp";
 
@@ -268,13 +267,15 @@ Result<CommunicationEndpoint> communication_endpoint(const ResourceDefinition& r
 
 struct CommunicationLease::Connection {
     CommunicationEndpoint endpoint;
+    std::string name;
     bool plc;
     std::timed_mutex mutex;
     SOCKET socket{INVALID_SOCKET};
     bool winsock_started{};
     std::uint16_t transaction{};
 
-    Connection(CommunicationEndpoint target, bool modbus_device) : endpoint(std::move(target)), plc(modbus_device) {}
+    Connection(CommunicationEndpoint target, std::string display_name, bool modbus_device)
+        : endpoint(std::move(target)), name(std::move(display_name)), plc(modbus_device) {}
     ~Connection() { disconnect(); if (winsock_started) { WSACleanup(); } }
     void disconnect() noexcept
     {
@@ -311,12 +312,18 @@ struct CommunicationLease::Connection {
         return std::monostate{};
     }
 
-    template<class T, class Action> Result<T> run(Operation operation, std::chrono::milliseconds timeout,
-        std::stop_token stop, Action action)
+    std::optional<Diagnostic> validate(Operation operation, std::chrono::milliseconds timeout) const
     {
         const bool modbus_operation = operation == Operation::ReadRegister || operation == Operation::WriteRegister;
         if (plc != modbus_operation) { return error(ErrorCode::ResourceKindMismatch, "Communication node and device adapter do not match."); }
         if (timeout < 1ms || timeout > 60s) { return error(ErrorCode::ConstraintViolation, "Communication timeout must be 1..60000 ms."); }
+        return {};
+    }
+
+    template<class T, class Action> Result<T> run(Operation operation, std::chrono::milliseconds timeout,
+        std::stop_token stop, Action action)
+    {
+        if (auto failure = validate(operation, timeout)) { return *failure; }
         const Deadline deadline{Clock::now() + timeout, stop};
         std::unique_lock lock(mutex, std::defer_lock);
         while (!lock.try_lock_for(deadline.slice())) {
@@ -356,19 +363,21 @@ struct CommunicationLease::Connection {
 CommunicationLease::CommunicationLease(ResourceReference ref, std::unique_ptr<Connection> connection)
     : ResourceLease(std::move(ref)), connection_(std::move(connection)) {}
 CommunicationLease::~CommunicationLease() = default;
+const std::string& CommunicationLease::display_name() const noexcept { return connection_->name; }
+bool CommunicationLease::is_modbus() const noexcept { return connection_->plc; }
 
 Result<std::shared_ptr<CommunicationLease>> open_communication(const ResourceDefinition& resource)
 {
     auto target = communication_endpoint(resource);
     if (auto* failure = std::get_if<Diagnostic>(&target)) { return *failure; }
     const bool plc = std::get<DeviceResource>(resource.location).adapter.text() == modbus;
-    auto connection = std::make_unique<CommunicationLease::Connection>(std::get<CommunicationEndpoint>(std::move(target)), plc);
+    auto connection = std::make_unique<CommunicationLease::Connection>(std::get<CommunicationEndpoint>(std::move(target)), resource.name, plc);
     return std::shared_ptr<CommunicationLease>(new CommunicationLease({resource.id, ResourceKind::Device, {}}, std::move(connection)));
 }
 
 Check CommunicationLease::send_frame(const Bytes& payload, std::chrono::milliseconds timeout, std::stop_token stop) const
 {
-    if (payload.size() > max_frame) {
+    if (payload.size() > max_payload_size) {
         return at_resource<std::monostate>(error(ErrorCode::SizeOverflow, "TCP frame exceeds the 64 KiB payload limit."), reference().id);
     }
     auto result = connection_->run<std::monostate>(Operation::Send, timeout, stop, [&](Wire& wire) -> Check {
@@ -383,6 +392,22 @@ Check CommunicationLease::send_frame(const Bytes& payload, std::chrono::millisec
     return at_resource(std::move(result), reference().id);
 }
 
+Check CommunicationLease::send_raw(const Bytes& payload, std::chrono::milliseconds timeout, std::stop_token stop) const
+{
+    if (payload.size() > max_payload_size) {
+        return at_resource<std::monostate>(error(ErrorCode::SizeOverflow, "TCP payload exceeds the 64 KiB limit."), reference().id);
+    }
+    if (payload.empty()) {
+        if (auto failure = connection_->validate(Operation::Send, timeout)) { return at_resource<std::monostate>(*failure, reference().id); }
+        if (stop.stop_requested()) {
+            return at_resource<std::monostate>(error(ErrorCode::SourceCancelled, "Communication operation cancelled."), reference().id);
+        }
+        return std::monostate{};
+    }
+    return at_resource(connection_->run<std::monostate>(Operation::Send, timeout, stop,
+        [&](Wire& wire) { return wire.send_all(payload); }), reference().id);
+}
+
 Result<Bytes> CommunicationLease::receive_frame(std::chrono::milliseconds timeout, std::stop_token stop) const
 {
     auto result = connection_->run<Bytes>(Operation::Receive, timeout, stop, [](Wire& wire) -> Result<Bytes> {
@@ -390,7 +415,7 @@ Result<Bytes> CommunicationLease::receive_frame(std::chrono::milliseconds timeou
         auto read = wire.read_exact(header);
         if (auto* failure = std::get_if<Diagnostic>(&read)) { return *failure; }
         const auto size = (static_cast<std::uint32_t>(word(header.data())) << 16) | word(header.data() + 2);
-        if (size > max_frame) { return protocol_error(tcp, "tcp.frame_length", size, "Peer announced a TCP frame larger than 64 KiB."); }
+        if (size > max_payload_size) { return protocol_error(tcp, "tcp.frame_length", size, "Peer announced a TCP frame larger than 64 KiB."); }
         Bytes body(size);
         read = wire.read_exact(body);
         if (auto* failure = std::get_if<Diagnostic>(&read)) { return *failure; }

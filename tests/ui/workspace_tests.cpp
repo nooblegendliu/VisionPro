@@ -566,7 +566,8 @@ void WorkspaceTests::toolbox_category_grid_and_search()
     search_button->click();
     QSet<QString> standard{QStringLiteral("@group"), QStringLiteral("@loop"), QStringLiteral("visionpro.image.source"),
         QStringLiteral("visionpro.image.output"), QStringLiteral("visionpro.image.threshold"), QStringLiteral("visionpro.locate.blob_analysis"),
-        QStringLiteral("visionpro.logic.condition_detection"), QStringLiteral("visionpro.logic.branch"), QStringLiteral("visionpro.logic.format")};
+        QStringLiteral("visionpro.logic.condition_detection"), QStringLiteral("visionpro.logic.branch"), QStringLiteral("visionpro.logic.format"),
+        QStringLiteral("visionpro.communication.send_data")};
     QCOMPARE(visible_types(), standard);
     for (auto* header : toolbox->findChildren<QToolButton*>()) {
         if (header->property("toolCategory").toString() == QStringLiteral("逻辑工具")) {

@@ -1086,7 +1086,7 @@ Mono/RGB/BGR/RGBA/BGRA 通道顺序，行内交错、本机字节序。其他编
 
 `visionpro.logic.branch` 读取必需的 Int64 输入 `value`。快照参数 `mode` 默认为 `Value`，按整数相等选路；`Bit` 模式将输入视作 64 位无符号位图，按最低位为 0 的位序选路。两种模式共用 `routes` 表，每行仅保存路线 ID、显示名和一个整数。命中出口按表顺序一次性写入当前调用的 `selected_control_outputs`，后继由 `ControlLink` 指定。声明 `named_success_only` 的工具，其业务连线和公开控制映射须引用有效命名出口。没有命中时正常完成并关闭所有业务路线。[整数分支契约与回放](design/integer-branch-node.md)
 
-`visionpro.logic.format` 的 `groups` 保存有序规则和稳定输入 ID，实际订阅保存在节点绑定中。格式项的目标类型为 `Optional<T>`，通过 `WrapOptional` 接受来源。其绑定策略 `required_absence_reason=NotSelected` 限定外层 None 的含义，`format_combine` 决定是否接受这种缺失。对自身可空的测量，Some(None) 始终产生诊断。成功调用发布完整 UTF-8 `text`、整数 `module_status` 和浮点 `elapsed_ms`。历史文本来自当时的 NodeResult。[格式化规则与示例](design/formatting-node.md)
+`visionpro.logic.format` 的 `groups` 保存有序规则和稳定输入 ID，实际订阅保存在节点绑定中。格式项的目标类型为 `Optional<T>`，通过 `WrapOptional` 接受来源。其绑定策略 `required_absence={NotSelected}` 限定外层 None 的含义，`format_combine` 决定是否接受这种缺失。对自身可空的测量，Some(None) 始终产生诊断。成功调用发布完整 UTF-8 `text`、整数 `module_status` 和浮点 `elapsed_ms`。历史文本来自当时的 NodeResult。[格式化规则与示例](design/formatting-node.md)
 
 `visionpro.image.output` v2 通过本轮绑定取得底图、前项显示项和触发判定。新版可订阅 Blob 分析的质心、轴对齐框、旋转框和轮廓，v1 配置沿既有入口自动迁移。输出 `image` 持有合成像素，图像宽、高和像素格式分别为 `image_width`、`image_height`、`pixel_format`。归档返回的目录、文件名及包路径只在本次有相应收据时产生。成功调用的 `module_status` 为 1，技术失败由执行状态和诊断记录。启用实际存图的配置具有外部副作用，禁用执行器自动重试。[结果字段与开关组合](design/image-output-node.md#81-手册未明确规定时的-visionpro-行为)
 
@@ -1684,7 +1684,7 @@ S5 不新增完整托管导入及其实际 SHA-256 验收；既有 `ManagedResou
 
 正常运行在计划准备时一次捕获全局读快照。有权限的 `GlobalReference` 绑定全程读取该快照并记录版本，显式全局读取节点则返回调用时的当前值。调用方可以提供自己的全局读快照。隔离调试的共享工具使用从初值创建的私有服务，独立 Group 的全局绑定由调试宿主显式提供。活动调试可访问会话当前值。
 
-工具通过 `SharedTargetRequirement` 声明变量或队列类型以及是否允许多个目标。节点的 `configuration.shared_targets` 按配置顺序保存有类型的 UUID，缺省为空。校验和子图导入检查目标身份、类型及所需服务，独立复制方案会重映射内部目标。兼容发布保留同一 ID 的当前值和消息。变量类型或初值、队列 Schema 或策略变化时，新发布使用新状态，在途调用保留原视图。重开方案从定义重建服务。[共享数据接口](../include/visionpro/core/shared_data.hpp)
+工具通过 `SharedTargetRequirement` 声明变量或队列类型以及是否允许多个目标。发送数据节点在混合变量模式下用 `shared_target_specs` 为各行逐项声明目标类型，与 `configuration.shared_targets` 一一对应。声明 `writes` 的目标变量由节点显式写入，不能同时配置为同一节点的结果变量。节点的 `configuration.shared_targets` 按配置顺序保存有类型的 UUID，缺省为空。校验和子图导入检查目标身份、类型及所需服务，独立复制方案会重映射内部目标。兼容发布保留同一 ID 的当前值和消息。变量类型或初值、队列 Schema 或策略变化时，新发布使用新状态，在途调用保留原视图。重开方案从定义重建服务。[共享数据接口](../include/visionpro/core/shared_data.hpp)
 
 ### 11.1 节点输出与局部变量
 

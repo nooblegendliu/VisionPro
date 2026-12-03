@@ -20,11 +20,16 @@ struct CommunicationEndpoint {
 
 class CommunicationLease final : public core::ResourceLease {
 public:
+    static constexpr std::size_t max_payload_size = 64 * 1024;
     ~CommunicationLease() override;
     CommunicationLease(const CommunicationLease&) = delete;
     CommunicationLease& operator=(const CommunicationLease&) = delete;
+    [[nodiscard]] const std::string& display_name() const noexcept;
+    [[nodiscard]] bool is_modbus() const noexcept;
 
     [[nodiscard]] core::Result<std::monostate> send_frame(const std::vector<std::uint8_t>& payload,
+        std::chrono::milliseconds timeout, std::stop_token stop = {}) const;
+    [[nodiscard]] core::Result<std::monostate> send_raw(const std::vector<std::uint8_t>& payload,
         std::chrono::milliseconds timeout, std::stop_token stop = {}) const;
     [[nodiscard]] core::Result<std::vector<std::uint8_t>> receive_frame(
         std::chrono::milliseconds timeout, std::stop_token stop = {}) const;

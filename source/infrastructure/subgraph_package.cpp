@@ -158,7 +158,7 @@ SubgraphHostCapabilities required_capabilities(const Package& pack, const ToolRe
             if (!tool) { DiagnosticLocation where; where.node = node.id; where.tool = config->type;
                 fail(ErrorCode::UnknownTool, "The package requires a tool missing from the host registry.", where); }
             needs.node_state |= tool->state.has_value();
-            needs.shared_data |= tool->shared_target.has_value() || tool->requires_correlation_join;
+            needs.shared_data |= !config->shared_targets.empty() || tool->has_shared_targets() || tool->requires_correlation_join;
             for (const auto& slot : tool->resources) {
                 const bool file = slot.kind == ResourceKind::Image || slot.kind == ResourceKind::Mask ||
                     slot.kind == ResourceKind::Template || slot.kind == ResourceKind::Calibration || slot.kind == ResourceKind::Binary ||

@@ -1,6 +1,7 @@
 #include "module_history_panel.hpp"
 #include "image_source_fields.hpp"
 #include "formatting_text.hpp"
+#include "send_data_editor.hpp"
 #include <QDateTime>
 
 #include "run_panel.hpp"
@@ -300,13 +301,13 @@ ModuleHistoryPanel::RunSummary ModuleHistoryPanel::summarize(const RunHandle& ru
         }
         Row row{call.scope, call.invocation, false,
             {label, node_execution_text(call), dash(), dash(), dash(), dash(), dash()}, tooltip, dash()};
-        if ((summary.integer_branch || is_formatting(definition)) && call.status == ExecutionStatus::Failed && !call.invocation) {
+        if ((summary.integer_branch || is_formatting(definition) || is_send_data(definition)) && call.status == ExecutionStatus::Failed && !call.invocation) {
             // An unhandled preparation failure stops the run before the call receives an address.
             // Recovered failures for earlier calls are also retained, with their invocation attached.
             const auto failed = std::ranges::find_if(progress.diagnostics, [&](const Diagnostic& issue) {
                 return issue.location.node == call.node && !issue.location.invocation && issue.severity == Severity::Error;
             });
-            const auto status = summary.integer_branch ? tr("分支执行失败") : tr("格式化失败");
+            const auto status = summary.integer_branch ? tr("分支执行失败") : is_send_data(definition) ? tr("发送失败") : tr("格式化失败");
             row.cells[Summary] = failed == progress.diagnostics.end() ? status : status + QStringLiteral(" · ") + run_diagnostic_text(*failed);
         }
         if (call.invocation) {
@@ -325,6 +326,8 @@ ModuleHistoryPanel::RunSummary ModuleHistoryPanel::summarize(const RunHandle& ru
                         if (minimum != dash() || maximum != dash()) {
                             row.cells[Range] = QStringLiteral("[%1, %2]").arg(minimum, maximum);
                         }
+                    } else if (is_send_data(definition)) {
+                        row.cells[Summary] = send_result_text(**record).section(u'\n', 0, 0);
                     } else if (is_formatting(definition)) {
                         if (const auto raw = formatting_output(**record)) {
                             const auto visible = visible_format_text(QString::fromUtf8(*raw));
@@ -421,7 +424,8 @@ void ModuleHistoryPanel::refresh()
         if (it->identity().workflow != workflow_) { continue; }
         if (const auto* target = std::get_if<NodeTarget>(&it->request().target())) {
             const auto* flow = find_workflow(it->request().snapshot().solution(), it->identity().workflow);
-            if (target->node != node_ || !flow || !is_formatting(find_node(*flow, target->node))) { continue; }
+            const auto* target_node = flow ? find_node(*flow, target->node) : nullptr;
+            if (target->node != node_ || (!is_formatting(target_node) && !is_send_data(target_node))) { continue; }
         }
         visible.push_back(*it);
     }

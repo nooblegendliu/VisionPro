@@ -207,9 +207,16 @@ Check value_check(const DataType& type, const ValueConstraints& limits, const Co
 
 Check policy_check(const DataType& type, const BindingPolicy& policy)
 {
-    if (policy.required_absence_reason && (policy.time != BindingTime::BeforeInvocation ||
+    if (policy.required_absence && (policy.time != BindingTime::BeforeInvocation ||
         (policy.cardinality != BindingCardinality::MultipleSources && type.kind() != TypeKind::Optional))) {
-        return error(ErrorCode::InvalidDescriptor, "A required absence reason needs a runtime Optional or multiple-source input.");
+        return error(ErrorCode::InvalidDescriptor, "A required absence policy needs a runtime Optional or multiple-source input.");
+    }
+    if (policy.required_absence && (duplicates(*policy.required_absence)
+        || std::ranges::any_of(*policy.required_absence, [](MissingReason reason) {
+            return reason != MissingReason::NotSelected && reason != MissingReason::Disabled
+                && reason != MissingReason::ToolDidNotProduce && reason != MissingReason::ConditionNotMet;
+        }))) {
+        return error(ErrorCode::InvalidDescriptor, "Required absence reasons must be known and unique.");
     }
     if (policy.allowed_sources.empty() || duplicates(policy.allowed_sources)
         || !std::all_of(policy.allowed_sources.begin(), policy.allowed_sources.end(), [](auto value) { return valid(value); })) {
@@ -451,14 +458,15 @@ bool allows_output_absence(const OutputDescriptor& descriptor, OutputAbsenceReas
 
 Result<std::monostate> validate_shared_targets(const ToolDescriptor& descriptor, std::span<const SharedTargetId> targets)
 {
-    const auto& requirement = descriptor.shared_target;
-    if (!requirement && targets.empty()) { return std::monostate{}; }
-    if (!requirement || targets.empty() || (!requirement->multiple && targets.size() != 1)) {
+    if (!descriptor.has_shared_targets() && targets.empty()) { return std::monostate{}; }
+    if (descriptor.shared_target ? targets.empty() || (!descriptor.shared_target->multiple && targets.size() != 1)
+        : targets.size() != descriptor.shared_target_specs.size()) {
         return error(ErrorCode::InvalidBinding, "The configured shared targets do not match the tool's required cardinality.");
     }
     std::set<SharedTargetId> seen;
-    for (const auto& target : targets) {
-        if ((requirement->kind == SharedTargetKind::Variable) != std::holds_alternative<VariableId>(target)) {
+    for (std::size_t index = 0; index < targets.size(); ++index) {
+        const auto& target = targets[index];
+        if ((descriptor.shared_requirement(index).kind == SharedTargetKind::Variable) != std::holds_alternative<VariableId>(target)) {
             return error(ErrorCode::TypeMismatch, "The shared target kind does not match the tool.");
         }
         if (!seen.insert(target).second) { return error(ErrorCode::DuplicateIdentity, "A shared target is configured more than once."); }
@@ -476,12 +484,13 @@ Result<std::monostate> validate_descriptor(const ToolDescriptor& descriptor)
             return error(ErrorCode::InvalidDescriptor, "Message filtering requires an optional string input and a string match parameter.");
         }
     }
-    if (descriptor.shared_target) {
-        const auto& required = *descriptor.shared_target;
-        if ((required.kind != SharedTargetKind::Variable && required.kind != SharedTargetKind::Queue)
-            || (required.kind == SharedTargetKind::Queue && required.type.kind() != TypeKind::Record)) {
-            return error(ErrorCode::InvalidDescriptor, "A shared target needs a supported kind and queues require a Record schema.");
-        }
+    const auto valid_requirement = [](const SharedTargetRequirement& required) {
+        return required.kind == SharedTargetKind::Variable
+            || (required.kind == SharedTargetKind::Queue && required.type.kind() == TypeKind::Record);
+    };
+    if ((descriptor.shared_target && (!descriptor.shared_target_specs.empty() || !valid_requirement(*descriptor.shared_target)))
+        || std::ranges::any_of(descriptor.shared_target_specs, [&](const auto& spec) { return spec.multiple || !valid_requirement(spec); })) {
+        return error(ErrorCode::InvalidDescriptor, "Shared targets require one common contract or ordered single-target contracts with valid types.");
     }
     DiagnosticLocation tool_location;
     tool_location.tool = descriptor.id;
@@ -502,13 +511,13 @@ Result<std::monostate> validate_descriptor(const ToolDescriptor& descriptor)
         return error(ErrorCode::InvalidDescriptor, "Tool execution policy contains an unknown capability.", tool_location);
     }
     if (execution.retry == ToolRetry::StagedState) {
-        if (!descriptor.state || execution.effects != ToolEffects::State || descriptor.shared_target
+        if (!descriptor.state || execution.effects != ToolEffects::State || descriptor.has_shared_targets()
             || descriptor.requires_correlation_join || descriptor.state->mutation != StateMutationTiming::OnResultAccepted
             || descriptor.state->concurrency != StateConcurrencyPolicy::Serialized) {
             return error(ErrorCode::InvalidDescriptor, "State retry requires serialized, commit-on-accept state without external effects.", tool_location);
         }
     } else if (execution.retry != ToolRetry::Never
-        && (descriptor.state || descriptor.shared_target || descriptor.requires_correlation_join
+        && (descriptor.state || descriptor.has_shared_targets() || descriptor.requires_correlation_join
             || (execution.retry == ToolRetry::Idempotent && execution.effects != ToolEffects::None)
             || (execution.retry == ToolRetry::ProtocolDeduplicated && execution.effects != ToolEffects::External))) {
         return error(ErrorCode::InvalidDescriptor,

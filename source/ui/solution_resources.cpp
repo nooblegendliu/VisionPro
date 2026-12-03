@@ -22,6 +22,8 @@
 #include <QMenu>
 #include <QPushButton>
 #include <QSignalBlocker>
+#include <QSpinBox>
+#include <limits>
 #include <QTreeWidget>
 #include <QVBoxLayout>
 
@@ -66,8 +68,8 @@ public:
 class ResourceDialog final : public QDialog {
 public:
     ResourceDialog(QWidget* parent, ControlGraphModel& model, ControlScene& scene, EditorInspector& inspector,
-        RunController& controller, bool editable, bool cameras_only)
-        : QDialog(parent), model_(model), scene_(scene), inspector_(inspector), controller_(controller), editable_(editable), cameras_only_(cameras_only)
+        RunController& controller, const ToolRegistry& registry, bool editable, bool cameras_only)
+        : QDialog(parent), model_(model), scene_(scene), inspector_(inspector), controller_(controller), registry_(registry), editable_(editable), cameras_only_(cameras_only)
     {
         setObjectName(cameras_only ? QStringLiteral("cameraManagementDialog") : QStringLiteral("solutionResourcesDialog"));
         setWindowTitle((cameras_only ? tr("全局相机管理 · %1") : tr("方案资源 · %1")).arg(text(model_.draft().name)));
@@ -103,7 +105,11 @@ public:
             create->setText(tr("添加相机…"));
             create->setObjectName(QStringLiteral("addManagedCamera"));
             connect(create, &QPushButton::clicked, this, [this] { save_device(edit_camera_device(this)); });
-        } else { create->setMenu(menu); }
+        } else {
+            create->setText(tr("添加资源"));
+            menu->addAction(tr("数据队列…"), this, [this] { add_queue(); });
+            create->setMenu(menu);
+        }
         create->setEnabled(editable_);
         edit_ = buttons->addButton(tr("编辑定义…"), QDialogButtonBox::ActionRole);
         edit_->setObjectName(QStringLiteral("editResourceDefinition"));
@@ -282,6 +288,57 @@ private:
                 : edit_endpoint(this, std::get<DeviceResource>(copy.location).adapter.text(), &copy));
         }
     }
+    void add_queue()
+    {
+        QDialog dialog(this);
+        dialog.setWindowTitle(tr("添加队列"));
+        auto* form = new QFormLayout(&dialog);
+        auto* name = new QLineEdit(&dialog);
+        form->addRow(tr("队列名称"), name);
+        auto* schema = new QComboBox(&dialog);
+        std::vector<DataType> schemas;
+        const auto add = [&](const DataType& type) {
+            if (type.kind() != TypeKind::Record || std::ranges::find(schemas, type) != schemas.end()) { return; }
+            schemas.push_back(type);
+            QStringList fields;
+            for (const auto& field : type.fields()) { fields << QString::fromUtf8(field.id.text()) + u' ' + type_text(field.type); }
+            schema->addItem(type_text(type) + QStringLiteral(" · ") + fields.join(QStringLiteral(", ")));
+        };
+        for (const auto& queue : model_.draft().queues) { add(queue.message_schema); }
+        for (const auto& tool : registry_.descriptors()) {
+            if (tool.shared_target && tool.shared_target->kind == SharedTargetKind::Queue) { add(tool.shared_target->type); }
+        }
+        form->addRow(tr("消息结构"), schema);
+        auto* cap = new QSpinBox(&dialog);
+        cap->setRange(1, std::numeric_limits<int>::max());
+        cap->setValue(32);
+        form->addRow(tr("容量"), cap);
+        auto* overflow = new QComboBox(&dialog);
+        overflow->addItems({tr("等待空间"), tr("拒绝新消息"), tr("丢弃最旧消息")});
+        overflow->setCurrentIndex(1);
+        form->addRow(tr("队列满时"), overflow);
+        auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+        form->addRow(buttons);
+        buttons->button(QDialogButtonBox::Ok)->setEnabled(false);
+        connect(name, &QLineEdit::textChanged, &dialog, [&](const QString& value) {
+            buttons->button(QDialogButtonBox::Ok)->setEnabled(!value.trimmed().isEmpty() && schema->currentIndex() >= 0);
+        });
+        connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+        connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        if (dialog.exec() != QDialog::Accepted) { return; }
+        scene_.edit_draft(tr("添加方案队列"), [&](Solution& draft) -> Result<std::monostate> {
+            auto id = IdFactory::generate<QueueId>();
+            if (const auto* issue = std::get_if<Diagnostic>(&id)) { return *issue; }
+            DataQueueDefinition queue{std::get<QueueId>(id), name->text().trimmed().toStdString(), schemas.at(schema->currentIndex()),
+                static_cast<std::size_t>(cap->value()), static_cast<QueueOverflowPolicy>(overflow->currentIndex()),
+                {EmptyQueuePolicy::Wait, 1, QueueConsumerPolicy::SingleConsumer, QueueBatchPolicy::UpToLimit}};
+            if (auto check = validate_queue_definition(queue); std::holds_alternative<Diagnostic>(check)) { return check; }
+            draft.queues.push_back(std::move(queue));
+            return std::monostate{};
+        });
+        rebuild();
+    }
+
     void save_device(std::optional<ResourceDefinition> device)
     {
         if (!device) { return; }
@@ -299,6 +356,7 @@ private:
     ControlScene& scene_;
     EditorInspector& inspector_;
     RunController& controller_;
+    const ToolRegistry& registry_;
     bool editable_;
     bool cameras_only_;
     QLabel* session_{};
@@ -318,7 +376,7 @@ void EditorWindow::show_solution_resources(bool cameras_only)
         dialog->activateWindow();
         return;
     }
-    auto* dialog = new ResourceDialog(this, *model_, *scene_, *inspector_, *run_controller_, writable(), cameras_only);
+    auto* dialog = new ResourceDialog(this, *model_, *scene_, *inspector_, *run_controller_, registry_, writable(), cameras_only);
     dialog->show();
 }
 

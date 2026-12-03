@@ -433,7 +433,8 @@ std::vector<FixedToolInput> formatting_preview_inputs(const RunHandle& run, cons
     const auto& snapshot = run.request().snapshot();
     const auto* flow = find_workflow(snapshot.solution(), run.identity().workflow);
     const auto* saved = flow ? find_node(*flow, invocation.node) : nullptr;
-    if (!is_formatting(saved) || !is_formatting(&draft_node) || draft_node.id != invocation.node) { return inputs; }
+    const bool compatible = (is_formatting(saved) && is_formatting(&draft_node)) || (is_send_data(saved) && is_send_data(&draft_node));
+    if (!compatible || draft_node.id != invocation.node) { return inputs; }
     const auto inspected = run.inspect();
     const auto* progress = std::get_if<RunProgress>(&inspected);
     if (!progress) { return inputs; }
@@ -450,14 +451,14 @@ std::vector<FixedToolInput> formatting_preview_inputs(const RunHandle& run, cons
             || before->cardinality != after->cardinality || before->availability.accepted_absence != after->availability.accepted_absence)) { continue; }
         const auto binding = std::ranges::find(call->bindings, target, &RunBindingTrace::target);
         if (binding == call->bindings.end()) { continue; }
-        if (std::ranges::any_of(binding->sources, [](const SourceTrace& s) { return !s.selector_step && s.accepted_absence == MissingReason::NotSelected; })) {
+        if (port.type.kind() == TypeKind::Optional && std::ranges::any_of(binding->sources, [](const SourceTrace& s) { return !s.selector_step && s.accepted_absence.has_value(); })) {
             inputs.push_back({port.id, DataValue::none(*port.type.element_type())});
             continue;
         }
         const auto traced = traced_input_value(run, *progress, invocation, port.id);
         const auto* value = std::get_if<TracedValue>(&traced);
         if (!value) { continue; }
-        if (value->value.type() == *port.type.element_type()) { inputs.push_back({port.id, DataValue::some(value->value)}); }
+        if (port.type.kind() == TypeKind::Optional && value->value.type() == *port.type.element_type()) { inputs.push_back({port.id, DataValue::some(value->value)}); }
         else if (value->value.type() == port.type) { inputs.push_back({port.id, value->value}); }
     }
     return inputs;

@@ -7,6 +7,7 @@ add_library(visionpro_ui STATIC
     display_style_editor.cpp display_style_editor.hpp
     condition_editor.cpp condition_editor.hpp
     branch_editor.cpp branch_editor.hpp
+    send_data_editor.cpp send_data_editor.hpp
     formatting_editor.cpp formatting_editor.hpp formatting_text.cpp formatting_text.hpp
     condition_result_model.cpp condition_result_model.hpp
     module_display_settings.cpp module_display_settings.hpp
@@ -44,7 +45,7 @@ endif()
 target_include_directories(visionpro_ui PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>")
 target_link_libraries(visionpro_ui
     PUBLIC visionpro_workflow Qt6::Widgets QtNodes::QtNodes
-    PRIVATE visionpro_build_options visionpro_infrastructure visionpro_logic_tools
+    PRIVATE visionpro_build_options visionpro_infrastructure visionpro_logic_tools visionpro_communication_tools
 )
 if(VISIONPRO_WITH_OPENCV)
     target_compile_definitions(visionpro_ui PRIVATE VISIONPRO_WITH_OPENCV)

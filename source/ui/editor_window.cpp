@@ -180,7 +180,11 @@ EditorWindow::EditorWindow(Solution draft, ToolRegistry registry, QWidget* paren
     configured_status_->setObjectName(QStringLiteral("configuredRunStatus"));
     static_cast<QVBoxLayout*>(properties_dialog_->layout())->insertWidget(0, configured_status_);
     connect(configured_debug_, &QPushButton::clicked, this, [this] {
-        if (const auto target = inspector_->pinned_node()) { start_run(DebugStatePolicy::Isolated, target); }
+        if (const auto target = inspector_->pinned_node()) {
+            const auto* flow = find_workflow(this->draft(), target->workflow);
+            const bool sending = flow && is_send_data(find_node(*flow, target->node));
+            start_run(sending ? DebugStatePolicy::Active : DebugStatePolicy::Isolated, target);
+        }
     });
     connect(properties_dialog_, &QDialog::finished, this, [this] { inspector_->pin({}); });
     create_actions();
@@ -721,7 +725,8 @@ void EditorWindow::replace_canvas(Solution replacement, bool editable)
     });
     auto inspector = std::make_unique<EditorInspector>(*model, *scene, registry_, nullptr,
         [this](const QString& path, std::function<void(std::string)> apply) { hash_resource_file(path, std::move(apply)); },
-        [this] { if (!busy_ && writable()) { show_solution_resources(true); } });
+        [this] { if (!busy_ && writable()) { show_solution_resources(true); } },
+        [this] { if (!busy_ && writable()) { show_solution_resources(); } });
     for (auto* registered : view->actions()) {
         if (registered != view->clearSelectionAction()) { view->removeAction(registered); }
     }
@@ -1009,6 +1014,7 @@ void EditorWindow::refresh_properties_status()
     }
     properties_dialog_->setWindowTitle(title);
     const auto* group = node ? std::get_if<GroupConfiguration>(&node->configuration) : nullptr;
+    configured_debug_->setText(is_send_data(node) ? tr("执行本模块") : tr("调试本模块"));
     configured_debug_->setVisible(node && !(group && group->loop));
     configured_debug_->setEnabled(node && writable() && !busy_ && !close_confirmed_ && run_controller_->can_submit(*flow));
     configured_status_->setVisible(node);

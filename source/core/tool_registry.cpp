@@ -33,7 +33,7 @@ bool same_constraints(const ValueConstraints& left, const ValueConstraints& righ
 bool same_binding(const BindingPolicy& left, const BindingPolicy& right)
 {
     return left.cardinality == right.cardinality && left.time == right.time && left.allow_dynamic_index == right.allow_dynamic_index
-        && left.allow_bound_none == right.allow_bound_none && left.required_absence_reason == right.required_absence_reason
+        && left.allow_bound_none == right.allow_bound_none && left.required_absence == right.required_absence
         && std::ranges::is_permutation(left.allowed_sources, right.allowed_sources)
         && std::ranges::is_permutation(left.allowed_conversions, right.allowed_conversions);
 }
@@ -84,6 +84,7 @@ bool same_contract(const ToolDescriptor& left, const ToolDescriptor& right)
         && left.region_capabilities == right.region_capabilities
         && std::ranges::is_permutation(left.image_formats, right.image_formats)
         && left.execution == right.execution && left.shared_target == right.shared_target
+        && left.shared_target_specs == right.shared_target_specs
         && left.requires_correlation_join == right.requires_correlation_join && left.specialize == right.specialize
         && left.may_end_continuous == right.may_end_continuous && left.message_filter == right.message_filter
         && left.state_in_admission_order == right.state_in_admission_order

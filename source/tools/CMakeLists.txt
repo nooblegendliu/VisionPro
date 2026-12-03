@@ -1,4 +1,5 @@
-add_library(visionpro_communication_tools STATIC communication_tools.cpp communication_tools.hpp)
+add_library(visionpro_communication_tools STATIC communication_tools.cpp communication_tools.hpp
+    send_data.hpp send_data.cpp send_data_prepare.cpp send_data_model.cpp)
 target_include_directories(visionpro_communication_tools PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>")
 target_link_libraries(visionpro_communication_tools PUBLIC visionpro_core PRIVATE visionpro_infrastructure visionpro_build_options Threads::Threads)
 

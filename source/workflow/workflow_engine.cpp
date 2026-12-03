@@ -1248,11 +1248,11 @@ Result<InvocationOperation> launch_call(ActiveCall& call, std::shared_ptr<ToolIn
     call.state = std::get<std::shared_ptr<detail::InvocationStateLease>>(std::move(acquired));
     const auto& changes = work.plan.request().trigger().directories;
     const auto change = std::ranges::find(changes, configuration.node, &DirectoryChange::node);
-    if (call.state || configuration.tool.shared_target || configuration.tool.requires_correlation_join || change != changes.end()) {
+    if (call.state || configuration.tool.has_shared_targets() || configuration.tool.requires_correlation_join || change != changes.end()) {
         auto data = invocation.context.data();
         data.state = call.state;
         if (change != changes.end()) { data.changed_image_files = change->changed_files; }
-        if (configuration.tool.shared_target) { data.shared_data = work.services->data; }
+        if (configuration.tool.has_shared_targets()) { data.shared_data = work.services->data; }
         if (configuration.tool.requires_correlation_join) { data.correlation_join = work.services->joins; }
         auto fixed = InvocationContext::create(data);
         if (auto* failure = std::get_if<Diagnostic>(&fixed)) { return std::move(*failure); }

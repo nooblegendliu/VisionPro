@@ -32,6 +32,13 @@ target_link_libraries(visionpro_formatting_tests PRIVATE visionpro_logic_tools v
 add_test(NAME tools.formatting COMMAND visionpro_formatting_tests)
 set_tests_properties(tools.formatting PROPERTIES TIMEOUT 30)
 
+add_executable(visionpro_send_data_tests send_data_tests.cpp)
+target_compile_definitions(visionpro_send_data_tests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(visionpro_send_data_tests PRIVATE visionpro_communication_tools visionpro_logic_tools
+    visionpro_infrastructure visionpro_workflow visionpro_build_options ws2_32)
+add_test(NAME tools.send_data COMMAND visionpro_send_data_tests)
+set_tests_properties(tools.send_data PROPERTIES TIMEOUT 30)
+
 if(NOT VISIONPRO_WITH_OPENCV)
     return()
 endif()

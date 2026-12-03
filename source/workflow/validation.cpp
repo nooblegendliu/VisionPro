@@ -498,17 +498,24 @@ Check Validator::node_metadata(const Node& node)
     if (auto checked = validate_shared_targets(*tool, configured.shared_targets); failed(checked)) {
         return contextualize(std::move(checked), where);
     }
-    for (const auto& target : configured.shared_targets) {
+    for (std::size_t index = 0; index < configured.shared_targets.size(); ++index) {
+        const auto& target = configured.shared_targets[index];
+        const auto& required = tool->shared_requirement(index);
         if (const auto* variable = std::get_if<VariableId>(&target)) {
             where.variable = *variable;
             const auto* defined = find(solution_.variables, *variable);
             if (!defined) { return error(ErrorCode::InvalidGlobalVariable, "Shared target variable is not defined.", where); }
-            if (defined->type != tool->shared_target->type) { return error(ErrorCode::TypeMismatch, "Shared variable type differs from the tool contract.", where); }
+            if (defined->type != required.type) { return error(ErrorCode::TypeMismatch, "Shared variable type differs from the tool contract.", where); }
+            if (required.writes && std::ranges::any_of(node.result_variables, [&](const auto& mapping) {
+                    return mapping.scope == VariableScope::Global && mapping.variable == *variable;
+                })) {
+                return error(ErrorCode::DuplicateIdentity, "An explicit variable destination cannot also receive a result from the same node.", where);
+            }
         } else {
             where.queue = std::get<QueueId>(target);
             const auto* defined = find(solution_.queues, *where.queue);
             if (!defined) { return error(ErrorCode::InvalidQueue, "Shared target queue is not defined.", where); }
-            if (defined->message_schema != tool->shared_target->type) { return error(ErrorCode::TypeMismatch, "Queue message schema differs from the tool contract.", where); }
+            if (defined->message_schema != required.type) { return error(ErrorCode::TypeMismatch, "Queue message schema differs from the tool contract.", where); }
         }
     }
     if (!support_.empty()) {
@@ -914,9 +921,9 @@ template<class Target> Check Validator::target(const Node& node, const Target& d
         return check(error(ErrorCode::InvalidBinding, "Configured source cardinality does not match the target metadata."));
     }
     const auto& expected = binding.cardinality == BindingCardinality::MultipleSources ? *descriptor.type.element_type() : descriptor.type;
-    if (const auto reason = descriptor.binding.required_absence_reason;
-        reason && (binding.availability.accepted_absence.size() != 1 || binding.availability.accepted_absence.front() != *reason)) {
-        return check(error(ErrorCode::InvalidBinding, "Accepted absence does not match the target's required missing reason."));
+    if (const auto& reasons = descriptor.binding.required_absence;
+        reasons && !std::ranges::is_permutation(binding.availability.accepted_absence, *reasons)) {
+        return check(error(ErrorCode::InvalidBinding, "Accepted absence does not match the target's required missing reasons."));
     }
     if (!binding.availability.accepted_absence.empty() && expected.kind() != TypeKind::Optional
         && binding.cardinality != BindingCardinality::MultipleSources) {

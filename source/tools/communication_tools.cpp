@@ -61,37 +61,35 @@ public:
     std::stop_source stop;
 };
 
-void run_operation(Command command, std::shared_ptr<const InvocationContext> context, InvocationCompletion completion,
+void run_operation(CommunicationOperation operation, std::shared_ptr<const InvocationContext> context, InvocationCompletion completion,
     std::stop_token stop)
 {
     const auto& call = context->data();
     ToolCompletion result{call.identity, ToolCompletionStatus::Succeeded, ToolJudgement::NotEvaluated, {}, {}};
     const auto started = Clock::now();
+    const bool has_effect = call.configuration.data().tool.execution.effects == ToolEffects::External;
     try {
-        auto output = communicate(command, call, stop);
+        auto output = operation(call, stop, result);
         if (auto* failure = std::get_if<Diagnostic>(&output)) {
-            if (command != Command::Read) { failure->operation_key = operation_key(call.identity); }
+            if (has_effect) { failure->operation_key = operation_key(call.identity); }
             const bool cancelled = failure->code == ErrorCode::SourceCancelled
                 || (failure->code == ErrorCode::ExternalEffectUnknown && stop.stop_requested());
             result.status = failure->code == ErrorCode::SourceTimedOut ? ToolCompletionStatus::TimedOut
                 : cancelled ? ToolCompletionStatus::Cancelled : ToolCompletionStatus::Failed;
             result.diagnostics.push_back(std::move(*failure));
-        } else {
-            result.outputs.push_back({call.configuration.data().tool.outputs.front().id, std::get<DataValue>(std::move(output))});
+            result.outputs.clear();
         }
-        // Neither length-framed TCP nor these Modbus replies report peer processing time.
-        result.timings.push_back({TimingScope::ToolModule, TimingSource::AdapterReported, TimingUnit::Unknown, {}, {}});
     } catch (...) {
         result.status = ToolCompletionStatus::Failed;
         result.outputs.clear();
-        if (command == Command::Read) {
+        if (!has_effect) {
             result.diagnostics = {{ErrorCode::ExecutionBoundaryFailure, Severity::Error, {}, "Communication worker failed during the read."}};
         } else {
             result.diagnostics = {{ErrorCode::ExternalEffectUnknown, Severity::Error, {},
                 "Communication worker failed before it could report the outcome.", {}, operation_key(call.identity)}};
         }
     }
-    result.elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - started);
+    if (!result.elapsed) { result.elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - started); }
     context.reset();
     if (auto accepted = completion.complete(result); auto* failure = std::get_if<Diagnostic>(&accepted)) {
         result.status = ToolCompletionStatus::Failed;
@@ -117,19 +115,15 @@ private:
             return InvocationStart{ToolCompletion{call.identity, ToolCompletionStatus::Succeeded, ToolJudgement::NotEvaluated,
                 {{key<OutputId>("payload"), DataValue::binary(bytes)}}, {}}};
         }
-        auto control = std::make_shared<CommunicationControl>();
-        auto registered = completion.register_control(control);
-        if (auto* failure = std::get_if<Diagnostic>(&registered)) { return std::move(*failure); }
-        try {
-            std::jthread worker(run_operation, command_, context, completion, control->stop.get_token());
-            try { worker.detach(); } catch (...) { control->request_cancel(); }
-        } catch (...) {
-            ToolCompletion failed{context->data().identity, ToolCompletionStatus::Failed, ToolJudgement::NotEvaluated, {},
-                {{ErrorCode::ExecutionBoundaryFailure, Severity::Error, {}, "Could not start the communication worker."}}};
-            static_cast<void>(completion.complete(failed));
-            static_cast<void>(completion.mark_exited());
-        }
-        return InvocationStart{AsynchronousInvocation{std::move(control)}};
+        return start_communication_worker(std::move(context), completion,
+            [command = command_](const InvocationContextData& call, std::stop_token stop, ToolCompletion& result) -> Result<std::monostate> {
+                auto output = communicate(command, call, stop);
+                // Neither length-framed TCP nor these Modbus replies report peer processing time.
+                result.timings.push_back({TimingScope::ToolModule, TimingSource::AdapterReported, TimingUnit::Unknown, {}, {}});
+                if (auto* failure = std::get_if<Diagnostic>(&output)) { return std::move(*failure); }
+                result.outputs.push_back({call.configuration.data().tool.outputs.front().id, std::get<DataValue>(std::move(output))});
+                return std::monostate{};
+            });
     }
     Command command_;
 };
@@ -206,5 +200,23 @@ std::vector<core::ToolRegistration> communication_registrations()
         registration(Command::Read, "visionpro.plc.read", "Read holding register"),
         registration(Command::Write, "visionpro.plc.write", "Write holding register"),
         registration(Command::EncodeUtf8, "visionpro.text.encode_utf8", "Encode UTF-8 text")};
+}
+
+Result<InvocationStart> start_communication_worker(std::shared_ptr<const InvocationContext> context,
+    InvocationCompletion completion, CommunicationOperation operation)
+{
+    auto control = std::make_shared<CommunicationControl>();
+    auto registered = completion.register_control(control);
+    if (auto* failure = std::get_if<Diagnostic>(&registered)) { return std::move(*failure); }
+    try {
+        std::jthread worker(run_operation, std::move(operation), context, completion, control->stop.get_token());
+        try { worker.detach(); } catch (...) { control->request_cancel(); }
+    } catch (...) {
+        ToolCompletion failed{context->data().identity, ToolCompletionStatus::Failed, ToolJudgement::NotEvaluated, {},
+            {{ErrorCode::ExecutionBoundaryFailure, Severity::Error, {}, "Could not start the communication worker."}}};
+        static_cast<void>(completion.complete(failed));
+        static_cast<void>(completion.mark_exited());
+    }
+    return InvocationStart{AsynchronousInvocation{std::move(control)}};
 }
 } // namespace visionpro::tools

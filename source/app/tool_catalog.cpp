@@ -3,6 +3,7 @@
 #include "simulation.hpp"
 #include "image_source.hpp"
 #include "communication_tools.hpp"
+#include "send_data.hpp"
 #include "list_item.hpp"
 #include "logic_tools.hpp"
 #include "shared_tools.hpp"
@@ -33,6 +34,7 @@ constexpr Classification classifications[] = {
     {"visionpro.sim.deliver", ToolMaturity::Demo},
     {"visionpro.sim.call_count", ToolMaturity::Demo},
     {"visionpro.tcp.send", ToolMaturity::Experimental},
+    {"visionpro.communication.send_data", ToolMaturity::Production},
     {"visionpro.tcp.receive", ToolMaturity::Experimental},
     {"visionpro.plc.read", ToolMaturity::Experimental},
     {"visionpro.plc.write", ToolMaturity::Experimental},
@@ -95,6 +97,7 @@ core::Result<core::ToolRegistry> make_tool_registry()
 {
     auto registrations = tools::simulation_registrations();
     registrations.push_back(tools::image_source_registration());
+    registrations.push_back(tools::send_data::registration());
     for (auto& registration : tools::communication_registrations()) { registrations.push_back(std::move(registration)); }
     for (auto& registration : tools::logic_registrations()) { registrations.push_back(std::move(registration)); }
     for (auto& registration : tools::shared_registrations()) { registrations.push_back(std::move(registration)); }

@@ -4,6 +4,8 @@
 #include "condition_editor.hpp"
 #include "branch_editor.hpp"
 #include "formatting_editor.hpp"
+#include "send_data_editor.hpp"
+#include <QPlainTextEdit>
 #include "collapsible_form.hpp"
 #include "image_source_fields.hpp"
 #include "image_output_settings.hpp"
@@ -761,14 +763,15 @@ std::optional<ConfigValue> edit_constant(QWidget* owner, const RoiEditContext& c
             }
             return {};
         }
-        if (type.element_type()->kind() != TypeKind::Int64) {
+        const bool real_list = type.element_type()->kind() == TypeKind::Float64;
+        if (!real_list && type.element_type()->kind() != TypeKind::Int64) {
             warn(owner, QStringLiteral("Choose a typed source for this list."));
             return std::nullopt;
         }
         QInputDialog dialog(owner);
         dialog.setObjectName(QStringLiteral("integerListEditor"));
-        dialog.setWindowTitle(QStringLiteral("Integer list"));
-        dialog.setLabelText(QStringLiteral("Comma-separated Int64 values in order (empty list: [])"));
+        dialog.setWindowTitle(real_list ? QObject::tr("浮点数列表") : QStringLiteral("Integer list"));
+        dialog.setLabelText(real_list ? QObject::tr("按顺序输入浮点数，以逗号分隔；空数组填 []。") : QStringLiteral("Comma-separated Int64 values in order (empty list: [])"));
         dialog.setTextValue(prior ? constant_text(*prior) : QStringLiteral("[]"));
         while (dialog.exec() == QDialog::Accepted) {
             auto text = dialog.textValue().trimmed();
@@ -777,13 +780,20 @@ std::optional<ConfigValue> edit_constant(QWidget* owner, const RoiEditContext& c
             bool valid = true;
             if (!text.isEmpty()) {
                 for (const auto& token : text.split(u',')) {
+                    if (real_list) {
+                        const auto real = ConfigValue::real(token.trimmed().toDouble(&valid));
+                        const auto* item = std::get_if<ConfigValue>(&real);
+                        if (!valid || !item) { valid = false; break; }
+                        elements.push_back(*item);
+                        continue;
+                    }
                     const auto value = token.trimmed().toLongLong(&valid);
                     if (!valid) { break; }
                     elements.push_back(ConfigValue::integer(value));
                 }
             }
-            if (valid) { return constant_result(owner, ConfigValue::list(DataType::integer(), elements)); }
-            warn(&dialog, QStringLiteral("Each comma-separated item must be a signed 64-bit integer."));
+            if (valid) { return constant_result(owner, ConfigValue::list(*type.element_type(), elements)); }
+            warn(&dialog, real_list ? QObject::tr("每一项都必须是有限浮点数。") : QStringLiteral("Each comma-separated item must be a signed 64-bit integer."));
         }
         return std::nullopt;
     }
@@ -1036,7 +1046,7 @@ std::optional<BindingEdit> subscribe(QWidget* owner, const RoiEditContext& conte
     const bool append = target.binding.cardinality == BindingCardinality::MultipleSources;
     const auto* prior = !append && existing && existing->sources.size() == 1 ? &existing->sources.front() : nullptr;
     auto availability = existing ? existing->availability : AvailabilityPolicy{};
-    if (!existing && target.binding.required_absence_reason) { availability.accepted_absence = {*target.binding.required_absence_reason}; }
+    if (!existing && target.binding.required_absence) { availability.accepted_absence = *target.binding.required_absence; }
     const auto choices = [&](const BindingSource* current) {
         Choices<TypedSource> result;
         for (auto kind : target.binding.allowed_sources) {
@@ -2608,6 +2618,108 @@ void choose_condition_source(const InspectorContext& context, WorkflowId flow_id
     });
 }
 
+SendDataEditor* send_settings(QVBoxLayout& layout, const InspectorContext& context, const Workflow& flow,
+    const Node& node, QString selection, const std::function<void()>& manage)
+{
+    namespace send = tools::send_data;
+    auto config = send::default_configuration();
+    if (const auto* stored = source_value(node, send::settings_id)) {
+        auto parsed = send::decode(*stored);
+        if (const auto* issue = std::get_if<Diagnostic>(&parsed)) { layout.addWidget(new QLabel(qtext(issue->message))); return nullptr; }
+        config = std::get<send::Configuration>(std::move(parsed));
+    }
+    const auto& solution = context.model.draft();
+    SendDraft state{config, std::get<ToolConfiguration>(node.configuration).shared_targets};
+    const auto slot = source_key<SchemaId>("endpoint");
+    const auto resource = std::ranges::find(node.resources, slot, &NodeResourceBinding::slot);
+    if (resource != node.resources.end()) { state.endpoint = resource->resource; }
+    std::map<InputId, QString> sources;
+    for (const auto& binding : node.bindings) {
+        const auto* input = std::get_if<InputId>(&binding.target);
+        if (!input || binding.sources.size() != 1) { continue; }
+        const auto* output = std::get_if<OutputReference>(&binding.sources.front());
+        sources.emplace(*input, output ? output_field_label({solution, context.registry, &flow, &node}, *output)
+                                      : source_text(solution, binding.sources.front()));
+    }
+    const auto save = [context, flow_id = flow.id, node_id = node.id, config, slot](const SendDraft& next) {
+        if (context.refresh_pending) { return; }
+        context.edit_node(flow_id, node_id, QObject::tr("编辑发送数据"), [&](Solution&, Workflow&, Node& draft) -> Check {
+            auto encoded = send::encode(next.settings);
+            if (const auto* issue = std::get_if<Diagnostic>(&encoded)) { return *issue; }
+            set_source_value(draft, send::settings_id, std::get<ConfigValue>(std::move(encoded)));
+            std::get<ToolConfiguration>(draft.configuration).shared_targets = next.targets;
+            std::erase_if(draft.resources, [&](const auto& item) { return item.slot == slot; });
+            if (next.endpoint) { draft.resources.push_back({slot, *next.endpoint}); }
+            for (const auto& old : config.rows) {
+                const auto found = std::ranges::find(next.settings.rows, old.id, &send::Row::id);
+                if (found == next.settings.rows.end() || found->type != old.type || found->optional != old.optional
+                    || config.destination != next.settings.destination) { replace_binding(draft, old.id, {}); }
+            }
+            if (!next.settings.explicit_correlation) { replace_binding(draft, source_key<InputId>("correlation"), {}); }
+            for (auto& binding : draft.bindings) {
+                const auto* id = std::get_if<InputId>(&binding.target);
+                if (id && std::ranges::find(next.settings.rows, *id, &send::Row::id) != next.settings.rows.end()) {
+                    binding.availability.accepted_absence = send::accepted_absence(next.settings.ignore_invalid);
+                }
+            }
+            return std::monostate{};
+        });
+    };
+    const auto source = [context, flow_id = flow.id, node_id = node.id, config](InputId input, bool constant) {
+        if (context.refresh_pending) { return; }
+        const auto& solution = context.model.draft();
+        const auto* flow = find_workflow(solution, flow_id);
+        const auto* node = flow ? find_node(*flow, node_id) : nullptr;
+        if (!node) { return; }
+        auto next = config;
+        const auto row = std::ranges::find(next.rows, input, &send::Row::id);
+        const bool key = row == next.rows.end();
+        const auto type = key ? DataType::string() : row->type;
+        const auto binding = std::ranges::find(node->bindings, BindingTarget{input}, &Binding::target);
+        const auto* prior = binding != node->bindings.end() && binding->sources.size() == 1 ? &binding->sources.front() : nullptr;
+        const AvailabilityPolicy policy{key ? std::vector<MissingReason>{} : send::accepted_absence(next.ignore_invalid)};
+        std::optional<TypedSource> selected;
+        if (constant) {
+            const auto value = edit_constant(context.owner, {solution, context.registry, flow, node}, type,
+                prior ? std::get_if<ConfigValue>(prior) : nullptr, QObject::tr("发送常量"));
+            if (value) { selected = TypedSource{*value, type, {}}; }
+        } else {
+            const auto choices = [&](const BindingSource* previous) {
+                constexpr std::array kinds{BindingSourceKind::PublicInput, BindingSourceKind::RunOutput, BindingSourceKind::GlobalRead};
+                auto available = subscription_sources(context, *flow, node_id, previous, kinds, policy);
+                for (auto& [label, entry] : available) {
+                    if (const auto* output = std::get_if<OutputReference>(&entry.source)) {
+                        label = output_field_label({solution, context.registry, flow, node}, *output);
+                    } else if (const auto* variable = std::get_if<GlobalReference>(&entry.source)) {
+                        label = variable_label(solution, variable->variable);
+                    } else { label = source_text(solution, entry.source); }
+                }
+                return available;
+            };
+            selected = choose_reference(context.owner, choices(prior), prior,
+                [&](BindingSourceKind, const DataType& candidate, const ValueSemantics&) -> Check {
+                    if (candidate == type || (!key && candidate == DataType::optional(type))) { return std::monostate{}; }
+                    return error(ErrorCode::TypeMismatch, "请选择与发送项输入类型相符的来源。");
+                }, index_picker(choices), &solution);
+        }
+        if (!selected) { return; }
+        if (!key) { row->optional = selected->type.kind() == TypeKind::Optional; }
+        context.edit_node(flow_id, node_id, QObject::tr("设置发送来源"), [&](Solution& candidate, Workflow& workflow, Node& draft) -> Check {
+            auto encoded = send::encode(next);
+            if (const auto* issue = std::get_if<Diagnostic>(&encoded)) { return *issue; }
+            set_source_value(draft, send::settings_id, std::get<ConfigValue>(std::move(encoded)));
+            replace_binding(draft, input, Binding{input, {selected->source}, BindingCardinality::SingleSource,
+                key ? ConversionKind::Exact : ConversionKind::WrapOptional, policy});
+            return validate_edited_binding(candidate, workflow, draft, input, context.registry.descriptors());
+        });
+    };
+    const auto tool = specialize_tool(*metadata(context.registry, node), node);
+    auto* editor = new SendDataEditor(std::move(state), solution, std::move(sources), send_constant_inputs(node, tool),
+        std::move(selection), save, source, manage, layout.parentWidget());
+    layout.addWidget(editor);
+    return editor;
+}
+
 FormattingEditor* formatting_settings(QVBoxLayout& layout, const InspectorContext& context,
     const Workflow& flow, const Node& node, FormatSelection selection)
 {
@@ -3854,9 +3966,9 @@ QString output_field_label(const RoiEditContext& context, const workflow::Output
 }
 
 EditorInspector::EditorInspector(ControlGraphModel& model, ControlScene& scene, const core::ToolRegistry& registry,
-    QWidget* parent, HashFile hash_file, std::function<void()> camera_manager)
+    QWidget* parent, HashFile hash_file, std::function<void()> camera_manager, std::function<void()> resource_manager)
     : QWidget(parent), model_(model), scene_(scene), registry_(registry), hash_file_(std::move(hash_file)),
-      camera_manager_(std::move(camera_manager)), scroll_(new QScrollArea(this))
+      camera_manager_(std::move(camera_manager)), resource_manager_(std::move(resource_manager)), scroll_(new QScrollArea(this))
 {
     auto* layout = new QVBoxLayout(this);
     layout->setContentsMargins(0, 0, 0, 0);
@@ -3947,11 +4059,25 @@ void EditorInspector::set_format_preview_inputs(FormatPreviewInputs inputs)
 {
     format_preview_inputs_ = std::move(inputs);
     auto* editor = scroll_->widget() ? scroll_->widget()->findChild<FormattingEditor*>() : nullptr;
-    if (!editor || !displayed_node_) { return; }
+    auto* send = scroll_->widget() ? scroll_->widget()->findChild<SendDataEditor*>() : nullptr;
+    if ((!editor && !send) || !displayed_node_) { return; }
     const auto flow_id = pinned_ ? std::optional{pinned_->workflow} : model_.workflow_id();
     const auto* flow = flow_id ? find_workflow(model_.draft(), *flow_id) : nullptr;
     const auto* node = flow ? find_node(*flow, *displayed_node_) : nullptr;
-    editor->set_preview_inputs(node && format_preview_inputs_ ? format_preview_inputs_(*flow, *node) : std::vector<FixedToolInput>{});
+    auto values = node && format_preview_inputs_ ? format_preview_inputs_(*flow, *node) : std::vector<FixedToolInput>{};
+    if (editor) { editor->set_preview_inputs(std::move(values)); }
+    else { send->set_preview_inputs(std::move(values)); }
+}
+
+void EditorInspector::set_send_result(std::optional<NodeId> node, QString text, std::optional<DataValue> payload)
+{
+    send_result_node_ = node;
+    send_result_text_ = std::move(text);
+    send_result_payload_ = std::move(payload);
+    auto* bytes = scroll_->widget() ? scroll_->widget()->findChild<QPushButton*>("sendResultBytes") : nullptr;
+    if (bytes) { bytes->setVisible(displayed_node_ == node && send_result_payload_.has_value()); }
+    auto* result = scroll_->widget() ? scroll_->widget()->findChild<QPlainTextEdit*>("sendResult") : nullptr;
+    if (result) { result->setPlainText(displayed_node_ == node && !send_result_text_.isEmpty() ? send_result_text_ : tr("暂无本模块的调用回执")); }
 }
 
 void EditorInspector::refresh()
@@ -3965,8 +4091,10 @@ void EditorInspector::refresh()
     const bool same_node = node_id && displayed_node_ == node_id;
     QString selected_route;
     FormatSelection format_selection;
+    QString send_selection;
     if (same_node && scroll_->widget()) {
         if (const auto* format = scroll_->widget()->findChild<FormattingEditor*>()) { format_selection = format->selection(); }
+        if (const auto* send = scroll_->widget()->findChild<SendDataEditor*>()) { send_selection = send->selected_row(); }
         const auto* routes = scroll_->widget()->findChild<QTreeWidget*>("branchRoutes");
         if (routes) {
             selected_route = routes->property("selectedRoute").toString();
@@ -4016,6 +4144,7 @@ void EditorInspector::refresh()
             const bool blob = is_blob_analysis(node) && metadata(registry_, *node);
             const bool condition = is_condition_detection(node) && metadata(registry_, *node);
             const bool branch = is_integer_branch(node) && metadata(registry_, *node);
+            const bool sending = is_send_data(node) && metadata(registry_, *node);
             const bool formatting = is_formatting(node) && metadata(registry_, *node);
             const auto source_type = source ? source_enum(*node, "source_type", "Local") : std::string_view{};
             const bool threshold_display = threshold && source_enum(*node, "method", "Hard") != "Legacy";
@@ -4025,7 +4154,7 @@ void EditorInspector::refresh()
             QStringList page_titles{tr("基本参数")};
             bool output_help = false;
             if (output) { page_titles << tr("渲染参数") << tr("渲染设置"); }
-            else if (condition) { page_titles << tr("结果显示"); }
+            else if (condition || sending) { page_titles << tr("结果显示"); }
             else if (threshold || blob) {
                 page_titles << tr("运行参数");
                 if (threshold_display || blob) { page_titles << tr("结果显示"); }
@@ -4070,7 +4199,7 @@ void EditorInspector::refresh()
                 pages->setCurrentIndex(tabs_->currentIndex());
                 connect(tabs_, &QTabBar::currentChanged, pages, &QStackedWidget::setCurrentIndex);
             }
-            if (!source && !output && !threshold && !blob && !condition && !branch && !formatting) { node_properties(*basic, context, *flow, *node, settings); }
+            if (!source && !output && !threshold && !blob && !condition && !branch && !formatting && !sending) { node_properties(*basic, context, *flow, *node, settings); }
             if (const auto* configuration = std::get_if<GroupConfiguration>(&node->configuration)) {
                 if (!configuration->interface.inputs.empty()) {
                     auto* group = section(*basic, tr("输入"));
@@ -4083,6 +4212,22 @@ void EditorInspector::refresh()
                 boundary_controls(*basic, context, *flow, node->id);
             } else if (output) {
                 output_settings(*basic,*settings,*layers,context,*flow,*node,*metadata(registry_,*node));
+            } else if (sending) {
+                if (auto* editor = send_settings(*basic, context, *flow, *node, send_selection, resource_manager_)) {
+                    editor->set_preview_inputs(format_preview_inputs_ ? format_preview_inputs_(*flow, *node) : std::vector<FixedToolInput>{});
+                }
+                auto* result = new QPlainTextEdit(settings->parentWidget());
+                result->setReadOnly(true);
+                result->setAccessibleName(tr("所选调用的发送回执"));
+                result->setObjectName("sendResult");
+                result->setPlainText(send_result_node_ == node->id && !send_result_text_.isEmpty() ? send_result_text_ : tr("暂无本模块的调用回执"));
+                settings->addWidget(result);
+                auto* bytes = action(settings->parentWidget(), tr("查看完整字节…"), "sendResultBytes", [this] {
+                    if (displayed_node_ == send_result_node_ && send_result_payload_) { show_binary(this, *send_result_payload_); }
+                });
+                bytes->setVisible(send_result_node_ == node->id && send_result_payload_.has_value());
+                settings->addWidget(bytes);
+                node_properties(*basic, context, *flow, *node);
             } else if (formatting) {
                 if (auto* editor = formatting_settings(*basic, context, *flow, *node, format_selection)) {
                     editor->set_preview_inputs(format_preview_inputs_ ? format_preview_inputs_(*flow, *node) : std::vector<FixedToolInput>{});

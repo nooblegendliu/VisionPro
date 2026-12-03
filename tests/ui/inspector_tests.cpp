@@ -12,6 +12,7 @@
 
 #include <simulation.hpp>
 #include <visionpro/core/id_factory.hpp>
+#include <visionpro/core/shared_data.hpp>
 #include <visionpro/core/runtime_id_factory.hpp>
 #include <visionpro/core/schema_id_factory.hpp>
 #include <visionpro/infrastructure/camera.hpp>
@@ -212,6 +213,7 @@ private Q_SLOTS:
     void edits_and_subscribes_condition_rows();
     void edits_integer_branch_routes();
     void edits_previews_and_reopens_formatting_rules();
+    void edits_and_reopens_send_node();
     void preserves_full_width_values_and_defaults();
     void locates_diagnostic_field_data();
     void locates_diagnostic_field();
@@ -811,6 +813,118 @@ void InspectorTests::edits_previews_and_reopens_formatting_rules()
     reopened.findChild<QAction*>("runWorkflow")->trigger();
     QTRY_VERIFY(second->can_start() && second->runs().size() == 1);
     QCOMPARE(raw(result_for(second->runs().front(), formatter)), raw(first));
+}
+
+void InspectorTests::edits_and_reopens_send_node()
+{
+    const auto catalog = take(app::make_tool_registry());
+    const auto producer = take(IdFactory::generate<NodeId>()), sender = take(IdFactory::generate<NodeId>());
+    const auto x = take(IdFactory::generate<VariableId>()), y = take(IdFactory::generate<VariableId>());
+    Workflow flow{take(IdFactory::generate<WorkflowId>()), "发送", {key<SchemaId>("test.send.edit"), 1},
+        {{producer, "实测", ToolConfiguration{key<ToolTypeId>("visionpro.sim.add"), 1},
+             {{key<InputId>("left"), {ConfigValue::integer(40)}}, {key<InputId>("right"), {ConfigValue::integer(2)}}}},
+         {sender, "发送", ToolConfiguration{key<ToolTypeId>("visionpro.communication.send_data"), 1}}},
+        {{take(IdFactory::generate<ControlLinkId>()), producer, {}, sender}}, {}, {producer}};
+    Solution draft{take(IdFactory::generate<SolutionId>()), "Send", infrastructure::solution_format_version, 1, {flow}};
+    draft.variables = {{x, "X", DataType::integer(), ConfigValue::integer(0)}, {y, "Y", DataType::integer(), ConfigValue::integer(0)}};
+    EditorWindow window(draft, catalog);
+    window.show();
+    auto& canvas = scene(window);
+    QVERIFY(canvas.reveal_node(sender));
+    auto& inspector = properties(window);
+    const auto sync = [&] { QCoreApplication::processEvents(); inspector.refresh(); };
+    const auto button = [&](const char* name) { return inspector.findChild<QPushButton*>(name); };
+    const auto rows = [&] { return inspector.findChild<QTreeWidget*>("sendRows"); };
+    const auto node = [&]() -> const Node& { return *find_node(window.draft().workflows.front(), sender); };
+    const auto targets = [&] { return std::get<ToolConfiguration>(node().configuration).shared_targets; };
+    const auto read = [&](RunController* controller, VariableId target) {
+        auto preview = take(controller->shared_preview());
+        return take(preview.value().data->read(target));
+    };
+    auto* controller = window.findChild<RunController*>();
+    auto* destination = inspector.findChild<QComboBox*>("sendDestination");
+    QVERIFY(destination);
+    destination->setCurrentText(QStringLiteral("全局变量")); sync();
+    button("sendRowAdd")->click(); sync();
+    QCOMPARE(targets(), std::vector<SharedTargetId>{x});
+    const auto subscribe = exercise_dialog(inspector, *button("sendSubscribe"), {[](QDialog& dialog) -> QPushButton* {
+        auto* tree = dialog.findChild<QTreeWidget*>("bindingResultTree");
+        if (!tree) { return nullptr; }
+        for (auto* producer : tree->findItems(QStringLiteral("实测"), Qt::MatchContains | Qt::MatchRecursive)) {
+            if (producer->childCount()) { tree->setCurrentItem(producer->child(0)); return accept_button(dialog); }
+        }
+        return nullptr;
+    }});
+    QVERIFY2(subscribe.isEmpty(), qPrintable(subscribe));
+    sync();
+    const auto x_source = rows()->topLevelItem(0)->data(0, Qt::UserRole).toString();
+    button("sendRowAdd")->click(); sync();
+    rows()->setCurrentItem(rows()->topLevelItem(1));
+    const auto constant = exercise_dialog(inspector, *button("sendConstant"), {[](QDialog& dialog) -> QPushButton* {
+        auto* value = qobject_cast<QInputDialog*>(&dialog);
+        if (!value) { return nullptr; }
+        value->setTextValue("7");
+        return accept_button(dialog);
+    }});
+    QVERIFY2(constant.isEmpty(), qPrintable(constant)); sync();
+    rows()->setCurrentItem(rows()->topLevelItem(1));
+    auto& undo = canvas.undoStack();
+    const int before = undo.index();
+    button("sendRowUp")->click(); sync();
+    QCOMPARE(undo.index(), before + 1);
+    QCOMPARE(targets(), (std::vector<SharedTargetId>{y, x}));
+    QCOMPARE(rows()->topLevelItem(1)->data(0, Qt::UserRole).toString(), x_source);
+    undo.undo(); sync();
+    QCOMPARE(targets(), (std::vector<SharedTargetId>{x, y}));
+    undo.redo(); sync();
+    QVERIFY(controller->runs().empty());
+    window.findChild<QAction*>("runWorkflow")->trigger();
+    QTRY_VERIFY(controller->can_start() && controller->runs().size() == 1);
+    QCOMPARE(read(controller, x).current_value, DataValue::integer(42));
+    QCOMPARE(read(controller, y).current_value, DataValue::integer(7));
+    const auto result = [&] { return inspector.findChild<QPlainTextEdit*>("sendResult")->toPlainText(); };
+    QTRY_VERIFY(result().contains(QStringLiteral("已更新")));
+    const auto historical = result();
+    inspector.findChild<QComboBox*>("sendDestination")->setCurrentText(QStringLiteral("数据队列")); sync();
+    QCOMPARE(result(), historical);
+    QCOMPARE(read(controller, x).revision, 1ULL);
+    QCOMPARE(read(controller, y).revision, 1ULL);
+    undo.undo(); sync();
+    QTemporaryDir temporary;
+    const auto path = std::filesystem::path(temporary.path().toStdWString()) / L"send";
+    window.transfer_document(path, infrastructure::SolutionTransfer::SaveAs);
+    QTRY_VERIFY(!window.file_busy() && std::filesystem::exists(path / "solution.json"));
+    EditorWindow reopened(canvas_example(), catalog);
+    reopened.open_document(path);
+    QTRY_VERIFY(!reopened.file_busy() && reopened.draft().id == draft.id);
+    auto* second = reopened.findChild<RunController*>();
+    reopened.findChild<QAction*>("runWorkflow")->trigger();
+    QTRY_VERIFY(second->can_start() && second->runs().size() == 1);
+    QCOMPARE(read(second, x).current_value, DataValue::integer(42));
+    QCOMPARE(read(second, y).current_value, DataValue::integer(7));
+    reopened.show();
+    QVERIFY(scene(reopened).reveal_node(sender));
+    auto& reopened_inspector = properties(reopened);
+    const auto manual = exercise_dialog(reopened_inspector, *reopened.findChild<QPushButton*>("debugConfiguredNode"), {
+        [&](QDialog& dialog) -> QPushButton* {
+            auto* value = dialog.findChild<QLineEdit*>("runInputValue." + x_source);
+            if (!value) { return nullptr; }
+            value->setText("101");
+            return accept_button(dialog);
+        }});
+    QVERIFY2(manual.isEmpty(), qPrintable(manual));
+    QTRY_VERIFY(second->can_start() && second->runs().size() == 2);
+    QCOMPARE(read(second, x).current_value, DataValue::integer(101));
+    QCOMPARE(read(second, y).revision, 2ULL);
+    auto* history = reopened.findChild<QTreeWidget*>("moduleHistoryTable");
+    QTRY_VERIFY(history && history->topLevelItemCount() == 2);
+    const auto receipt = [&] { return reopened_inspector.findChild<QPlainTextEdit*>("sendResult")->toPlainText(); };
+    QTRY_VERIFY(receipt().contains(QStringLiteral("X · 101")));
+    history->setCurrentItem(history->topLevelItem(1));
+    QTRY_VERIFY(!reopened.findChild<QCheckBox*>("followLatest")->isChecked() && receipt().contains(QStringLiteral("X · 42")));
+    QVERIFY(!receipt().contains(QStringLiteral("X · 101")));
+    QCOMPARE(read(second, x).current_value, DataValue::integer(101));
+    QCOMPARE(read(second, x).revision, 2ULL);
 }
 
 void InspectorTests::edits_integer_branch_routes()
