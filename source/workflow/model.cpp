@@ -6,6 +6,7 @@
 #include <cmath>
 #include <map>
 #include <set>
+#include <tuple>
 #include <type_traits>
 
 namespace visionpro::workflow {
@@ -548,6 +549,21 @@ Check detail::validate_layouts(const Solution& solution)
                     result.location.workflow = layout.workflow;
                     result.location.node = placement.node;
                     return result;
+                }
+            }
+            if (placement.upstream_display) {
+                std::set<std::tuple<core::NodeId, core::OutputId, core::SchemaId>> items;
+                for (const auto& entry : *placement.upstream_display) {
+                    const auto& ref = entry.source;
+                    const auto* port = std::get_if<core::OutputId>(&ref.output);
+                    if (!port || !ref.selector.empty() || ref.workflow != layout.workflow || ref.node == placement.node
+                        || !find_node(*workflow, ref.node) || (entry.style && !entry.style->valid())
+                        || !items.emplace(ref.node, *port, entry.item).second) {
+                        auto result = error(core::ErrorCode::InvalidModel, "An upstream display item needs a unique source output and a valid style.");
+                        result.location.node = placement.node;
+                        result.location.workflow = layout.workflow;
+                        return result;
+                    }
                 }
             }
             if (placement.condition_display) {

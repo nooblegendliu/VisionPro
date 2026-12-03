@@ -465,6 +465,7 @@ void apply_semantic_edits(EditorWindow& window, const json& workflows)
     reveal(single, single.at("judge_node_id"));
     drive_dialog(window, "editBinding", QStringLiteral("value"), {set_source, source_kind(QStringLiteral("节点输出")),
         [](QDialog& dialog) -> QPushButton* {
+            if (auto* toggle = dialog.findChild<QPushButton*>("advancedBindingPath")) { toggle->setChecked(true); }
             auto* source = dialog.findChild<QComboBox*>(QStringLiteral("bindingSource"));
             auto* selector = dialog.findChild<QLineEdit*>(QStringLiteral("bindingSelector"));
             if (!source || !selector) { return nullptr; }

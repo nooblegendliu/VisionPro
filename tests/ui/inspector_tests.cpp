@@ -4,6 +4,7 @@
 #include "editor_window.hpp"
 #include "image_archive_dialogs.hpp"
 #include "image_source_fields.hpp"
+#include "image_view.hpp"
 #include "integer_branch.hpp"
 #include "formatting.hpp"
 #include "run_controller.hpp"
@@ -61,6 +62,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <functional>
 #include <initializer_list>
 #include <limits>
@@ -152,6 +154,12 @@ bool select_choice(QComboBox& combo, const QString& label, bool partial = false)
 
 using DialogStep = std::function<QPushButton*(QDialog&)>;
 
+QComboBox* advanced_binding_source(QDialog& dialog)
+{
+    if (auto* toggle = dialog.findChild<QPushButton*>("advancedBindingPath")) { toggle->setChecked(true); }
+    return dialog.findChild<QComboBox*>("bindingSource");
+}
+
 QString exercise_dialog(QWidget& inspector, QPushButton& start, std::initializer_list<DialogStep> steps,
     Qt::Key final_key = Qt::Key_unknown)
 {
@@ -199,6 +207,8 @@ private Q_SLOTS:
     void edits_threshold_inline_then_binds_output();
     void configures_binarization_methods_and_default_roi();
     void configures_blob_analysis();
+    void subscribes_to_blob_centroid_from_result_tree();
+    void reopens_feature_roi_and_display_configuration();
     void edits_and_subscribes_condition_rows();
     void edits_integer_branch_routes();
     void edits_previews_and_reopens_formatting_rules();
@@ -473,9 +483,9 @@ void InspectorTests::edits_threshold_inline_then_binds_output()
     auto& flow = draft.workflows.front();
     const auto producer = node_named(flow, "Reference").id;
     const auto merge = std::ranges::find(flow.nodes, std::string{"Merge"}, &Node::name);
-    const auto target = key<ParameterId>("threshold");
+    const auto target = key<ParameterId>("low_threshold");
     const auto consumer = merge->id;
-    merge->configuration = ToolConfiguration{type, 1};
+    merge->configuration = ToolConfiguration{type, tools.find_descriptor(type)->config_version};
     merge->bindings = {{target, {ConfigValue::integer(128)}}};
     ControlGraphModel model(draft, flow.id, tools);
     ControlScene canvas(model);
@@ -483,7 +493,9 @@ void InspectorTests::edits_threshold_inline_then_binds_output()
     inspector.resize(400, 400);
     inspector.show();
     QVERIFY(canvas.reveal_node(consumer));
-    const auto spin = [&] { return constant_editor<QSpinBox>(inspector, QStringLiteral("threshold")); };
+    QTRY_VERIFY(inspector.findChild<QTabBar*>("moduleConfigTabs") && binding_button(inspector, "low_threshold"));
+    inspector.findChild<QTabBar*>("moduleConfigTabs")->setCurrentIndex(1);
+    const auto spin = [&] { return constant_editor<QSpinBox>(inspector, QStringLiteral("low_threshold")); };
     const auto source = [&]() -> const BindingSource& {
         const auto* node = find_node(model.draft().workflows.front(), consumer);
         return std::ranges::find(node->bindings, BindingTarget{target}, &Binding::target)->sources.front();
@@ -500,19 +512,20 @@ void InspectorTests::edits_threshold_inline_then_binds_output()
     canvas.undoStack().undo();
     QCOMPARE(*std::get<ConfigValue>(source()).as_int64(), 128);
     QTRY_COMPARE(spin()->value(), 128);
-    auto* edit = binding_button(inspector, QStringLiteral("threshold"));
-    QVERIFY(edit && edit->text() == QStringLiteral("绑定来源…"));
-    const auto changed = exercise_dialog(inspector, *edit, {
-        [](QDialog& dialog) { return dialog.findChild<QPushButton*>(QStringLiteral("setBindingSource")); },
-        [](QDialog& dialog) -> QPushButton* {
-            auto* choices = dialog.findChild<QComboBox*>(QStringLiteral("choice"));
-            return choices && select_choice(*choices, QStringLiteral("节点输出")) ? accept_button(dialog) : nullptr;
-        },
-        [](QDialog& dialog) -> QPushButton* {
-            auto* choices = dialog.findChild<QComboBox*>(QStringLiteral("bindingSource"));
-            return choices && select_choice(*choices, QStringLiteral("Reference ["), true) ? accept_button(dialog) : nullptr;
-        },
-        accept_button});
+    auto choices = inspector.findChildren<QPushButton*>("subscribeBinding");
+    const auto edit = std::ranges::find_if(choices, [](auto* b) { return b->property("subscriptionTarget") == QStringLiteral("low_threshold"); });
+    QVERIFY(edit != choices.end());
+    const auto changed = exercise_dialog(inspector, **edit, {[](QDialog& dialog) -> QPushButton* {
+        auto* tree = dialog.findChild<QTreeWidget*>("bindingResultTree");
+        if (!tree) { return nullptr; }
+        for (auto* item : tree->findItems("Value", Qt::MatchExactly | Qt::MatchRecursive)) {
+            if (item->parent() && item->parent()->text(0).startsWith(QStringLiteral("Reference ["))) {
+                tree->setCurrentItem(item);
+                return accept_button(dialog);
+            }
+        }
+        return nullptr;
+    }});
     QVERIFY2(changed.isEmpty(), qPrintable(changed));
     const auto* output = std::get_if<OutputReference>(&source());
     QVERIFY(output && output->node == producer && std::get<OutputId>(output->output) == key<OutputId>("value"));
@@ -658,7 +671,7 @@ void InspectorTests::configures_binarization_methods_and_default_roi()
     QVERIFY(subscribe && subscribe->isVisible());
     const auto picked = exercise_dialog(inspector, *subscribe, {
         [](QDialog& dialog) -> QPushButton* {
-            auto* outputs = dialog.findChild<QComboBox*>("bindingSource");
+            auto* outputs = advanced_binding_source(dialog);
             auto* path = dialog.findChild<QLineEdit*>("bindingSelector");
             if (!outputs || !path || !select_choice(*outputs, QStringLiteral("检测区域"), true)) { return nullptr; }
             path->setText("center/x");
@@ -740,7 +753,7 @@ void InspectorTests::edits_previews_and_reopens_formatting_rules()
     QVERIFY(inspector.findChild<QLabel*>("formatPreviewState")->text().contains(QStringLiteral("待输入")));
     const auto subscribe = [&](const QString& label) {
         return exercise_dialog(inspector, *button("formatRuleSubscribe"), {[&](QDialog& dialog) -> QPushButton* {
-            auto* source = dialog.findChild<QComboBox*>("bindingSource");
+            auto* source = advanced_binding_source(dialog);
             return source && select_choice(*source, label, true) ? accept_button(dialog) : nullptr;
         }});
     };
@@ -860,7 +873,7 @@ void InspectorTests::edits_integer_branch_routes()
             return kind && select_choice(*kind, QStringLiteral("公开输入")) ? accept_button(dialog) : nullptr;
         },
         [](QDialog& dialog) -> QPushButton* {
-            auto* input = dialog.findChild<QComboBox*>("bindingSource");
+            auto* input = advanced_binding_source(dialog);
             auto* path = dialog.findChild<QLineEdit*>("bindingSelector");
             if (!input || !path || !select_choice(*input, QStringLiteral("工件测量"), true)) { return nullptr; }
             path->setText("0/count");
@@ -1025,7 +1038,7 @@ void InspectorTests::edits_and_subscribes_condition_rows()
     };
     const auto subscribe = [&](const QString& name, const QString& path) {
         return exercise_dialog(inspector, *inspector.findChild<QPushButton*>("conditionSubscribe"), {[&](QDialog& dialog) {
-            auto* source = dialog.findChild<QComboBox*>("bindingSource");
+            auto* source = advanced_binding_source(dialog);
             if (!source || !select_choice(*source, name, true)) { return static_cast<QPushButton*>(nullptr); }
             dialog.findChild<QLineEdit*>("bindingSelector")->setText(path);
             return accept_button(dialog);
@@ -1090,6 +1103,189 @@ void InspectorTests::edits_and_subscribes_condition_rows()
     check->click();
     const auto* placement = find_placement(model.draft(), flow_id, node_id);
     QVERIFY(placement && placement->condition_display && !placement->condition_display->text.visible);
+}
+
+void InspectorTests::reopens_feature_roi_and_display_configuration()
+{
+    auto tools = take(app::make_tool_registry());
+    const auto blob_type = key<ToolTypeId>("visionpro.locate.blob_analysis");
+    const auto threshold_type = key<ToolTypeId>("visionpro.image.threshold");
+    if (!tools.find_descriptor(blob_type) || !tools.find_descriptor(threshold_type)) { QSKIP("Requires OpenCV."); }
+    const auto flow = take(IdFactory::generate<WorkflowId>());
+    const auto blob = take(IdFactory::generate<NodeId>()), threshold = take(IdFactory::generate<NodeId>());
+    const auto frame = key<CoordinateSystemId>("camera");
+    const auto image = key<InputId>("image");
+    const Binding image_binding{image, {ScopedInputReference{flow, {}, image, {}}}};
+    InputDescriptor port{image, "输入图像", DataType::image()};
+    port.binding.allowed_sources = {BindingSourceKind::PublicInput};
+    RegionDefinition region{take(IdFactory::generate<RegionId>()), frame, MeasurementUnit::Pixel,
+        RegionPrimitive{frame, MeasurementUnit::Pixel, FullImageRegion{}}, {}};
+    Binding roi{key<ParameterId>("roi"), {take(ConfigValue::region2d(region))}};
+    Workflow graph{flow, "特征检测", {key<SchemaId>("test.feature_roi"), 1, {port}},
+        {{blob, "查找目标", ToolConfiguration{blob_type, tools.find_descriptor(blob_type)->config_version}, {image_binding}},
+         {threshold, "检测目标区域", ToolConfiguration{threshold_type, tools.find_descriptor(threshold_type)->config_version},
+            {image_binding, roi}}}, {{take(IdFactory::generate<ControlLinkId>()), blob, {}, threshold}}, {}, {blob}};
+    Solution draft{take(IdFactory::generate<SolutionId>()), "配置往返", 1, 1, {graph}};
+    draft.coordinates.push_back({frame, CoordinateKind::Image, MeasurementUnit::Pixel, {0,0}, {1,0}, {0,-1}, Handedness::LeftHanded});
+    ControlGraphModel model(std::move(draft), flow, tools);
+    ControlScene canvas(model);
+    EditorInspector inspector(model, canvas, tools);
+    inspector.resize(500, 670);
+    inspector.pin(NodeTarget{flow, threshold});
+    std::array<std::byte, 80 * 60> pixels{};
+    inspector.set_preview_image(take(ImageHandle::copy({80,60,80,{PixelDepth::UInt8,ChannelOrder::Mono}}, pixels, frame)));
+    inspector.show();
+    const auto edit = [&] { return inspector.findChild<QPushButton*>("editRegion"); };
+    QVERIFY(edit());
+    auto& undo = canvas.undoStack();
+    const auto config = [&](const Solution& solution) -> const RegionDefinition& {
+        return *source_value(*find_node(*find_workflow(solution, flow), threshold), "roi")->as_region2d();
+    };
+    const int before_drag = undo.index();
+    const auto drawn = exercise_dialog(inspector, *edit(), {[](QDialog& dialog) -> QPushButton* {
+        auto* mode = dialog.findChild<QComboBox*>("roiSource");
+        auto* view = dialog.findChild<ImageView*>("roiImageView");
+        if (!mode || !view || !select_choice(*mode, QStringLiteral("旋转矩形"))) { return nullptr; }
+        dialog.findChild<QLineEdit*>("roiX")->setText("30");
+        dialog.findChild<QLineEdit*>("roiY")->setText("25");
+        dialog.findChild<QLineEdit*>("roiWidth")->setText("20");
+        dialog.findChild<QLineEdit*>("roiHeight")->setText("12");
+        auto* viewport = view->viewport();
+        QTest::mousePress(viewport, Qt::LeftButton, Qt::NoModifier, view->mapFromScene(QPointF(30,25)));
+        QTest::mouseMove(viewport, view->mapFromScene(QPointF(32,26)));
+        QTest::mouseRelease(viewport, Qt::LeftButton, Qt::NoModifier, view->mapFromScene(QPointF(35,28)));
+        QTest::mousePress(viewport, Qt::LeftButton, Qt::NoModifier, view->mapFromScene(QPointF(35,28)));
+        QTest::mouseRelease(viewport, Qt::LeftButton, Qt::NoModifier, view->mapFromScene(QPointF(40,31)));
+        view->setFocus();
+        QTest::keySequence(view, QKeySequence(QKeySequence::Undo));
+        const auto center_x = [&] { return dialog.findChild<QLineEdit*>("roiX")->text().toDouble(); };
+        if (std::abs(center_x() - 35) > 0.5) { return nullptr; }
+        QTest::keySequence(view, QKeySequence(QKeySequence::Redo));
+        if (std::abs(center_x() - 40) > 0.5) { return nullptr; }
+        QTest::keySequence(view, QKeySequence(QKeySequence::Undo));
+        return accept_button(dialog);
+    }});
+    QVERIFY2(drawn.isEmpty(), qPrintable(drawn));
+    QCOMPARE(undo.index(), before_drag + 1);
+    const auto& drawn_box = std::get<RotatedRect>(std::get<RegionPrimitive>(config(model.draft()).source).geometry);
+    QVERIFY(std::abs(drawn_box.center_x - 35) < 0.5 && std::abs(drawn_box.center_y - 28) < 0.5);
+    undo.undo();
+    QCOMPARE(config(model.draft()).source, region.source);
+    undo.redo();
+    QCoreApplication::processEvents();
+    const int initial = undo.index();
+    const auto selected = exercise_dialog(inspector, *edit(), {[](QDialog& dialog) -> QPushButton* {
+        auto* mode = dialog.findChild<QComboBox*>("roiSource");
+        if (!mode || !select_choice(*mode, QStringLiteral("继承区域"))) { return nullptr; }
+        return dialog.findChild<QPushButton*>("roiFeaturePicker");
+    }, [](QDialog& dialog) -> QPushButton* {
+        auto* tree = dialog.findChild<QTreeWidget*>("bindingResultTree");
+        if (!tree) { return nullptr; }
+        const auto fields = tree->findItems(QStringLiteral("旋转框"), Qt::MatchRecursive | Qt::MatchExactly);
+        if (fields.size() != 1) { return nullptr; }
+        tree->setCurrentItem(fields.front());
+        return accept_button(dialog);
+    }, accept_button});
+    QVERIFY2(selected.isEmpty(), qPrintable(selected));
+    QCOMPARE(undo.index(), initial + 1);
+    const auto items = key<OutputId>("items");
+    const InheritedRegion expected{flow, blob, items, frame, MeasurementUnit::Pixel, 0, {},
+        {ElementSelection{0}, FieldSelection{key<FieldId>("rotated_box")}}, RegionInterpretation::RotatedBox};
+    QCOMPARE(std::get<InheritedRegion>(config(model.draft()).source), expected);
+    const UpstreamDisplayItem box{{flow, blob, items, {}}, key<SchemaId>("blob_boxes")};
+    QVERIFY(canvas.edit_upstream_display(flow, threshold, [&](UpstreamDisplay& layers) { layers.push_back(box); }));
+    QVERIFY(canvas.edit_threshold_display(flow, threshold, [](ThresholdDisplay& d) {
+        d.caption = "本轮目标";
+        d.text.visible = true;
+        d.font_size = 21;
+    }));
+    undo.undo();
+    undo.undo();
+    undo.undo();
+    QVERIFY(std::holds_alternative<RegionPrimitive>(config(model.draft()).source));
+    for (int i = 0; i < 3; ++i) { undo.redo(); }
+    QCOMPARE(config(model.draft()).id, region.id);
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const std::filesystem::path path(directory.path().toStdWString());
+    take(infrastructure::write_new_solution(path, model.draft()));
+    const auto document = take(infrastructure::load_solution(path, tools));
+    QVERIFY(document.can_save());
+    const auto& reopened = document.solution();
+    QCOMPARE(std::get<InheritedRegion>(config(reopened).source), expected);
+    QCOMPARE(config(reopened).id, region.id);
+    const auto* node = find_node(*find_workflow(reopened, flow), threshold);
+    QVERIFY(node);
+    const auto input = std::ranges::find(node->bindings, image_binding.target, &Binding::target);
+    QVERIFY(input != node->bindings.end() && input->sources == image_binding.sources);
+    const auto* placement = find_placement(reopened, flow, threshold);
+    QVERIFY(placement && placement->upstream_display == UpstreamDisplay{box} && placement->threshold_display);
+    QCOMPARE(placement->threshold_display->caption, std::string("本轮目标"));
+    QCOMPARE(placement->threshold_display->font_size, 21);
+}
+
+void InspectorTests::subscribes_to_blob_centroid_from_result_tree()
+{
+    using namespace tools::formatting;
+    const auto registry = take(app::make_tool_registry());
+    const auto tool = key<ToolTypeId>("visionpro.locate.blob_analysis");
+    if (!registry.find_descriptor(tool)) { QSKIP("Blob analysis requires OpenCV."); }
+    const auto flow_id = take(IdFactory::generate<WorkflowId>());
+    const auto blob = take(IdFactory::generate<NodeId>()), formatter = take(IdFactory::generate<NodeId>()), later = take(IdFactory::generate<NodeId>());
+    const auto image = key<InputId>("image"), field = key<InputId>("centroid_x");
+    const auto frame = key<CoordinateSystemId>("camera");
+    const std::vector groups{Group{key<SchemaId>("message"), "检测", {{field, Scalar::Real, false, false, {}, take(parse_spec("%.1f"))}}}};
+    const Binding from_image{image, {ScopedInputReference{flow_id, {}, image, {}}}};
+    Workflow flow{flow_id, "检测", {key<SchemaId>("test.blob.selector"), 1, {{image, "图像", DataType::image()}}},
+        {{blob, "上游 Blob", ToolConfiguration{tool, 1}, {from_image}},
+         {formatter, "格式化", ToolConfiguration{key<ToolTypeId>(tool_id), 1}, {{key<ParameterId>("groups"), {take(encode_groups(groups))}}}},
+         {later, "后序 Blob", ToolConfiguration{tool, 1}, {from_image}}},
+        {{take(IdFactory::generate<ControlLinkId>()), blob, {}, formatter}, {take(IdFactory::generate<ControlLinkId>()), formatter, {}, later}},
+        {}, {blob}};
+    Solution draft{take(IdFactory::generate<SolutionId>()), "检测", infrastructure::solution_format_version, 1, {flow},
+        {}, {}, {}, {{frame, CoordinateKind::Image, MeasurementUnit::Pixel, {0,0}, {1,0}, {0,-1}, Handedness::LeftHanded}}};
+    ControlGraphModel model(std::move(draft), flow_id, registry);
+    ControlScene scene(model);
+    EditorInspector inspector(model, scene, registry);
+    inspector.pin(NodeTarget{flow_id, formatter});
+    inspector.show();
+    auto* subscribe = inspector.findChild<QPushButton*>("formatRuleSubscribe");
+    QVERIFY(subscribe && subscribe->isEnabled());
+    const auto edit = exercise_dialog(inspector, *subscribe, {[](QDialog& dialog) -> QPushButton* {
+        auto* tree = dialog.findChild<QTreeWidget*>("bindingResultTree");
+        if (!tree || dialog.findChild<QLineEdit*>("bindingSelector")->isVisible()
+            || !tree->findItems("后序 Blob", Qt::MatchContains | Qt::MatchRecursive).isEmpty()) { return nullptr; }
+        for (auto* item : tree->findItems("X", Qt::MatchExactly | Qt::MatchRecursive)) {
+            auto* centroid = item->parent();
+            if (!centroid || centroid->text(0) != QStringLiteral("质心")) { continue; }
+            auto* element = centroid->parent();
+            if (!element || !element->parent() || element->parent()->text(0) != QStringLiteral("逐体结果")) { continue; }
+            tree->setCurrentItem(item);
+            return accept_button(dialog);
+        }
+        return nullptr;
+    }});
+    QVERIFY2(edit.isEmpty(), qPrintable(edit));
+    const auto* binding = binding_for(model, formatter, field);
+    const OutputReference expected{flow_id, blob, key<OutputId>("items"),
+        {ElementSelection{0}, FieldSelection{key<FieldId>("centroid")}, FieldSelection{key<FieldId>("x")}}};
+    QVERIFY(binding && binding->sources == std::vector<BindingSource>{expected} && binding->conversion == ConversionKind::WrapOptional);
+
+    std::array<std::byte, 32> pixels;
+    pixels.fill(std::byte{255});
+    pixels[2] = pixels[3] = std::byte{0};
+    const auto handle = take(ImageHandle::copy({8, 4, 8, {PixelDepth::UInt8, ChannelOrder::Mono}}, pixels, frame));
+    auto session = take(WorkflowSession::create(registry));
+    const auto snapshot = take(session->activate(model.draft()));
+    const auto request = take(RunRequest::create(snapshot, WorkflowTarget{flow_id}, {{image, take(DataValue::image({handle}))}},
+        {TriggerKind::Manual, key<SchemaId>("test.blob.selector")}));
+    auto submission = session->submit(request);
+    QVERIFY(std::holds_alternative<RunHandle>(submission));
+    const auto run = std::get<RunHandle>(submission);
+    const auto done = take(run.wait(RunWaitTarget::Quiescence, std::chrono::steady_clock::now() + std::chrono::seconds(5)));
+    QCOMPARE(done.progress.status, ExecutionStatus::Succeeded);
+    const auto record = result_for(run, formatter);
+    QCOMPARE(*std::get<DataValue>(record.output(key<OutputId>("text"))->content).as_string(), std::string("2.5"));
 }
 
 void InspectorTests::configures_blob_analysis()
@@ -1840,11 +2036,11 @@ void InspectorTests::edits_and_reloads_dynamic_indices_and_format_options()
             return kind && select_choice(*kind, QStringLiteral("节点输出")) ? accept_button(dialog) : nullptr;
         }, [](QDialog& dialog) -> QPushButton* {
             auto* path = dialog.findChild<QLineEdit*>(QStringLiteral("bindingSelector"));
-            auto* source = dialog.findChild<QComboBox*>(QStringLiteral("bindingSource"));
+            auto* source = advanced_binding_source(dialog);
             if (!path || !source || path->text() != QStringLiteral("0") || !source->currentText().contains(QStringLiteral("used_values"))) { return nullptr; }
             return dialog.findChild<QPushButton*>(QStringLiteral("chooseIndexSource"));
         }, [](QDialog& dialog) -> QPushButton* {
-            auto* source = dialog.findChild<QComboBox*>(QStringLiteral("bindingSource"));
+            auto* source = advanced_binding_source(dialog);
             return source && select_choice(*source, QStringLiteral("Index ["), true) ? accept_button(dialog) : nullptr;
         }, [](QDialog& dialog) -> QPushButton* {
             auto* path = dialog.findChild<QLineEdit*>(QStringLiteral("bindingSelector"));
@@ -2015,7 +2211,7 @@ void InspectorTests::edits_loop_settings_and_collects_a_selected_field()
             return accept_button(dialog);
         },
         [](QDialog& dialog) -> QPushButton* {
-            auto* source = dialog.findChild<QComboBox*>(QStringLiteral("bindingSource"));
+            auto* source = advanced_binding_source(dialog);
             auto* selector = dialog.findChild<QLineEdit*>(QStringLiteral("bindingSelector"));
             if (!source || !selector || !select_choice(*source, QStringLiteral("Objects"), true)) { return nullptr; }
             selector->setText(QStringLiteral("0/area_pixels"));
@@ -2068,7 +2264,7 @@ void InspectorTests::subscribes_to_a_shield_vertex_coordinate()
             return choice && select_choice(*choice, QStringLiteral("节点输出")) ? accept_button(dialog) : nullptr;
         },
         [](QDialog& dialog) -> QPushButton* {
-            auto* choice = dialog.findChild<QComboBox*>("bindingSource");
+            auto* choice = advanced_binding_source(dialog);
             auto* path = dialog.findChild<QLineEdit*>("bindingSelector");
             if (!choice || !path || !select_choice(*choice, QStringLiteral("屏蔽区多边形"), true)) { return nullptr; }
             path->setText("0/points/1/");
@@ -2099,6 +2295,16 @@ void InspectorTests::commits_binding_and_group_outlet_through_dialogs()
         return link.source == producer && link.target == consumer;
     }));
     const auto tools = registry();
+    const auto left = node_named(flow, "Left check").id;
+    const auto parallel = binding_producers(draft, flow, left, tools.descriptors());
+    QVERIFY(parallel.contains(producer));
+    QVERIFY(!parallel.contains(consumer) && !parallel.contains(internal));
+    const auto final_sources = binding_producers(draft, flow, consumer, tools.descriptors());
+    QVERIFY(final_sources.contains(group) && !final_sources.contains(internal));
+    auto cyclic = draft;
+    auto& branch = *std::ranges::find(cyclic.workflows.front().nodes, producer, &Node::id);
+    branch.bindings.front().sources = {OutputReference{flow.id, left, key<OutputId>("value"), {}}};
+    QVERIFY(!binding_producers(cyclic, cyclic.workflows.front(), left, tools.descriptors()).contains(producer));
     ControlGraphModel model(draft, flow.id, tools);
     ControlScene scene(model);
     EditorInspector inspector(model, scene, tools);
@@ -2115,7 +2321,7 @@ void InspectorTests::commits_binding_and_group_outlet_through_dialogs()
     QVERIFY(scene.reveal_node(consumer));
     QTRY_VERIFY(binding_button(inspector, QStringLiteral("left")));
     const auto choose_objects = [](QDialog& dialog, const QString& selector) -> QPushButton* {
-        auto* source = dialog.findChild<QComboBox*>(QStringLiteral("bindingSource"));
+        auto* source = advanced_binding_source(dialog);
         auto* path = dialog.findChild<QLineEdit*>(QStringLiteral("bindingSelector"));
         if (!source || !path) { return nullptr; }
         for (int index = 0; index < source->count(); ++index) {

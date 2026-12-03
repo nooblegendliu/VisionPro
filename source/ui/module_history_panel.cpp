@@ -554,7 +554,7 @@ QString ModuleHistoryPanel::current_result() const
     }
     const auto verdict = row->text(Verdict);
     QStringList lines{QStringLiteral("%1 · %2").arg(module_->text(), row->text(Round)),
-        tr("执行 %1　判定 %2").arg(row->text(Execution), verdict == dash() ? tr("不适用") : verdict)};
+        tr("执行状态：%1　检测判定：%2").arg(row->text(Execution), verdict == dash() ? tr("未评价") : verdict)};
     if (row->text(Measured) != dash()) { lines << tr("实测 %1　允许范围 %2").arg(row->text(Measured), row->text(Range)); }
     return lines.join(u'\n');
 }

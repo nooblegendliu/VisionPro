@@ -1,4 +1,4 @@
-#include "threshold_display_settings.hpp"
+#include "module_display_settings.hpp"
 #include "collapsible_form.hpp"
 #include "display_style_editor.hpp"
 
@@ -41,9 +41,74 @@ void layer(QFormLayout& form, const QString& label, const QString& id, const Dis
     form.addRow(row);
 }
 
+template<class Save>
+void source_row(QFormLayout& form, const QString& label, const QString& id, QWidget* field,
+    const std::optional<workflow::IndexOutputReference>& initial, const DisplaySourcePicker& picker,
+    const DisplaySourceLabel& source_label, bool string, Save save)
+{
+    auto* row = new QHBoxLayout;
+    field->setVisible(!initial);
+    row->addWidget(field, 1);
+    auto* select = new QPushButton(initial ? source_label(*initial) : QObject::tr("订阅…"), form.parentWidget());
+    select->setObjectName(id + ".source");
+    select->setAccessibleName(QObject::tr("%1的订阅来源").arg(label));
+    select->setToolTip(select->text());
+    QObject::connect(select, &QPushButton::clicked, select, [select, picker, initial, string, save] {
+        if (auto value = picker(select, initial, string)) { save(std::move(value)); }
+    });
+    row->addWidget(select, initial ? 1 : 0);
+    if (initial) {
+        auto* fixed = new QPushButton(QObject::tr("固定值"), form.parentWidget());
+        fixed->setObjectName(id + ".fixed");
+        QObject::connect(fixed, &QPushButton::clicked, fixed, [save] { save(std::optional<workflow::IndexOutputReference>{}); });
+        row->addWidget(fixed);
+    }
+    form.addRow(label, row);
+}
+
+template<class Display, class Edit>
+void text_settings(QFormLayout& text, const Display& display, const QString& prefix, const QString& caption_id,
+    const QString& label, const QString& hint, std::string Display::*caption, const DisplaySourcePicker& picker,
+    const DisplaySourceLabel& source_label, const Edit& edit)
+{
+    auto* field = new QLineEdit(QString::fromStdString(display.*caption), text.parentWidget());
+    field->setObjectName(caption_id);
+    field->setAccessibleName(label);
+    field->setPlaceholderText(hint);
+    QObject::connect(field, &QLineEdit::editingFinished, field, [field, caption, edit] {
+        if (!field->isModified()) { return; }
+        field->setModified(false);
+        edit([&](auto& draft) { draft.*caption = field->text().toStdString(); });
+    });
+    source_row(text, label, caption_id, field, display.caption_source, picker, source_label, true, [edit](auto next) {
+        edit([&](auto& draft) { draft.caption_source = std::move(next); });
+    });
+    const auto number = [&](const QString& label, QString id, int Display::* member, int min, int max,
+                            std::optional<workflow::IndexOutputReference> Display::* source = nullptr) {
+        auto* spin = new QSpinBox(text.parentWidget());
+        spin->setRange(min, max);
+        spin->setKeyboardTracking(false);
+        spin->setValue(display.*member);
+        spin->setObjectName(id);
+        spin->setAccessibleName(label);
+        QObject::connect(spin, &QSpinBox::valueChanged, spin, [member, edit](int n) {
+            edit([&](auto& draft) { draft.*member = n; });
+        });
+        if (!source) { text.addRow(label, spin); return; }
+        source_row(text, label, id, spin, display.*source, picker, source_label, false,
+            [edit, source](auto next) { edit([&](auto& draft) { draft.*source = std::move(next); }); });
+    };
+    number(QObject::tr("字号"), prefix + "FontSize", &Display::font_size, 1, 512);
+    number(QObject::tr("位置 X（px）"), prefix + "TextX", &Display::text_x, 0, std::numeric_limits<int>::max(),
+        &Display::text_x_source);
+    number(QObject::tr("位置 Y（px）"), prefix + "TextY", &Display::text_y, 0, std::numeric_limits<int>::max(),
+        &Display::text_y_source);
+}
+
 }
 
 void condition_display_settings(QVBoxLayout& page, const workflow::ConditionDisplay& display,
+    const DisplaySourcePicker& pick, const DisplaySourceLabel& source_label,
     const std::function<void(const ConditionDisplayChange&)>& edit)
 {
     using workflow::ConditionDisplay;
@@ -52,31 +117,19 @@ void condition_display_settings(QVBoxLayout& page, const workflow::ConditionDisp
     form->setRowWrapPolicy(QFormLayout::WrapLongRows);
     page.addWidget(group);
     layer(*form, QObject::tr("综合结果"), "conditionText", display, &ConditionDisplay::text, false, edit);
-    auto* prefix = new QLineEdit(QString::fromStdString(display.prefix), group);
-    prefix->setObjectName("conditionPrefix");
-    form->addRow(QObject::tr("文本前缀"), prefix);
-    QObject::connect(prefix, &QLineEdit::editingFinished, prefix, [prefix, edit] {
-        if (!prefix->isModified()) { return; }
-        prefix->setModified(false);
-        edit([&](ConditionDisplay& target) { target.prefix = prefix->text().toStdString(); });
-    });
-    const auto number = [&](const QString& label, int ConditionDisplay::*member, int minimum, int maximum) {
-        auto* field = new QSpinBox(group);
-        field->setKeyboardTracking(false);
-        field->setRange(minimum, maximum);
-        field->setValue(display.*member);
-        form->addRow(label, field);
-        QObject::connect(field, &QSpinBox::valueChanged, field, [edit, member](int value) {
-            edit([&](ConditionDisplay& target) { target.*member = value; });
+    text_settings(*form, display, "condition", "conditionPrefix", QObject::tr("文本内容"), {}, &ConditionDisplay::prefix, pick, source_label, edit);
+    if (!display.caption_source) {
+        auto* verdict = new QCheckBox(QObject::tr("文字末尾显示 OK/NG"), group);
+        verdict->setChecked(display.append_judgement);
+        QObject::connect(verdict, &QCheckBox::toggled, verdict, [edit](bool enabled) {
+            edit([&](auto& draft) { draft.append_judgement = enabled; });
         });
-    };
-    number(QObject::tr("字号"), &ConditionDisplay::font_size, 1, 512);
-    number(QObject::tr("位置 X（px）"), &ConditionDisplay::text_x, 0, std::numeric_limits<int>::max());
-    number(QObject::tr("位置 Y（px）"), &ConditionDisplay::text_y, 0, std::numeric_limits<int>::max());
+        form->addRow(verdict);
+    }
 }
 
 void threshold_display_settings(QVBoxLayout& page, const workflow::ThresholdDisplay& display, bool geometry_roi,
-    const CoordinatePicker& pick, const std::function<QString(const workflow::IndexOutputReference&)>& source_label,
+    const DisplaySourcePicker& pick, const DisplaySourceLabel& source_label,
     const std::function<void(const ThresholdDisplayChange&)>& edit, const workflow::BlobDisplay* blob,
     const std::function<void(const BlobDisplayChange&)>& edit_blob, std::array<bool, 3>* sections)
 {
@@ -109,16 +162,8 @@ void threshold_display_settings(QVBoxLayout& page, const workflow::ThresholdDisp
     auto* text = sections ? collapsible_form(page, QObject::tr("文本显示"), "blobText", (*sections)[2])
                          : section(QObject::tr("文本显示"));
     layer(*text, QObject::tr("文本"), "thresholdText", display, &ThresholdDisplay::text, false, edit);
-    auto* caption = new QLineEdit(QString::fromStdString(display.caption), text->parentWidget());
-    caption->setObjectName("thresholdCaption");
-    caption->setAccessibleName(QObject::tr("文本内容"));
-    QObject::connect(caption, &QLineEdit::editingFinished, caption, [caption, edit] {
-        if (!caption->isModified()) { return; }
-        caption->setModified(false);
-        edit([&](auto& draft) { draft.caption = caption->text().toStdString(); });
-    });
-    if (blob) { caption->setPlaceholderText(QObject::tr("支持 {count}、{total_area}、{judgement}")); }
-    text->addRow(blob ? QObject::tr("总览模板") : QObject::tr("内容"), caption);
+    text_settings(*text, display, "threshold", "thresholdCaption", blob ? QObject::tr("总览模板") : QObject::tr("内容"),
+        blob ? QObject::tr("支持 {count}、{total_area}、{judgement}") : QString{}, &ThresholdDisplay::caption, pick, source_label, edit);
     if (blob) {
         layer(*text, QObject::tr("逐体文字"), "blobLabels", *blob, &workflow::BlobDisplay::labels, false, edit_blob);
         auto* format = new QLineEdit(QString::fromStdString(blob->label_template), text->parentWidget());
@@ -131,48 +176,6 @@ void threshold_display_settings(QVBoxLayout& page, const workflow::ThresholdDisp
         });
         text->addRow(QObject::tr("逐体模板"), format);
     }
-    const auto number = [&](const QString& label, const char* id, int ThresholdDisplay::* member, int min, int max,
-                            std::optional<workflow::IndexOutputReference> ThresholdDisplay::* source = nullptr) {
-        auto* spin = new QSpinBox(text->parentWidget());
-        spin->setRange(min, max);
-        spin->setKeyboardTracking(false);
-        spin->setValue(display.*member);
-        spin->setObjectName(QLatin1String(id));
-        spin->setAccessibleName(label);
-        QObject::connect(spin, &QSpinBox::valueChanged, spin, [member, edit](int n) {
-            edit([&](auto& draft) { draft.*member = n; });
-        });
-        if (!source) { text->addRow(label, spin); return; }
-        const auto binding = display.*source;
-        auto* row = new QHBoxLayout;
-        spin->setVisible(!binding);
-        row->addWidget(spin, 1);
-        auto* select = new QPushButton(binding ? source_label(*binding) : QObject::tr("订阅…"), text->parentWidget());
-        select->setObjectName(QLatin1String(id) + QStringLiteral(".source"));
-        select->setAccessibleName(QObject::tr("%1的订阅来源").arg(label));
-        select->setToolTip(select->text());
-        QObject::connect(select, &QPushButton::clicked, select, [select, pick, edit, source, binding] {
-            if (const auto selected = pick(select, binding)) {
-                edit([&](auto& draft) { draft.*source = *selected; });
-            }
-        });
-        row->addWidget(select, binding ? 1 : 0);
-        if (binding) {
-            auto* fixed = new QPushButton(QObject::tr("固定值"), text->parentWidget());
-            fixed->setObjectName(QLatin1String(id) + QStringLiteral(".fixed"));
-            fixed->setAccessibleName(QObject::tr("%1使用固定值").arg(label));
-            QObject::connect(fixed, &QPushButton::clicked, fixed, [edit, source] {
-                edit([&](auto& draft) { (draft.*source).reset(); });
-            });
-            row->addWidget(fixed);
-        }
-        text->addRow(label, row);
-    };
-    number(QObject::tr("字号"), "thresholdFontSize", &ThresholdDisplay::font_size, 1, 512);
-    number(QObject::tr("位置 X（px）"), "thresholdTextX", &ThresholdDisplay::text_x, 0, std::numeric_limits<int>::max(),
-        &ThresholdDisplay::text_x_source);
-    number(QObject::tr("位置 Y（px）"), "thresholdTextY", &ThresholdDisplay::text_y, 0, std::numeric_limits<int>::max(),
-        &ThresholdDisplay::text_y_source);
 }
 
 } // namespace visionpro::ui

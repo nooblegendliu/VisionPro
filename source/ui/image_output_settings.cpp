@@ -43,10 +43,11 @@ QFormLayout* section(QVBoxLayout& page, const QString& name)
     return form;
 }
 
-void layer_choices(QVBoxLayout& page, const Workflow& flow, const Node& selected, const ToolRegistry& registry,
-    const ToolDescriptor& consumer, const OutputEditorActions& edit)
+void layer_choices(QVBoxLayout& page, const Solution& solution, const Workflow& flow, const Node& selected,
+    const ToolRegistry& registry, const ToolDescriptor* consumer, const OutputEditorActions& edit)
 {
-    auto* form = section(page, QObject::tr("前项存储设置"));
+    auto* form = section(page, consumer ? QObject::tr("前项存储设置") : QObject::tr("前项显示"));
+    const auto* placement = find_placement(solution, flow.id, selected.id);
     const auto preceding = preceding_nodes(flow,selected.id);
     for (const auto& node : flow.nodes) {
         if (!preceding.contains(node.id)) { continue; }
@@ -62,10 +63,30 @@ void layer_choices(QVBoxLayout& page, const Workflow& flow, const Node& selected
             const OutputReference source{flow.id, node.id, output.id, {}};
             for (const auto& item : output.display_items) {
                 const auto target = source_key<InputId>(item.text());
-                const auto field = std::ranges::find(consumer.inputs,target,&InputDescriptor::id);
-                if (field == consumer.inputs.end() || field->binding.cardinality != BindingCardinality::MultipleSources
-                    || !field->type.element_type() || *field->type.element_type() != output.type) { continue; }
-                auto binding = std::ranges::find(selected.bindings, BindingTarget{target}, &Binding::target);
+                bool checked = false;
+                auto style = upstream_item_style(find_placement(solution, flow.id, node.id), item, is_condition_detection(&node));
+                if (consumer) {
+                    const auto field = std::ranges::find(consumer->inputs,target,&InputDescriptor::id);
+                    if (field == consumer->inputs.end() || field->binding.cardinality != BindingCardinality::MultipleSources
+                        || !field->type.element_type() || *field->type.element_type() != output.type) { continue; }
+                    const auto binding = std::ranges::find(selected.bindings, BindingTarget{target}, &Binding::target);
+                    checked = binding != selected.bindings.end() && std::ranges::find(binding->sources, BindingSource{source}) != binding->sources.end();
+                    style = {};
+                    style.opacity = item.text() == "masks" ? 35 : 100;
+                    const auto existing = std::ranges::find_if(selected.display_styles, [&](const auto& entry) {
+                        return entry.item == target && entry.source == source;
+                    });
+                    if (existing != selected.display_styles.end()) { style = existing->style; }
+                } else if (placement && placement->upstream_display) {
+                    const IndexOutputReference ref{flow.id, node.id, output.id, {}};
+                    const auto saved = std::ranges::find_if(*placement->upstream_display, [&](const auto& entry) {
+                        return entry.source == ref && entry.item == item;
+                    });
+                    if (saved != placement->upstream_display->end()) {
+                        checked = saved->visible;
+                        if (saved->style) { style = *saved->style; }
+                    }
+                }
                 if (!items) {
                     auto* group_box = new QGroupBox(QString::fromStdString(node.name),form->parentWidget());
                     items = new QFormLayout(group_box);
@@ -75,7 +96,7 @@ void layer_choices(QVBoxLayout& page, const Workflow& flow, const Node& selected
                 auto* check = new QCheckBox(display_field(QString::fromUtf8(item.text())), items->parentWidget());
                 check->setObjectName(QStringLiteral("layer.%1.%2.%3").arg(QString::fromStdString(node.id.to_string()),
                     QString::fromUtf8(output.id.text()), QString::fromUtf8(item.text())));
-                check->setChecked(binding != selected.bindings.end() && std::ranges::find(binding->sources, BindingSource{source}) != binding->sources.end());
+                check->setChecked(checked);
                 check->setToolTip(QString::fromStdString(node.name) + QStringLiteral(" / ") + QString::fromUtf8(output.id.text()));
                 QObject::connect(check, &QCheckBox::toggled, check, [apply=edit.toggle_item, source, target](bool enabled) {
                     apply(target, source, enabled);
@@ -83,13 +104,6 @@ void layer_choices(QVBoxLayout& page, const Workflow& flow, const Node& selected
                 auto* row = new QHBoxLayout;
                 row->addWidget(check,1);
                 if (check->isChecked()) {
-                    DisplayItemStyle style{};
-                    style.opacity = item.text() == "masks" ? 35 : 100;
-                    style.thickness = 1;
-                    const auto existing = std::ranges::find_if(selected.display_styles, [&](const auto& entry) {
-                        return entry.item == target && entry.source == source;
-                    });
-                    if (existing != selected.display_styles.end()) { style = existing->style; }
                     auto* configure = new QPushButton(QObject::tr("样式…"),items->parentWidget());
                     configure->setObjectName(check->objectName() + ".style");
                     QObject::connect(configure,&QPushButton::clicked,configure,[configure,style,apply=edit.style,source,target] {
@@ -108,6 +122,45 @@ void layer_choices(QVBoxLayout& page, const Workflow& flow, const Node& selected
     }
 }
 } // namespace
+
+DisplayItemStyle upstream_item_style(const NodePlacement* source, SchemaId item, bool condition)
+{
+    const BlobDisplay default_blob{};
+    const auto& blob = source && source->blob_display ? *source->blob_display : default_blob;
+    const auto& region = source && source->threshold_display ? *source->threshold_display : blob.region;
+    if (item.text() == "blob_boxes") { return blob.rotated_box.style; }
+    if (item.text() == "blob_centroids" || item.text() == "centroids" || item.text() == "points") { return blob.centroid.style; }
+    if (item.text() == "blob_aabbs" || item.text() == "bounds") { return blob.bounds.style; }
+    if (item.text() == "blob_contours") { return blob.contours.style; }
+    if (item.text() == "masks") { return region.mask.style; }
+    if (item.text() == "regions") { return region.detection.style; }
+    if (item.text() == "text" && condition) {
+        return source && source->condition_display ? source->condition_display->text.style : ConditionDisplay{}.text.style;
+    }
+    return region.text.style;
+}
+
+void upstream_display_settings(QVBoxLayout& page, const Solution& solution, const Workflow& flow, const Node& node,
+    const ToolRegistry& registry, const UpstreamDisplayEdit& edit)
+{
+    const auto update = [edit](InputId target, const OutputReference& ref, bool visible, const std::optional<DisplayItemStyle>& style) {
+        const IndexOutputReference source{ref.workflow, ref.node, ref.output, {}};
+        const auto item = source_key<SchemaId>(target.text());
+        edit([&](UpstreamDisplay& rows) {
+            auto found = std::ranges::find_if(rows, [&](const auto& row) { return row.source == source && row.item == item; });
+            if (found == rows.end()) { rows.push_back({source, item, visible, style}); }
+            else if (!visible && !found->style) { rows.erase(found); }
+            else {
+                found->visible = visible;
+                if (style) { found->style = style; }
+            }
+        });
+    };
+    OutputEditorActions actions;
+    actions.toggle_item = [update](InputId id, const auto& source, bool on) { update(id, source, on, {}); };
+    actions.style = [update](InputId id, const auto& source, const auto& style) { update(id, source, true, style); };
+    layer_choices(page, solution, flow, node, registry, nullptr, actions);
+}
 
 void image_output_settings(QVBoxLayout& basic, QVBoxLayout& render, QVBoxLayout& layers,
     const Solution& solution, const Workflow& flow, const Node& node,
@@ -227,6 +280,6 @@ void image_output_settings(QVBoxLayout& basic, QVBoxLayout& render, QVBoxLayout&
     param("text_ng_color","NG 文字颜色"); param("text_opacity","文字不透明度（%）");
     param("text_thickness","文字粗细"); param("font_size","字号");
     param("text_x","位置 X（px）"); param("text_y","位置 Y（px）");
-    layer_choices(layers,flow,node,registry,descriptor,edit);
+    layer_choices(layers,solution,flow,node,registry,&descriptor,edit);
 }
 } // namespace visionpro::ui

@@ -304,6 +304,13 @@ void delete_subgraph(Solution& draft, Workflow& flow, const std::set<core::NodeI
     if (const auto layout = std::ranges::find(draft.layouts, flow.id, &WorkflowLayout::workflow);
         layout != draft.layouts.end()) {
         std::erase_if(layout->nodes, [&](const NodePlacement& position) { return removed.contains(position.node); });
+        for (auto& position : layout->nodes) {
+            if (!position.upstream_display) { continue; }
+            std::erase_if(*position.upstream_display, [&](const UpstreamDisplayItem& entry) {
+                return entry.source.workflow == flow.id && removed.contains(entry.source.node);
+            });
+            if (position.upstream_display->empty()) { position.upstream_display.reset(); }
+        }
     }
 }
 
@@ -494,6 +501,11 @@ bool ControlScene::edit_blob_display(core::WorkflowId flow, core::NodeId node, c
 bool ControlScene::edit_condition_display(core::WorkflowId flow, core::NodeId node, const std::function<void(workflow::ConditionDisplay&)>& change)
 {
     return edit_display(tr("修改条件检测结果显示"), flow, node, &workflow::NodePlacement::condition_display, change);
+}
+
+bool ControlScene::edit_upstream_display(core::WorkflowId flow, core::NodeId node, const std::function<void(workflow::UpstreamDisplay&)>& change)
+{
+    return edit_display(tr("修改前项显示"), flow, node, &workflow::NodePlacement::upstream_display, change);
 }
 
 template<class Display>
@@ -706,7 +718,7 @@ bool ControlScene::paste_nodes()
             if (root) { roots.push_back(id->second); }
             auto clone = position;
             clone.node = id->second;
-            workflow::visit_display_coordinates(clone, [&](workflow::IndexOutputReference& ref) {
+            workflow::visit_display_references(clone, [&](workflow::IndexOutputReference& ref) {
                 if (ref.workflow != flow.id) { return; }
                 const auto mapped = fragment.identities.nodes.find(ref.node);
                 if (mapped != fragment.identities.nodes.end()) { ref.node = mapped->second; }

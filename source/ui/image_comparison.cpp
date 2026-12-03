@@ -176,7 +176,8 @@ void ImageComparison::render(int side)
         if (item == graphics_.end()) { details << tr("图形源在本轮不可用"); continue; }
         const auto source = record(*item);
         if (!source) { details << tr("%1 本轮未产出").arg(item->text); continue; }
-        auto overlay = image->append_graphic(*source, item->channel.port, *item->channel.item, run_->request().snapshot().solution());
+        auto overlay = image->append_graphic(*source, item->channel.port, *item->channel.item, run_->request().snapshot().solution(), {},
+            display_value_reader(*run_, source->data().identity.invocation));
         if (const auto* error = std::get_if<Diagnostic>(&overlay)) { details << item->text + " · " + QString::fromStdString(error->message); }
         else { details << item->text; }
     }

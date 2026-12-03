@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <limits>
 #include <ranges>
+#include <tuple>
 #include <unordered_set>
 #include <utility>
 
@@ -50,6 +51,7 @@ struct TracedImage {
 struct TracedValue {
     DataValue value;
     IndexSource source;
+    std::optional<InvocationKey> producer{};
 };
 
 Result<TracedValue> selected_value(const DataValue& input, IndexSource source)
@@ -93,7 +95,7 @@ Result<TracedValue> produced_value(const RunHandle& run, const ResultTrace& trac
     }
     const auto value = project_output_value(*source, std::get<OutputReference>(index_binding_source(ref)));
     if (const auto* failure = std::get_if<Diagnostic>(&value)) { return *failure; }
-    return TracedValue{std::get<DataValue>(value), ref};
+    return TracedValue{std::get<DataValue>(value), ref, producer};
 }
 
 Result<TracedValue> fixed_value(const RunHandle& run, IndexInputReference source, InputOrigin origin)
@@ -311,8 +313,40 @@ Result<QImage> sample_thumbnail(const ImageHandle& image, const RasterMask* mask
     }
     return preview;
 }
-std::optional<double> caption_coordinate(const RunHandle& run, const InvocationKey& selected,
-    const IndexOutputReference& source, const CoordinateSystemId& image_frame)
+// Pixel-preserving tools may publish different buffers for the same acquisition.
+// Follow their recorded input identities to distinguish two cameras using the same frame name.
+std::optional<ImageHandle> display_image_origin(const RunHandle& run, const RunProgress& progress, InvocationKey call,
+    std::optional<ImageHandle> image = {})
+{
+    std::set<InvocationKey> visited;
+    while (visited.insert(call).second) {
+        const auto* tool = run_tool(run, call.node);
+        const bool binary = version_one_tool(tool, "visionpro.image.blob");
+        if (!binary && !is_image_threshold(tool) && !version_one_tool(tool, "visionpro.locate.blob_analysis")
+            && !version_one_tool(tool, "visionpro.measure.color_mean")) { break; }
+        auto traced = traced_input_value(run, progress, call, source_key<InputId>(binary ? "binary" : "image"));
+        const auto* value = std::get_if<TracedValue>(&traced);
+        if (!value || !value->value.as_image()) { return {}; }
+        image = value->value.as_image()->image;
+        if (!value->producer) { break; }
+        call = *value->producer;
+    }
+    return image;
+}
+
+const RunNodeProgress* display_call(const RunProgress& progress, const NodeId& node, const ExecutionScopeId& scope)
+{
+    const RunNodeProgress* found = nullptr;
+    for (const auto& row : progress.nodes) {
+        if (row.node != node || !row.invocation || row.invocation->scope != scope) { continue; }
+        if (found) { return nullptr; }
+        found = &row;
+    }
+    return found;
+}
+
+std::optional<DataValue> display_value(const RunHandle& run, const InvocationKey& selected,
+    const IndexOutputReference& source, const ValueSemantics& semantics)
 {
     if (run.identity().workflow != source.workflow) { return {}; }
     auto call = selected;
@@ -327,30 +361,70 @@ std::optional<double> caption_coordinate(const RunHandle& run, const InvocationK
             if (same_scope && link.status == ControlLinkStatus::Arrived) { arrived.insert(link.link); }
         }
         if (!preceding_nodes(*flow, selected.node, &arrived).contains(source.node)) { return {}; }
-        const auto producer = std::ranges::find_if(progress->nodes, [&](const RunNodeProgress& node) {
-            return node.node == source.node && node.invocation && node.invocation->scope == selected.scope;
-        });
-        if (producer == progress->nodes.end()) { return {}; }
+        const auto* producer = display_call(*progress, source.node, selected.scope);
+        if (!producer) { return {}; }
         call = *producer->invocation;
     }
     const auto record = run.lookup(call);
     const auto* published = std::get_if<std::optional<NodeResult>>(&record);
     if (!published || !*published) { return {}; }
     const auto reference = std::get<OutputReference>(index_binding_source(source));
-    const auto projected = project_output_value(**published, reference, {MeasurementUnit::Pixel, image_frame});
+    const auto projected = project_output_value(**published, reference, semantics);
     const auto* value = std::get_if<DataValue>(&projected);
-    if (!value) { return {}; }
-    if (const auto* real = value->as_float64()) { return *real; }
-    if (const auto* integer = value->as_int64()) { return static_cast<double>(*integer); }
-    return {};
+    return value ? std::optional{*value} : std::nullopt;
 }
 } // namespace
 
-std::optional<ImageHandle> blob_input_image(const RunHandle& run, const InvocationKey& invocation)
+DisplayValueReader display_value_reader(const RunHandle& run, const InvocationKey& consumer)
+{
+    return [run, consumer](const IndexOutputReference& source, const ValueSemantics& semantics) {
+        return display_value(run, consumer, source, semantics);
+    };
+}
+
+std::optional<ImageHandle> invocation_input_image(const RunHandle& run, const InvocationKey& invocation)
 {
     const auto traced = traced_input_image(run, invocation, "image");
     const auto* input = std::get_if<TracedImage>(&traced);
     return input ? std::optional{input->image} : std::nullopt;
+}
+
+std::optional<DataValue> inherited_preview_output(const RunHandle& run, const InvocationKey& consumer,
+    const InheritedRegion& source)
+{
+    if (source.workflow != run.identity().workflow || consumer.workflow_run != run.identity().run) { return {}; }
+    const auto state = run.inspect();
+    const auto* progress = std::get_if<RunProgress>(&state);
+    if (!progress) { return {}; }
+    const auto call = std::ranges::find(progress->nodes, std::optional{consumer}, &RunNodeProgress::invocation);
+    if (call == progress->nodes.end()) { return {}; }
+    std::optional<ResultIdentity> recorded;
+    for (const auto& binding : call->bindings) {
+        const auto region = std::ranges::find(binding.regions, source, &ResolvedRegionReference::reference);
+        if (region != binding.regions.end()) { recorded = region->identity; break; }
+    }
+    std::optional<InvocationKey> producer;
+    if (recorded) { producer = recorded->invocation; }
+    else {
+        // A newly edited reference has no binding trace yet. Require a unique producer in this call's scope.
+        for (const auto& row : progress->nodes) {
+            if (row.node != source.node || row.status != ExecutionStatus::Succeeded
+                || !row.invocation || row.invocation->scope != consumer.scope) { continue; }
+            if (producer) { return {}; }
+            producer = row.invocation;
+        }
+    }
+    if (!producer) { return {}; }
+    if (!source.transform) {
+        const auto source_image = display_image_origin(run, *progress, *producer);
+        if (source_image && source_image != display_image_origin(run, *progress, consumer)) { return {}; }
+    }
+    const auto found = run.lookup(*producer);
+    const auto* result = std::get_if<std::optional<NodeResult>>(&found);
+    if (!result || !*result || (recorded && (**result).data().identity != *recorded)) { return {}; }
+    const auto* slot = (**result).output(source.output);
+    const auto* value = slot ? std::get_if<DataValue>(&slot->content) : nullptr;
+    return value ? std::optional{*value} : std::nullopt;
 }
 
 std::vector<FixedToolInput> formatting_preview_inputs(const RunHandle& run, const InvocationKey& invocation, const Node& draft_node)
@@ -521,14 +595,28 @@ Result<QImage> workspace_thumbnail(const RunHandle& run, const WorkspaceImageSou
     return issue(ErrorCode::TypeMismatch, "The selected result has no preview image.");
 }
 
-Result<std::monostate> show_run_image(ImagePanel& panel, const RunHandle& run, const InvocationKey& invocation,
-    const std::optional<OutputId>& output, const Solution* display_config, bool exact_port)
+static Result<std::monostate> show_image_channel(ImagePanel& panel, const RunHandle& run, const InvocationKey& invocation,
+    const std::optional<OutputId>& output, const Solution* display_config, bool exact_port, bool background)
 {
     const auto queried = run.lookup(invocation);
     if (const auto* failure = std::get_if<Diagnostic>(&queried)) { return *failure; }
     const auto& selected = std::get<std::optional<NodeResult>>(queried);
     if (!selected) { return issue(ErrorCode::InputUnavailable, "The selected invocation has no published result."); }
     const auto* tool = run_tool(run, invocation.node);
+    if (background) {
+        if (!output) {
+            const auto input = traced_input_image(run, invocation, version_one_tool(tool, "visionpro.image.blob") ? "binary" : "image");
+            if (const auto* failure = std::get_if<Diagnostic>(&input)) { return *failure; }
+            const auto& traced = std::get<TracedImage>(input);
+            return panel.set_frame(traced.image, RunImageSource{run.identity().snapshot.session, run.identity().workflow, invocation.node, traced.source});
+        }
+        const auto raw = available_output(selected->output(*output));
+        if (const auto* failure = std::get_if<Diagnostic>(&raw)) { return *failure; }
+        const auto& value = std::get<DataValue>(raw);
+        const RunImageSource channel{run.identity().snapshot.session, run.identity().workflow, invocation.node, *output};
+        if (const auto* image = value.as_image()) { return panel.set_frame(image->image, channel); }
+        if (const auto* mask = value.as_raster_mask()) { return panel.set_frame(mask->pixels, channel); }
+    }
     if (version_one_tool(tool, "visionpro.locate.blob_analysis") && (!exact_port || output)) {
         Result<std::monostate> shown;
         if (!output) {
@@ -548,10 +636,7 @@ Result<std::monostate> show_run_image(ImagePanel& panel, const RunHandle& run, c
         }
         if (std::holds_alternative<Diagnostic>(shown)) { return shown; }
         const auto& layout = display_config ? *display_config : run.request().snapshot().solution();
-        return panel.set_blob_display(layout, *selected,
-            [run, invocation, frame = panel.frame()->coordinate_frame()](const IndexOutputReference& source) {
-                return caption_coordinate(run, invocation, source, frame);
-            });
+        return panel.set_blob_display(layout, *selected, display_value_reader(run, invocation));
     }
     const bool blob = version_one_tool(tool, "visionpro.image.blob");
     if (!exact_port && (blob || version_one_tool(tool, "visionpro.measure.color_mean"))) {
@@ -586,14 +671,74 @@ Result<std::monostate> show_run_image(ImagePanel& panel, const RunHandle& run, c
         if (!threshold || std::holds_alternative<Diagnostic>(shown)) { return shown; }
         const auto& layout = display_config ? *display_config : run.request().snapshot().solution();
         return panel.set_threshold_display(layout, selected->data().status == ExecutionStatus::Succeeded,
-            [run, invocation, frame = data.as_image()->image.coordinate_frame()](const IndexOutputReference& source) {
-                return caption_coordinate(run, invocation, source, frame);
-            });
+            display_value_reader(run, invocation));
     }
     if (const auto* mask = data.as_raster_mask()) {
         return panel.set_frame(mask->pixels, RunImageSource{run.identity().snapshot.session, run.identity().workflow, invocation.node, slot->id});
     }
     return issue(ErrorCode::TypeMismatch, "The selected output is not an Image or RasterMask.");
+}
+
+Result<std::monostate> show_run_image(ImagePanel& panel, const RunHandle& run, const InvocationKey& invocation,
+    const std::optional<OutputId>& output, const Solution* display_config, bool exact_port,
+    const std::optional<InvocationKey>& display_consumer)
+{
+    auto shown = show_image_channel(panel, run, invocation, output, display_config, exact_port, display_consumer && *display_consumer != invocation);
+    if (exact_port || std::holds_alternative<Diagnostic>(shown)) { return shown; }
+    const auto& consumer = display_consumer.value_or(invocation);
+    const auto& snapshot = run.request().snapshot();
+    const auto& layout = display_config ? *display_config : snapshot.solution();
+    const auto* placement = find_placement(layout, run.identity().workflow, consumer.node);
+    const auto* flow = find_workflow(snapshot.solution(), run.identity().workflow);
+    if (!flow || !placement || !placement->upstream_display || consumer.workflow_run != invocation.workflow_run || consumer.scope != invocation.scope) {
+        return shown;
+    }
+    const auto inspected = run.inspect();
+    const auto* progress = std::get_if<RunProgress>(&inspected);
+    if (!progress) { return shown; }
+    std::set<ControlLinkId> arrived;
+    for (const auto& link : progress->control_links) {
+        const bool same_scope = link.scope ? *link.scope == consumer.scope : consumer.scope.value() == 0;
+        if (same_scope && link.status == ControlLinkStatus::Arrived) { arrived.insert(link.link); }
+    }
+    const auto upstream = preceding_nodes(*flow, consumer.node, &arrived);
+    const auto base_origin = display_image_origin(run, *progress, invocation, panel.frame());
+    std::map<InvocationKey, std::optional<ImageHandle>> source_images;
+    std::set<std::tuple<NodeId, OutputId, SchemaId>> drawn;
+    QStringList unavailable;
+    for (const auto& entry : *placement->upstream_display) {
+        const auto* port = std::get_if<OutputId>(&entry.source.output);
+        if (!entry.visible || !port || entry.source.workflow != flow->id || !entry.source.selector.empty()
+            || !upstream.contains(entry.source.node) || !drawn.emplace(entry.source.node, *port, entry.item).second) { continue; }
+        const auto* producer = find_node(*flow, entry.source.node);
+        const auto* description = producer ? snapshot.find_tool(*producer) : nullptr;
+        const auto* group = producer ? std::get_if<GroupConfiguration>(&producer->configuration) : nullptr;
+        const auto* ports = description ? &description->outputs : group ? &group->interface.outputs : nullptr;
+        if (!ports) { continue; }
+        const auto declared = std::ranges::find(*ports, *port, &OutputDescriptor::id);
+        if (declared == ports->end() || std::ranges::find(declared->display_items, entry.item) == declared->display_items.end()) { continue; }
+        const auto* call = display_call(*progress, entry.source.node, consumer.scope);
+        if (!call || call->status != ExecutionStatus::Succeeded) { continue; }
+        if (entry.item.text() != "text") {
+            auto [origin, inserted] = source_images.try_emplace(*call->invocation);
+            if (inserted) { origin->second = display_image_origin(run, *progress, *call->invocation); }
+            if (origin->second && (!base_origin || *origin->second != *base_origin)) {
+                unavailable << QObject::tr("%1 的图形与底图来自不同图像").arg(QString::fromStdString(producer->name));
+                continue;
+            }
+        }
+        const auto result = run.lookup(*call->invocation);
+        const auto* value = std::get_if<std::optional<NodeResult>>(&result);
+        if (!value || !*value) { continue; }
+        const auto overlay = panel.append_graphic(**value, *port, entry.item, layout, entry.style,
+            display_value_reader(run, *call->invocation));
+        if (const auto* error = std::get_if<Diagnostic>(&overlay)) {
+            unavailable << QString::fromStdString(producer->name) + QStringLiteral(" · ") + QString::fromStdString(error->message);
+        }
+    }
+    unavailable.removeDuplicates();
+    panel.set_overlay_notice(unavailable.join(QStringLiteral(" / ")));
+    return shown;
 }
 
 } // namespace visionpro::ui

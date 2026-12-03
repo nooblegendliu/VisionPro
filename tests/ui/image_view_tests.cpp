@@ -91,8 +91,51 @@ private slots:
     void rgb24_preserves_channels_and_pixel_readout();
     void aligns_effective_mask_and_geometry_in_the_crop();
     void preserves_business_coordinates_through_zoom_pan_and_draw();
+    void edits_rotated_rectangle_with_one_commit_per_gesture();
     void keyboard_pixel_inspection_and_compatible_frames();
 };
+
+void ImageViewTests::edits_rotated_rectangle_with_one_commit_per_gesture()
+{
+    ui::ImageView view;
+    view.resize(640, 480);
+    view.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&view));
+    take(view.set_image(cropped_mono({0, 0, 90, 70})));
+    const core::RotatedRect original{40, 35, 20, 12, std::numbers::pi / 2};
+    view.set_editable_rectangle(original);
+    std::vector<core::RotatedRect> commits;
+    connect(&view, &ui::ImageView::rectangle_edited, &view, [&](const auto& box) { commits.push_back(box); });
+    auto* viewport = view.viewport();
+    const auto drag = [&](QPoint from, QPoint to, bool cancel = false) {
+        QTest::mousePress(viewport, Qt::LeftButton, Qt::NoModifier, from);
+        move_pointer(viewport, (from + to) / 2, Qt::LeftButton);
+        move_pointer(viewport, to, Qt::LeftButton);
+        if (cancel) { QTest::keyClick(&view, Qt::Key_Escape); }
+        QTest::mouseRelease(viewport, Qt::LeftButton, Qt::NoModifier, to);
+    };
+    const auto point = [&](double x, double y) { return view.mapFromScene(QPointF(x, y)); };
+    drag(point(40, 35), point(43, 38), true);
+    QVERIFY(commits.empty());
+    drag(point(40, 35), point(43, 38));
+    QCOMPARE(commits.size(), 1u);
+    QVERIFY(std::abs(commits.back().center_x - 43) < 0.25 && std::abs(commits.back().center_y - 38) < 0.25);
+    // Width points down in the image. Resizing its positive edge anchors the opposite edge.
+    drag(point(43, 48), point(43, 53));
+    QCOMPARE(commits.size(), 2u);
+    const auto resized = commits.back();
+    QVERIFY(std::abs(resized.width - 25) < 0.25 && std::abs(resized.center_y - resized.width / 2 - 28) < 0.25);
+    QCOMPARE(resized.height, original.height);
+    const auto center = point(resized.center_x, resized.center_y);
+    const auto rotate = point(resized.center_x + resized.height / 2, resized.center_y) + QPoint(22, 0);
+    drag(rotate, center + QPoint(0, rotate.x() - center.x()));
+    QCOMPARE(commits.size(), 3u);
+    QVERIFY(std::abs(std::abs(commits.back().angle_radians) - std::numbers::pi) < 0.05);
+    QCOMPARE(commits.back().width, resized.width);
+    view.set_editable_rectangle({});
+    drag(center, center + QPoint(10, 10));
+    QCOMPARE(commits.size(), 3u);
+}
 
 void ImageViewTests::owns_and_displays_strided_cropped_bgr()
 {

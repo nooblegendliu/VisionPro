@@ -1007,9 +1007,10 @@ void WorkspaceTests::condition_detection_history_and_overlay()
     history->browse_run(first);
     QTRY_COMPARE(model->index(0, 5).data().toString(), "65");
     QCOMPARE(model->index(0, 6).data().toString(), "OK");
-    QVERIFY(caption(QStringLiteral("检测 OK")));
+    QTRY_VERIFY(caption(QStringLiteral("结果：OK")));
     QVERIFY(scene.edit_condition_display(flow.id, node->id, [](ConditionDisplay& style) { style.text.visible = false; }));
-    QTRY_VERIFY(!caption(QStringLiteral("检测 OK")));
+    QTRY_VERIFY(caption(QStringLiteral("结果：OK")));
+    QVERIFY(!caption(QStringLiteral("检测 OK")));
     QCOMPARE(model->index(0, 6).data().toString(), "OK");
 }
 

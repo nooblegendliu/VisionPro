@@ -1,4 +1,5 @@
 #include "editor_window.hpp"
+#include "editor_inspector.hpp"
 #include "run_image.hpp"
 #include "workspace_results.hpp"
 
@@ -602,10 +603,16 @@ void EditorWindow::preview_selected_roi()
         show_status(QStringLiteral("Open an image in the ROI reference frame, or choose Show Image on the measurement result to see the located ROI."));
         return;
     }
+    std::optional<DataValue> inherited_output;
+    if (const auto* inherited = std::get_if<InheritedRegion>(&region->source); inherited && showing_run_image_
+        && inspector_->roi_input(node->id) == images_->frame()) {
+        const auto read = inspector_->roi_output(*id, node->id);
+        if (read) { inherited_output = read(*inherited); }
+    }
     start_file_task(QStringLiteral("Evaluating ROI…"),
         [image = *images_->frame(), solution, flow = *id, node = node->id, target = parameter->id,
-            region = *region, directory = directory_, roots = roots_] {
-            return app::preview_roi(image, solution, flow, node, target, region, directory, roots);
+            region = *region, directory = directory_, roots = roots_, inherited_output] {
+            return app::preview_roi(image, solution, flow, node, target, region, directory, roots, inherited_output);
         },
         [this, id = *id, selected, reference, source_frame = *images_->frame(),
             consumer = workspace_image_selection_->consumer](app::RoiPreview preview) {

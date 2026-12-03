@@ -1,6 +1,7 @@
 #pragma once
 
 #include <visionpro/workflow/model.hpp>
+#include <set>
 
 namespace visionpro::workflow {
 
@@ -21,6 +22,13 @@ struct ScopeDependencies {
 };
 // Detached, derived IDs only. This is not a schedule or proof of runtime availability.
 struct ValidationIndex { std::vector<ScopeDependencies> scopes; };
+
+// Producer candidates for an editable target, including branches and public Group outputs.
+// Unrelated incomplete targets in the draft are allowed.
+[[nodiscard]] std::set<core::NodeId> binding_producers(const Solution& solution, const Workflow& flow,
+    core::NodeId consumer, std::span<const core::ToolDescriptor> tools, const AvailabilityPolicy& availability = {});
+[[nodiscard]] core::Result<std::monostate> validate_edited_binding(const Solution& solution, const Workflow& flow,
+    const Node& consumer, const BindingTarget& target, std::span<const core::ToolDescriptor> tools);
 
 // A camera entry owns its device while delivering frames. Reachable active device
 // slots cannot acquire that same camera during the triggered run.
@@ -48,5 +56,6 @@ struct ValidationIndex { std::vector<ScopeDependencies> scopes; };
 // Stable public system-result projection, shared with the resolver.
 // Elapsed is an Int64 count of nanoseconds. Diagnostics is List<Record>.
 [[nodiscard]] core::Result<core::DataType> system_field_type(SystemField field);
+[[nodiscard]] core::Result<core::DataType> selected_output_type(const core::DataType& type, const FixedSelector& selector);
 
 } // namespace visionpro::workflow

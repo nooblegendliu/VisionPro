@@ -790,9 +790,17 @@ void EditorWindow::replace_canvas(Solution replacement, bool editable)
         menu->popup(view_->viewport()->mapToGlobal(view_->mapFromScene(point)));
     });
     connect(model_.get(), &QtNodes::AbstractGraphModel::modelReset, this, [this] {
-        if (!showing_run_image_) { images_->clear_overlays(); }
-        if (auto refreshed = images_->refresh_display(draft()); const auto* failure = std::get_if<Diagnostic>(&refreshed)) {
-            report_error(QString::fromStdString(failure->message));
+        if (!showing_run_image_) {
+            images_->clear_overlays();
+        } else if (workspace_image_selection_->mode == WorkspaceImageSelection::Mode::Follow && module_history_->following_latest()) {
+            workspace_image_selection_->rendered_index = -2;
+            present_workspace_image();
+        } else if (workspace_image_selection_->mode == WorkspaceImageSelection::Mode::RunDetails
+            && module_history_->following_latest() && !run_controller_->runs().empty()) {
+            const auto selected = run_panel_->selected_run();
+            if (selected && selected->identity() == run_controller_->runs().back().identity()) {
+                show_selected_run_image();
+            }
         }
         refresh_canvas();
     });

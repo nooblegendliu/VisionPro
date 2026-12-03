@@ -10,11 +10,13 @@
 #include <QMouseEvent>
 #include <QPainter>
 #include <QScrollBar>
+#include <QStyleOptionGraphicsItem>
 #include <QWheelEvent>
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <numbers>
 
@@ -26,6 +28,23 @@ using namespace core;
 constexpr PixelFormat mono8{PixelDepth::UInt8, ChannelOrder::Mono};
 constexpr PixelFormat bgr8{PixelDepth::UInt8, ChannelOrder::BGR};
 constexpr double pixel_edge = -0.5;
+
+// One scene item per layer keeps text above Blob geometry even for large result sets.
+class BlobLayerItem final : public QGraphicsRectItem {
+public:
+    explicit BlobLayerItem(std::function<void(QPainter&, const QRectF&)> draw) : draw_(std::move(draw))
+    {
+        setFlag(ItemUsesExtendedStyleOption);
+        setAcceptedMouseButtons(Qt::NoButton);
+        setPen(Qt::NoPen);
+    }
+    void paint(QPainter* painter, const QStyleOptionGraphicsItem* options, QWidget*) override
+    {
+        draw_(*painter, options->exposedRect);
+    }
+private:
+    std::function<void(QPainter&, const QRectF&)> draw_;
+};
 
 Diagnostic error(ErrorCode code, std::string message)
 {
@@ -84,6 +103,21 @@ Result<QPixmap> mask_pixmap(const RasterMask& mask, const ImageHandle& image, QR
 QRectF circle_bounds(double x, double y, double radius)
 {
     return {x - radius, y - radius, 2 * radius, 2 * radius};
+}
+
+constexpr std::array<QPoint, 8> resize_axes{QPoint{-1,-1}, {0,-1}, {1,-1}, {1,0}, {1,1}, {0,1}, {-1,1}, {-1,0}};
+constexpr double rotation_handle_offset = 22; // Viewport pixels, independent of zoom.
+
+QTransform rectangle_pose(const RotatedRect& box)
+{
+    QTransform pose;
+    pose.translate(box.center_x, box.center_y);
+    return pose.rotateRadians(box.angle_radians);
+}
+
+QPointF handle_position(const RotatedRect& box, const QPoint& axis)
+{
+    return {axis.x() * box.width / 2, axis.y() * box.height / 2};
 }
 
 void add_ring(QPainterPath& path, double x, double y, double outer, double inner)
@@ -214,6 +248,15 @@ ImageView::ImageView(QWidget* parent)
     viewport()->setMouseTracking(true);
 
     image_item_ = display_scene->addPixmap({});
+    upstream_blobs_ = new BlobLayerItem([this](QPainter& painter, const QRectF& rect) {
+        for (const auto& overlay : extra_blobs_) { overlay.draw(painter, rect, {}); }
+    });
+    own_blobs_ = new BlobLayerItem([this](QPainter& painter, const QRectF& rect) {
+        blob_graphics_.draw(painter, rect, palette().color(QPalette::Highlight));
+    });
+    for (auto* layer : {upstream_blobs_, own_blobs_}) { display_scene->addItem(layer); }
+    upstream_blobs_->setZValue(0.75);
+    own_blobs_->setZValue(3.5);
     mask_item_ = display_scene->addPixmap({});
     image_item_->setOffset(pixel_edge, pixel_edge);
     mask_item_->setOffset(pixel_edge, pixel_edge);
@@ -248,9 +291,13 @@ core::Result<std::monostate> ImageView::set_image(const core::ImageHandle& image
         image.coordinate_frame(), image.root_frame()};
     const bool same_view = same_source && geometry_ == geometry;
     geometry_ = geometry;
+    editable_rectangle_.reset();
+    rectangle_gesture_.reset();
     image_ = image;
     labels_ = palette.empty() ? QImage{} : std::move(pixels);
     image_item_->setPixmap(pixmap);
+    upstream_blobs_->setRect(image_bounds());
+    own_blobs_->setRect(image_bounds());
     clear_overlays();
     finish_gesture();
     if (!same_view || fit_on_resize_) {
@@ -313,7 +360,7 @@ core::Result<std::monostate> ImageView::set_threshold_display(const workflow::Th
     return std::monostate{};
 }
 
-void ImageView::set_condition_display(const workflow::ConditionDisplay& display, std::optional<bool> ok)
+void ImageView::set_condition_display(const workflow::ConditionDisplay& display, std::optional<bool> ok, const QString& text, QPointF position)
 {
     if (!image_ || !display.text.visible || !ok.has_value()) {
         delete condition_caption_;
@@ -324,33 +371,34 @@ void ImageView::set_condition_display(const workflow::ConditionDisplay& display,
         condition_caption_ = scene()->addSimpleText({});
         condition_caption_->setZValue(5);
     }
-    style_condition_caption(*condition_caption_, display, *ok);
+    style_condition_caption(*condition_caption_, display, *ok, text, position);
 }
 
-void ImageView::append_condition_display(const workflow::ConditionDisplay& display, bool ok)
+void ImageView::append_text(const QString& text, const workflow::ConditionDisplay& display, bool ok, QPointF position)
 {
     if (!image_ || !display.text.visible) { return; }
     auto* label = scene()->addSimpleText({});
     extra_captions_.push_back(label);
     label->setZValue(5);
-    style_condition_caption(*label, display, ok);
+    style_condition_caption(*label, display, ok, text, position);
 }
 
-void ImageView::style_condition_caption(QGraphicsSimpleTextItem& label, const workflow::ConditionDisplay& display, bool ok)
+void ImageView::style_condition_caption(QGraphicsSimpleTextItem& label, const workflow::ConditionDisplay& display, bool ok,
+    const QString& text, QPointF position)
 {
-    label.setText(QString::fromStdString(display.prefix) + (ok ? QStringLiteral("OK") : QStringLiteral("NG")));
+    label.setText(text);
     label.setBrush(overlay_color(display.text.style, "#FFFFFF", ok));
     label.setOpacity(display.text.style.opacity / 100.0);
     auto font = this->font();
     font.setPixelSize(display.font_size);
     label.setFont(font);
-    label.setPos(display.text_x + pixel_edge, display.text_y + pixel_edge);
+    label.setPos(position + QPointF(pixel_edge, pixel_edge));
 }
 
 core::Result<std::monostate> ImageView::set_overlays(
     const std::optional<core::RegionDefinition>& effective_region,
     const std::optional<core::RasterMask>& member_mask,
-    std::span<const BlobAnnotation> blobs, bool append, bool bounds, bool centers)
+    std::span<const BlobAnnotation> blobs, bool append, bool bounds, bool centers, const DisplayItemStyle& style, bool ok)
 {
     if (!image_) {
         if (!effective_region && !member_mask && blobs.empty()) { return std::monostate{}; }
@@ -401,22 +449,28 @@ core::Result<std::monostate> ImageView::set_overlays(
 
     QPixmap mask;
     if (member_mask) {
-        const auto color = append ? qRgba(16, 211, 166, 100) : overlay_color(display_.mask.style, "#10D3A6", display_ok_).rgb();
+        const auto color = append ? overlay_color(style, "#10D3A6", ok).rgb() : overlay_color(display_.mask.style, "#10D3A6", display_ok_).rgb();
         auto converted = mask_pixmap(*member_mask, *image_, color);
         if (const auto* invalid = std::get_if<Diagnostic>(&converted)) { return *invalid; }
         mask = std::get<QPixmap>(std::move(converted));
     }
     if (append) {
-        inclusion.addPath(inclusion_item_->path());
-        exclusions.addPath(exclusions_item_->path());
-        blob_bounds.addPath(blob_bounds_item_->path());
-        centroids += blob_centroids_;
+        inclusion.addPath(exclusions);
+        inclusion.addPath(blob_bounds);
+        for (auto center : centroids) {
+            inclusion.moveTo(center - QPointF(2, 0)); inclusion.lineTo(center + QPointF(2, 0));
+            inclusion.moveTo(center - QPointF(0, 2)); inclusion.lineTo(center + QPointF(0, 2));
+        }
+        append_path(inclusion, style, ok);
         if (!mask.isNull()) {
             auto* layer = scene()->addPixmap(mask);
             layer->setOffset(pixel_edge,pixel_edge);
-            layer->setZValue(1);
+            layer->setZValue(mask_item_->zValue());
+            layer->stackBefore(mask_item_);
+            layer->setOpacity(style.opacity / 100.0);
             extra_masks_.push_back(layer);
         }
+        return std::monostate{};
     } else {
         qDeleteAll(extra_masks_);
         extra_masks_.clear();
@@ -431,7 +485,16 @@ core::Result<std::monostate> ImageView::set_overlays(
     return std::monostate{};
 }
 
-core::Result<std::monostate> ImageView::append_geometry(const DataValue& value)
+void ImageView::append_path(const QPainterPath& path, const DisplayItemStyle& style, bool ok)
+{
+    if (path.isEmpty()) { return; }
+    auto* layer = scene()->addPath(path, overlay_pen(overlay_color(style, "#7BC2FF", ok), style.thickness));
+    layer->setZValue(0.5);
+    layer->setOpacity(style.opacity / 100.0);
+    extra_paths_.push_back(layer);
+}
+
+core::Result<std::monostate> ImageView::append_geometry(const DataValue& value, const DisplayItemStyle& style, bool ok)
 {
     if (!image_) { return error(ErrorCode::InvalidImage,"Select an image before adding geometry."); }
     const auto local = [&](const Point2D& p) -> std::optional<QPointF> {
@@ -440,20 +503,23 @@ core::Result<std::monostate> ImageView::append_geometry(const DataValue& value)
         if (p.coordinate_frame == image_->root_frame()) { return QPointF(p.x-image_->origin_x(),p.y-image_->origin_y()); }
         return {};
     };
-    auto outline = blob_bounds_item_->path();
+    QPainterPath outline;
     if (const auto* p = value.as_point2d()) {
-        if (auto xy = local(*p)) { blob_centroids_.append(*xy); viewport()->update(); return std::monostate{}; }
+        if (auto xy = local(*p)) {
+            outline.moveTo(*xy - QPointF(2, 0)); outline.lineTo(*xy + QPointF(2, 0));
+            outline.moveTo(*xy - QPointF(0, 2)); outline.lineTo(*xy + QPointF(0, 2));
+        }
     } else if (const auto* line = value.as_line2d()) {
         const auto a = local(line->start), b = local(line->end);
-        if (a && b) { outline.moveTo(*a); outline.lineTo(*b); blob_bounds_item_->setPath(outline); return std::monostate{}; }
+        if (a && b) { outline.moveTo(*a); outline.lineTo(*b); }
     } else if (const auto* circle = value.as_circle2d()) {
         if (auto xy = local(circle->center)) {
             outline.addEllipse(*xy,circle->radius,circle->radius);
-            blob_bounds_item_->setPath(outline);
-            return std::monostate{};
         }
     }
-    return error(ErrorCode::CoordinateMismatch,"The graphic does not use the selected image's pixel frame.");
+    if (outline.isEmpty()) { return error(ErrorCode::CoordinateMismatch,"The graphic does not use the selected image's pixel frame."); }
+    append_path(outline, style, ok);
+    return std::monostate{};
 }
 
 Result<std::monostate> ImageView::set_shields(std::span<const RegionSource> shields)
@@ -468,7 +534,8 @@ Result<std::monostate> ImageView::set_shields(std::span<const RegionSource> shie
     return std::monostate{};
 }
 
-Result<std::monostate> ImageView::append_blob_layer(const workflow::NodeResult& result, std::string_view layer)
+Result<std::monostate> ImageView::append_blob_layer(const workflow::NodeResult& result, std::string_view layer,
+    const DisplayItemStyle& style)
 {
     auto found = std::ranges::find(extra_blobs_, std::optional{result.data().identity}, &BlobGraphics::identity);
     if (found == extra_blobs_.end()) {
@@ -479,10 +546,10 @@ Result<std::monostate> ImageView::append_blob_layer(const workflow::NodeResult& 
         extra_blobs_.push_back(std::move(overlay));
         found = std::prev(extra_blobs_.end());
     }
-    if (layer == "blob_centroids") { found->display.centroid.visible = true; }
-    else if (layer == "blob_aabbs") { found->display.bounds.visible = true; }
-    else if (layer == "blob_boxes") { found->display.rotated_box.visible = true; }
-    else if (layer == "blob_contours") { found->display.contours.visible = true; }
+    if (layer == "blob_centroids") { found->display.centroid = {true, style}; }
+    else if (layer == "blob_aabbs") { found->display.bounds = {true, style}; }
+    else if (layer == "blob_boxes") { found->display.rotated_box = {true, style}; }
+    else if (layer == "blob_contours") { found->display.contours = {true, style}; }
     viewport()->update();
     return std::monostate{};
 }
@@ -496,6 +563,8 @@ void ImageView::clear_blob_layers()
 
 void ImageView::clear_image(bool retain_view)
 {
+    editable_rectangle_.reset();
+    rectangle_gesture_.reset();
     image_.reset();
     sampled_pixel_.reset();
     keyboard_sample_ = false;
@@ -551,6 +620,76 @@ void ImageView::set_drawing_mode(DrawingMode mode)
     finish_gesture();
 }
 
+void ImageView::set_editable_rectangle(std::optional<RotatedRect> rectangle)
+{
+    if (rectangle_gesture_) { finish_gesture(); }
+    editable_rectangle_ = std::move(rectangle);
+    viewport()->update();
+}
+
+bool ImageView::begin_rectangle_edit(const QPoint& position)
+{
+    if (!editable_rectangle_) { return false; }
+    const auto& box = *editable_rectangle_;
+    const auto pose = rectangle_pose(box);
+    const auto hit = [&](QPointF local) {
+        return QLineF(position, mapFromScene(pose.map(local))).length() <= 7;
+    };
+    const auto start = mapToScene(position);
+    RectangleAction action = RectangleAction::Move;
+    QPoint axis;
+    if (hit({0, -box.height / 2 - rotation_handle_offset / transform().m11()})) {
+        action = RectangleAction::Rotate;
+    } else {
+        const auto handle = std::ranges::find_if(resize_axes, [&](QPoint a) { return hit(handle_position(box, a)); });
+        if (handle != resize_axes.end()) {
+            axis = *handle;
+            action = RectangleAction::Resize;
+        } else if (!QRectF(-box.width / 2, -box.height / 2, box.width, box.height).contains(pose.inverted().map(start))) {
+            return false;
+        }
+    }
+    rectangle_gesture_ = RectangleGesture{box, start, action, axis};
+    drag_ = Drag::EditRectangle;
+    return true;
+}
+
+void ImageView::move_rectangle_handle(const QPoint& position)
+{
+    const auto& [original, start, action, axis] = *rectangle_gesture_;
+    const auto current = mapToScene(position);
+    if (current == start) {
+        editable_rectangle_ = original;
+        viewport()->update();
+        return;
+    }
+    const auto pose = rectangle_pose(original);
+    auto box = original;
+    if (action == RectangleAction::Move) {
+        box.center_x += current.x() - start.x();
+        box.center_y += current.y() - start.y();
+    } else if (action == RectangleAction::Rotate) {
+        const QPointF center(box.center_x, box.center_y);
+        const auto before = start - center, after = current - center;
+        if (!after.isNull()) {
+            box.angle_radians += std::atan2(after.y(), after.x()) - std::atan2(before.y(), before.x());
+            box.angle_radians = std::remainder(box.angle_radians, 2 * std::numbers::pi);
+        }
+    } else {
+        const auto inverse = pose.inverted();
+        const auto delta = inverse.map(current) - inverse.map(start);
+        // The opposite edge stays fixed. Do not flip the local axes when the pointer crosses it.
+        box.width = std::max(std::min(1.0, original.width), original.width + axis.x() * delta.x());
+        box.height = std::max(std::min(1.0, original.height), original.height + axis.y() * delta.y());
+        const auto center = pose.map(QPointF(axis.x() * (box.width - original.width) / 2,
+            axis.y() * (box.height - original.height) / 2));
+        box.center_x = center.x();
+        box.center_y = center.y();
+    }
+    editable_rectangle_ = box;
+    viewport()->update();
+}
+
 std::optional<QPointF> ImageView::image_coordinates(const QPoint& viewport_position) const
 {
     if (!image_ || !viewport()->rect().contains(viewport_position)) { return std::nullopt; }
@@ -591,8 +730,6 @@ std::optional<ImagePixel> ImageView::read_pixel(const QPoint& local) const
 void ImageView::drawForeground(QPainter* painter, const QRectF& rect)
 {
     QGraphicsView::drawForeground(painter, rect);
-    blob_graphics_.draw(*painter, rect, palette().color(QPalette::Highlight));
-    for (const auto& overlay : extra_blobs_) { overlay.draw(*painter, rect, {}); }
     painter->save();
     if (!blob_centroids_.isEmpty()) {
         auto pen = overlay_pen(QColor(123, 194, 255), 5);
@@ -610,6 +747,24 @@ void ImageView::drawForeground(QPainter* painter, const QRectF& rect)
         }
     }
     painter->restore();
+    if (editable_rectangle_) {
+        const auto& box = *editable_rectangle_;
+        const double scale = transform().m11();
+        painter->save();
+        painter->setTransform(rectangle_pose(box), true);
+        painter->setPen(overlay_pen(palette().color(QPalette::Highlight), 2));
+        painter->setBrush(Qt::NoBrush);
+        painter->drawRect(QRectF(-box.width / 2, -box.height / 2, box.width, box.height));
+        const QPointF top(0, -box.height / 2), rotation = top - QPointF(0, rotation_handle_offset / scale);
+        painter->drawLine(top, rotation);
+        painter->setBrush(palette().color(QPalette::Base));
+        const double r = 3.5 / scale;
+        for (const auto& axis : resize_axes) {
+            painter->drawRect(QRectF(handle_position(box, axis) - QPointF(r,r), QSizeF(2*r, 2*r)));
+        }
+        painter->drawEllipse(rotation, r, r);
+        painter->restore();
+    }
 }
 
 void ImageView::mousePressEvent(QMouseEvent* event)
@@ -619,6 +774,11 @@ void ImageView::mousePressEvent(QMouseEvent* event)
     if (image_ && drag_ == Drag::None) {
         if (button == Qt::LeftButton && drawing_mode_ == DrawingMode::Vertex) {
             if (const auto point = image_coordinates(position)) { emit vertex_picked(*point); }
+            event->accept();
+            return;
+        }
+        if (button == Qt::LeftButton && begin_rectangle_edit(position)) {
+            drag_button_ = button;
             event->accept();
             return;
         }
@@ -650,6 +810,8 @@ void ImageView::mouseMoveEvent(QMouseEvent* event)
         verticalScrollBar()->setValue(verticalScrollBar()->value() - delta.y());
         pan_position_ = position;
         fit_on_resize_ = false;
+    } else if (drag_ == Drag::EditRectangle) {
+        move_rectangle_handle(position);
     } else if (drag_ == Drag::Rectangle) {
         drawing_item_->setRect(QRectF(rectangle_start_, rectangle_point(position)).normalized());
     } else {
@@ -662,6 +824,16 @@ void ImageView::mouseReleaseEvent(QMouseEvent* event)
 {
     if (drag_ != Drag::None && event->button() == drag_button_) {
         const auto point = event->position().toPoint();
+        if (drag_ == Drag::EditRectangle) {
+            move_rectangle_handle(point);
+            const auto result = *editable_rectangle_;
+            const bool changed = result != rectangle_gesture_->original;
+            rectangle_gesture_.reset();
+            finish_gesture();
+            event->accept();
+            if (changed) { emit rectangle_edited(result); }
+            return;
+        }
         const bool drew_rectangle = drag_ == Drag::Rectangle;
         const auto rectangle = drew_rectangle
             ? QRectF(rectangle_start_, rectangle_point(point)).normalized() : QRectF{};
@@ -691,6 +863,11 @@ void ImageView::wheelEvent(QWheelEvent* event)
 
 void ImageView::keyPressEvent(QKeyEvent* event)
 {
+    if (event->key() == Qt::Key_Escape && drag_ != Drag::None) {
+        finish_gesture();
+        event->accept();
+        return;
+    }
     if (!image_ || drag_ != Drag::None || event->modifiers() & (Qt::AltModifier | Qt::ControlModifier | Qt::MetaModifier)) {
         QGraphicsView::keyPressEvent(event);
         return;
@@ -746,6 +923,8 @@ QPointF ImageView::rectangle_point(const QPoint& viewport_position) const
 
 void ImageView::clear_overlays()
 {
+    qDeleteAll(extra_paths_);
+    extra_paths_.clear();
     qDeleteAll(extra_masks_);
     extra_masks_.clear();
     mask_item_->setPixmap({});
@@ -794,6 +973,11 @@ void ImageView::describe_pixel(const std::optional<ImagePixel>& pixel)
 
 void ImageView::finish_gesture()
 {
+    if (rectangle_gesture_) {
+        editable_rectangle_ = rectangle_gesture_->original;
+        rectangle_gesture_.reset();
+        viewport()->update();
+    }
     drag_ = Drag::None;
     drag_button_ = Qt::NoButton;
     drawing_item_->hide();

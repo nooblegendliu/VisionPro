@@ -26,9 +26,11 @@ public:
     void set_preview_image(std::optional<core::ImageHandle> image);
     using FormatPreviewInputs = std::function<std::vector<core::FixedToolInput>(const workflow::Workflow&, const workflow::Node&)>;
     void set_format_preview_inputs(FormatPreviewInputs inputs);
-    void set_blob_preview(const std::optional<workflow::NodeResult>& result,
-        const std::function<std::optional<core::ImageHandle>()>& read_input);
-    std::optional<core::ImageHandle> blob_input(const core::NodeId& node) const;
+    using RegionOutput = std::function<std::optional<core::DataValue>(const core::InheritedRegion&)>;
+    void set_roi_preview(const std::optional<workflow::NodeResult>& result,
+        const std::function<std::optional<core::ImageHandle>()>& read_input, RegionOutput read_output);
+    std::optional<core::ImageHandle> roi_input(const core::NodeId& node) const;
+    RegionOutput roi_output(const core::WorkflowId& flow, const core::NodeId& node) const;
     void edit_workflow_trigger(QWidget* owner, core::WorkflowId flow);
     void pin(std::optional<workflow::NodeTarget> target);
     const std::optional<workflow::NodeTarget>& pinned_node() const noexcept { return pinned_; }
@@ -48,8 +50,9 @@ private:
     QTabBar* tabs_;
     std::optional<core::ImageHandle> preview_image_;
     FormatPreviewInputs format_preview_inputs_;
-    std::optional<workflow::ResultIdentity> blob_result_;
-    std::optional<core::ImageHandle> blob_input_;
+    std::optional<workflow::ResultIdentity> roi_result_;
+    std::optional<core::ImageHandle> roi_input_;
+    RegionOutput roi_output_;
     std::optional<std::int64_t> blob_threshold_;
     bool blob_advanced_{false};
     std::array<bool, 3> blob_sections_{true, true, false};

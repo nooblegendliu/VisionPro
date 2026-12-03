@@ -3,6 +3,7 @@
 #include <visionpro/core/coordinate.hpp>
 #include <visionpro/core/image.hpp>
 #include <visionpro/core/resource_reference.hpp>
+#include <visionpro/core/selection.hpp>
 
 #include <array>
 #include <cstddef>
@@ -146,6 +147,7 @@ struct RegionPrimitive {
     std::optional<Transform2D> transform;
     bool operator==(const RegionPrimitive&) const = default;
 };
+enum class RegionInterpretation { Region, RotatedBox, Bounds, Circle };
 struct InheritedRegion {
     WorkflowId workflow;
     NodeId node;
@@ -154,6 +156,8 @@ struct InheritedRegion {
     MeasurementUnit unit;
     double local_direction_radians{0};
     std::optional<Transform2D> transform;
+    FixedSelector selector{};
+    RegionInterpretation interpretation{RegionInterpretation::Region};
     bool operator==(const InheritedRegion&) const = default;
 };
 using RegionSource = std::variant<RegionPrimitive, InheritedRegion>;
@@ -178,6 +182,7 @@ struct RegionDefinition {
 };
 
 enum class RegionShapeKind { FullImage, Empty, AxisAlignedRect, RotatedRect, Circle, Ring, SectorRing, Polygon, RasterMask };
+[[nodiscard]] std::optional<RegionShapeKind> interpreted_shape(RegionInterpretation kind) noexcept;
 enum class GeometryMaskPolicy { Exclusive, Combine, RasterizeGeometry };
 struct RegionCapabilities {
     std::vector<RegionShapeKind> shapes;

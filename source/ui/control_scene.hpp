@@ -24,6 +24,7 @@ public:
     bool edit_threshold_display(core::WorkflowId flow, core::NodeId node, const std::function<void(workflow::ThresholdDisplay&)>& change);
     bool edit_blob_display(core::WorkflowId flow, core::NodeId node, const std::function<void(workflow::BlobDisplay&)>& change);
     bool edit_condition_display(core::WorkflowId flow, core::NodeId node, const std::function<void(workflow::ConditionDisplay&)>& change);
+    bool edit_upstream_display(core::WorkflowId flow, core::NodeId node, const std::function<void(workflow::UpstreamDisplay&)>& change);
     void set_editing_enabled(bool enabled);
     bool show_available_ports(const QtNodes::NodeGraphicsObject& node) const;
     bool add_workflow(std::string name);

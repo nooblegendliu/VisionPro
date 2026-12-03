@@ -6,6 +6,7 @@
 #include <visionpro/workflow/run.hpp>
 
 #include <optional>
+#include <functional>
 #include <map>
 #include <vector>
 #include <QImage>
@@ -16,6 +17,8 @@ namespace workflow { class RunHandle; struct Solution; }
 namespace ui {
 
 class ImagePanel;
+using DisplayValueReader = std::function<std::optional<core::DataValue>(const workflow::IndexOutputReference&, const core::ValueSemantics&)>;
+DisplayValueReader display_value_reader(const workflow::RunHandle& run, const core::InvocationKey& consumer);
 
 struct WorkspaceImageSource {
     workflow::ResultIdentity result;
@@ -30,6 +33,7 @@ struct WorkspaceImageSelection {
     std::vector<WorkspaceImageSource> sources;
     int rendered_index{-2};
     bool waiting_for_result{};
+    bool rendered_live_style{};
     std::optional<core::WorkflowId> workflow;
     std::optional<core::NodeId> node;
     std::uint64_t edit_generation{};
@@ -41,8 +45,10 @@ struct WorkspaceImageSelection {
 
 [[nodiscard]] std::vector<WorkspaceImageSource> workspace_image_sources(
     const workflow::RunHandle& run, const workflow::NodeResult& selected);
-[[nodiscard]] std::optional<core::ImageHandle> blob_input_image(const workflow::RunHandle& run,
+[[nodiscard]] std::optional<core::ImageHandle> invocation_input_image(const workflow::RunHandle& run,
     const core::InvocationKey& invocation);
+[[nodiscard]] std::optional<core::DataValue> inherited_preview_output(const workflow::RunHandle& run,
+    const core::InvocationKey& consumer, const core::InheritedRegion& source);
 [[nodiscard]] std::vector<core::FixedToolInput> formatting_preview_inputs(const workflow::RunHandle& run,
     const core::InvocationKey& invocation, const workflow::Node& draft_node);
 [[nodiscard]] core::Result<QImage> workspace_thumbnail(const workflow::RunHandle& run,
@@ -50,7 +56,8 @@ struct WorkspaceImageSelection {
 
 [[nodiscard]] core::Result<std::monostate> show_run_image(ImagePanel& panel, const workflow::RunHandle& run,
     const core::InvocationKey& invocation, const std::optional<core::OutputId>& output,
-    const workflow::Solution* display_config = nullptr, bool exact_port = false);
+    const workflow::Solution* display_config = nullptr, bool exact_port = false,
+    const std::optional<core::InvocationKey>& display_consumer = {});
 
 } // namespace ui
 } // namespace visionpro

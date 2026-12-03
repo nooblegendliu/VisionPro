@@ -1,7 +1,8 @@
 #pragma once
 
-#include <visionpro/core/geometry.hpp>
+#include <visionpro/core/value.hpp>
 
+#include <functional>
 #include <optional>
 
 class QWidget;
@@ -21,6 +22,7 @@ struct RoiEditContext {
     core::ValueSemantics semantics{};
     const core::ImageHandle* image{};
     bool shields_only{};
+    std::function<std::optional<core::DataValue>(const core::InheritedRegion&)> inherited_output{};
 };
 
 [[nodiscard]] std::optional<core::RegionDefinition> edit_roi(QWidget* parent, const RoiEditContext& context,

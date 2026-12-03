@@ -10,10 +10,10 @@
 
 namespace visionpro::workflow {
 
-struct FieldSelection { core::FieldId field; bool operator==(const FieldSelection&) const = default; };
-struct ElementSelection { std::size_t index; bool operator==(const ElementSelection&) const = default; };
-using FixedSelectionStep = std::variant<FieldSelection, ElementSelection>;
-using FixedSelector = std::vector<FixedSelectionStep>;
+using core::FieldSelection;
+using core::ElementSelection;
+using core::FixedSelectionStep;
+using core::FixedSelector;
 enum class SystemField { ExecutionStatus, Judgement, Diagnostics, Elapsed };
 
 // References are values with stable IDs. Index sources admit only a fixed path.
@@ -65,6 +65,8 @@ struct Binding {
 
 [[nodiscard]] core::Result<IndexSource> make_index_source(const BindingSource& source);
 [[nodiscard]] BindingSource index_binding_source(const IndexSource& index);
+[[nodiscard]] Selector expand_selector(const FixedSelector& selector);
+[[nodiscard]] OutputReference region_output_reference(const core::InheritedRegion& reference);
 [[nodiscard]] const Selector* binding_selector(const BindingSource& source) noexcept;
 [[nodiscard]] core::BindingSourceKind source_kind(const BindingSource& source) noexcept;
 // Materialize a captured constant without resolving bindings or consulting live state.

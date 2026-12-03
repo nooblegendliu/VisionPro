@@ -5,11 +5,13 @@
 #include <visionpro/core/schema_id_factory.hpp>
 #include <visionpro/infrastructure/region_text.hpp>
 #include <visionpro/workflow/workflow_engine.hpp>
+#include <visionpro/workflow/threshold_migration.hpp>
 
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <iostream>
+#include <numbers>
 #include <stdexcept>
 
 namespace {
@@ -220,6 +222,51 @@ void image_roi(Fixture& f)
     check(*output(allowed, "count").as_int64() == 0, "Permitted empty ROI returns zero items.");
 }
 
+void feature_roi_follows_this_run(Fixture& f)
+{
+    const auto producer = f.node('1');
+    auto roi = region(FullImageRegion{}, '2');
+    roi.source = InheritedRegion{id<WorkflowId>(), producer.id, key<OutputId>("items"), frame(), pixels, 0, {},
+        {ElementSelection{0}, FieldSelection{key<FieldId>("rotated_box")}}, RegionInterpretation::RotatedBox};
+    Node consumer{id<NodeId>('2'), "Threshold within first object",
+        ToolConfiguration{key<ToolTypeId>("visionpro.image.threshold"), threshold_config_version},
+        {from_input("image"), {key<ParameterId>("roi"), {take(ConfigValue::region2d(roi))}}}, {}};
+    const auto snapshot = f.capture({producer, consumer});
+    const auto measure = [&](unsigned left, unsigned top, unsigned width, unsigned height, double radians) {
+        std::array<unsigned char, 12 * 12> sample{};
+        for (unsigned y = top; y < top + height; ++y) {
+            for (unsigned x = left; x < left + width; ++x) { sample[y * 12 + x] = 255; }
+        }
+        const auto run = f.run(snapshot, image({12,12,12,mono}, sample));
+        auto measured = result(run, '2');
+        const auto& effective = *output(measured, "effective_roi").as_region2d();
+        const auto& box = std::get<RotatedRect>(std::get<RegionPrimitive>(effective.source).geometry);
+        check(box.center_x == left + (width - 1) / 2.0 && box.center_y == top + (height - 1) / 2.0
+            && box.width == std::max(width,height) && box.height == std::min(width,height)
+            && std::abs(box.angle_radians - radians) < 1e-12, "Threshold uses this run's feature center, axes and angle.");
+        expect_pixels(output(measured, "roi_mask").as_raster_mask()->pixels, sample);
+        const auto detected = result(run);
+        auto bounds = std::get<InheritedRegion>(roi.source);
+        bounds.selector.back() = FieldSelection{key<FieldId>("bounds")};
+        bounds.interpretation = RegionInterpretation::Bounds;
+        const auto aligned = take(resolve_region_output(output(detected, "items"), bounds, roi));
+        check(std::get<AxisAlignedRect>(std::get<RegionPrimitive>(aligned.source).geometry) ==
+            AxisAlignedRect{double(left), double(top), double(width), double(height)}, "Pixel bounds retain the published origin and dimensions.");
+        const auto progress = take(run.inspect());
+        const auto& bindings = call(progress, '2').bindings;
+        const auto traced = std::ranges::find(bindings, BindingTarget{key<ParameterId>("roi")}, &RunBindingTrace::target);
+        check(traced != bindings.end() && traced->regions.size() == 1
+            && traced->regions.front().identity == detected.data().identity, "Feature inheritance retains the exact producer identity.");
+    };
+    measure(1,2,4,2,0);
+    measure(7,4,2,4,-std::numbers::pi / 2);
+    const std::array<unsigned char, 12 * 12> empty{};
+    const auto absent = take(f.run(snapshot, image({12,12,12,mono}, empty)).inspect());
+    check(absent.status == ExecutionStatus::Failed && std::ranges::any_of(absent.diagnostics, [&](const auto& issue) {
+        return issue.code == ErrorCode::IndexOutOfRange && issue.location.node == consumer.id && issue.location.region == roi.id;
+    }), "A missing feature fails the downstream region instead of retaining a previous box.");
+}
+
 void subscribed_placement_requires_a_value(Fixture& f)
 {
     const unsigned char gray[]{1,1,1};
@@ -328,6 +375,7 @@ int main()
     try {
         Fixture fixture;
         transformed_inheritance(fixture);
+        feature_roi_follows_this_run(fixture);
         image_roi(fixture);
         subscribed_placement_requires_a_value(fixture);
         cropped_stride(fixture);

@@ -5,6 +5,7 @@
 #include <visionpro/workflow/image_output_migration.hpp>
 #include "resource_codec.hpp"
 #include "value_codec.hpp"
+#include "geometry_codec.hpp"
 
 #include <array>
 #include <limits>
@@ -82,10 +83,10 @@ IndexSource decode_index_source(const Reader& reader);
 Json encode_selection(const SelectionStep& step)
 {
     if (const auto* field = std::get_if<FieldSelection>(&step)) {
-        return {{"kind", "field"}, {"field", write_id(field->field)}};
+        return encode_fixed_selection(*field);
     }
     if (const auto* element = std::get_if<ElementSelection>(&step)) {
-        return {{"kind", "element"}, {"index", std::to_string(element->index)}};
+        return encode_fixed_selection(*element);
     }
     return {{"kind", "dynamic_element"}, {"source", encode_binding_source(index_binding_source(std::get<DynamicElementSelection>(step).source))}};
 }
@@ -93,21 +94,13 @@ Json encode_selection(const SelectionStep& step)
 template<class Step> Step decode_selection(const Reader& reader)
 {
     const auto kind = reader.field("kind");
-    if (kind.text() == "field") {
-        reader.object({"kind", "field"});
-        return FieldSelection{read_id<FieldId>(reader.field("field"))};
-    }
-    if (kind.text() == "element") {
-        reader.object({"kind", "index"});
-        return ElementSelection{reader.field("index").size_value()};
-    }
     if constexpr (std::is_same_v<Step, SelectionStep>) {
         if (kind.text() == "dynamic_element") {
             reader.object({"kind", "source"});
             return DynamicElementSelection{decode_index_source(reader.field("source"))};
         }
     }
-    kind.fail(ErrorCode::UnsupportedSolutionContent, "Unknown selector kind.");
+    return std::visit([](const auto& step) -> Step { return step; }, decode_fixed_selection(reader));
 }
 
 Json encode_output_reference(const OutputReference& reference)
@@ -669,11 +662,26 @@ DataQueueDefinition decode_queue(const Reader& reader)
             read_enum<QueueConsumerPolicy>(receive.field("consumers")), read_enum<QueueBatchPolicy>(receive.field("batch"))}};
 }
 
+Json encode_display_style(const DisplayItemStyle& style)
+{
+    return {{"color", style.color}, {"ok_color", style.ok_color},
+        {"ng_color", style.ng_color}, {"opacity", style.opacity}, {"thickness", style.thickness}};
+}
+
 Json encode_layer(const OverlayLayer& entry)
 {
-    const auto& style = entry.style;
-    return {{"visible", entry.visible}, {"color", style.color}, {"ok_color", style.ok_color},
-        {"ng_color", style.ng_color}, {"opacity", style.opacity}, {"thickness", style.thickness}};
+    auto layer = encode_display_style(entry.style);
+    layer["visible"] = entry.visible;
+    return layer;
+}
+void encode_text_sources(Json& settings, const auto& display)
+{
+    const auto coordinate = [&](const char* name, const std::optional<IndexOutputReference>& source) {
+        if (source) { settings[name] = encode_output_reference(std::get<OutputReference>(index_binding_source(*source))); }
+    };
+    coordinate("text_x_source", display.text_x_source);
+    coordinate("text_y_source", display.text_y_source);
+    coordinate("caption_source", display.caption_source);
 }
 
 Json encode_region_display(const RegionDisplay& display)
@@ -681,11 +689,7 @@ Json encode_region_display(const RegionDisplay& display)
     Json settings{{"detection", encode_layer(display.detection)}, {"shields", encode_layer(display.shields)},
         {"mask", encode_layer(display.mask)}, {"text", encode_layer(display.text)}, {"caption", display.caption},
         {"font_size", display.font_size}, {"text_x", display.text_x}, {"text_y", display.text_y}};
-    const auto coordinate = [&](const char* name, const std::optional<IndexOutputReference>& source) {
-        if (source) { settings[name] = encode_output_reference(std::get<OutputReference>(index_binding_source(*source))); }
-    };
-    coordinate("text_x_source", display.text_x_source);
-    coordinate("text_y_source", display.text_y_source);
+    encode_text_sources(settings, display);
     return settings;
 }
 
@@ -695,34 +699,51 @@ int display_integer(const Reader& field, std::uint32_t minimum, std::uint32_t ma
     return static_cast<int>(value);
 }
 
-OverlayLayer decode_layer(const Reader& row) {
-    row.object({"visible", "color", "ok_color", "ng_color", "opacity", "thickness"});
+DisplayItemStyle decode_display_style(const Reader& row) {
     DisplayItemStyle style{std::string(row.field("ok_color").text()), std::string(row.field("ng_color").text()),
         display_integer(row.field("opacity"), 0, 100), display_integer(row.field("thickness"), 1, 64), std::string(row.field("color").text())};
     if (!style.valid()) { row.fail(ErrorCode::ConstraintViolation, "Invalid overlay color."); }
-    return OverlayLayer{row.field("visible").boolean(), std::move(style)};
+    return style;
+}
+
+OverlayLayer decode_layer(const Reader& row) {
+    row.object({"visible", "color", "ok_color", "ng_color", "opacity", "thickness"});
+    return OverlayLayer{row.field("visible").boolean(), decode_display_style(row)};
+}
+
+void decode_text_sources(const Reader& entry, auto& display)
+{
+    const auto read = [&](const char* name, std::optional<IndexOutputReference>& source) {
+        if (entry.contains(name)) { source = decode_output_reference<FixedSelectionStep>(entry.field(name)); }
+    };
+    read("text_x_source", display.text_x_source);
+    read("text_y_source", display.text_y_source);
+    read("caption_source", display.caption_source);
 }
 
 RegionDisplay decode_region_display(const Reader& entry)
 {
     entry.object({"detection", "shields", "mask", "text", "caption", "font_size", "text_x", "text_y",
-        "text_x_source", "text_y_source"});
+        "text_x_source", "text_y_source", "caption_source"});
     RegionDisplay display{decode_layer(entry.field("detection")), decode_layer(entry.field("shields")),
         decode_layer(entry.field("mask")), decode_layer(entry.field("text")), std::string(entry.field("caption").text()),
         display_integer(entry.field("font_size"), 1, 512), display_integer(entry.field("text_x"), 0, std::numeric_limits<int>::max()),
         display_integer(entry.field("text_y"), 0, std::numeric_limits<int>::max())};
-    if (entry.contains("text_x_source")) {
-        display.text_x_source = decode_output_reference<FixedSelectionStep>(entry.field("text_x_source"));
-    }
-    if (entry.contains("text_y_source")) {
-        display.text_y_source = decode_output_reference<FixedSelectionStep>(entry.field("text_y_source"));
-    }
+    decode_text_sources(entry, display);
     return display;
 }
 
 Json encode_placement(const NodePlacement& placement)
 {
     Json result{{"node", write_id(placement.node)}, {"x", placement.x}, {"y", placement.y}};
+    if (placement.upstream_display && !placement.upstream_display->empty()) {
+        result["upstream_display"] = write_array(*placement.upstream_display, [](const UpstreamDisplayItem& entry) {
+            Json row{{"source", encode_output_reference(std::get<OutputReference>(index_binding_source(entry.source)))},
+                {"item", write_id(entry.item)}, {"visible", entry.visible}};
+            if (entry.style) { row["style"] = encode_display_style(*entry.style); }
+            return row;
+        });
+    }
     if (!placement.class_palette.empty()) {
         auto entries = Json::array();
         for (const auto& [id, rgb] : placement.class_palette) {
@@ -741,14 +762,32 @@ Json encode_placement(const NodePlacement& placement)
         const auto& d = *placement.condition_display;
         result["condition_display"] = {{"version", 1}, {"text", encode_layer(d.text)}, {"prefix", d.prefix},
             {"font_size", d.font_size}, {"text_x", d.text_x}, {"text_y", d.text_y}};
+        encode_text_sources(result["condition_display"], d);
+        if (!d.append_judgement) { result["condition_display"]["append_judgement"] = false; }
     }
     return result;
 }
 
 NodePlacement decode_placement(const Reader& reader)
 {
-    reader.object({"node", "x", "y", "class_palette", "threshold_display", "blob_display", "condition_display"});
+    reader.object({"node", "x", "y", "class_palette", "threshold_display", "blob_display", "condition_display", "upstream_display"});
     NodePlacement placement{read_id<NodeId>(reader.field("node")), reader.field("x").number(), reader.field("y").number()};
+    if (reader.contains("upstream_display")) {
+        placement.upstream_display = read_array<UpstreamDisplayItem>(reader.field("upstream_display"), [](const Reader& row) {
+            row.object({"source", "item", "visible", "style"});
+            UpstreamDisplayItem entry{decode_output_reference<FixedSelectionStep>(row.field("source")),
+                read_id<SchemaId>(row.field("item")), row.field("visible").boolean()};
+            if (!entry.source.selector.empty() || !std::holds_alternative<OutputId>(entry.source.output)) {
+                row.fail(ErrorCode::InvalidSelector, "The display item belongs to a declared output port.");
+            }
+            if (row.contains("style")) {
+                const auto style = row.field("style");
+                style.object({"color", "ok_color", "ng_color", "opacity", "thickness"});
+                entry.style = decode_display_style(style);
+            }
+            return entry;
+        });
+    }
     if (reader.contains("class_palette")) {
         const auto entries = reader.field("class_palette");
         const auto byte = [](const Reader& field) {
@@ -777,11 +816,13 @@ NodePlacement decode_placement(const Reader& reader)
     }
     if (reader.contains("condition_display")) {
         const auto d = reader.field("condition_display");
-        d.object({"version", "text", "prefix", "font_size", "text_x", "text_y"});
+        d.object({"version", "text", "prefix", "font_size", "text_x", "text_y", "caption_source", "text_x_source", "text_y_source", "append_judgement"});
         if (d.field("version").u32() != 1) { d.fail(ErrorCode::InvalidSolutionManifest, "Unknown condition display version."); }
         placement.condition_display = ConditionDisplay{decode_layer(d.field("text")), std::string{d.field("prefix").text()},
             display_integer(d.field("font_size"), 1, 512), display_integer(d.field("text_x"), 0, std::numeric_limits<int>::max()),
             display_integer(d.field("text_y"), 0, std::numeric_limits<int>::max())};
+        decode_text_sources(d, *placement.condition_display);
+        if (d.contains("append_judgement")) { placement.condition_display->append_judgement = d.field("append_judgement").boolean(); }
     }
     return placement;
 }

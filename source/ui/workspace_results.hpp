@@ -46,7 +46,8 @@ signals:
 private:
     using Port = std::pair<core::NodeId, core::OutputId>;
     void update_flow_image(const workflow::Workflow* flow, const core::ToolRegistry& registry,
-        const std::optional<workflow::RunHandle>& run, std::uint64_t edit_generation);
+        const std::optional<workflow::RunHandle>& run, std::uint64_t edit_generation, const workflow::Solution& layout,
+        const std::optional<core::InvocationKey>& overlay);
     void update_outputs(const workflow::Node* node, const core::ToolDescriptor* tool,
         const std::optional<workflow::RunHandle>& run, const QString& message,
         const workflow::Solution& draft, std::uint64_t edit_generation, bool editable);
@@ -86,6 +87,8 @@ private:
     std::optional<core::ExecutionScopeId> calls_scope_;
     std::optional<workflow::ResultIdentity> rendered_image_;
     std::optional<core::OutputId> rendered_port_;
+    std::optional<core::InvocationKey> rendered_overlay_;
+    std::optional<std::uint64_t> rendered_style_generation_;
     std::optional<workflow::SnapshotIdentity> source_snapshot_;
     std::optional<std::uint64_t> source_generation_;
     std::optional<workflow::ResultIdentity> rendered_outputs_;

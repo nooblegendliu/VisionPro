@@ -6,6 +6,9 @@
 
 namespace visionpro::infrastructure::detail {
 
+[[nodiscard]] Json encode_fixed_selection(const core::FixedSelectionStep& step);
+[[nodiscard]] core::FixedSelectionStep decode_fixed_selection(const Reader& reader);
+
 [[nodiscard]] Json encode_point(const core::Point2D& point);
 [[nodiscard]] core::Point2D decode_point(const Reader& reader);
 [[nodiscard]] Json encode_line(const core::Line2D& line);

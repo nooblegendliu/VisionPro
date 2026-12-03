@@ -11,6 +11,32 @@
 namespace visionpro::infrastructure::detail {
 using namespace core;
 
+Json encode_fixed_selection(const FixedSelectionStep& step)
+{
+    if (const auto* field = std::get_if<FieldSelection>(&step)) {
+        return {{"kind", "field"}, {"field", write_id(field->field)}};
+    }
+    return {{"kind", "element"}, {"index", std::to_string(std::get<ElementSelection>(step).index)}};
+}
+
+FixedSelectionStep decode_fixed_selection(const Reader& reader)
+{
+    const auto kind = reader.field("kind");
+    if (kind.text() == "field") {
+        reader.object({"kind", "field"});
+        return FieldSelection{read_id<FieldId>(reader.field("field"))};
+    }
+    if (kind.text() == "element") {
+        reader.object({"kind", "index"});
+        return ElementSelection{reader.field("index").size_value()};
+    }
+    kind.fail(ErrorCode::UnsupportedSolutionContent, "Unknown fixed selector kind.");
+}
+
+template<> struct EnumNames<RegionInterpretation> {
+    static constexpr auto values = std::to_array<std::string_view>({"region", "rotated_box", "bounds", "circle"});
+};
+
 template<> struct EnumNames<CoordinateKind> {
     static constexpr auto values = std::to_array<std::string_view>({"image", "physical", "local"});
 };
@@ -219,6 +245,8 @@ Json encode_region_source(const RegionSource& source)
             result["workflow"] = write_id(value.workflow);
             result["node"] = write_id(value.node);
             result["output"] = write_id(value.output);
+            if (!value.selector.empty()) { result["selector"] = write_array(value.selector, encode_fixed_selection); }
+            if (value.interpretation != RegionInterpretation::Region) { result["interpretation"] = write_enum(value.interpretation); }
         }
         return result;
     }, source);
@@ -234,11 +262,14 @@ RegionSource decode_region_source(const Reader& reader)
             reader.field("local_direction_radians").number(), read_optional<Transform2D>(reader.field("transform"), decode_transform)};
     }
     if (kind == "inherited") {
-        reader.object({"kind", "workflow", "node", "output", "coordinate_frame", "unit", "local_direction_radians", "transform"});
+        reader.object({"kind", "workflow", "node", "output", "coordinate_frame", "unit", "local_direction_radians", "transform",
+            "selector", "interpretation"});
         return InheritedRegion{read_id<WorkflowId>(reader.field("workflow")), read_id<NodeId>(reader.field("node")),
             read_id<OutputId>(reader.field("output")), read_id<CoordinateSystemId>(reader.field("coordinate_frame")),
             read_enum<MeasurementUnit>(reader.field("unit")), reader.field("local_direction_radians").number(),
-            read_optional<Transform2D>(reader.field("transform"), decode_transform)};
+            read_optional<Transform2D>(reader.field("transform"), decode_transform),
+            reader.contains("selector") ? read_array<FixedSelectionStep>(reader.field("selector"), decode_fixed_selection) : FixedSelector{},
+            reader.contains("interpretation") ? read_enum<RegionInterpretation>(reader.field("interpretation")) : RegionInterpretation::Region};
     }
     reader.field("kind").fail(ErrorCode::UnsupportedSolutionContent, "Unsupported ROI source.");
 }

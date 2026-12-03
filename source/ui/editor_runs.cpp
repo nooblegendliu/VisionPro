@@ -412,11 +412,12 @@ void EditorWindow::refresh_workspace_statistics()
     if (inspector_) {
         std::optional<NodeResult> selected;
         const auto call = module_history_->selected_invocation();
-        if (is_blob_analysis(node) && run && call && call->node == node->id) {
+        if ((is_blob_analysis(node) || is_image_threshold(node)) && run && call && call->node == node->id) {
             const auto found = run->lookup(*call);
             if (const auto* record = std::get_if<std::optional<NodeResult>>(&found)) { selected = *record; }
         }
-        inspector_->set_blob_preview(selected, [&] { return blob_input_image(*run, *call); });
+        inspector_->set_roi_preview(selected, [&] { return invocation_input_image(*run, *call); },
+            [run, call](const InheritedRegion& source) { return inherited_preview_output(*run, *call, source); });
         inspector_->set_format_preview_inputs([run, call](const Workflow& draft_flow, const Node& draft_node) {
             return run && call && run->identity().workflow == draft_flow.id && call->node == draft_node.id
                 ? formatting_preview_inputs(*run, *call, draft_node) : std::vector<FixedToolInput>{};
@@ -471,7 +472,8 @@ void EditorWindow::present_workspace_image()
             no_result(module_history_->selection_message());
             return;
         }
-        if (display.waiting_for_result || display.consumer != selected->data().identity) {
+        const bool live_style = module_history_->following_latest();
+        if (display.waiting_for_result || display.consumer != selected->data().identity || display.rendered_live_style != live_style) {
             const auto& consumer = selected->data().identity;
             auto sources = workspace_image_sources(*run, *selected);
             if (sources.empty()) {
@@ -494,6 +496,7 @@ void EditorWindow::present_workspace_image()
                 }
             } else if (!same_consumer) { images_->reset_view_source(); }
             display.consumer = consumer;
+            display.rendered_live_style = live_style;
             display.waiting_for_result = false;
             display.sources = std::move(sources);
             QStringList labels;
@@ -505,7 +508,8 @@ void EditorWindow::present_workspace_image()
                     || row < 0 || static_cast<std::size_t>(row) >= selection.sources.size()) {
                     return Diagnostic{ErrorCode::ResultIdentityMismatch, Severity::Error, {}, "The preview no longer belongs to the selected invocation."};
                 }
-                return workspace_thumbnail(*current, selection.sources[static_cast<std::size_t>(row)], draft());
+                const auto& layout = module_history_->following_latest() ? draft() : current->request().snapshot().solution();
+                return workspace_thumbnail(*current, selection.sources[static_cast<std::size_t>(row)], layout);
             });
             display.rendered_index = -2;
         }
@@ -517,14 +521,15 @@ void EditorWindow::present_workspace_image()
             return;
         }
         const auto& source = display.sources[static_cast<std::size_t>(index)];
-        const auto result = show_run_image(*images_, *run, source.result.invocation, source.output, &draft());
+        const auto& layout = module_history_->following_latest() ? draft() : run->request().snapshot().solution();
+        const auto result = show_run_image(*images_, *run, source.result.invocation, source.output, &layout, false, call);
         if (const auto* failure = std::get_if<Diagnostic>(&result)) {
             empty(QString::fromStdString(failure->message));
             return;
         }
         const auto* selected_flow = find_workflow(run->request().snapshot().solution(), run->identity().workflow);
         if (selected_flow && is_condition_detection(find_node(*selected_flow, selected->data().identity.invocation.node))) {
-            images_->set_condition_result(selected, draft());
+            images_->set_condition_result(selected, layout, display_value_reader(*run, *call));
         }
         showing_run_image_ = true;
         images_->set_provenance(QStringLiteral("轮次 %1 · 快照 %2 · %3 · 调用 %4")
@@ -623,7 +628,9 @@ void EditorWindow::show_selected_run_image()
         const auto run = run_panel_->selected_run();
         const auto invocation = run_panel_->selected_invocation();
         if (!run || !invocation) { return; }
-        const auto displayed = show_run_image(*images_, *run, *invocation, run_panel_->selected_output(), &draft());
+        const bool live_style = module_history_->following_latest() && !run_controller_->runs().empty()
+            && run->identity() == run_controller_->runs().back().identity();
+        const auto displayed = show_run_image(*images_, *run, *invocation, run_panel_->selected_output(), live_style ? &draft() : nullptr);
         if (const auto* failure = std::get_if<Diagnostic>(&displayed)) {
             unavailable(QString::fromStdString(failure->message));
             return;
@@ -636,6 +643,7 @@ void EditorWindow::show_selected_run_image()
         auto provenance = QStringLiteral("Run %1  ·  Snapshot %2  ·  %3")
             .arg(run->identity().run.value()).arg(run->identity().snapshot.snapshot.value())
             .arg(QString::fromStdString(node ? node->name : invocation->node.to_string()));
+        if (live_style) { provenance += tr(" · 当前显示设置预览"); }
         const auto scope = run_panel_->selected_scope_path();
         if (!scope.isEmpty()) {
             provenance += QStringLiteral("  ·  %1  ·  Invocation %2").arg(scope).arg(invocation->invocation.value());

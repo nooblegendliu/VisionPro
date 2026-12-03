@@ -459,7 +459,7 @@ Result<SolutionCopy> clone_solution(const Solution& solution, ExternalReferenceP
         layout.workflow = copier.identities.workflows.at(layout.workflow);
         for (auto& placement : layout.nodes) {
             placement.node = copier.identities.nodes.at(placement.node);
-            visit_display_coordinates(placement, [&](IndexOutputReference& source) {
+            visit_display_references(placement, [&](IndexOutputReference& source) {
                 const auto mapped = copier.output(std::get<OutputReference>(index_binding_source(source)));
                 source.workflow = mapped.workflow;
                 source.node = mapped.node;

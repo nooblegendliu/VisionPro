@@ -88,6 +88,10 @@ struct BindingFailure {
 };
 using BindingResolution = std::variant<ResolvedBinding, PendingBinding, UnavailableBinding, BindingFailure>;
 
+// The caller supplies the raw port value from an already matched producer call.
+[[nodiscard]] core::Result<core::RegionDefinition> resolve_region_output(const core::DataValue& output,
+    const core::InheritedRegion& reference, const core::RegionDefinition& consumer);
+
 class BindingResolver final {
 public:
     BindingResolver(const BindingResolver&) noexcept = default;

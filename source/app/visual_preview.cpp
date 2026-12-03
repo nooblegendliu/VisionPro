@@ -7,6 +7,7 @@
 #include <visionpro/core/schema_id_factory.hpp>
 #include <visionpro/infrastructure/region_text.hpp>
 #include <visionpro/workflow/threshold_migration.hpp>
+#include <visionpro/workflow/resolver.hpp>
 
 #include <algorithm>
 #include <map>
@@ -275,7 +276,11 @@ Result<std::vector<InheritanceLayer>> inheritance(const ImageHandle& image, cons
     const Node& target_node, const RegionDefinition& region)
 {
     std::vector<InheritanceLayer> layers;
-    if (!std::holds_alternative<InheritedRegion>(region.source)) { return layers; }
+    const auto* source = std::get_if<InheritedRegion>(&region.source);
+    if (!source) { return layers; }
+    if (source->interpretation != RegionInterpretation::Region || !source->selector.empty()) {
+        return error(ErrorCode::InputUnavailable, "待运行：当前图像没有匹配的特征结果。");
+    }
     const auto target_reader = image_reader(solution, flow, target_node, image.coordinate_frame());
     if (const auto* failure = std::get_if<Diagnostic>(&target_reader)) { return *failure; }
     const Node* consumer = &target_node;
@@ -345,7 +350,7 @@ core::Result<core::ImageHandle> read_preview_resource(const workflow::Solution& 
 core::Result<RoiPreview> preview_roi(const core::ImageHandle& image, const workflow::Solution& solution,
     const core::WorkflowId& workflow, const core::NodeId& node, const core::ToolValueTarget& target,
     const core::RegionDefinition& region, const std::optional<std::filesystem::path>& solution_directory,
-    std::span<const infrastructure::NamedResourceRoot> roots)
+    std::span<const infrastructure::NamedResourceRoot> roots, std::optional<core::DataValue> inherited_output)
 {
     const auto locate = [&](Diagnostic failure, const NodeId& owner, const ToolValueTarget& binding,
         const RegionDefinition& definition) {
@@ -367,10 +372,16 @@ core::Result<RoiPreview> preview_roi(const core::ImageHandle& image, const workf
         issue.location.input = std::get<InputId>(SchemaIdFactory::parse<InputId>("mask_source"));
         return locate(std::move(issue), node, target, region);
     }
-    auto layers = inheritance(image, solution, *flow, *owner, region);
+    std::optional<RegionDefinition> inherited;
+    if (const auto* reference = std::get_if<InheritedRegion>(&region.source); reference && inherited_output) {
+        auto resolved = resolve_region_output(*inherited_output, *reference, region);
+        if (auto* issue = std::get_if<Diagnostic>(&resolved)) { return locate(std::move(*issue), node, target, region); }
+        inherited = std::get<RegionDefinition>(std::move(resolved));
+    }
+    auto layers = inherited ? Result<std::vector<InheritanceLayer>>{std::vector<InheritanceLayer>{}}
+        : inheritance(image, solution, *flow, *owner, region);
     if (auto* failure = std::get_if<Diagnostic>(&layers)) { return locate(std::move(*failure), node, target, region); }
     PreviewFiles files{solution, solution_directory, roots, {}};
-    std::optional<RegionDefinition> inherited;
     const ToolValueTarget producer_binding = std::get<ParameterId>(SchemaIdFactory::parse<ParameterId>("roi"));
     const auto& chain = std::get<std::vector<InheritanceLayer>>(layers);
     for (auto layer = chain.rbegin(); layer != chain.rend(); ++layer) {

@@ -224,6 +224,17 @@ Check declared_frame(const CoordinateSystemId& id, MeasurementUnit unit, std::sp
 
 } // namespace
 
+std::optional<RegionShapeKind> interpreted_shape(RegionInterpretation kind) noexcept
+{
+    switch (kind) {
+    case RegionInterpretation::Region: return {};
+    case RegionInterpretation::RotatedBox: return RegionShapeKind::RotatedRect;
+    case RegionInterpretation::Bounds: return RegionShapeKind::AxisAlignedRect;
+    case RegionInterpretation::Circle: return RegionShapeKind::Circle;
+    }
+    return {};
+}
+
 Check validate_coordinate_frame(const CoordinateFrameDefinition& frame)
 {
     if (!spatial(frame.unit) || !finite(frame.origin) || !finite(frame.x_axis) || !finite(frame.y_axis)) {
@@ -484,6 +495,9 @@ Check validate_region(const RegionDefinition& region, const RegionCapabilities& 
             if (item.transform && !capabilities.transforms) { return reject("Tool does not support corrected regions."); }
             if constexpr (std::same_as<std::decay_t<decltype(item)>, InheritedRegion>) {
                 if (!capabilities.inheritance) { return reject("Tool does not support inherited regions."); }
+                if (const auto shape = interpreted_shape(item.interpretation); shape && !contains(capabilities.shapes, *shape)) {
+                    return reject("Tool does not accept the selected geometric feature as a region.");
+                }
             } else {
                 if (!contains(capabilities.shapes, kind(item.geometry))) { return reject("Tool does not support this shape; it cannot be replaced by a bounding box."); }
                 if (const auto* mask = std::get_if<MaskConfig>(&item.geometry)) {

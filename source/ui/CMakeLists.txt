@@ -9,7 +9,7 @@ add_library(visionpro_ui STATIC
     branch_editor.cpp branch_editor.hpp
     formatting_editor.cpp formatting_editor.hpp formatting_text.cpp formatting_text.hpp
     condition_result_model.cpp condition_result_model.hpp
-    threshold_display_settings.cpp threshold_display_settings.hpp
+    module_display_settings.cpp module_display_settings.hpp
     control_graph_model.cpp control_graph_model.hpp
     control_scene.cpp control_scene.hpp
     editor_window.cpp editor_window.hpp editor_documents.cpp editor_runs.cpp
@@ -19,6 +19,7 @@ add_library(visionpro_ui STATIC
     workspace_icons.cpp workspace_icons.hpp
     toolbox_catalog.cpp toolbox_catalog.hpp
     editor_inspector.cpp editor_inspector.hpp
+    binding_result_tree.cpp binding_result_tree.hpp binding_picker.hpp
     image_panel.cpp image_panel.hpp
     image_comparison.cpp image_comparison.hpp
     image_archive_dialogs.cpp image_archive_dialogs.hpp

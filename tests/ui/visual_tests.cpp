@@ -154,6 +154,7 @@ private slots:
     void fixed_geometry_matches_s4_outputs();
     void blob_analysis_draft_roi_uses_fixed_inputs();
     void blob_analysis_result_history_and_display();
+    void upstream_display_uses_selected_invocation();
     void browses_ten_thousand_blob_results();
     void displays_binarized_image_and_roi_mask_separately();
     void mask_resources_and_boundary_policy();
@@ -363,6 +364,115 @@ void VisualTests::blob_analysis_result_history_and_display()
     show();
     QCOMPARE(table->model()->rowCount(), 2);
     QCOMPARE(history->selected_run()->identity(), runs.front().identity());
+}
+
+void VisualTests::upstream_display_uses_selected_invocation()
+{
+    const auto registry = take(app::make_tool_registry());
+    const auto sample = fixture.parent_path() / "condition-detection";
+    const auto document = take(load_solution(sample, registry));
+    const auto& original = document.solution().workflows.front();
+    const auto producer = *std::ranges::find_if(original.nodes, [](const Node& n) { return is_blob_analysis(&n); });
+    const auto condition = *std::ranges::find_if(original.nodes, [](const Node& n) { return is_condition_detection(&n); });
+    const auto input = key<InputId>("image");
+    const Binding pixels{input, {ScopedInputReference{original.id, {}, input, {}}}};
+    auto blob = producer;
+    *std::ranges::find(blob.bindings, BindingTarget{input}, &Binding::target) = pixels;
+    const auto base = key<InputId>("base");
+    Node consumer{threshold_id, "下游 Blob", blob.configuration, {{input, {ScopedInputReference{original.id, {}, base, {}}}}}};
+    Workflow flow{original.id, "前项显示", {key<SchemaId>("test.overlay"), 1, {{input, "输入图像", DataType::image()},
+        {base, "显示底图", DataType::image()}}},
+        {blob, condition, consumer}, {{take(IdFactory::generate<ControlLinkId>()), blob.id, {}, condition.id},
+        {take(IdFactory::generate<ControlLinkId>()), condition.id, {}, consumer.id}}, {}, {blob.id}};
+    Solution solution{document.solution().id, "前项显示", solution_format_version, 1, {flow}, {}, {}, {}, document.solution().coordinates};
+    const IndexOutputReference items{flow.id, blob.id, key<OutputId>("items"), {}};
+    const InheritedRegion feature{flow.id, blob.id, key<OutputId>("items"), key<CoordinateSystemId>("blob.image"),
+        MeasurementUnit::Pixel, 0, {}, {ElementSelection{0}, FieldSelection{key<FieldId>("rotated_box")}},
+        RegionInterpretation::RotatedBox};
+    const IndexOutputReference verdict{flow.id, condition.id, key<OutputId>("result_text"), {}};
+    BlobDisplay local;
+    local.bounds.visible = local.centroid.visible = local.contours.visible = false;
+    local.region.mask.visible = local.region.detection.visible = false;
+    local.region.caption_source = verdict;
+    NodePlacement placement{consumer.id, 0, 0, {}, {}, local};
+    placement.upstream_display = UpstreamDisplay{{items, key<SchemaId>("blob_boxes"), true, DisplayItemStyle{{}, {}, 100, 2, "#FF00FF"}},
+        {items, key<SchemaId>("blob_centroids"), true, DisplayItemStyle{{}, {}, 100, 2, "#00FFFF"}},
+        {verdict, key<SchemaId>("text")}};
+    solution.layouts.push_back({flow.id, {placement}});
+    const auto session = take(WorkflowSession::create(registry));
+    const auto snapshot = take(session->activate(solution));
+    ImagePanel panel;
+    panel.resize(480, 420);
+    panel.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&panel));
+    auto* view = panel.findChild<ImageView*>();
+    const auto captions = [&] {
+        QStringList result;
+        for (auto* item : view->scene()->items()) {
+            auto* caption = dynamic_cast<QGraphicsSimpleTextItem*>(item);
+            if (caption && caption->isVisible()) { result << caption->text(); }
+        }
+        return result;
+    };
+    const auto displayed = [&](const RunHandle& run, const Solution* layout = nullptr) {
+        const auto result = run_result(run, take(run.inspect()), consumer.id);
+        take(show_run_image(panel, run, result.data().identity.invocation, {}, layout));
+        return view->viewport()->grab().toImage();
+    };
+    const auto source = QImage(QString::fromStdU16String((sample / "parts.png").u16string())).convertToFormat(QImage::Format_Grayscale8);
+    QVERIFY(!source.isNull());
+    std::vector<RunHandle> runs;
+    QImage first;
+    for (const bool empty : {false, true}) {
+        auto image = source.copy();
+        if (empty) { image.fill(255); }
+        const auto handle = take(ImageHandle::copy({static_cast<std::size_t>(image.width()), static_cast<std::size_t>(image.height()),
+            static_cast<std::size_t>(image.bytesPerLine()), {PixelDepth::UInt8, ChannelOrder::Mono}},
+            std::as_bytes(std::span{image.constBits(), static_cast<std::size_t>(image.sizeInBytes())}), key<CoordinateSystemId>("blob.image")));
+        const auto request = take(RunRequest::create(snapshot, WorkflowTarget{flow.id},
+            {{input, take(DataValue::image({handle}))}, {base, take(DataValue::image({handle}))}},
+            {TriggerKind::Manual, key<SchemaId>("test.overlay")}));
+        const auto run = std::get<RunHandle>(session->submit(request));
+        const auto done = take(run.wait(RunWaitTarget::Quiescence, std::chrono::steady_clock::now() + 10s));
+        QCOMPARE(done.progress.status, ExecutionStatus::Succeeded);
+        const auto caller = run_result(run, done.progress, consumer.id).data().identity.invocation;
+        const auto preview = inherited_preview_output(run, caller, feature);
+        QVERIFY(preview && preview->elements());
+        QCOMPARE(preview->elements()->empty(), empty);
+        const auto record = run_result(run, done.progress, condition.id);
+        QCOMPARE(record.data().judgement, empty ? Judgement::NG : Judgement::OK);
+        const auto text = empty ? QStringLiteral("NG") : QStringLiteral("OK");
+        const auto shown = displayed(run);
+        QVERIFY(captions().contains(text) && captions().contains(QStringLiteral("结果：") + text));
+        auto switched = solution;
+        for (auto& layer : *switched.layouts.front().nodes.front().upstream_display) { layer.visible = false; }
+        displayed(run, &switched);
+        QCOMPARE(captions(), QStringList{text});
+        if (!empty) {
+            first = shown;
+            auto& rows = *switched.layouts.front().nodes.front().upstream_display;
+            const auto plain = displayed(run, &switched);
+            rows[0].visible = true;
+            const auto boxes = displayed(run, &switched);
+            QVERIFY(boxes != plain);
+            rows[1].visible = true;
+            QVERIFY(displayed(run, &switched) != boxes);
+        }
+        QCOMPARE(take(run.inspect()).call_order, done.progress.call_order);
+        runs.push_back(run);
+    }
+    QCOMPARE(displayed(runs.front()), first);
+    QVERIFY(captions().contains(QStringLiteral("结果：OK")));
+    const auto frame = *runs.front().request().input(input)->value.as_image();
+    const auto different = take(frame.image.clone());
+    const auto request = take(RunRequest::create(snapshot, WorkflowTarget{flow.id},
+        {{input, take(DataValue::image(frame))}, {base, take(DataValue::image({different}))}}, runs.front().request().trigger()));
+    const auto separate = std::get<RunHandle>(session->submit(request));
+    QCOMPARE(take(separate.wait(RunWaitTarget::Quiescence, std::chrono::steady_clock::now() + 10s)).progress.status, ExecutionStatus::Succeeded);
+    displayed(separate);
+    const auto separate_call = run_result(separate, take(separate.inspect()), consumer.id).data().identity.invocation;
+    QVERIFY(!inherited_preview_output(separate, separate_call, feature));
+    QVERIFY(panel.findChild<QLabel*>("imageProvenance")->text().contains(QStringLiteral("不同图像")));
 }
 
 void VisualTests::browses_ten_thousand_blob_results()

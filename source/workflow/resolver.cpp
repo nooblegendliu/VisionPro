@@ -1,5 +1,6 @@
 #include <visionpro/workflow/resolver.hpp>
 #include <visionpro/core/schema_id_factory.hpp>
+#include <visionpro/core/region_feature.hpp>
 #include "runtime_values.hpp"
 #include "loop_execution.hpp"
 
@@ -391,14 +392,13 @@ Evaluation Resolution::output(const OutputReference& reference, std::size_t inde
         evaluated.value = std::get<DataValue>(slot->content);
     } else if (data.status != ExecutionStatus::Succeeded) {
         auto causes = data.diagnostics;
-        for (const auto& slot : data.outputs) {
-            if (const auto* invalid = std::get_if<InvalidOutput>(&slot.content)) { causes.push_back(invalid->diagnostic); }
+        for (const auto& entry : data.outputs) {
+            if (const auto* invalid = std::get_if<InvalidOutput>(&entry.content)) { causes.push_back(invalid->diagnostic); }
         }
         const auto code = data.status == ExecutionStatus::Cancelled ? ErrorCode::SourceCancelled
             : data.status == ExecutionStatus::TimedOut ? ErrorCode::SourceTimedOut : ErrorCode::SourceFailed;
         return invalid(error(code, "Current source call did not succeed; algorithm outputs cannot be used."), std::move(causes));
     } else {
-        const auto* slot = result->output(std::get<OutputId>(reference.output));
         if (!slot) { return invalid(error(ErrorCode::InvalidNodeResult, "Current result lacks the declared output slot.")); }
         if (const auto* value = std::get_if<DataValue>(&slot->content)) { evaluated.value = *value; }
         else if (const auto* absence = std::get_if<NotProduced>(&slot->content)) {
@@ -440,21 +440,21 @@ Evaluation Resolution::inherited(const DataValue& value, std::size_t index)
         const auto read_region = [&](const RegionSource& source, std::vector<DiagnosticPathStep> path) {
             const auto* inherited_region = std::get_if<InheritedRegion>(&source);
             if (!inherited_region) { return; }
-            auto checked = output({inherited_region->workflow, inherited_region->node, inherited_region->output, {}}, index);
+            auto checked = output(region_output_reference(*inherited_region), index);
             if (checked.value) {
-                const auto* resolved = checked.value->as_region2d();
-                if (!resolved || !checked.identity) { checked = invalid(error(ErrorCode::TypeMismatch, "Inherited region source must provide Region2D with an exact result identity.")); }
-                else if (resolved->coordinate_frame != inherited_region->coordinate_frame || resolved->unit != inherited_region->unit) {
-                    checked = invalid(error(ErrorCode::CoordinateMismatch, "Inherited runtime region has different coordinates before correction."));
-                } else {
+                auto adapted = resolve_region_output(*checked.value, *inherited_region, *region);
+                if (const auto* issue = std::get_if<Diagnostic>(&adapted)) { checked = invalid(*issue); }
+                else if (!checked.identity) { checked = invalid(error(ErrorCode::ResultIdentityMismatch, "Inherited geometry requires an exact result identity.")); }
+                else {
+                    auto& resolved = std::get<RegionDefinition>(adapted);
                     if (tool_ && tool_->region_capabilities) {
-                        auto valid = validate_region(*resolved, *tool_->region_capabilities);
+                        auto valid = validate_region(resolved, *tool_->region_capabilities);
                         if (const auto* diagnostic = std::get_if<Diagnostic>(&valid)) { checked = invalid(*diagnostic); }
                     }
                     if (!checked.failure) {
-                        classify(resolved->source);
-                        for (const auto& exclusion : resolved->exclusions) { classify(exclusion); }
-                        regions_.push_back({*inherited_region, *resolved, *checked.identity, index, path});
+                        classify(resolved.source);
+                        for (const auto& exclusion : resolved.exclusions) { classify(exclusion); }
+                        regions_.push_back({*inherited_region, std::move(resolved), *checked.identity, index, path});
                     }
                 }
             }
@@ -651,6 +651,14 @@ BindingResolution Resolution::run()
     return failure({error(ErrorCode::UnknownTarget, "Resolution target is not declared by the current consumer."), {}});
 }
 } // namespace
+
+core::Result<core::RegionDefinition> resolve_region_output(const DataValue& output,
+    const InheritedRegion& reference, const RegionDefinition& consumer)
+{
+    auto value = selected(output, expand_selector(reference.selector), {});
+    if (const auto* issue = std::get_if<Diagnostic>(&value)) { return *issue; }
+    return adapt_region_feature(std::get<DataValue>(value), reference, consumer);
+}
 
 core::Result<core::DataValue> project_output_value(const NodeResult& record, const OutputReference& source,
     const core::ValueSemantics& target)

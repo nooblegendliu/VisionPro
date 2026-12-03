@@ -2,6 +2,7 @@
 #include <visionpro/workflow/threshold_migration.hpp>
 #include <visionpro/workflow/image_output_migration.hpp>
 #include <visionpro/core/schema_id_factory.hpp>
+#include <visionpro/core/region_feature.hpp>
 #include "model_shape.hpp"
 #include "runtime_values.hpp"
 #include "validation_scope.hpp"
@@ -119,6 +120,9 @@ public:
     Result<ValidationIndex> run();
     Result<std::vector<Diagnostic>> diagnose();
     Check public_catalog();
+    void prepare_binding_scope(const Workflow& flow, const Node& consumer);
+    Check edited_target(const Node& consumer, const BindingTarget& edited);
+    std::set<NodeId> producers(const Node& consumer, const AvailabilityPolicy& availability);
     Result<ValidationIndex> selected(const RunRequest& request);
 private:
     Check initialize();
@@ -148,6 +152,7 @@ private:
         const BindingPolicy& policy, std::size_t source_index);
     Check dependency(NodeId producer, const Node& consumer, const BindingTarget& target,
         std::size_t source_index, bool inherited, std::optional<std::size_t> step = {});
+    Check dependency_order(NodeId producer, const Node& consumer);
     template<class Target> Check target(const Node& node, const Target& descriptor);
     Check config(const ConfigValue& value, const Node* consumer, const BindingTarget* target,
         std::size_t source_index, const RegionCapabilities* capabilities, bool snapshot_build,
@@ -741,6 +746,9 @@ Result<SourceType> Validator::output(const OutputReference& ref, Scope scope)
         return error(ErrorCode::IncompleteExecutionScope, "A result reference cannot activate a producer outside the control entry range.");
     }
     if (const auto* id = std::get_if<OutputId>(&ref.output)) {
+        if (!std::holds_alternative<GroupConfiguration>(source->configuration) && !descriptor(*source)) {
+            return error(ErrorCode::UnknownTool, "Referenced producer's tool is unavailable.");
+        }
         const auto ports = outputs(*source);
         const auto it = std::ranges::find(ports, *id, &OutputDescriptor::id);
         if (it == ports.end()) {
@@ -826,8 +834,7 @@ Check Validator::index_sources(const Selector& path, const Node& node, const Bin
     return std::monostate{};
 }
 
-Check Validator::dependency(NodeId producer, const Node& consumer, const BindingTarget& target,
-    std::size_t source_index, bool inherited, std::optional<std::size_t> step)
+Check Validator::dependency_order(NodeId producer, const Node& consumer)
 {
     auto& scope = scope_index(parent(consumer.id));
     if (contains(scope.reachable, consumer.id) && !contains(scope.reachable, producer)) {
@@ -839,8 +846,15 @@ Check Validator::dependency(NodeId producer, const Node& consumer, const Binding
     if (path(combined_, consumer.id, producer)) {
         return error(ErrorCode::DependencyCycle, "Control and data dependencies form a wait cycle.");
     }
+    return std::monostate{};
+}
+
+Check Validator::dependency(NodeId producer, const Node& consumer, const BindingTarget& target,
+    std::size_t source_index, bool inherited, std::optional<std::size_t> step)
+{
+    if (auto checked = dependency_order(producer, consumer); failed(checked)) { return checked; }
     combined_[producer].push_back(consumer.id);
-    scope.data.push_back({producer, consumer.id, target, source_index, inherited, step});
+    scope_index(parent(consumer.id)).data.push_back({producer, consumer.id, target, source_index, inherited, step});
     return std::monostate{};
 }
 Check Validator::config(const ConfigValue& value, const Node* consumer, const BindingTarget* target,
@@ -854,12 +868,18 @@ Check Validator::config(const ConfigValue& value, const Node* consumer, const Bi
         if (!policy || !contains(policy->allowed_sources, BindingSourceKind::RunOutput)) {
             return error(ErrorCode::DisallowedBindingSource, "Embedded ROI inheritance requires permission to read runtime outputs.");
         }
-        auto source = output({inherited.workflow, inherited.node, inherited.output, {}}, parent(consumer->id));
+        auto source = output(region_output_reference(inherited), parent(consumer->id));
         if (const auto* failure = std::get_if<Diagnostic>(&source)) { return *failure; }
         const auto& info = std::get<SourceType>(source);
-        if (info.type != DataType::region2d()) { return error(ErrorCode::TypeMismatch, "Inherited ROI requires a Region2D output."); }
+        if (region_interpretation(info.type) != inherited.interpretation) {
+            return error(ErrorCode::TypeMismatch, "Selected output geometry does not match the inherited ROI interpretation.");
+        }
         // The resolver verifies the actual frame when the output frame is determined at invocation time.
-        if (info.semantics.unit != inherited.unit
+        const bool pixel_box = inherited.interpretation == RegionInterpretation::RotatedBox
+            || inherited.interpretation == RegionInterpretation::Bounds;
+        if ((pixel_box && inherited.unit != MeasurementUnit::Pixel)
+            || ((inherited.interpretation == RegionInterpretation::Region || info.semantics.unit != MeasurementUnit::Unspecified)
+                && info.semantics.unit != inherited.unit)
             || (info.semantics.coordinate_system && info.semantics.coordinate_system != inherited.coordinate_frame)) {
             return error(ErrorCode::CoordinateMismatch, "Inherited ROI declaration must match its output frame and unit before correction.");
         }
@@ -1319,6 +1339,83 @@ Check Validator::public_catalog()
 
 core::Result<std::monostate> validate_public_catalog(const Solution& solution, std::span<const core::ToolDescriptor> tools)
 { return Validator(solution, tools, {}).public_catalog(); }
+
+void Validator::prepare_binding_scope(const Workflow& flow, const Node& consumer)
+{
+    begin_workflow(flow);
+    for (const auto& tool : tools_) { tools_by_id_.emplace(tool.id, &tool); }
+    const auto owner = parent(consumer.id);
+    add_scope(owner);
+    const auto* container = owner ? find_node(flow, *owner) : nullptr;
+    const auto* group = container ? std::get_if<GroupConfiguration>(&container->configuration) : nullptr;
+    for (const auto& edge : flow.control_links) {
+        if (parent(edge.source) == owner && parent(edge.target) == owner) { control_[edge.source].push_back(edge.target); }
+    }
+    combined_ = control_;
+    const auto active = reachable(control_, group ? group->entries : flow.entries);
+    scope_index(owner).reachable.assign(active.begin(), active.end());
+    // Use the same active target projections, embedded ROI and index dependencies as execution.
+    // An incomplete port does not prevent configuring another port in an editable draft.
+    for (const auto& node : flow.nodes) {
+        if (node.id == consumer.id || parent(node.id) != owner) { continue; }
+        const auto* tool = descriptor(node);
+        if (!tool && !std::holds_alternative<GroupConfiguration>(node.configuration)) { continue; }
+        const auto collect = [&](const auto& field) {
+            const auto bound = std::ranges::find(node.bindings, BindingTarget{field.id}, &Binding::target);
+            if (bound != node.bindings.end() && !failed(validate_binding_shape(*bound))) { (void)target(node, field); }
+        };
+        for (const auto& input : inputs(node)) { collect(input); }
+        if (tool) { for (const auto& parameter : tool->parameters) { collect(parameter); } }
+    }
+}
+
+std::set<NodeId> Validator::producers(const Node& consumer, const AvailabilityPolicy& availability)
+{
+    std::set<NodeId> result;
+    for (const auto& node : flow_->nodes) {
+        if (parent(node.id) == parent(consumer.id)
+            && (node.enabled || contains(availability.accepted_absence, MissingReason::Disabled))
+            && !failed(dependency_order(node.id, consumer))) { result.insert(node.id); }
+    }
+    return result;
+}
+
+Check Validator::edited_target(const Node& consumer, const BindingTarget& edited)
+{
+    const auto* tool = descriptor(consumer);
+    if (const auto* id = std::get_if<InputId>(&edited); id && (tool || std::holds_alternative<GroupConfiguration>(consumer.configuration))) {
+        const auto active = inputs(consumer);
+        if (const auto field = std::ranges::find(active, *id, &InputDescriptor::id); field != active.end()) { return target(consumer, *field); }
+    } else if (tool && std::holds_alternative<ParameterId>(edited)) {
+        if (const auto* field = find(tool->parameters, std::get<ParameterId>(edited))) { return target(consumer, *field); }
+    }
+    return error(ErrorCode::UnknownTarget, "The selected target is not active.");
+}
+
+std::set<NodeId> binding_producers(const Solution& solution, const Workflow& flow, NodeId consumer,
+    std::span<const ToolDescriptor> tools, const AvailabilityPolicy& availability)
+{
+    const auto* node = find_node(flow, consumer);
+    if (!node) { return {}; }
+    Validator validator(solution, tools, {});
+    validator.prepare_binding_scope(flow, *node);
+    return validator.producers(*node, availability);
+}
+
+Result<DataType> selected_output_type(const DataType& type, const FixedSelector& selector)
+{
+    auto result = select({type, {}}, expand_selector(selector));
+    if (const auto* failure = std::get_if<Diagnostic>(&result)) { return *failure; }
+    return std::get<SourceType>(result).type;
+}
+
+Check validate_edited_binding(const Solution& solution, const Workflow& flow, const Node& consumer,
+    const BindingTarget& target, std::span<const ToolDescriptor> tools)
+{
+    Validator validator(solution, tools, {});
+    validator.prepare_binding_scope(flow, consumer);
+    return validator.edited_target(consumer, target);
+}
 
 core::Result<ValidationIndex> detail::validate_execution_scope(const RunRequest& request)
 { return Validator(request.snapshot().solution(), request.snapshot().tools(), {}).selected(request); }

@@ -52,22 +52,25 @@ public:
         const std::optional<core::RegionDefinition>& effective_region,
         const std::optional<core::RasterMask>& member_mask,
         std::span<const BlobAnnotation> blobs = {}, bool append = false,
-        bool bounds = true, bool centers = true);
-    [[nodiscard]] core::Result<std::monostate> append_geometry(const core::DataValue& value);
+        bool bounds = true, bool centers = true, const core::DisplayItemStyle& style = {}, bool ok = true);
+    [[nodiscard]] core::Result<std::monostate> append_geometry(const core::DataValue& value, const core::DisplayItemStyle& style, bool ok);
     void set_roi_visible(bool visible);
     BlobGraphics& blob_graphics() { return blob_graphics_; }
-    core::Result<std::monostate> append_blob_layer(const workflow::NodeResult& result, std::string_view layer);
+    core::Result<std::monostate> append_blob_layer(const workflow::NodeResult& result, std::string_view layer,
+        const core::DisplayItemStyle& style);
     void clear_blob_layers();
     core::Result<std::monostate> set_shields(std::span<const core::RegionSource> shields);
     [[nodiscard]] core::Result<std::monostate> set_threshold_display(const workflow::ThresholdDisplay& display, bool ok,
         std::optional<QPointF> caption_position = {});
-    void set_condition_display(const workflow::ConditionDisplay& display, std::optional<bool> ok);
-    void append_condition_display(const workflow::ConditionDisplay& display, bool ok);
+    void set_condition_display(const workflow::ConditionDisplay& display, std::optional<bool> ok, const QString& text = {}, QPointF position = {});
+    void append_text(const QString& text, const workflow::ConditionDisplay& display, bool ok, QPointF position);
     void clear_image(bool retain_view = false);
+    void clear_overlays();
     void fit_image();
     void zoom_by(double factor);
     void actual_size();
     void set_drawing_mode(DrawingMode mode);
+    void set_editable_rectangle(std::optional<core::RotatedRect> rectangle);
     void set_rectangle_drawing(bool enabled) { set_drawing_mode(enabled ? DrawingMode::Rectangle : DrawingMode::Off); }
 
     // Scene coordinates coincide with local Pixel coordinates. Integer positions are pixel centers.
@@ -78,6 +81,7 @@ signals:
     void pixel_changed(const QString& pixel);
     void zoom_changed(double ratio);
     void rectangle_drawn(const QRectF& rectangle);
+    void rectangle_edited(const core::RotatedRect& rectangle);
     void vertex_picked(const QPointF& position);
 
 protected:
@@ -91,15 +95,25 @@ protected:
     bool viewportEvent(QEvent* event) override;
 
 private:
-    enum class Drag { None, Pan, Rectangle };
+    enum class Drag { None, Pan, Rectangle, EditRectangle };
+    enum class RectangleAction { Move, Resize, Rotate };
+    struct RectangleGesture {
+        core::RotatedRect original;
+        QPointF start;
+        RectangleAction action;
+        QPoint axis;
+    };
+    bool begin_rectangle_edit(const QPoint& position);
+    void move_rectangle_handle(const QPoint& position);
 
     [[nodiscard]] QRectF image_bounds() const;
     [[nodiscard]] QPointF rectangle_point(const QPoint& viewport_position) const;
-    void clear_overlays();
+    void append_path(const QPainterPath& path, const core::DisplayItemStyle& style, bool ok);
     void update_pixel(const QPoint& viewport_position);
     [[nodiscard]] std::optional<ImagePixel> read_pixel(const QPoint& local) const;
     void describe_pixel(const std::optional<ImagePixel>& pixel);
-    void style_condition_caption(QGraphicsSimpleTextItem& label, const workflow::ConditionDisplay& display, bool ok);
+    void style_condition_caption(QGraphicsSimpleTextItem& label, const workflow::ConditionDisplay& display, bool ok,
+        const QString& text, QPointF position);
     void zoom_at(double scale, const QPoint& viewport_position);
     void finish_gesture();
     void update_cursor();
@@ -115,6 +129,9 @@ private:
     QGraphicsPixmapItem* image_item_;
     QGraphicsPixmapItem* mask_item_;
     std::vector<QGraphicsPixmapItem*> extra_masks_;
+    std::vector<QGraphicsPathItem*> extra_paths_;
+    QGraphicsRectItem* upstream_blobs_;
+    QGraphicsRectItem* own_blobs_;
     QGraphicsPathItem* inclusion_item_;
     QGraphicsPathItem* exclusions_item_;
     QGraphicsPathItem* blob_bounds_item_;
@@ -138,6 +155,8 @@ private:
     Qt::MouseButton drag_button_{Qt::NoButton};
     QPoint pan_position_;
     QPointF rectangle_start_;
+    std::optional<core::RotatedRect> editable_rectangle_;
+    std::optional<RectangleGesture> rectangle_gesture_;
 };
 
 } // namespace visionpro::ui

@@ -17,6 +17,7 @@ add_library(visionpro_core STATIC
     timing.cpp
     image.cpp
     geometry.cpp
+    region_feature.cpp
     resource.cpp
     state.cpp
 )

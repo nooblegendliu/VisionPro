@@ -1,4 +1,5 @@
 #include "image_panel.hpp"
+#include "image_output_settings.hpp"
 #include "image_source_fields.hpp"
 #include "workspace_style.hpp"
 #include <QComboBox>
@@ -27,6 +28,34 @@ namespace visionpro::ui {
 namespace {
 using namespace core;
 using workflow::NodeResult;
+
+std::optional<QPointF> text_position(const auto& display, const DisplayValueReader& read, const CoordinateSystemId& frame)
+{
+    const auto axis = [&](int fixed, const std::optional<workflow::IndexOutputReference>& bound) -> std::optional<double> {
+        if (!bound) { return fixed; }
+        const auto value = read ? read(*bound, {MeasurementUnit::Pixel, frame}) : std::nullopt;
+        if (value && value->as_float64()) { return *value->as_float64(); }
+        if (value && value->as_int64()) { return static_cast<double>(*value->as_int64()); }
+        return {};
+    };
+    const auto x = axis(display.text_x, display.text_x_source);
+    const auto y = axis(display.text_y, display.text_y_source);
+    return x && y ? std::optional{QPointF(*x, *y)} : std::nullopt;
+}
+
+QString display_text(const std::optional<workflow::IndexOutputReference>& source, const DisplayValueReader& read, const QString& fixed)
+{
+    if (!source) { return fixed; }
+    const auto projected = read ? read(*source, {}) : std::nullopt;
+    return projected && projected->as_string() ? QString::fromStdString(*projected->as_string()) : QString{};
+}
+
+QString condition_text(const workflow::ConditionDisplay& display, bool ok, const DisplayValueReader& read)
+{
+    auto fixed = QString::fromStdString(display.prefix);
+    if (display.append_judgement) { fixed += ok ? QStringLiteral("OK") : QStringLiteral("NG"); }
+    return display_text(display.caption_source, read, fixed);
+}
 
 class InfoLabel final : public QLabel {
 public:
@@ -303,6 +332,7 @@ Result<std::monostate> ImagePanel::set_pixels(const ImageHandle& image, const st
     auto shown = view_->set_image(image, palette, source && source == source_);
     if (!std::holds_alternative<Diagnostic>(shown)) {
         source_ = source;
+        overlay_notice_.clear();
         threshold_presentation_.reset();
         condition_presentation_.reset();
         blob_result_.reset();
@@ -360,10 +390,10 @@ void ImagePanel::color_legend()
     }
 }
 
-Result<std::monostate> ImagePanel::set_threshold_display(const workflow::Solution& draft, bool ok, CoordinateReader coordinate)
+Result<std::monostate> ImagePanel::set_threshold_display(const workflow::Solution& draft, bool ok, DisplayValueReader read)
 {
     if (!source_) { return std::monostate{}; }
-    threshold_presentation_.emplace(ThresholdPresentation{ok, std::move(coordinate)});
+    threshold_presentation_.emplace(ThresholdPresentation{ok, std::move(read)});
     return refresh_display(draft);
 }
 
@@ -391,15 +421,10 @@ Result<std::monostate> ImagePanel::refresh_display(const workflow::Solution& dra
             } else { display.caption.clear(); }
             view_->viewport()->update();
         }
-        std::optional<QPointF> position;
-        if (display.text.visible && !display.caption.empty()) {
-            const auto axis = [&](int fixed, const std::optional<workflow::IndexOutputReference>& bound) -> std::optional<double> {
-                return bound ? threshold_presentation_->coordinate(*bound) : std::optional<double>{fixed};
-            };
-            const auto x = axis(display.text_x, display.text_x_source);
-            const auto y = axis(display.text_y, display.text_y_source);
-            if (x && y) { position = QPointF(*x, *y); }
-        }
+        const auto& read = threshold_presentation_->read;
+        if (display.caption_source) { display.caption = display_text(display.caption_source, read, {}).toStdString(); }
+        const auto position = display.text.visible && !display.caption.empty()
+            ? text_position(display, read, frame_->coordinate_frame()) : std::nullopt;
         return view_->set_threshold_display(display, threshold_presentation_->ok, position);
     }
     if (!class_producer_) { return std::monostate{}; }
@@ -413,7 +438,7 @@ Result<std::monostate> ImagePanel::refresh_display(const workflow::Solution& dra
 }
 
 Result<std::monostate> ImagePanel::set_blob_display(const workflow::Solution& draft,
-    const workflow::NodeResult& result, CoordinateReader coordinate)
+    const workflow::NodeResult& result, DisplayValueReader read)
 {
     auto& graphics = view_->blob_graphics();
     auto loaded = graphics.load(result, frame_->coordinate_frame());
@@ -434,17 +459,18 @@ Result<std::monostate> ImagePanel::set_blob_display(const workflow::Solution& dr
     }
     blob_result_ = result;
     graphics.select(selected_blob_result_, selected_blob_row_);
-    return set_threshold_display(draft, result.data().judgement != workflow::Judgement::NG, std::move(coordinate));
+    return set_threshold_display(draft, result.data().judgement != workflow::Judgement::NG, std::move(read));
 }
 
-void ImagePanel::set_condition_result(const std::optional<workflow::NodeResult>& result, const workflow::Solution& layout)
+void ImagePanel::set_condition_result(const std::optional<workflow::NodeResult>& result, const workflow::Solution& layout,
+    DisplayValueReader read)
 {
     using workflow::ExecutionStatus;
     using workflow::Judgement;
     condition_presentation_.reset();
     if (frame_ && result && result->data().status == ExecutionStatus::Succeeded && result->data().judgement != Judgement::NotEvaluated) {
         const auto& id = result->data().identity;
-        condition_presentation_ = ConditionPresentation{{id.run.workflow, id.invocation.node}, result->data().judgement == Judgement::OK};
+        condition_presentation_ = ConditionPresentation{{id.run.workflow, id.invocation.node}, result->data().judgement == Judgement::OK, std::move(read)};
     }
     update_condition_display(layout);
 }
@@ -452,9 +478,12 @@ void ImagePanel::set_condition_result(const std::optional<workflow::NodeResult>&
 void ImagePanel::update_condition_display(const workflow::Solution& layout)
 {
     if (!condition_presentation_) { view_->set_condition_display({}, {}); return; }
-    const auto& [target, ok] = *condition_presentation_;
+    const auto& [target, ok, read] = *condition_presentation_;
     const auto* placement = workflow::find_placement(layout, target.workflow, target.node);
-    view_->set_condition_display(placement && placement->condition_display ? *placement->condition_display : workflow::ConditionDisplay{}, ok);
+    const auto display = placement && placement->condition_display ? *placement->condition_display : workflow::ConditionDisplay{};
+    const auto position = text_position(display, read, frame_->coordinate_frame());
+    const auto text = condition_text(display, ok, read);
+    view_->set_condition_display(display, position && !text.isEmpty() ? std::optional{ok} : std::nullopt, text, position.value_or(QPointF{}));
 }
 
 void ImagePanel::select_blob(std::optional<workflow::ResultIdentity> identity, int row)
@@ -518,37 +547,59 @@ Result<std::monostate> ImagePanel::present_image(const ImageHandle& image, const
 
 void ImagePanel::set_provenance(const QString& text)
 {
-    provenance_->setText(text);
-    provenance_->setToolTip(text);
-    provenance_->setVisible(!text.isEmpty());
+    auto description = text;
+    if (!overlay_notice_.isEmpty()) {
+        if (!description.isEmpty()) { description += QStringLiteral(" · "); }
+        description += overlay_notice_;
+    }
+    provenance_->setText(description);
+    provenance_->setToolTip(description);
+    provenance_->setVisible(!description.isEmpty());
 }
 
-Result<std::monostate> ImagePanel::append_graphic(const NodeResult& source, OutputId port, SchemaId item, const workflow::Solution& snapshot)
+void ImagePanel::set_overlay_notice(const QString& text)
+{
+    overlay_notice_ = text;
+    set_provenance({});
+}
+
+Result<std::monostate> ImagePanel::append_graphic(const NodeResult& source, OutputId port, SchemaId item,
+    const workflow::Solution& snapshot, const std::optional<DisplayItemStyle>& override_style, const DisplayValueReader& read)
 {
     const auto* value = output_value(source,port);
     if (!value) { return issue(ErrorCode::InputUnavailable,"The selected graphic was not produced."); }
-    if (item.text() == "text" && port.text() == "result_text" && value->as_string()) {
-        const auto& identity = source.data().identity;
+    const auto& identity = source.data().identity;
+    const auto* placement = workflow::find_placement(snapshot, identity.run.workflow, identity.invocation.node);
+    const bool ok = source.data().judgement == workflow::Judgement::OK;
+    auto style = override_style.value_or(upstream_item_style(placement, item));
+    if (item.text() == "text" && value->as_string()) {
         const auto* flow = workflow::find_workflow(snapshot, identity.run.workflow);
-        if (flow && is_condition_detection(workflow::find_node(*flow, identity.invocation.node))) {
-            const auto* placement = workflow::find_placement(snapshot, flow->id, identity.invocation.node);
-            const auto style = placement && placement->condition_display ? *placement->condition_display : workflow::ConditionDisplay{};
-            view_->append_condition_display(style, source.data().judgement == workflow::Judgement::OK);
-            return std::monostate{};
+        const bool condition = flow && is_condition_detection(workflow::find_node(*flow, identity.invocation.node));
+        auto display = placement && placement->condition_display ? *placement->condition_display : workflow::ConditionDisplay{};
+        display.text.visible = true;
+        if (override_style || !condition) { display.text.style = style; }
+        auto text = QString::fromStdString(*value->as_string());
+        if (condition) {
+            if (source.data().judgement == workflow::Judgement::NotEvaluated) { return std::monostate{}; }
+            text = condition_text(display, ok, read);
         }
+        const auto position = text_position(display, read, frame_->coordinate_frame());
+        if (position && !text.isEmpty()) { view_->append_text(text, display, ok, *position); }
+        return std::monostate{};
     }
     if (item.text() == "blob_centroids" || item.text() == "blob_aabbs" || item.text() == "blob_boxes" || item.text() == "blob_contours") {
-        return view_->append_blob_layer(source, item.text());
+        return view_->append_blob_layer(source, item.text(), style);
     }
     if (item.text() == "bounds" || item.text() == "centroids") {
         auto blobs = read_blobs(source,port);
         if (auto* error = std::get_if<Diagnostic>(&blobs)) { return *error; }
         return view_->set_overlays({},{},std::get<std::vector<BlobAnnotation>>(blobs),true,
-            item.text() == "bounds",item.text() == "centroids");
+            item.text() == "bounds",item.text() == "centroids",style,ok);
     }
-    if (const auto* mask = value->as_raster_mask()) { return view_->set_overlays({},*mask,{},true); }
-    if (const auto* region = value->as_region2d()) { return view_->set_overlays(*region,{},{},true); }
-    return view_->append_geometry(*value);
+    if (source.data().judgement == workflow::Judgement::NotEvaluated) { style.ok_color.clear(); style.ng_color.clear(); }
+    if (const auto* mask = value->as_raster_mask()) { return view_->set_overlays({},*mask,{},true,true,true,style,ok); }
+    if (const auto* region = value->as_region2d()) { return view_->set_overlays(*region,{},{},true,true,true,style,ok); }
+    return view_->append_geometry(*value,style,ok);
 }
 
 void ImagePanel::set_sources(const QStringList& labels, int selected, ThumbnailProvider thumbnail)
@@ -580,19 +631,16 @@ void ImagePanel::clear_overlays()
 {
     blob_result_.reset();
     condition_presentation_.reset();
-    view_->set_condition_display({}, {});
-    view_->clear_blob_layers();
-    if (frame_) { (void)view_->set_overlays({}, {}); }
-    if (threshold_presentation_) {
-        threshold_presentation_.reset();
-        (void)view_->set_threshold_display({}, true);
-    }
+    threshold_presentation_.reset();
+    overlay_notice_.clear();
+    view_->clear_overlays();
     roi_toggle_->hide();
     view_->set_roi_visible(true);
 }
 
 void ImagePanel::clear_frame(bool retain_view)
 {
+    overlay_notice_.clear();
     view_->clear_image(retain_view);
     roi_toggle_->hide();
     frame_.reset();

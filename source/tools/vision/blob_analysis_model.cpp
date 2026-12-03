@@ -1,6 +1,7 @@
 #include "blob_analysis.hpp"
 #include "region_geometry.hpp"
 #include "vision_tools.hpp"
+#include <visionpro/core/region_feature.hpp>
 
 #include <algorithm>
 #include <set>
@@ -32,8 +33,8 @@ ResultTypes make_types()
         {"parent", DataType::optional(integer)}});
     const auto contours = record("contours", {{"mode", mode}, {"points", DataType::optional(points)},
         {"rings", DataType::optional(DataType::list(ring))}});
-    const auto bounds = record("bounds", {{"origin", point}, {"width", integer}, {"height", integer}});
-    const auto box = record("rotated_box", {{"center", point}, {"width", real}, {"height", real}, {"angle_deg", real}});
+    const auto& bounds = pixel_bounds_record_type();
+    const auto& box = rotated_box_record_type();
     auto item = record("item", {{"ordinal", integer}, {"component_id", integer}, {"item_status", integer},
         {"item_judgement", judgement}, {"pixel_count", integer}, {"area", real}, {"centroid", point},
         {"bounds", bounds}, {"rotated_box", box}, {"orientation_valid", boolean},

@@ -594,8 +594,12 @@ void WorkspaceResults::update(const Solution& draft, const Workflow* draft_flow,
     if (comparing) { comparison_->update_run(flow,registry,run,history_.selected_scope()); }
     else if (comparison_) { comparison_->suspend(); }
     if (image_tabs_->currentIndex() == 1 && !comparing) {
-        update_flow_image(flow, registry, run, edit_generation);
-        flow_image_->set_condition_result(condition_model_->result(), draft);
+        const auto& layout = run && !history_.following_latest() ? run->request().snapshot().solution() : draft;
+        update_flow_image(flow, registry, run, edit_generation, layout, condition ? call : std::nullopt);
+        const auto same_scope = call && rendered_image_ && run && rendered_image_->run == run->identity()
+            && rendered_image_->invocation.scope == call->scope;
+        flow_image_->set_condition_result(same_scope ? condition_model_->result() : std::nullopt, layout,
+            same_scope ? display_value_reader(*run, *call) : DisplayValueReader{});
     }
     else if (rendered_image_) { flow_image_->clear_frame(true); rendered_image_.reset(); }
     if (image_tabs_->currentIndex() == 2) {
@@ -652,6 +656,9 @@ void WorkspaceResults::update_outputs(const Node* node, const ToolDescriptor* to
         const auto& id = result->data().identity;
         rendered_outputs_ = id;
         title += tr(" · 第 %1 轮").arg(id.run.run.value());
+        const auto verdict = result->data().judgement;
+        title += tr(" · 执行状态：%1　检测判定：%2").arg(execution_status_text(result->data().status),
+            verdict == Judgement::OK ? QStringLiteral("OK") : verdict == Judgement::NG ? QStringLiteral("NG") : tr("未评价"));
         if (!is_image_source(node)) {
             title += tr(" · 作用域 %1 · 调用 %2 · 尝试 %3").arg(id.invocation.scope.value())
                 .arg(id.invocation.invocation.value()).arg(id.attempt.value());
@@ -851,7 +858,7 @@ void WorkspaceResults::update_outputs(const Node* node, const ToolDescriptor* to
 }
 
 void WorkspaceResults::update_flow_image(const Workflow* flow, const ToolRegistry& registry,
-    const std::optional<RunHandle>& run, std::uint64_t edit_generation)
+    const std::optional<RunHandle>& run, std::uint64_t edit_generation, const Solution& layout, const std::optional<InvocationKey>& overlay)
 {
     const auto flow_id = flow ? std::optional{flow->id} : std::nullopt;
     const auto snap = run ? std::optional{run->identity().snapshot} : std::nullopt;
@@ -959,11 +966,16 @@ void WorkspaceResults::update_flow_image(const Workflow* flow, const ToolRegistr
         clear(origin + QStringLiteral(" · ") + run_diagnostic_text(invalid->diagnostic));
         return;
     }
-    if (rendered_image_ != result.data().identity || rendered_port_ != port) {
-        const auto shown = show_run_image(*flow_image_, *run, *selected, port, nullptr, true);
+    const auto consumer = overlay && overlay->scope == selected->scope ? overlay : std::nullopt;
+    const auto style_generation = consumer && history_.following_latest() ? std::optional{edit_generation} : std::nullopt;
+    if (rendered_image_ != result.data().identity || rendered_port_ != port || rendered_overlay_ != consumer
+        || rendered_style_generation_ != style_generation) {
+        const auto shown = show_run_image(*flow_image_, *run, *selected, port, &layout, !consumer, consumer);
         if (const auto* error = std::get_if<Diagnostic>(&shown)) { clear(origin + QStringLiteral(" · ") + run_diagnostic_text(*error)); return; }
         rendered_image_ = result.data().identity;
         rendered_port_ = port;
+        rendered_overlay_ = consumer;
+        rendered_style_generation_ = style_generation;
     }
     flow_image_->set_provenance(origin + tr(" · 作用域 %1 · 调用 %2").arg(selected->scope.value()).arg(selected->invocation.value()));
 }

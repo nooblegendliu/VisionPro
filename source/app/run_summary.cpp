@@ -425,6 +425,13 @@ json region_source_json(const RegionSource& source)
             result["workflow"] = id_text(value.workflow);
             result["node"] = id_text(value.node);
             result["output"] = id_text(value.output);
+            if (!value.selector.empty()) { result["selector"] = selector_json(expand_selector(value.selector)); }
+            switch (value.interpretation) {
+            case RegionInterpretation::Region: break;
+            case RegionInterpretation::RotatedBox: result["interpretation"] = "rotated_box"; break;
+            case RegionInterpretation::Bounds: result["interpretation"] = "bounds"; break;
+            case RegionInterpretation::Circle: result["interpretation"] = "circle"; break;
+            }
         }
         return result;
     }, source);

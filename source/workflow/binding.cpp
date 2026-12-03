@@ -45,18 +45,30 @@ core::Result<IndexSource> make_index_source(const BindingSource& source)
     }, source);
 }
 
+Selector expand_selector(const FixedSelector& selector)
+{
+    Selector expanded;
+    expanded.reserve(selector.size());
+    for (const auto& step : selector) {
+        std::visit([&](const auto& value) { expanded.emplace_back(value); }, step);
+    }
+    return expanded;
+}
+
 BindingSource index_binding_source(const IndexSource& index)
 {
     return std::visit([](const auto& ref) -> BindingSource {
-        Selector path;
-        for (const auto& step : ref.selector) {
-            std::visit([&](const auto& value) { path.emplace_back(value); }, step);
-        }
+        auto path = expand_selector(ref.selector);
         using T = std::decay_t<decltype(ref)>;
         if constexpr (std::same_as<T, IndexOutputReference>) { return OutputReference{ref.workflow, ref.node, ref.output, std::move(path)}; }
         else if constexpr (std::same_as<T, IndexInputReference>) { return ScopedInputReference{ref.workflow, ref.group, ref.input, std::move(path)}; }
         else { return GlobalReference{ref.variable, ref.required_revision, std::move(path)}; }
     }, index);
+}
+
+OutputReference region_output_reference(const core::InheritedRegion& reference)
+{
+    return {reference.workflow, reference.node, reference.output, expand_selector(reference.selector)};
 }
 
 const Selector* binding_selector(const BindingSource& source) noexcept
