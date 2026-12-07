@@ -1,4 +1,5 @@
 #include "tool_catalog.hpp"
+#include "production_tool_catalog.hpp"
 
 #include <visionpro/core/id_factory.hpp>
 #include <visionpro/core/schema_id_factory.hpp>
@@ -34,21 +35,38 @@ template<class T> T take(Result<T> result)
 
 template<class Id> Id key(std::string_view text) { return take(SchemaIdFactory::parse<Id>(text)); }
 
-void product_catalog(const ToolRegistry& registry)
+void product_catalog(const ToolRegistry& registry, const ToolRegistry& production)
 {
     std::set<std::string_view> standard;
     std::set<std::string_view> demo;
+    std::set<std::string_view> experimental;
     for (const auto& tool : registry.descriptors()) {
         const auto maturity = visionpro::app::catalog_maturity(tool.id);
         check(maturity && *maturity == tool.catalog.maturity, "Missing or incorrect product classification for " + std::string(tool.id.text()));
         check(is_tool_discoverable(*maturity, ToolCatalogView::Developer), "Development view lost a registered type.");
         if (is_tool_discoverable(*maturity, ToolCatalogView::Standard)) { standard.insert(tool.id.text()); }
         if (*maturity == ToolMaturity::Demo) { demo.insert(tool.id.text()); }
+        if (*maturity == ToolMaturity::Experimental) { experimental.insert(tool.id.text()); }
         check(*maturity != ToolMaturity::Legacy, "Migration-only types should not be registered.");
         take(registry.validate(tool));
     }
     check(demo == std::set<std::string_view>{"visionpro.sim.file_byte", "visionpro.sim.add", "visionpro.sim.select",
         "visionpro.sim.collect", "visionpro.sim.deliver", "visionpro.sim.call_count"}, "Unexpected simulation catalog.");
+    // The release count alone cannot detect one experimental ID replacing another.
+    check(experimental == std::set<std::string_view>{
+        "visionpro.tcp.send", "visionpro.tcp.receive", "visionpro.plc.read", "visionpro.plc.write",
+        "visionpro.text.encode_utf8", "visionpro.calc.int64", "visionpro.calc.int64_accumulate",
+        "visionpro.logic.and", "visionpro.logic.condition", "visionpro.format.int64_list", "visionpro.format.float64_list",
+        "visionpro.shared.global_read_int64", "visionpro.shared.global_write_int64", "visionpro.shared.global_read_many_int64",
+        "visionpro.shared.join_dimensions", "visionpro.shared.queue_send_fragment", "visionpro.shared.queue_receive_fragment",
+        "visionpro.shared.queue_send_dimensions", "visionpro.shared.queue_receive_dimensions",
+        "visionpro.shared.queue_send_text", "visionpro.shared.queue_receive_text",
+        "visionpro.list.int64_at", "visionpro.judge.integer_range", "visionpro.judge.float_range",
+#ifdef VISIONPRO_WITH_OPENCV
+        "visionpro.list.blob_at", "visionpro.image.blob", "visionpro.calibration.fit", "visionpro.geometry.map_point",
+        "visionpro.measure.distance", "visionpro.locate.template_translation", "visionpro.measure.color_mean", "visionpro.image.class_map",
+#endif
+    }, "Unexpected experimental catalog.");
 #ifdef VISIONPRO_WITH_OPENCV
     check(registry.descriptors().size() == 46 && standard == std::set<std::string_view>{
         "visionpro.image.source", "visionpro.image.output", "visionpro.image.threshold", "visionpro.locate.blob_analysis",
@@ -60,6 +78,21 @@ void product_catalog(const ToolRegistry& registry)
         "visionpro.communication.send_data"},
         "Unexpected product catalog without OpenCV.");
 #endif
+    std::set<std::string_view> independent;
+    for (const auto& tool : production.descriptors()) {
+        independent.insert(tool.id.text());
+        const auto* full = registry.find_descriptor(tool.id);
+        check(full && full->display_name == tool.display_name && tool.catalog.maturity == ToolMaturity::Production,
+            "Production registration differs for " + std::string(tool.id.text()));
+        // Registry validation compares versions, ports, bindings, effects, styles and specialization callbacks.
+        take(registry.validate(tool));
+        take(production.validate(*full));
+        const auto& a = *registry.find_support(tool.id);
+        const auto& b = *production.find_support(tool.id);
+        check(a.id == b.id && a.minimum_version == b.minimum_version && a.maximum_version == b.maximum_version
+            && std::ranges::is_permutation(a.capabilities, b.capabilities), "Schema support differs for " + std::string(tool.id.text()));
+    }
+    check(independent == standard, "Independent production catalog differs from the standard view.");
     for (const auto id : {"visionpro.image.read_file", "visionpro.camera.acquire", "visionpro.camera.frame", "test.unknown"}) {
         const auto type = key<ToolTypeId>(id);
         check(!registry.find_descriptor(type) && !visionpro::app::catalog_maturity(type), "Unexpected registration or classification.");
@@ -67,7 +100,7 @@ void product_catalog(const ToolRegistry& registry)
 }
 
 #ifdef VISIONPRO_WITH_OPENCV
-void reclassified_sample_contracts(const ToolRegistry& registry)
+void reclassified_sample_contracts(const ToolRegistry& registry, const ToolRegistry& production)
 {
     const auto document = take(visionpro::infrastructure::load_solution(VISIONPRO_BINARIZATION_SAMPLE, registry));
     const auto tools = registry.descriptors();
@@ -98,6 +131,7 @@ void reclassified_sample_contracts(const ToolRegistry& registry)
 
         // The factory checks the full specialized contract against its Production registration.
         take(registry.create_instance(prepared.configuration()));
+        take(production.create_instance(prepared.configuration()));
     };
     verify("visionpro.image.source", 1, "image", "source", ResourceKind::Image, true, ToolEffects::State);
     verify("visionpro.image.threshold", 3, "binary", "mask", ResourceKind::Mask, false, ToolEffects::None);
@@ -128,10 +162,11 @@ int main()
 {
     try {
         const auto registry = take(visionpro::app::make_tool_registry());
-        product_catalog(registry);
+        const auto production = take(visionpro::app::make_production_tool_registry());
+        product_catalog(registry, production);
 #ifdef VISIONPRO_WITH_OPENCV
         threshold_specialization(registry);
-        reclassified_sample_contracts(registry);
+        reclassified_sample_contracts(registry, production);
 #endif
         return 0;
     } catch (const std::exception& error) {

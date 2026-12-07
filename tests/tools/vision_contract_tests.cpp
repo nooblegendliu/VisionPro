@@ -1,4 +1,6 @@
 #include "vision/vision_tools.hpp"
+#include "vision/image_origin_contract.hpp"
+#include "vision/region_support.hpp"
 
 #include <visionpro/core/id_factory.hpp>
 #include <visionpro/core/schema_id_factory.hpp>

@@ -512,6 +512,20 @@ void sequence() {
     const auto& pixels = output(native,"image").as_image()->image;
     check(pixels.format().order == ChannelOrder::BGR && pixels.copy_pixels().front() == std::byte{255}
         && *output(native,"pixel_format").as_int64() == 35127317, "Legacy Native8 retains the decoder's BGR byte order");
+    Fixture bad_origin;
+    bad_origin.resources = f.resources;
+    bad_origin.node.resources = f.node.resources;
+    bad_origin.set("frame_origin", take(ConfigValue::point2d({bad_origin.raw, MeasurementUnit::Pixel, 1, 0})));
+    auto invalid_session = bad_origin.activate();
+    auto request = take(RunRequest::create(*invalid_session->inspect().active, WorkflowTarget{bad_origin.fid}, {},
+        {TriggerKind::Manual, key<SchemaId>("test")}));
+    auto submitted = invalid_session->submit(request);
+    auto& handle = std::get<RunHandle>(submitted);
+    const auto failed = take(handle.wait(RunWaitTarget::Quiescence, std::chrono::steady_clock::now() + 5s));
+    check(failed.progress.status == ExecutionStatus::Failed
+        && std::ranges::any_of(failed.progress.diagnostics, [](const Diagnostic& d) {
+            return d.code == ErrorCode::CoordinateMismatch && !d.location.parameter;
+        }), "The production source keeps its runtime coordinate-mismatch diagnostic for a nonzero origin.");
     Fixture concurrent;
     concurrent.coordinate("frame_origin", concurrent.raw);
     concurrent.resources = f.resources;

@@ -1,5 +1,25 @@
+add_executable(visionpro_production_dependency_tests production_dependency_tests.cpp)
+target_link_libraries(visionpro_production_dependency_tests PRIVATE
+    visionpro_product_catalog visionpro_product_tools visionpro_infrastructure visionpro_build_options)
+add_test(NAME app.production_catalog COMMAND visionpro_production_dependency_tests catalog)
+add_test(NAME app.production_dependency_smoke COMMAND visionpro_production_dependency_tests workflow)
+set_tests_properties(app.production_catalog app.production_dependency_smoke PROPERTIES TIMEOUT 45)
+if(VISIONPRO_WITH_OPENCV)
+    target_compile_definitions(visionpro_production_dependency_tests PRIVATE VISIONPRO_WITH_OPENCV
+        VISIONPRO_BLOB_SAMPLE="${PROJECT_SOURCE_DIR}/samples/blob-analysis")
+    set_tests_properties(app.production_catalog app.production_dependency_smoke PROPERTIES
+        ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:opencv_core>")
+endif()
+
+if(TARGET visionpro_visual_preview)
+    add_executable(visionpro_preview_dependency_tests preview_dependency_tests.cpp)
+    target_link_libraries(visionpro_preview_dependency_tests PRIVATE visionpro_visual_preview visionpro_build_options)
+    add_test(NAME app.preview_dependency COMMAND visionpro_preview_dependency_tests "${PROJECT_SOURCE_DIR}/samples/blob-analysis/parts.png")
+    set_tests_properties(app.preview_dependency PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:opencv_core>")
+endif()
+
 add_executable(visionpro_tool_catalog_tests tool_catalog_tests.cpp)
-target_link_libraries(visionpro_tool_catalog_tests PRIVATE visionpro_app_tools visionpro_workflow visionpro_build_options)
+target_link_libraries(visionpro_tool_catalog_tests PRIVATE visionpro_app_tools visionpro_product_catalog visionpro_workflow visionpro_build_options)
 add_test(NAME app.tool_catalog COMMAND visionpro_tool_catalog_tests)
 if(VISIONPRO_WITH_OPENCV)
     target_compile_definitions(visionpro_tool_catalog_tests PRIVATE VISIONPRO_WITH_OPENCV

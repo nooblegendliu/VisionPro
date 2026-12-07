@@ -1,5 +1,6 @@
 #include "image_output.hpp"
-#include "vision_tools.hpp"
+#include "blob_component_contract.hpp"
+#include "blob_analysis_result_contract.hpp"
 
 #include <visionpro/core/schema_id_factory.hpp>
 #include <visionpro/workflow/validation.hpp>

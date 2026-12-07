@@ -2,7 +2,7 @@
 #include "image_output.hpp"
 #include "opencv_image.hpp"
 #include "roi.hpp"
-#include "vision_tools.hpp"
+#include "blob_analysis_result_contract.hpp"
 
 #include <algorithm>
 #include <charconv>

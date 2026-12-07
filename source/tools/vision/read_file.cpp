@@ -1,12 +1,10 @@
 #include "read_file.hpp"
 
-#include "opencv_image.hpp"
-#include "vision_tools.hpp"
+#include "image_file_decode.hpp"
+#include "image_origin_contract.hpp"
 
 #include <visionpro/core/schema_id_factory.hpp>
 #include <visionpro/infrastructure/file_resources.hpp>
-
-#include <opencv2/imgproc.hpp>
 
 #include <algorithm>
 
@@ -14,34 +12,9 @@ namespace visionpro::tools::vision {
 namespace {
 using namespace core;
 
-constexpr PixelFormat mono8{PixelDepth::UInt8, ChannelOrder::Mono};
-constexpr PixelFormat bgr8{PixelDepth::UInt8, ChannelOrder::BGR};
-
 Diagnostic error(ErrorCode code, std::string message)
 { return {code, Severity::Error, {}, std::move(message)}; }
-} // namespace
 
-core::Result<core::ImageHandle> decode_file_image(std::span<const std::byte> bytes,
-    FileImageDecodeMode mode, const core::CoordinateSystemId& coordinates)
-{
-    auto decoded = decode_image_bytes(bytes);
-    if (auto* failure = std::get_if<Diagnostic>(&decoded)) { return std::move(*failure); }
-    const auto& pixels = std::get<cv::Mat>(decoded);
-    if (pixels.type() == CV_8UC1) { return copy_from_cv_mat(pixels, mono8, coordinates); }
-    if (pixels.type() != CV_8UC3) {
-        return error(ErrorCode::UnsupportedPixelFormat, "Decoded images must be UInt8 Mono or BGR.");
-    }
-    if (mode == FileImageDecodeMode::Native8) { return copy_from_cv_mat(pixels, bgr8, coordinates); }
-    cv::Mat gray;
-    try {
-        cv::cvtColor(pixels, gray, cv::COLOR_BGR2GRAY);
-    } catch (const cv::Exception& failure) {
-        return opencv_error(ErrorCode::InvalidImage, "cvtColor", failure);
-    }
-    return copy_from_cv_mat(gray, mono8, coordinates);
-}
-
-namespace {
 class ReadFileTool final : public ToolInstance {
 public:
     ReadFileTool(const ToolExecutionConfiguration& configuration, CoordinateSystemId coordinates, FileImageDecodeMode mode)

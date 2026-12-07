@@ -1,14 +1,11 @@
 #pragma once
 
 #include "blob_analysis_algorithm.hpp"
+#include "blob_analysis_registration.hpp"
 
 #include <visionpro/core/schema_id_factory.hpp>
-#include <visionpro/core/tool_registry.hpp>
 
 namespace visionpro::tools::vision {
-
-core::ToolDescriptor blob_analysis_descriptor();
-core::ToolRegistration blob_analysis_registration(core::ToolDescriptor descriptor);
 
 namespace blob_analysis {
 inline constexpr std::string_view tool_id = "visionpro.locate.blob_analysis";

@@ -1,6 +1,6 @@
 #include "inspection.hpp"
 #include "opencv_image.hpp"
-#include "read_file.hpp"
+#include "image_file_decode.hpp"
 #include "../image_source_pixels.hpp"
 
 #include <visionpro/core/schema_id_factory.hpp>

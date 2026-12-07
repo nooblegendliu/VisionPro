@@ -1,5 +1,5 @@
 add_executable(visionpro_image_source_tests image_source_tests.cpp)
-target_link_libraries(visionpro_image_source_tests PRIVATE visionpro_camera_tools visionpro_infrastructure visionpro_workflow visionpro_build_options)
+target_link_libraries(visionpro_image_source_tests PRIVATE visionpro_product_tools visionpro_infrastructure visionpro_workflow visionpro_build_options)
 add_test(NAME tools.image_source COMMAND visionpro_image_source_tests)
 set_tests_properties(tools.image_source PROPERTIES TIMEOUT 30)
 if(VISIONPRO_WITH_OPENCV)
@@ -18,7 +18,7 @@ add_test(NAME tools.logic COMMAND visionpro_logic_tests)
 set_tests_properties(tools.logic PROPERTIES TIMEOUT 30)
 
 add_executable(visionpro_condition_detection_tests condition_detection_tests.cpp)
-target_link_libraries(visionpro_condition_detection_tests PRIVATE visionpro_logic_tools visionpro_workflow visionpro_build_options)
+target_link_libraries(visionpro_condition_detection_tests PRIVATE visionpro_product_tools visionpro_workflow visionpro_build_options)
 add_test(NAME tools.condition_detection COMMAND visionpro_condition_detection_tests)
 set_tests_properties(tools.condition_detection PROPERTIES TIMEOUT 30)
 
@@ -34,7 +34,7 @@ set_tests_properties(tools.formatting PROPERTIES TIMEOUT 30)
 
 add_executable(visionpro_send_data_tests send_data_tests.cpp)
 target_compile_definitions(visionpro_send_data_tests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_link_libraries(visionpro_send_data_tests PRIVATE visionpro_communication_tools visionpro_logic_tools
+target_link_libraries(visionpro_send_data_tests PRIVATE visionpro_product_tools
     visionpro_infrastructure visionpro_workflow visionpro_build_options ws2_32)
 add_test(NAME tools.send_data COMMAND visionpro_send_data_tests)
 set_tests_properties(tools.send_data PROPERTIES TIMEOUT 30)

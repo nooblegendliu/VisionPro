@@ -2,7 +2,7 @@
 #include "image_source_model.hpp"
 #include "image_source_pixels.hpp"
 #ifdef VISIONPRO_WITH_OPENCV
-#include "vision/read_file.hpp"
+#include "vision/image_file_decode.hpp"
 #endif
 
 #include <visionpro/infrastructure/camera.hpp>

@@ -45,7 +45,7 @@ endif()
 target_include_directories(visionpro_ui PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>")
 target_link_libraries(visionpro_ui
     PUBLIC visionpro_workflow Qt6::Widgets QtNodes::QtNodes
-    PRIVATE visionpro_build_options visionpro_infrastructure visionpro_logic_tools visionpro_communication_tools
+    PRIVATE visionpro_build_options visionpro_infrastructure visionpro_product_tools
 )
 if(VISIONPRO_WITH_OPENCV)
     target_compile_definitions(visionpro_ui PRIVATE VISIONPRO_WITH_OPENCV)

@@ -135,6 +135,8 @@ S2 的结果访问结构以方案会话为边界，按 InvocationKey 寻址；�
 
 ### 2.2 S3.1 工具装配与计划
 
+CLI 和桌面使用完整装配。需要只部署正式节点的调用方可链接 `visionpro_product_catalog`，调用 [`make_production_tool_registry()`](../source/app/production_tool_catalog.cpp)。两个入口复用同一组正式工厂。`visionpro_product_tools` 独占正式节点的实现，依赖公共通信 worker、像素转换与可选的 `visionpro_vision_support`。旧聚合可单向复用这些目标。桌面视觉预览直接使用视觉支持库。构建边界与兼容数据类型见 [C1 验收](acceptance/node-dependency-extraction.md)。
+
 `make_tool_registry()` 在装配时为本构建的每个工具描述符标记产品成熟度。方案加载、快照、实例工厂、订阅候选及前项渲染均可访问完整注册表。工具箱用无 Qt 的 `is_tool_discoverable` 筛选新建入口，Group 和 Loop 由编辑器按结构节点创建。切换目录只更新工具抽屉、插入动作和工作台偏好。[应用装配](../source/app/tool_catalog.cpp) · [工具箱](../source/ui/workspace_toolbox.cpp)
 
 二值化的结果显示页和输出图像的前项设置共用 `choose_display_style`。对话框只产生本次确认的样式值，所属编辑器负责撤销与写入草稿，预览与无界面成图各自使用原有渲染后端。[样式编辑组件](../source/ui/display_style_editor.cpp) · [公共能力与契约](design/node-common-contract.md)
@@ -242,7 +244,7 @@ app 的图像摘要读取类型化 `ImageFrame`。构建和测试见 [developmen
 Blob 通过 OpenCV 桥接复制输入，有 ROI 时应用实际成员掩膜，再将连通域统计发布为类型化结果。普通绑定可按列表索引和 Record 字段读取结果。
 整数范围工具的工厂校验固定上下界，执行器按现有工具契约接受技术完成状态、OK/NG 判定和 Bool 输出。NG 的常规后继按控制边继续调度。
 
-S6.3 将整数范围判断与计算、累加、逻辑和格式化工具装入 `visionpro_logic_tools`，桌面与 CLI 共用同一注册表。该库只依赖核心工具契约，无 Qt、无 OpenCV 构建也可运行相同方案。绑定解析、调用状态和条件出口调度仍由 workflow 提供。
+S6.3 引入的整数范围判断、计算与累加工具仍由 `visionpro_logic_tools` 提供。该聚合从 `visionpro_product_tools` 取得正式条件检测、分支和格式化工厂。无 Qt、无 OpenCV 构建可运行这些逻辑工具。绑定解析、调用状态和条件出口调度由 workflow 提供。
 
 ### 2.15 S4.6 真实流程与命令行往返
 

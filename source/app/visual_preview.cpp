@@ -1,8 +1,8 @@
 #include "visual_preview.hpp"
 
-#include "vision/read_file.hpp"
+#include "vision/image_file_decode.hpp"
 #include "vision/roi.hpp"
-#include "vision/vision_tools.hpp"
+#include "vision/image_origin_contract.hpp"
 
 #include <visionpro/core/schema_id_factory.hpp>
 #include <visionpro/infrastructure/region_text.hpp>

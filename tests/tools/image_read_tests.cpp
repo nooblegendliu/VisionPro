@@ -1,4 +1,5 @@
 #include "image_fixtures.hpp"
+#include "vision/image_file_decode.hpp"
 #include "vision/vision_tools.hpp"
 
 #include <visionpro/core/id_factory.hpp>
@@ -17,6 +18,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace {
 using namespace visionpro::core;
@@ -242,11 +244,24 @@ void codecs(const Fixture& fixture)
 {
     write_file(fixture.scratch.path / fixture.png_path, png);
     write_file(fixture.scratch.path / fixture.bmp_path, bmp);
-    for (const auto mode : {"Gray8", "Native8"}) {
-        expect_pixels(fixture.published_image(fixture.submit(fixture.model(mode, fixture.png_path))), ChannelOrder::Mono, mono_pixels);
-    }
-    expect_pixels(fixture.published_image(fixture.submit(fixture.model("Gray8", fixture.bmp_path))), ChannelOrder::Mono, gray_pixels);
-    expect_pixels(fixture.published_image(fixture.submit(fixture.model("Native8", fixture.bmp_path))), ChannelOrder::BGR, bgr_pixels);
+    using Mode = vision::FileImageDecodeMode;
+    const auto compare = [&](const fs::path& path, std::span<const unsigned char> encoded, Mode mode,
+                             ChannelOrder order, std::span<const unsigned char> expected) {
+        const auto node = fixture.published_image(fixture.submit(fixture.model(mode == Mode::Gray8 ? "Gray8" : "Native8", path)));
+        expect_pixels(node, order, expected);
+        const auto direct = [&] {
+            const auto bytes = std::as_bytes(encoded);
+            const std::vector<std::byte> owned(bytes.begin(), bytes.end());
+            return take(vision::decode_file_image(owned, mode, fixture.frame));
+        }();
+        expect_pixels({direct, {}, {}}, order, expected);
+        check(direct.row_stride() == node.image.row_stride() && direct.coordinate_frame() == fixture.frame
+            && direct.root_frame() == fixture.frame && direct.origin_x() == 0 && direct.origin_y() == 0,
+            "Decoding after releasing the file bytes retains the reader's layout and coordinates.");
+    };
+    for (auto mode : {Mode::Gray8, Mode::Native8}) { compare(fixture.png_path, png, mode, ChannelOrder::Mono, mono_pixels); }
+    compare(fixture.bmp_path, bmp, Mode::Gray8, ChannelOrder::Mono, gray_pixels);
+    compare(fixture.bmp_path, bmp, Mode::Native8, ChannelOrder::BGR, bgr_pixels);
 }
 
 void frozen_bytes(const Fixture& fixture)
@@ -274,6 +289,11 @@ void image_failures(const Fixture& fixture)
     for (const auto& file : invalid) {
         write_file(fixture.scratch.path / fixture.png_path, file.bytes);
         for (const auto mode : {"Gray8", "Native8"}) {
+            const auto direct = vision::decode_file_image(std::as_bytes(file.bytes),
+                std::string_view(mode) == "Gray8" ? vision::FileImageDecodeMode::Gray8 : vision::FileImageDecodeMode::Native8, fixture.frame);
+            const auto* error = std::get_if<Diagnostic>(&direct);
+            check(error && error->code == file.error && !error->location.resource,
+                "The decoder reports byte errors before the reader attaches the resource ID.");
             const auto run = fixture.submit(fixture.model(mode, fixture.png_path));
             const auto progress = finished(run);
             check(progress.status == ExecutionStatus::Failed, "Invalid image bytes fail the accepted workflow.");

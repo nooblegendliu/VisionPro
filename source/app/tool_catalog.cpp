@@ -9,6 +9,7 @@
 #include "shared_tools.hpp"
 #include "vision/integer_range.hpp"
 #ifdef VISIONPRO_WITH_OPENCV
+#include "vision/blob_component_contract.hpp"
 #include "vision/vision_tools.hpp"
 #endif
 

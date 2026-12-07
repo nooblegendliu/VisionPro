@@ -1,5 +1,6 @@
 #include "vision/image_output.hpp"
 #include "vision/vision_tools.hpp"
+#include "vision/blob_component_contract.hpp"
 #include <algorithm>
 #include <fstream>
 #include <iostream>
@@ -558,8 +559,14 @@ void line_styles_and_placement()
 void selectable_blob_items()
 {
     Fixture f;
-    const auto component_type = visionpro::tools::vision::blob_component_type();
-    const auto bounds_type = std::ranges::find(component_type.fields(), key<FieldId>("bounds"), &FieldSchema::id)->type;
+    const auto bounds_type = take(DataType::record(key<SchemaId>("visionpro.image.blob.bounds"), 1,
+        {{key<FieldId>("height"), DataType::integer()}, {key<FieldId>("origin"), DataType::point2d()},
+         {key<FieldId>("width"), DataType::integer()}}));
+    const auto component_type = take(DataType::record(key<SchemaId>("visionpro.image.blob.component"), 1,
+        {{key<FieldId>("area_pixels"), DataType::integer()}, {key<FieldId>("bounds"), bounds_type},
+         {key<FieldId>("centroid"), DataType::point2d()}}));
+    check(component_type == visionpro::tools::vision::blob_component_type(),
+          "The output renderer accepts the persisted v1 component and bounds schemas.");
     const auto make_point = [&](double x, double y) {
         return take(DataValue::point2d({f.frame, MeasurementUnit::Pixel, x, y}));
     };

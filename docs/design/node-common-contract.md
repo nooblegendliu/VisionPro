@@ -27,7 +27,7 @@
 | `shield_polygons` | `List<visionpro.image.threshold.polygon v1>`。成员含 `count` 和依照绘制次序排列的 `points`。可按索引、字段继续订阅带坐标系的点及其 x/y 分量。 |
 | `polygon_string`、`shield_string` | 检测多边形坐标依次编码为逗号分隔的 x、y；屏蔽区使用带版本的区域 JSON 编码，可由下一节点读取。 |
 
-剪切后的矩形仍可求出有效像素，几何输出 `detection_box` 标为 `ConditionNotMet`。非等比缩放后的圆环同理，`roi_annulus` 标为条件缺失。解析形状、角度、直径和记录字段的对应关系由二值化私有适配层维护。ROI 栅格化需要精确的像素边界和归一化方向，界面绘制需要可变换的轮廓路径，三者的数值与结果契约不同。[几何输出及记录声明](../../source/tools/vision/threshold_geometry.cpp) · [屏蔽区编解码](../../include/visionpro/infrastructure/region_text.hpp)
+剪切后的矩形仍可求出有效像素，几何输出 `detection_box` 标为 `ConditionNotMet`。非等比缩放后的圆环同理，`roi_annulus` 标为条件缺失。解析形状、角度、直径和记录字段的对应关系由二值化与 Blob 共用的几何输出代码维护。ROI 栅格化需要精确的像素边界和归一化方向，界面绘制需要可变换的轮廓路径，三者的数值与结果契约不同。[几何输出及记录声明](../../source/tools/vision/region_geometry.cpp) · [屏蔽区编解码](../../include/visionpro/infrastructure/region_text.hpp)
 
 ## 运行结果与显示
 
@@ -55,6 +55,6 @@
 | OpenCV 与发布图像的转换 | 读图、Blob、二值化、检测和输出渲染使用 [opencv_image](../../source/tools/vision/opencv_image.hpp)。 | 桥接函数显式处理通道、步长与拥有的副本；以原帧为模板生成结果时保留来源信息。 |
 | 通道转换与拼接 | 图像源、颜色检测和输出渲染复用 [image_source_pixels](../../source/tools/image_source_pixels.cpp) 的 `convert`。 | `stitch` 用于图像源的序列拼接，其前帧状态由图像源管理。 |
 | ROI 继承与屏蔽 | Blob、二值化和预览使用[区域求值](../../source/tools/vision/roi.cpp)，静态掩膜解码及成员处理见 [roi_mask](../../source/tools/vision/roi_mask.cpp)。 | 求值传入显式区域、当次来源和资源。图像型 ROI 的像素规则由使用它的节点声明。 |
-| 二值化几何记录 | 描述符声明和执行发布共用 [threshold_geometry](../../source/tools/vision/threshold_geometry.cpp)。 | 矩形轴长、圆环直径和有符号角度用于原有结果记录。ROI 栅格化及 Qt 路径绘制各有不同的数值要求，本次保留私有适配。 |
+| 二值化几何记录 | 描述符声明和执行发布共用 [region_geometry](../../source/tools/vision/region_geometry.cpp)。 | 矩形轴长、圆环直径和有符号角度用于原有结果记录。ROI 栅格化及 Qt 路径绘制各有不同的数值要求，本次保留私有适配。 |
 | 显示样式输入 | [公共显示设置](../../source/ui/module_display_settings.cpp)和[输出前项](../../source/ui/image_output_settings.cpp)直接调用[样式编辑器](../../source/ui/display_style_editor.cpp)。 | 两处使用同一 `DisplayItemStyle`；确认后由各自的回调写入节点前项或布局显示设置，取消时不产生编辑。 |
 | 预览与归档渲染 | [工作台预览](../../source/ui/run_image.cpp)解析选中记录，[输出渲染](../../source/tools/vision/image_output_render.cpp)使用本次调用冻结的输入和样式。 | 工作台绘制可开关的显示层；输出图像节点按配置生成独立的渲染像素，供绑定、输出和归档使用。 |

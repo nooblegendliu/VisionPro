@@ -1,6 +1,7 @@
 #include "blob_analysis.hpp"
 #include "region_geometry.hpp"
-#include "vision_tools.hpp"
+#include "blob_analysis_result_contract.hpp"
+#include "region_support.hpp"
 #include <visionpro/core/region_feature.hpp>
 
 #include <algorithm>

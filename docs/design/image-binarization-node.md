@@ -1,6 +1,6 @@
 # 图像处理 → 图像二值化节点开发方案
 
-本方案依据海康《VisionMaster 算法开发平台》V4.4.0（2026.05 维护版）的「模块使用参考 → 图像处理 → 图像二值化」。目标是在 VisionPro 已有的工具箱入口实现手册的五种二值化方式，使用户能配置检测区域、选择 ROI 外的像素处理方式，并让下游分别订阅结果图、掩膜和区域数据。当前节点配置为 v3。加载时保留 v1 的单阈值行为，并迁移 v2 的窗口参数与订阅。第 6 节记录当前参数初值、像素边界及三节点存图的实测结果。[官方节点原页](https://pinfo.hikrobotics.com/hkws/unzip/20260602153721_99404_doc/GUID-DBCA7DED-F21F-44EB-BA0A-1D61CB7CDE45.html) · [当前工具描述符](../../source/tools/vision/vision_tools.cpp) · [当前算法](../../source/tools/vision/threshold.cpp)
+本方案依据海康《VisionMaster 算法开发平台》V4.4.0（2026.05 维护版）的「模块使用参考 → 图像处理 → 图像二值化」。目标是在 VisionPro 已有的工具箱入口实现手册的五种二值化方式，使用户能配置检测区域、选择 ROI 外的像素处理方式，并让下游分别订阅结果图、掩膜和区域数据。当前节点配置为 v3。加载时保留 v1 的单阈值行为，并迁移 v2 的窗口参数与订阅。第 6 节记录当前参数初值、像素边界及三节点存图的实测结果。[官方节点原页](https://pinfo.hikrobotics.com/hkws/unzip/20260602153721_99404_doc/GUID-DBCA7DED-F21F-44EB-BA0A-1D61CB7CDE45.html) · [当前工具描述符](../../source/tools/vision/threshold_model.cpp) · [当前算法](../../source/tools/vision/threshold.cpp)
 
 ## 1. 从输入图像到下游结果
 
