@@ -21,7 +21,8 @@ def respond(listener):
 
 
 def main():
-    cli, fixture, sample = map(Path, sys.argv[1:])
+    cli, fixture = map(Path, sys.argv[1:])
+    sample = Path(__file__).resolve().parents[2] / "samples/s6-communication/solution.json"
     with tempfile.TemporaryDirectory() as tmp, socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         listener.listen(1)
@@ -30,14 +31,16 @@ def main():
         old, new = Path(tmp, "old"), Path(tmp, "new")
         old.mkdir()
         tcp = next(r for r in template["resources"] if r["location"].get("adapter") == "visionpro.tcp")
+        template.update(resources=[tcp], layouts=[], workflows=[], send_definitions=[])
         template["communication_events"] = [
             {"id": str(uuid4()), "name": name, "enabled": True, "device": tcp["id"],
              "source": {"kind": "tcp_frame", "equals": request.hex()}, "targets": [],
              "reply": {"kind": "tcp_raw", "bytes": reply.hex()}}
             for name, request, reply in [("part", b"part\x00\xff", b"A\x00B"), ("next", b"NEXT", b"\xfe")]
         ]
-        fields = tcp["location"]["configuration"]["value"]
-        next(f for f in fields if f["id"] == "port")["value"]["value"] = str(listener.getsockname()[1])
+        fields = {f["id"]: f["value"] for f in tcp["location"]["configuration"]["value"]}
+        fields["port"]["value"] = str(listener.getsockname()[1])
+        fields["receive_delimiter"]["value"]["value"] = "0a"
         manifest = old / "solution.json"
         manifest.write_text(json.dumps(template, ensure_ascii=False), encoding="utf-8")
         original = manifest.read_bytes()
@@ -53,8 +56,8 @@ def main():
             peer = pool.submit(respond, listener)
             completed = subprocess.run([cli, "listen", "--solution", new / "solution.json", "--duration-ms", "2500"],
                                        capture_output=True, timeout=10)
+            assert completed.returncode == 0, (completed.stdout, completed.stderr)
             peer.result()
-        assert completed.returncode == 0, (completed.stdout, completed.stderr)
         report = json.loads(completed.stdout)
         assert (report["received"], report["matches"], report["replies"], report["accepted"]) == (2, 2, 2, 0), report
 

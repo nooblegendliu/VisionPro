@@ -382,9 +382,10 @@ void communication_event_roundtrip(const ToolRegistry& registry, const PackageDi
         {{flow_a, "bytes", {key<SchemaId>("event.bytes"), 1, {{data, "报文", DataType::binary()}}}},
          {flow_b, "count", {key<SchemaId>("event.plc"), 1, {integer_input("data", 0)}}},
          {no_input, "start", {key<SchemaId>("event.start"), 1}}},
-        {{tcp, "TCP", ResourceKind::Device, DeviceResource{key<SchemaId>("visionpro.tcp"), take(communication_config("127.0.0.1", 1111, 1))}},
+        {{tcp, "TCP", ResourceKind::Device, DeviceResource{key<SchemaId>("visionpro.tcp"),
+            take(communication_config("127.0.0.1", 1111, 1, CommunicationSettings{}, {}, {}, {}, TcpReceiveMode::ReadChunk))}},
          {plc, "PLC", ResourceKind::Device, DeviceResource{key<SchemaId>("visionpro.modbus.tcp"),
-            take(communication_config("127.0.0.1", 2222, 1, {}, rows))}}}};
+            take(communication_config("127.0.0.1", 2222, 1, CommunicationSettings{}, rows))}}}};
     const auto directory = directories.package(u8"通信事件");
     take(write_new_solution(directory, draft));
     const auto base = take(load_solution(directory, registry));
@@ -433,7 +434,9 @@ void communication_event_roundtrip(const ToolRegistry& registry, const PackageDi
     bad.targets = {{flow_b, data}}; reject(bad, ErrorCode::TypeMismatch);
     bad.targets = {{flow_a}}; reject(bad, ErrorCode::MissingRequiredValue);
     bad.targets = {{no_input, data}}; reject(bad, ErrorCode::UnknownTarget);
-    bad.targets.clear(); bad.reply.reset(); reject(bad, ErrorCode::MissingRequiredValue);
+    bad.targets.clear(); bad.reply.reset();
+    check(std::holds_alternative<std::monostate>(validate_communication_event(draft, bad)),
+        "An observation-only event may omit workflow targets and replies.");
     bad.reply = PlcEventReply{write, 1}; reject(bad, ErrorCode::ResourceKindMismatch);
     bad.reply = TcpEventReply{}; reject(bad, ErrorCode::ConstraintViolation);
     bad = draft.communication_events[2];
@@ -447,7 +450,7 @@ void communication_event_roundtrip(const ToolRegistry& registry, const PackageDi
     disabled_poll[0].poll_interval_ms.reset();
     disabled_poll[0].suppress_duplicates = false;
     std::get<DeviceResource>(draft.resources.back().location).configuration =
-        take(communication_config("127.0.0.1", 2222, 1, {}, disabled_poll));
+        take(communication_config("127.0.0.1", 2222, 1, CommunicationSettings{}, disabled_poll));
     reject(draft.communication_events[2], ErrorCode::InvalidResource);
 
     const auto original = nlohmann::json::parse(read_manifest(directory));
@@ -481,8 +484,10 @@ void communication_signal_roundtrip(const ToolRegistry& registry, const PackageD
         {alias, "同一寄存器", PlcFunction::WriteSingle, 9}, {separate, "另一寄存器", PlcFunction::WriteSingle, 10}};
     Solution draft{uuid<SolutionId>(), "状态通知与心跳", 1, 1,
         {{flow, "检测", {key<SchemaId>("notify.inspect"), 1}}, {flow2, "测量", {key<SchemaId>("notify.measure"), 1}}},
-        {{tcp, "TCP", ResourceKind::Device, DeviceResource{key<SchemaId>("visionpro.tcp"), take(communication_config("127.0.0.1", 1111, 1))}},
-         {plc, "PLC", ResourceKind::Device, DeviceResource{key<SchemaId>("visionpro.modbus.tcp"), take(communication_config("127.0.0.1", 2222, 1, {}, rows))}},
+        {{tcp, "TCP", ResourceKind::Device, DeviceResource{key<SchemaId>("visionpro.tcp"),
+            take(communication_config("127.0.0.1", 1111, 1, CommunicationSettings{}, {}, {}, {}, TcpReceiveMode::ReadChunk))}},
+         {plc, "PLC", ResourceKind::Device, DeviceResource{key<SchemaId>("visionpro.modbus.tcp"),
+            take(communication_config("127.0.0.1", 2222, 1, CommunicationSettings{}, rows))}},
          {camera, "模拟相机", ResourceKind::Device, DeviceResource{key<SchemaId>("visionpro.camera.simulated"), take(camera_device_config("SIM-0001"))}}}};
     const auto directory = directories.package(u8"状态通知与心跳");
     take(write_new_solution(directory, draft));
@@ -559,44 +564,53 @@ void camera_route_roundtrip(const ToolRegistry& registry, const PackageDirectori
     const auto pixel = key<CoordinateSystemId>("camera");
     const auto a = uuid<WorkflowId>('a'), b = uuid<WorkflowId>('b');
     const auto config = take(camera_device_config("SIM-001", 0, CameraAcquisitionSettings{CameraMode::Hardware, std::chrono::milliseconds{250}}));
-    const auto flow = [&](WorkflowId id, const char* schema, bool unified, const char* p) {
+    const auto flow = [&](WorkflowId id, const char* schema, const char* p) {
         const auto frame = key<InputId>(p), image = key<InputId>(std::string(p) + "_image");
         Workflow value{id, schema, {key<SchemaId>(schema), 1, {{frame, "帧号", DataType::integer()}, {image, "图像", DataType::image()}}}};
         value.trigger = WorkflowTrigger{TriggerMode::External, key<SchemaId>(std::string(schema) + ".trigger"), frame, 0,
-            CameraTriggerBinding{camera, image, pixel, unified ? CameraMode::Single : CameraMode::Hardware, unified ? 1000u : 250u, unified}};
+            CameraTriggerBinding{camera, image, pixel, CameraMode::Single, 1000, true}};
         return value;
     };
     Solution draft{uuid<SolutionId>(), "硬触发分派", 1, 1,
-        {flow(a, "route.first", true, "a"), flow(b, "route.second", false, "b")},
+        {flow(a, "route.first", "a"), flow(b, "route.second", "b")},
         {{camera, "触发相机", ResourceKind::Device, DeviceResource{key<SchemaId>("visionpro.camera.simulated"), config}}}};
     draft.coordinates = {{pixel, CoordinateKind::Image, MeasurementUnit::Pixel, {0, 0}, {1, 0}, {0, -1}, Handedness::LeftHanded}};
-    const auto directory = directories.package(u8"硬触发分派");
-    take(write_new_solution(directory, draft));
-    const auto legacy = take(load_solution(directory, registry));
-    check(legacy.solution().camera_trigger_routes.empty() && !nlohmann::json::parse(read_manifest(directory)).contains("camera_trigger_routes"),
-        "Existing multi-entry files must not acquire a route from workflow order.");
-    auto previous = draft;
-    DeviceMigrationReport ambiguous;
-    migrate_camera_devices(previous, ambiguous);
-    check(previous.camera_trigger_routes.empty() && !ambiguous.conflicts.empty(), "Migration must leave ambiguous legacy entries untouched.");
-    const auto old_bindings = std::pair{draft.workflows[0].trigger, draft.workflows[1].trigger};
     const CameraTriggerRoute order{camera, {b, a}};
     draft.camera_trigger_routes = {order};
-    take(validate_camera_trigger_route(draft, order));
-    take(save_solution(legacy, draft));
+    const auto directory = directories.package(u8"硬触发分派");
+    take(write_new_solution(directory, draft));
+    auto legacy_manifest = nlohmann::json::parse(read_manifest(directory));
+    legacy_manifest.erase("device_format_version");
+    legacy_manifest.erase("camera_trigger_routes");
+    auto& old_entry = legacy_manifest["workflows"][1]["trigger"]["camera"];
+    old_entry.erase("settings_source");
+    old_entry["mode"] = "hardware";
+    old_entry["timeout_ms"] = 250;
+    { std::ofstream(directory / "solution.json", std::ios::binary | std::ios::trunc) << legacy_manifest.dump(); }
+
+    const auto legacy = take(load_solution(directory, registry));
+    check(legacy.offline_device_draft() && legacy.solution().camera_trigger_routes.empty()
+        && !legacy.solution().workflows[1].trigger->camera->settings_from_device,
+        "Existing multi-entry files must retain their acquisition settings until the route order is confirmed.");
+    const auto rejected = save_solution(legacy, legacy.solution());
+    check(std::get_if<Diagnostic>(&rejected) && std::get<Diagnostic>(rejected).code == ErrorCode::InvalidResource
+        && read_manifest(directory) == legacy_manifest.dump(), "An ambiguous legacy file must be protected from overwrite.");
+
+    auto confirmed = legacy.solution();
+    confirmed.camera_trigger_routes = {order};
+    DeviceMigrationReport report;
+    migrate_camera_devices(confirmed, report);
+    check(report.conflicts.empty() && confirmed.workflows[1].trigger->camera->settings_from_device,
+        "Confirming the order must allow equivalent acquisition settings to migrate to the device.");
+    take(validate_camera_trigger_route(confirmed, order));
+    take(save_solution(legacy, confirmed));
     const auto loaded = take(load_solution(directory, registry));
-    check(loaded.diagnostics().empty() && loaded.solution().camera_trigger_routes == draft.camera_trigger_routes &&
-        loaded.solution().workflows[0].trigger == old_bindings.first && loaded.solution().workflows[1].trigger == old_bindings.second,
+    check(!loaded.offline_device_draft() && loaded.diagnostics().empty() && loaded.solution().camera_trigger_routes == draft.camera_trigger_routes &&
+        loaded.solution().workflows[0].trigger == draft.workflows[0].trigger && loaded.solution().workflows[1].trigger == draft.workflows[1].trigger,
         "Explicit B-before-A order must preserve independent trigger schemas and input mappings.");
     const auto cloned = take(clone_solution(loaded.solution(), ExternalReferencePolicy::Reject));
     check(cloned.solution.camera_trigger_routes == std::vector<CameraTriggerRoute>{{cloned.identities.resources.at(camera),
         {cloned.identities.workflows.at(b), cloned.identities.workflows.at(a)}}}, "Copy lost the physical device, explicit priority or candidate remap.");
-    auto configured = draft;
-    DeviceMigrationReport confirmed;
-    migrate_camera_devices(configured, confirmed);
-    check(configured.camera_trigger_routes == draft.camera_trigger_routes &&
-        std::ranges::none_of(confirmed.conflicts, [](const auto& issue) { return issue.detail.find("未记录") != std::string::npos; }),
-        "A confirmed order was forgotten or reported as ambiguous.");
     const auto reject = [&](const Solution& candidate, const CameraTriggerRoute& route, ErrorCode code) {
         const auto checked = validate_camera_trigger_route(candidate, route);
         const auto* d = std::get_if<Diagnostic>(&checked);
@@ -610,7 +624,11 @@ void camera_route_roundtrip(const ToolRegistry& registry, const PackageDirectori
     reject(invalid, order, ErrorCode::InvalidResource);
     invalid = draft; invalid.workflows[1].trigger->camera->coordinate_frame = key<CoordinateSystemId>("other");
     reject(invalid, order, ErrorCode::CoordinateMismatch);
-    invalid = draft; invalid.workflows[1].trigger->camera->timeout_ms = 30;
+    invalid = draft;
+    auto& local = *invalid.workflows[1].trigger->camera;
+    local.settings_from_device = false;
+    local.mode = CameraMode::Hardware;
+    local.timeout_ms = 30;
     reject(invalid, order, ErrorCode::ConstraintViolation);
     invalid = draft;
     std::get<DeviceResource>(invalid.resources[0].location).configuration = take(camera_device_config("SIM-001", 0,

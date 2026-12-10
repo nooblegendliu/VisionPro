@@ -451,7 +451,8 @@ Solution plc_fixture()
     flow.nodes.push_back({id, "格式化", ToolConfiguration{key<ToolTypeId>("visionpro.logic.format"), 1}});
     flow.entries = {id};
     draft.resources.push_back({take(IdFactory::generate<ResourceId>()), "PLC", ResourceKind::Device,
-        DeviceResource{key<SchemaId>("visionpro.modbus.tcp"), take(communication_config("127.0.0.1", 502, 1))}});
+        DeviceResource{key<SchemaId>("visionpro.modbus.tcp"),
+            take(communication_config("127.0.0.1", 502, 1, CommunicationSettings{false, false}))}});
     return draft;
 }
 
@@ -489,10 +490,9 @@ void DeviceRuntimeTests::configures_and_acquires_saved_camera()
         auto* tabs = window.findChild<QTabBar*>("moduleConfigTabs");
         QVERIFY(tabs && tabs->tabText(1) == QStringLiteral("相机接入"));
         tabs->setCurrentIndex(1);
-        QWidget* legacy_timeout{};
-        QTRY_VERIFY((legacy_timeout = window.findChild<QWidget*>("source_timeout_ms")) && legacy_timeout->isVisible());
-        auto* legacy_mode = window.findChild<QComboBox*>("source_mode");
-        QVERIFY(legacy_mode && legacy_mode->isVisible());
+        QLabel* shared = nullptr;
+        QTRY_VERIFY((shared = window.findChild<QLabel*>("sourceSharedAcquisition")) &&
+            shared->text().contains(QStringLiteral("硬触发")));
         tabs->setCurrentIndex(0);
         auto* manage = window.findChild<QToolButton*>("openSourceCameraManager");
         QVERIFY(manage);
@@ -504,7 +504,7 @@ void DeviceRuntimeTests::configures_and_acquires_saved_camera()
         QVERIFY(camera_tree->currentItem() && camera_tree->currentItem()->toolTip(0) == linked_camera);
         action(window, "globalCameraManagement").trigger();
         QVERIFY(window.findChild<QDialog*>("cameraManagementDialog") == manager && camera_tree->currentItem()->toolTip(0) == linked_camera);
-        QVERIFY(!window.findChild<RunController*>()->existing_device_manager());
+        const auto resource = flow.nodes.front().resources.front().resource.id;
         bool device_edited = false;
         QTimer::singleShot(0,manager,[&] {
             auto* modal = qobject_cast<QDialog*>(QApplication::activeModalWidget());
@@ -539,21 +539,13 @@ void DeviceRuntimeTests::configures_and_acquires_saved_camera()
             device_edited = true;
             ok_button(dialog)->click();
         });
-        manager->findChild<QPushButton*>("addManagedCamera")->click();
+        manager->findChild<QPushButton*>("editResourceDefinition")->click();
         QVERIFY(device_edited);
         manager->close();
-        QComboBox* devices = nullptr;
-        QTRY_VERIFY((devices = window.findChild<QComboBox*>("selectNodeResource")) && devices->isVisible()
-            && devices->findText(QStringLiteral("桌面采集相机")) >= 0);
-        const auto device_index = devices->findText(QStringLiteral("桌面采集相机"));
-        devices->setCurrentIndex(device_index);
-        emit devices->activated(device_index);
-        const auto resource = find_node(*find_workflow(window.draft(), flow.id), node_id)->resources.front().resource.id;
-        QVERIFY(resource != document.solution().resources.front().id);
+        QCOMPARE(find_node(*find_workflow(window.draft(), flow.id), node_id)->resources.front().resource.id, resource);
         tabs->setCurrentIndex(1);
         QTRY_VERIFY(!window.findChild<QWidget*>("source_timeout_ms"));
         QVERIFY(!window.findChild<QComboBox*>("source_mode"));
-        QLabel* shared = nullptr;
         QTRY_VERIFY((shared = window.findChild<QLabel*>("sourceSharedAcquisition")) &&
             shared->text().contains(QStringLiteral("软触发")) && shared->text().contains("1200"));
         window.transfer_document(saved, SolutionTransfer::SaveAs);
@@ -702,21 +694,25 @@ void DeviceRuntimeTests::configures_and_arms_saved_camera()
             auto* frame = dialog.findChild<QComboBox*>(QStringLiteral("triggerCameraCoordinate"));
             auto* mode = dialog.findChild<QComboBox*>(QStringLiteral("triggerCameraMode"));
             auto* timeout = dialog.findChild<QSpinBox*>(QStringLiteral("triggerCameraTimeout"));
-            if (!source || !input || !frame || !mode || !timeout || frame->currentText() != QStringLiteral("camera")
+            if (!source || !input || !frame || !mode || !timeout || mode->isEnabled() || timeout->isEnabled()
+                || frame->currentText() != QStringLiteral("camera")
                 || mode->currentData().toInt() != static_cast<int>(CameraMode::Hardware) || !input->currentText().contains(QStringLiteral("image"))) { return nullptr; }
             source->setText(QStringLiteral("desktop.camera"));
-            timeout->setValue(3000);
-            return dialog.findChild<QPushButton*>(QStringLiteral("newTriggerCameraDevice"));
-        }, [](QDialog& dialog) -> QPushButton* {
-            auto* name = dialog.findChild<QLineEdit*>(QStringLiteral("cameraDeviceName"));
-            if (!name) { return nullptr; }
-            name->setText(QStringLiteral("桌面触发相机"));
-            return ok_button(dialog);
-        }, [](QDialog& dialog) -> QPushButton* {
-            auto* camera = dialog.findChild<QComboBox*>(QStringLiteral("triggerCameraDevice"));
-            if (!camera || !camera->currentText().contains(QStringLiteral("桌面触发相机"))) { return nullptr; }
             return ok_button(dialog);
         }});
+        action(window, "globalCameraManagement").trigger();
+        auto* manager = window.findChild<QDialog*>("cameraManagementDialog");
+        QVERIFY(manager);
+        auto* edit_camera = manager->findChild<QPushButton*>("editResourceDefinition");
+        QVERIFY(edit_camera && edit_camera->isEnabled());
+        const auto edited = exercise_dialog(*manager, *edit_camera, {[](QDialog& dialog) -> QPushButton* {
+            auto* timeout = dialog.findChild<QSpinBox*>("cameraAcquisitionTimeout");
+            if (!timeout || !timeout->isEnabled()) { return nullptr; }
+            timeout->setValue(3000);
+            return ok_button(dialog);
+        }});
+        QVERIFY2(edited.isEmpty(), qPrintable(edited));
+        manager->close();
         window.transfer_document(saved, SolutionTransfer::SaveAs);
         wait_for_file(window);
         window.open_document(saved);
@@ -725,9 +721,14 @@ void DeviceRuntimeTests::configures_and_arms_saved_camera()
         const auto* saved_flow = find_workflow(window.draft(), flow.id);
         QVERIFY(saved_flow && saved_flow->trigger && saved_flow->trigger->camera);
         const auto device = saved_flow->trigger->camera->device;
-        QVERIFY(device != document.solution().resources.front().id);
+        QCOMPARE(device, flow.trigger->camera->device);
         QCOMPARE(saved_flow->trigger->source.text(), "desktop.camera");
-        QCOMPARE(saved_flow->trigger->camera->timeout_ms, 3000u);
+        QVERIFY(saved_flow->trigger->camera->settings_from_device);
+        const auto saved_device = std::ranges::find(window.draft().resources, device, &ResourceDefinition::id);
+        QVERIFY(saved_device != window.draft().resources.end());
+        const auto acquisition = take(camera_acquisition_settings(*saved_device));
+        QVERIFY(acquisition && acquisition->mode == CameraMode::Hardware);
+        QCOMPARE(acquisition->timeout.count(), 3000);
         const auto camera = simulated_camera();
         camera->set_periodic_hardware_pulses(false);
         const auto restore = qScopeGuard([&] { camera->set_connected(true); camera->set_periodic_hardware_pulses(true); });
@@ -735,7 +736,10 @@ void DeviceRuntimeTests::configures_and_arms_saved_camera()
         window.findChild<QDockWidget*>(QStringLiteral("runDock"))->show();
         auto* status = window.findChild<QLabel*>(QStringLiteral("cameraTriggerStatus"));
         QVERIFY(status);
-        action(window, "armWorkflowTrigger").trigger();
+        auto* arm = window.findChild<QAction*>(QStringLiteral("armWorkflowTrigger"));
+        QVERIFY(arm);
+        QTRY_VERIFY(arm->isEnabled());
+        arm->trigger();
         QTRY_VERIFY(status->isVisible() && status->text().startsWith(QStringLiteral("Camera armed")));
         QVERIFY(!window.findChild<QAction*>(QStringLiteral("sendExternalFrame"))->isEnabled());
         const auto devices = controller.existing_device_manager();
@@ -769,7 +773,8 @@ void DeviceRuntimeTests::configures_and_arms_saved_camera()
         QVERIFY(!controller.can_stop_trigger(flow.id));
         camera->pulse();
         QCOMPARE(controller.runs().size(), 2u);
-        action(window, "armWorkflowTrigger").trigger();
+        QTRY_VERIFY(arm->isEnabled());
+        arm->trigger();
         QTRY_VERIFY2(status->text().startsWith(QStringLiteral("Camera armed")), qPrintable(status->text()));
         QVERIFY(camera->wait_until_armed(std::chrono::steady_clock::now() + std::chrono::seconds(2)));
         action(window, "cancelWorkflowTrigger").trigger();
@@ -816,12 +821,19 @@ void DeviceRuntimeTests::displays_background_plc_polling_without_extra_reads()
         resource->name = "Polling PLC";
         const auto address_id = take(IdFactory::generate<PlcAddressId>());
         const std::vector<PlcAddressItem> addresses{{address_id, "轮询寄存器", PlcFunction::ReadHolding, 16, {}, 2000, true}};
-        std::get<DeviceResource>(resource->location).configuration = take(communication_config("127.0.0.1", peer.port, 7, {}, addresses));
+        std::get<DeviceResource>(resource->location).configuration = take(communication_config(
+            "127.0.0.1", peer.port, 7, CommunicationSettings{false, false}, addresses));
         const EventColumn value_field{take(SchemaIdFactory::parse<FieldId>("sampled_value")),"本次实际读值",EventColumnType::Int64,{},PlcByteSlice{0,2}};
         draft.communication_events.push_back({take(IdFactory::generate<CommunicationEventId>()),"离线核对",true,resource->id,
             PlcPollEvent{address_id,{},{value_field}},{{draft.workflows.front().id}}});
+        QTemporaryDir scratch;
+        QVERIFY(scratch.isValid());
+        const auto package = fs::path(scratch.path().toStdU16String());
+        take(write_new_solution(package, draft));
         EditorWindow window(draft, registry);
         window.show();
+        window.open_document(package);
+        wait_for_file(window);
         action(window, "communicationManagement").trigger();
         auto* dialog = window.findChild<QDialog*>("communicationManagementDialog");
         QVERIFY(dialog);
@@ -835,9 +847,9 @@ void DeviceRuntimeTests::displays_background_plc_polling_without_extra_reads()
         refresh->click();
         QVERIFY(results->isVisible());
         QCOMPARE(results->topLevelItemCount(),1);
-        auto* unread = results->topLevelItem(0);
-        QVERIFY(unread->text(2).contains(QStringLiteral("未读")) && unread->text(3) == QStringLiteral("—"));
-        QVERIFY(!window.findChild<RunController*>()->existing_device_manager());
+        QTRY_VERIFY(connect->isEnabled());
+        const auto* unread = results->topLevelItem(0);
+        QVERIFY(unread && unread->text(2).contains(QStringLiteral("未读")) && unread->text(3) == QStringLiteral("—"));
         QVERIFY(peer.counts() == json::array({0,0}));
         connect->click();
         QVERIFY(QTest::qWaitFor([&] { return peer.counts() == json::array({1,1}); }, 6000));
@@ -1019,17 +1031,12 @@ void DeviceRuntimeTests::starts_and_stops_plc_event_replies_from_management()
             auto* arm = dialog->findChild<QPushButton*>("startCommunicationEvents");
             auto* stop = dialog->findChild<QPushButton*>("stopCommunicationEvents");
             QVERIFY(arm && arm->isEnabled() && stop && !stop->isEnabled());
-            QVERIFY(!controller->existing_device_manager() && peer.counts() == json::array({0,0}));
-            arm->click();
-            QTRY_VERIFY(controller->communication_events_running() && stop->isEnabled());
+            QTRY_VERIFY(controller->existing_device_manager());
             const auto manager = controller->existing_device_manager();
-            QVERIFY(manager);
             auto sampled = [&]() -> PlcPollStatus {
                 const auto cached = manager->poll_status(*endpoint);
                 return cached.empty() ? PlcPollStatus{read} : cached.front();
             };
-            // Drive a new PLC value after arming. A pre-existing equal, deduplicated
-            // value has no obligation to generate an event for a new listener.
             const auto diagnostic = [&] {
                 const auto sample = sampled();
                 return controller->communication_event_status() + QStringLiteral(" · 轮询读取 %1 次 · 连接/请求 ").arg(sample.reads)
@@ -1038,6 +1045,17 @@ void DeviceRuntimeTests::starts_and_stops_plc_event_replies_from_management()
             const bool baseline = QTest::qWaitFor([&] { return sampled().value == std::uint16_t{0}; },6000);
             QVERIFY2(baseline,qPrintable(diagnostic()));
             const auto lease = take(manager->communication(*endpoint));
+            take(lease->write_register(16,7,std::chrono::milliseconds{1000}));
+            QTRY_COMPARE(sampled().value, std::optional<std::uint16_t>{7});
+            const auto before_arming = sampled().reads;
+            QTRY_VERIFY(sampled().reads >= before_arming + 2);
+            QCOMPARE(sampled().value, std::optional<std::uint16_t>{7});
+            QVERIFY(!controller->communication_events_running());
+            arm->click();
+            QTRY_VERIFY(controller->communication_events_running() && stop->isEnabled());
+            QCOMPARE(controller->existing_device_manager(), manager);
+            take(lease->write_register(16,0,std::chrono::milliseconds{1000}));
+            QTRY_COMPARE(sampled().value, std::optional<std::uint16_t>{0});
             take(lease->write_register(16,7,std::chrono::milliseconds{1000}));
             const bool acknowledged = QTest::qWaitFor([&] { return sampled().value == std::uint16_t{321}; },6000);
             QVERIFY2(acknowledged,qPrintable(diagnostic()));
@@ -1069,7 +1087,9 @@ void DeviceRuntimeTests::sends_load_notice_only_for_installed_documents()
         QTemporaryDir base;
         const auto plain=fs::path(base.path().toStdU16String());
         auto draft=plc_fixture();
-        take(write_new_solution(plain,draft));
+        auto without_devices = draft;
+        without_devices.resources.clear();
+        take(write_new_solution(plain, without_devices));
         const auto flow=draft.workflows.front().id;
         auto plc=std::ranges::find_if(draft.resources,[](const auto& r) {
             auto* d=std::get_if<DeviceResource>(&r.location); return d && d->adapter.text()=="visionpro.modbus.tcp";
@@ -1125,19 +1145,23 @@ void DeviceRuntimeTests::sends_load_notice_only_for_installed_documents()
         QVERIFY(report.at("status")=="Succeeded");
         QVERIFY(controller->existing_device_manager()==manager && peer.counts()[0]==1);
         QCOMPARE(manager->output_status().sent,std::uint64_t{1});
+        const auto before_dormant = peer.counts();
         window.open_document(dormant); wait_for_file(window);
-        QTRY_VERIFY(!controller->has_session_work());
+        QTRY_VERIFY(controller->existing_device_manager() && controller->existing_device_manager() != manager);
+        const auto dormant_manager = controller->existing_device_manager();
+        QTRY_COMPARE(peer.counts()[0].get<int>(), before_dormant[0].get<int>() + 1);
         QVERIFY(scene(window).edit_draft(QStringLiteral("新增心跳"),[&](Solution& edited)->Result<std::monostate> {
             edited.communication_signals.push_back({take(IdFactory::generate<CommunicationSignalId>()),"后加心跳",true,
                 plc->id,HeartbeatSignal{100},PlcSignalPayload{write,29,{}}});
             return std::monostate{};
         }));
-        QVERIFY(!controller->existing_device_manager());
+        QTest::qWait(260);
+        QVERIFY(peer.counts()[1] == before_dormant[1]);
         QVERIFY(scene(window).select_workflow(flow));
         auto next=complete_editor_run(window,"runWorkflow");
         QVERIFY(next.at("status")=="Succeeded");
         const auto added=controller->existing_device_manager();
-        QVERIFY(added);
+        QCOMPARE(added, dormant_manager);
         QTRY_VERIFY(added->output_status().sent>=2);
         window.open_document(plain); wait_for_file(window);
         QTRY_VERIFY(!controller->has_session_work());
@@ -1207,12 +1231,14 @@ void DeviceRuntimeTests::binds_camera_trigger_and_frame_as_one_edit()
     const auto mode = std::ranges::find(source.bindings, BindingTarget{key<ParameterId>("camera_input")}, &Binding::target);
     QVERIFY(mode != source.bindings.end() && std::get<ConfigValue>(mode->sources.front()).as_enum()->text() == "Delivered");
     {
+        auto routed = window.draft();
+        const auto device = flow.trigger->camera->device;
+        routed.camera_trigger_routes = {{device, {flow.id, routed.workflows.at(1).id}}};
         std::shared_ptr<WorkflowSession> session = take(WorkflowSession::create(catalog));
-        const auto devices=std::make_shared<infrastructure::SolutionDevices>();
-        auto provider=take(infrastructure::FileResourceProvider::create(window.draft(),{},{},{},devices));
-        take(session->activate(window.draft(),provider));
-        auto control = take(TriggerControl::start(session, flow.id));
-        auto camera = take(infrastructure::CameraTriggerStream::open(window.draft(), flow.id, control,devices));
+        const auto route_devices = std::make_shared<infrastructure::SolutionDevices>();
+        auto provider = take(infrastructure::FileResourceProvider::create(routed, {}, {}, {}, route_devices));
+        take(session->activate(routed,provider));
+        auto camera = take(infrastructure::CameraTriggerStream::open_route(routed, device, session, route_devices));
         const auto received = take(camera->next());
         const auto* run = std::get_if<RunHandle>(&received.submission);
         QVERIFY(run);
@@ -1226,7 +1252,7 @@ void DeviceRuntimeTests::binds_camera_trigger_and_frame_as_one_edit()
         QVERIFY(delivered && std::get<DataValue>(pixels->content).as_image()->frame == delivered->value.as_image()->frame);
         QCOMPARE(camera->statistics().accepted, 1u);
         take(camera->close());
-        take(control->stop(TriggerStopMode::Drain, deadline));
+        take(session->close());
     }
     QCOMPARE(canvas.undoStack().count(), baseline + 1);
     canvas.undoStack().undo();
@@ -1241,7 +1267,8 @@ void DeviceRuntimeTests::binds_camera_trigger_and_frame_as_one_edit()
     auto replacement = delivered.resources.front();
     replacement.id = take(IdFactory::generate<ResourceId>());
     replacement.name = "流程触发相机 B";
-    std::get<DeviceResource>(replacement.location).configuration = take(infrastructure::camera_device_config("SIM-002"));
+    std::get<DeviceResource>(replacement.location).configuration = take(infrastructure::camera_device_config(
+        "SIM-002", 0, take(camera_acquisition_settings(delivered.resources.front()))));
     delivered.resources.push_back(replacement);
     delivered_flow.trigger->camera->device = replacement.id;
     EditorWindow linked_window(delivered, catalog);

@@ -75,7 +75,8 @@ void network(const Fixture& f)
     PlcAddressItem read{take(IdFactory::generate<PlcAddressId>()),"read",PlcFunction::ReadHolding,10};
     read.area=f.area;
     auto write=read;write.id=take(IdFactory::generate<PlcAddressId>());write.function=PlcFunction::WriteSingle;
-    std::get<DeviceResource>(device.location).configuration=take(communication_config("127.0.0.1",ntohs(server.address.sin_port),1,{},std::vector{read,write}));
+    std::get<DeviceResource>(device.location).configuration=take(communication_config(
+        "127.0.0.1",ntohs(server.address.sin_port),1,CommunicationSettings{},std::vector{read,write}));
     auto lease=take(open_communication(device));take(lease->connect());
     auto monitor=lease->monitor();
     auto task=std::async(std::launch::async,[&]{
@@ -115,7 +116,7 @@ void udp_network(const Fixture& f)
     PlcAddressItem read{take(IdFactory::generate<PlcAddressId>()),"read",PlcFunction::ReadHolding,10};
     read.area=f.area;
     auto write=read;write.id=take(IdFactory::generate<PlcAddressId>());write.function=PlcFunction::WriteSingle;
-    CommunicationEndpoint endpoint{"127.0.0.1",peer_port,1};
+    CommunicationEndpoint endpoint{"127.0.0.1",peer_port,1,CommunicationSettings{}};
     endpoint.addresses=std::vector{read,write};
     endpoint.transport.kind=CommunicationTransportKind::Udp;endpoint.transport.local_port=local_port;
     ResourceDefinition device{take(IdFactory::generate<ResourceId>()),"UDP PLC",ResourceKind::Device,

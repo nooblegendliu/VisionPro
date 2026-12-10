@@ -1,6 +1,7 @@
 #include "communication_loopback.hpp"
 #include "condition_detection.hpp"
 #include "formatting.hpp"
+#include "integer_branch.hpp"
 #include "receive_gate.hpp"
 #include "send_data.hpp"
 #include <visionpro/infrastructure/communication_automation.hpp>
@@ -66,7 +67,8 @@ struct Host {
     std::shared_ptr<CommunicationAutomation> automation;
     explicit Host(const Solution& draft,const std::function<void(const std::filesystem::path&)>& alter_file={}) : fixture(draft.id) {
         auto registry = take(ToolRegistry::create(std::array{receive_gate_registration(), visionpro::tools::send_data::registration(),
-            visionpro::tools::formatting::registration(), visionpro::tools::condition_detection::registration()}));
+            visionpro::tools::formatting::registration(), visionpro::tools::condition_detection::registration(),
+            visionpro::tools::integer_branch::registration()}));
         session = take(WorkflowSession::create(registry));
         take(write_new_solution(fixture.directory, draft));
         if(alter_file) alter_file(fixture.directory/solution_manifest_name);
@@ -248,8 +250,14 @@ void mapped_node_and_switch_generation()
     auto g=flow("second",DataType::integer()), disabled=flow("disabled",DataType::integer());
     f.interface.inputs.clear();g.interface.inputs.clear();disabled.interface.inputs.clear();disabled.enabled=false;
     auto field=key<FieldId>("serial");
-    auto mapped=key<InputId>("text");
-    DelimitedEventText parser{",",{{field,"序号",EventColumnType::Text,std::string("N7")}}};
+    const auto mapped = key<InputId>("value");
+    namespace branch = visionpro::tools::integer_branch;
+    const std::array routes{branch::Route{key<ControlOutputId>("accept"), "Accept", 7}};
+    auto& target = f.nodes.front();
+    target.configuration = ToolConfiguration{key<ToolTypeId>(branch::tool_id), 1};
+    target.bindings = {{key<ParameterId>("routes"), {take(branch::encode_routes(routes))}},
+        {mapped, {ConfigValue::integer(0)}}};
+    DelimitedEventText parser{",",{{field,"序号",EventColumnType::Int64,EventIntegerBounds{7,7}}}};
     Solution solution{id<SolutionId>(),"single module",1,1,{f,g,disabled},{endpoint}};
     CommunicationEventTarget node{f.id,{},{{field,mapped}},f.nodes.front().id};
     CommunicationEventRule rule{id<CommunicationEventId>(),"module input",true,endpoint.id,TcpFrameEvent{{},parser},{node}};
@@ -260,10 +268,10 @@ void mapped_node_and_switch_generation()
     solution.communication_events.push_back(all);
     Host host(solution);
     auto socket=peer.accept_client();
-    send_bytes(socket,{'N','7',13,10});
+    send_bytes(socket,{'7',13,10});
     auto runs=host.runs(1,1);
     check(std::holds_alternative<NodeTarget>(runs.front().request().target()) &&
-        *runs.front().request().input(mapped)->value.as_string()=="N7","Single-module field mapping lost the event's input.");
+        *runs.front().request().input(mapped)->value.as_int64()==7,"Single-module field mapping lost the event's input.");
     auto request=host.automation->take_solution_switch();
     check(request && request->current() && request->path==*rule.switch_solution,"Missing live scheme switch.");
     send_bytes(socket,{'a',13,10});
@@ -407,7 +415,8 @@ void fields_across_workflows()
     const format::Rule text{key<InputId>("part")};
     const std::array groups{format::Group{key<SchemaId>("part_text"), "Part", {text}}};
     a.nodes.front().bindings={{key<ParameterId>("groups"),{take(format::encode_groups(groups))}},
-        {text.id,{ScopedInputReference{a.id,{},input,{}}},BindingCardinality::SingleSource,ConversionKind::WrapOptional}};
+        {text.id,{ScopedInputReference{a.id,{},input,{}}},BindingCardinality::SingleSource,ConversionKind::WrapOptional,
+            {{MissingReason::NotSelected}}}};
     Solution sol{id<SolutionId>(),"按列接收",1,1,{a,b},{source,gate}};
     sol.communication_events.push_back({id<CommunicationEventId>(),"两流程",true,source.id,TcpFrameEvent{{},parser},
         {{a.id,{},{{seq,number},{code,input}}},{b.id,{},{{code,input},{seq,number}}}},TcpEventReply{{'+'}}});

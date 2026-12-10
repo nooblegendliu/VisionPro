@@ -13,6 +13,13 @@ ctest --test-dir out/build/s67-gui -C Release --no-tests=error --output-on-failu
 
 设备专项同样按目标构建。相机路由及迁移在 `tests/app`，资源、协议和通信事件在 `tests/infrastructure`。例如 `visionpro_camera_stream_tests migration` 检查相机迁移，`visionpro_communication_automation_tests tcp` 检查 TCP 事件，`visionpro_workflow_signal_lifecycle_tests` 检查真实回环上的忙闲信号。两个通信专项共用测试夹具，由对端写入释放流程，以控制运行重叠和取消时机。
 
+TCP 结束符专项从正式通信样例提取 TCP 端点，在临时方案中将 LF 改为 CRLF，保存重开后通过本机回环逐字节核对回复。
+
+```powershell
+cmake --build out/build/s67-gui --target visionpro_cli visionpro_device_migration_fixture
+python -B tests/app/tcp_delimited_cli.py out/build/s67-gui/source/app/visionpro_cli.exe out/build/s67-gui/tests/app/visionpro_device_migration_fixture.exe
+```
+
 启用 OpenCV 和 QtTest 时，`visionpro_node_ui_tests` 使用正式样例检查节点编辑与结果显示。画布专项独立编译 `fixtures/simulation` 中的 Demo。设备编辑和设备运行分别有 `visionpro_device_editor_tests`、`visionpro_device_runtime_tests` 两个专项。
 
 ## 流程与兼容性

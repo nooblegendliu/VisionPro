@@ -110,6 +110,14 @@ Solution editor_fixture()
     flow.entries = {first};
     return draft;
 }
+
+ConfigValue offline_tcp_config(std::uint16_t port)
+{
+    infrastructure::CommunicationEndpoint endpoint{"127.0.0.1", port, 1, infrastructure::CommunicationSettings{false, false}};
+    endpoint.receive_mode = infrastructure::TcpReceiveMode::ReadChunk;
+    return take(infrastructure::communication_config(endpoint));
+}
+
 class DeviceEditorTests final : public QObject {
     Q_OBJECT
 private slots:
@@ -135,7 +143,7 @@ void DeviceEditorTests::device_removal_requires_explicit_address_and_undo_restor
     const auto make_device=[&](char suffix,unsigned reg){
         PlcAddressItem row{address,"确认",PlcFunction::WriteSingle,static_cast<std::uint16_t>(reg)};
         return ResourceDefinition{id<ResourceId>(suffix),std::string("PLC ")+suffix,ResourceKind::Device,
-            DeviceResource{key<SchemaId>("visionpro.modbus.tcp"),take(communication_config("127.0.0.1",502,1,{},std::vector{row}))}};
+            DeviceResource{key<SchemaId>("visionpro.modbus.tcp"),take(communication_config("127.0.0.1",502,1,CommunicationSettings{false,false},std::vector{row}))}};
     };
     auto first=make_device('4',17),second=make_device('5',32);
     draft.resources={first,second};
@@ -182,10 +190,11 @@ void DeviceEditorTests::configures_notifications_and_heartbeats_without_sending(
     const auto tcp = id<ResourceId>('1'), plc = id<ResourceId>('2'), cam = id<ResourceId>('3');
     const auto address = id<PlcAddressId>();
     draft.resources = {
-        {tcp,"TCP",ResourceKind::Device,DeviceResource{key<SchemaId>("visionpro.tcp"),take(communication_config("127.0.0.1",1234,1))}},
+        {tcp,"TCP",ResourceKind::Device,DeviceResource{key<SchemaId>("visionpro.tcp"),offline_tcp_config(1234)}},
         {plc,"PLC",ResourceKind::Device,DeviceResource{key<SchemaId>("visionpro.modbus.tcp"),
-            take(communication_config("127.0.0.1",1235,1,{},std::vector<PlcAddressItem>{{address,"确认",PlcFunction::WriteSingle,17}}))}},
-        {cam,"相机",ResourceKind::Device,DeviceResource{key<SchemaId>("visionpro.camera.simulated"),take(camera_device_config("SIM-001"))}}};
+            take(communication_config("127.0.0.1",1235,1,CommunicationSettings{false,false},std::vector<PlcAddressItem>{{address,"确认",PlcFunction::WriteSingle,17}}))}},
+        {cam,"相机",ResourceKind::Device,DeviceResource{key<SchemaId>("visionpro.camera.simulated"),
+            take(camera_device_config("SIM-001", 0, {}, CameraConnectionSettings{false, false}))}}};
     QTemporaryDir scratch;
     const auto pkg = std::filesystem::path(scratch.path().toStdU16String());
     take(write_new_solution(pkg,draft));
@@ -194,6 +203,9 @@ void DeviceEditorTests::configures_notifications_and_heartbeats_without_sending(
     window.show();
     window.open_document(pkg);
     QTRY_VERIFY(!window.file_busy());
+    auto* controller = window.findChild<RunController*>();
+    QTRY_VERIFY(controller->existing_device_manager());
+    const auto manager = controller->existing_device_manager();
     action(window,"communicationManagement").trigger();
     auto* panel = window.findChild<QDialog*>("communicationManagementDialog");
     QVERIFY(panel);
@@ -248,12 +260,15 @@ void DeviceEditorTests::configures_notifications_and_heartbeats_without_sending(
                 return true;
             },add)) { return; }
             list->findChild<QPushButton*>("refreshCommunicationOutput")->click();
-            checked = rows->rowCount()==(beat?1:2) && list->findChild<QLabel*>("communicationOutputStatus")->text().contains("尚无");
+            auto* status = list->findChild<QLabel*>("communicationOutputStatus");
+            checked = rows->rowCount()==(beat?1:2) && status && QTest::qWaitFor([&] {
+                return status->text().contains(QStringLiteral("发送 0 次，失败 0 次，跳过 0 次"));
+            }, 2000);
         });
         entry->click();
         QVERIFY(checked);
     }
-    QVERIFY(!window.findChild<RunController*>()->has_session_work());
+    QCOMPARE(manager->output_status().sent, std::uint64_t{0});
     panel->close();
     scene(window).undoStack().undo();
     QCOMPARE(window.draft().communication_signals.size(),std::size_t{2});
@@ -269,7 +284,9 @@ void DeviceEditorTests::configures_notifications_and_heartbeats_without_sending(
     QVERIFY((std::get<TcpSignalPayload>(rules[1].output)==TcpSignalPayload{{66},{},{13,10},{}}));
     QVERIFY(std::get<HeartbeatSignal>(rules[2].source).interval_ms==230);
     QVERIFY((std::get<PlcSignalPayload>(rules[2].output)==PlcSignalPayload{address,5,9}));
-    QVERIFY(!window.findChild<RunController*>()->has_session_work());
+    QCOMPARE(controller->existing_device_manager(), manager);
+    const auto output = manager->output_status();
+    QVERIFY(output.sent == 0 && output.failed == 0 && output.skipped == 0);
 }
 
 void DeviceEditorTests::previews_text_fields_and_preserves_bindings_by_id()
@@ -278,8 +295,7 @@ void DeviceEditorTests::previews_text_fields_and_preserves_bindings_by_id()
     auto draft=editor_fixture();
     const auto device=id<ResourceId>();
     const auto label=key<InputId>("part");
-    draft.resources={{device,"TCP",ResourceKind::Device,DeviceResource{key<SchemaId>("visionpro.tcp"),
-        take(communication_config("127.0.0.1",1234,1))}}};
+    draft.resources={{device,"TCP",ResourceKind::Device,DeviceResource{key<SchemaId>("visionpro.tcp"),offline_tcp_config(1234)}}};
     draft.workflows.front().interface.inputs.push_back({label,"代号",DataType::string(),true});
     QTemporaryDir temp;
     const auto path=std::filesystem::path(temp.path().toStdU16String());take(write_new_solution(path,draft));
@@ -327,7 +343,7 @@ void DeviceEditorTests::previews_text_fields_and_preserves_bindings_by_id()
     const auto& target=rule.targets.front();
     QVERIFY(target.fields[0].field==parser.columns[0].id && target.fields[0].input==key<InputId>("delta"));
     QVERIFY(target.fields[1].field==parser.columns[1].id && target.fields[1].input==label);
-    QVERIFY(!window.findChild<RunController*>()->has_session_work());
+    QVERIFY(!window.findChild<RunController*>()->communication_events_running());
 }
 
 void DeviceEditorTests::edits_and_reopens_communication_event_rules_without_listening()
@@ -341,10 +357,9 @@ void DeviceEditorTests::edits_and_reopens_communication_event_rules_without_list
     const auto packet = key<InputId>("packet");
     const auto delta = key<InputId>("delta");
     draft.workflows.front().interface.inputs.push_back({packet,"Packet",DataType::binary(),false,ConfigValue::binary({})});
-    draft.resources = {{tcp,"TCP",ResourceKind::Device,DeviceResource{key<SchemaId>("visionpro.tcp"),
-        take(communication_config("127.0.0.1",1234,1))}},
+    draft.resources = {{tcp,"TCP",ResourceKind::Device,DeviceResource{key<SchemaId>("visionpro.tcp"),offline_tcp_config(1234)}},
         {plc,"PLC",ResourceKind::Device,DeviceResource{key<SchemaId>("visionpro.modbus.tcp"),
-        take(communication_config("127.0.0.1",1235,1,{},addresses))}}};
+        take(communication_config("127.0.0.1",1235,1,CommunicationSettings{false,false},addresses))}}};
     QTemporaryDir scratch;
     const auto package = std::filesystem::path(scratch.path().toStdU16String());
     take(write_new_solution(package,draft));
@@ -428,7 +443,8 @@ void DeviceEditorTests::edits_and_reopens_communication_event_rules_without_list
     resources->findChild<QPushButton*>("editResourceDefinition")->click();
     QVERIFY(protected_refs);
     resources->close();
-    QVERIFY(!window.findChild<RunController*>()->existing_device_manager());
+    auto* controller = window.findChild<RunController*>();
+    QVERIFY(!controller->communication_events_running());
     const auto& rules = window.draft().communication_events;
     QCOMPARE(rules.size(),std::size_t{2});
     QVERIFY(rules.front().targets.front().input == packet && rules.back().targets.front().input == delta);
@@ -443,7 +459,7 @@ void DeviceEditorTests::edits_and_reopens_communication_event_rules_without_list
     window.save_document();
     QTRY_VERIFY(!window.file_busy() && scene(window).undoStack().isClean());
     QVERIFY(take(load_solution(package,registry)).solution().communication_events == window.draft().communication_events);
-    QVERIFY(!window.findChild<RunController*>()->has_session_work());
+    QVERIFY(!controller->communication_events_running());
 }
 
 void DeviceEditorTests::saves_explicit_receive_delimiters_and_plc_polling()
@@ -531,7 +547,7 @@ void DeviceEditorTests::saves_explicit_receive_delimiters_and_plc_polling()
     const auto actual_tcp = take(communication_endpoint(reopened.solution().resources.front()));
     const auto actual_plc = take(communication_endpoint(reopened.solution().resources.back()));
     QVERIFY(actual_tcp.receive_delimiter && *actual_tcp.receive_delimiter == endings.back());
-    QVERIFY(!actual_plc.settings && actual_plc.addresses && actual_plc.poll_interval_ms == 325);
+    QVERIFY(actual_plc.settings == CommunicationSettings{} && actual_plc.addresses && actual_plc.poll_interval_ms == 325);
     auto expected = rows;
     expected[0].poll_interval_ms = expected[1].poll_interval_ms = 325;
     expected[0].suppress_duplicates = true;
@@ -610,6 +626,7 @@ void DeviceEditorTests::browses_resource_definitions_and_edits_an_endpoint()
     window.show();
     auto& controller = *window.findChild<RunController*>();
     auto& undo = scene(window).undoStack();
+    const auto before = infrastructure::simulated_camera()->connection_counts();
     action(window, "solutionResources").trigger();
     auto* dialog = window.findChild<QDialog*>(QStringLiteral("solutionResourcesDialog"));
     QVERIFY(dialog && dialog->isVisible());
@@ -630,24 +647,12 @@ void DeviceEditorTests::browses_resource_definitions_and_edits_an_endpoint()
     auto* camera = find(QStringLiteral("Inspection camera"));
     QVERIFY(camera && camera->text(1).contains(QStringLiteral("SIM-001")));
     tree->setCurrentItem(camera);
-    QCOMPARE(camera->text(2), QStringLiteral("未连接"));
     QVERIFY(edit->isEnabled());
-    // The device is available for an independent owner while its definition is on screen.
-    QVERIFY(std::holds_alternative<std::shared_ptr<infrastructure::CameraLease>>(infrastructure::open_camera(draft.resources.front())));
-    QVERIFY(!controller.existing_device_manager());
-    QVERIFY(!controller.has_session_work());
-    const auto before = infrastructure::simulated_camera()->connection_counts();
-    connect->click();
-    QTRY_COMPARE(find(QStringLiteral("Inspection camera"))->text(2), QStringLiteral("已连接"));
-    QCOMPARE(infrastructure::simulated_camera()->connection_counts().opens, before.opens + 1);
-    disconnect->click();
-    QTRY_COMPARE(find(QStringLiteral("Inspection camera"))->text(2), QStringLiteral("已停用"));
-    QCOMPARE(infrastructure::simulated_camera()->connection_counts().closes, before.closes + 1);
+    QVERIFY(!connect->isEnabled() && !disconnect->isEnabled());
     auto* endpoint = find(QStringLiteral("Fixture PLC"));
     QVERIFY(endpoint && endpoint->text(1).contains(QStringLiteral("127.0.0.1:502")));
     tree->setCurrentItem(endpoint);
-    QCOMPARE(endpoint->text(2), QStringLiteral("未连接"));
-    QVERIFY(controller.has_session_work());
+    QVERIFY(!connect->isEnabled() && !disconnect->isEnabled());
     QVERIFY(undo.isClean());
     QTimer::singleShot(0, dialog, [] {
         auto* editor = qobject_cast<QDialog*>(QApplication::activeModalWidget());
@@ -663,28 +668,32 @@ void DeviceEditorTests::browses_resource_definitions_and_edits_an_endpoint()
     undo.undo();
     QCOMPARE(window.draft().resources.back().name, std::string("Fixture PLC"));
     QCOMPARE(window.draft().resources.back().id, plc);
-    QVERIFY(controller.existing_device_manager());
+    QVERIFY(!controller.existing_device_manager() && !controller.has_session_work());
+    const auto after = infrastructure::simulated_camera()->connection_counts();
+    QVERIFY(after.opens == before.opens && after.closes == before.closes);
 }
 
 void DeviceEditorTests::opens_communication_management_at_the_bound_device()
 {
     using namespace infrastructure;
     const auto tcp = id<ResourceId>('1'), plc = id<ResourceId>('2');
-    const auto slot = key<SchemaId>("endpoint");
+    const auto tcp_send = id<SendDefinitionId>('1'), plc_send = id<SendDefinitionId>('2');
+    const PlcAddressItem plc_address{id<PlcAddressId>(), "写结果", PlcFunction::WriteSingle, 16};
     auto draft = editor_fixture();
     draft.resources = {
         {tcp, "Shared device", ResourceKind::Device, DeviceResource{key<SchemaId>("visionpro.tcp"),
-            take(communication_config("127.0.0.1", 1744, 1))}},
+            offline_tcp_config(1744)}},
         {plc, "Shared device", ResourceKind::Device, DeviceResource{key<SchemaId>("visionpro.modbus.tcp"),
-            take(communication_config("127.0.0.1", 1745, 12))}},
+            take(communication_config("127.0.0.1", 1745, 12, CommunicationSettings{false, false}, std::vector{plc_address}))}},
         {id<ResourceId>('3'), "Camera", ResourceKind::Device, DeviceResource{key<SchemaId>("visionpro.camera.simulated"),
             take(camera_device_config("SIM-001"))}}};
-    const auto node = [&](char suffix, std::string name, ResourceId device) {
-        return Node{id<NodeId>(suffix), std::move(name), ToolConfiguration{key<ToolTypeId>("visionpro.communication.send_data"), 1},
-            {}, {{slot, {device, ResourceKind::Device, {}}}}};
+    draft.send_definitions = {{tcp_send, "TCP 正文", tcp, "OK"},
+        {plc_send, "PLC 寄存器", plc, "{value:int}", plc_address.id}};
+    const auto node = [](char suffix, std::string name, SendDefinitionId device) {
+        return Node{id<NodeId>(suffix), std::move(name), ToolConfiguration{key<ToolTypeId>("visionpro.communication.send_data"), 1, {}, device}};
     };
     auto& flow = draft.workflows.front();
-    flow.nodes = {node('1', "Send TCP", tcp), node('2', "Second TCP", tcp), node('3', "Send PLC", plc)};
+    flow.nodes = {node('1', "Send TCP", tcp_send), node('2', "Second TCP", tcp_send), node('3', "Send PLC", plc_send)};
     flow.control_links.clear();
     flow.entries = {flow.nodes.front().id};
     EditorWindow window(draft, take(app::make_production_tool_registry()));
@@ -702,13 +711,21 @@ void DeviceEditorTests::opens_communication_management_at_the_bound_device()
     for (const auto& definition : flow.nodes) {
         QVERIFY(scene(window).reveal_node(definition.id));
         action(window, "showProperties").trigger();
-        QAbstractButton* jump{};
-        QTRY_VERIFY((jump = window.findChild<QAbstractButton*>("sendManage")) && jump->isVisible());
+        QPushButton* jump{};
+        QVERIFY(QTest::qWaitFor([&] {
+            const auto buttons = window.findChildren<QPushButton*>();
+            const auto found = std::ranges::find_if(buttons, [](const QPushButton* button) {
+                return button->isVisible() && button->text() == QStringLiteral("打开关联设备…");
+            });
+            if (found == buttons.end()) return false;
+            jump = *found;
+            return true;
+        }, 2000));
         jump->click();
         dialog = window.findChild<QDialog*>("communicationManagementDialog");
         QVERIFY(dialog && dialog->isVisible());
         tree = dialog->findChild<QTreeWidget*>("solutionResourceTree");
-        const auto resource = definition.resources.front().resource.id;
+        const auto resource = std::get<ToolConfiguration>(definition.configuration).send_definition == tcp_send ? tcp : plc;
         const auto selected_id = QString::fromStdString(resource.to_string());
         QVERIFY(tree->currentItem() && tree->currentItem()->toolTip(0) == selected_id);
         if (resource == tcp) {
@@ -822,7 +839,9 @@ void DeviceEditorTests::edits_plc_addresses_and_rebinds_by_id()
     const auto reopened = take(load_solution(package, registry));
     QVERIFY(take(communication_endpoint(reopened.solution().resources.front())).addresses.value() == table);
     QVERIFY(selected(reopened.solution()) == table[2].id);
-    QVERIFY(!window.findChild<RunController*>()->has_session_work());
+    auto* controller = window.findChild<RunController*>();
+    QVERIFY(controller->existing_device_manager() && !controller->communication_events_running());
+    QVERIFY(controller->existing_device_manager()->output_status().sent == 0);
 }
 
 void DeviceEditorTests::edits_camera_trigger_order_offline()
@@ -947,7 +966,7 @@ void DeviceEditorTests::previews_and_applies_only_equivalent_camera_settings()
             for (int i = 0; list && i < list->topLevelItemCount(); ++i) {
                 auto* row = list->topLevelItem(i);
                 if (row->text(1) == QStringLiteral("可迁移相机") && row->text(0) == QStringLiteral("可迁移")) { convertible = true; }
-                if (row->text(1) != QStringLiteral("冲突相机") || row->text(0) != QStringLiteral("保留原配置")) { continue; }
+                if (row->text(1) != QStringLiteral("冲突相机") || row->text(0) != QStringLiteral("待处理")) { continue; }
                 source_a |= row->text(2).contains(QStringLiteral("入口采图")) && row->text(3).contains(QStringLiteral("硬触发")) && row->text(3).contains("3000");
                 source_b |= row->text(2).contains(QStringLiteral("出口采图")) && row->text(3).contains(QStringLiteral("单次采集")) && row->text(3).contains("1000");
             }
@@ -967,6 +986,12 @@ void DeviceEditorTests::previews_and_applies_only_equivalent_camera_settings()
     const auto accepted = take(camera_acquisition_settings(edited.resources.front()));
     QVERIFY(accepted && accepted->mode == CameraMode::Software && accepted->timeout.count() == 1500);
     QCOMPARE(edited.resources.front().id, first);
+    const auto& migrated = edited.workflows.front().nodes.front();
+    QCOMPARE(std::get<ToolConfiguration>(migrated.configuration).type.text(), std::string_view("visionpro.image.source"));
+    QVERIFY(std::ranges::none_of(migrated.bindings, [](const auto& binding) {
+        const auto* parameter = std::get_if<ParameterId>(&binding.target);
+        return parameter && (parameter->text() == "mode" || parameter->text() == "timeout_ms");
+    }));
     QVERIFY(settings(edited, 1) == settings(draft, 1) && unchanged(edited, 1) && unchanged(edited, 2));
     QCOMPARE(undo.count(), 1);
     undo.undo();
@@ -1006,9 +1031,11 @@ void DeviceEditorTests::saves_and_discards_managed_device_intent()
     const auto plc = [&](const Solution& model) { return take(communication_endpoint(model.resources.back())); };
     QTRY_VERIFY(controller.existing_device_manager() && controller.existing_device_manager()->status(window.draft().resources.front()).phase==DevicePhase::Connected);
     select(QStringLiteral("Line camera"));
+    QTRY_VERIFY(off->isEnabled());
     off->click();
     QTRY_VERIFY(!camera_policy(window.draft()).enabled && !off->isEnabled() && on->isEnabled());
     select(QStringLiteral("PLC"));
+    QTRY_VERIFY(off->isEnabled());
     off->click();
     QTRY_VERIFY(!plc(window.draft()).settings->enabled && !off->isEnabled() && on->isEnabled());
     window.save_document();
@@ -1026,6 +1053,7 @@ void DeviceEditorTests::saves_and_discards_managed_device_intent()
     simulator->set_connected(false);
     const auto restore = qScopeGuard([&] { simulator->set_connected(true); });
     select(QStringLiteral("Line camera"));
+    QTRY_VERIFY(on->isEnabled());
     on->click();
     dialog->close();
     QTRY_VERIFY(camera_policy(window.draft()).enabled);
@@ -1042,6 +1070,7 @@ void DeviceEditorTests::saves_and_discards_managed_device_intent()
     tree = dialog->findChild<QTreeWidget*>("solutionResourceTree");
     on = dialog->findChild<QPushButton*>("connectSolutionDevice");
     select(QStringLiteral("Line camera"));
+    QTRY_VERIFY(on->isEnabled());
     on->click();
     // The worker cannot deliver its result until the GUI thread returns to the event loop.
     QVERIFY(scene(window).edit_draft(QStringLiteral("更换模拟相机"), [&](Solution& next) -> Result<std::monostate> {
