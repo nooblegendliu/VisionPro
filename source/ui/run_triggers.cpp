@@ -13,6 +13,8 @@ struct TriggerSource {
     std::shared_ptr<TriggerControl> control;
     std::shared_ptr<CameraTriggerStream> camera;
     std::shared_ptr<ImageDirectoryTrigger> directory;
+    std::optional<CameraTriggerRoute> route;
+    std::optional<ConfigSnapshot> capture;
 };
 
 constexpr std::uint32_t local_interval_ms = 100;
@@ -40,8 +42,8 @@ Result<TriggerSource> arm(std::shared_ptr<WorkflowSession> session, const Soluti
     if (document.source && draft.id != document.source->solution().id) {
         return Diagnostic{ErrorCode::ResultIdentityMismatch, Severity::Error, {}, "The trigger draft and source document differ."};
     }
-    auto resources = document.source ? FileResourceProvider::create(draft, document.source->directory(), document.source->resource_roots(), document.archives)
-        : FileResourceProvider::create(draft, document.directory, document.roots, document.archives);
+    auto resources = document.source ? FileResourceProvider::create(draft, document.source->directory(), document.source->resource_roots(), document.archives, document.devices)
+        : FileResourceProvider::create(draft, document.directory, document.roots, document.archives, document.devices);
     if (auto* failure = std::get_if<Diagnostic>(&resources)) { return std::move(*failure); }
     auto provider = std::get<std::shared_ptr<FileResourceProvider>>(std::move(resources));
     auto base = session->inspect().active;
@@ -50,6 +52,15 @@ Result<TriggerSource> arm(std::shared_ptr<WorkflowSession> session, const Soluti
     const auto* flow = find_workflow(draft, id);
     if (!flow) { return Diagnostic{ErrorCode::InvalidRunRequest, Severity::Error, {}, "Unknown trigger workflow."}; }
     TriggerSource source;
+    for (const auto& route : draft.camera_trigger_routes) {
+        if (std::ranges::find(route.workflows,id) == route.workflows.end()) { continue; }
+        auto stream = CameraTriggerStream::open_route(draft,route.camera,session,document.devices);
+        if (auto* failure = std::get_if<Diagnostic>(&stream)) { return *failure; }
+        source.camera = std::get<std::shared_ptr<CameraTriggerStream>>(std::move(stream));
+        source.route = route;
+        source.capture=std::get<ConfigSnapshot>(published);
+        return source;
+    }
     if (ImageDirectoryTrigger::configured(*flow)) {
         auto directory = ImageDirectoryTrigger::open(session, id);
         if (auto* failure = std::get_if<Diagnostic>(&directory)) { return *failure; }
@@ -63,7 +74,7 @@ Result<TriggerSource> arm(std::shared_ptr<WorkflowSession> session, const Soluti
         source.control = std::get<std::shared_ptr<TriggerControl>>(std::move(control));
     }
     if (flow && flow->trigger && flow->trigger->camera) {
-        auto camera = CameraTriggerStream::open(draft, id, source.control);
+        auto camera = CameraTriggerStream::open(draft, id, source.control, document.devices);
         if (auto* failure = std::get_if<Diagnostic>(&camera)) { return std::move(*failure); }
         source.camera = std::get<std::shared_ptr<CameraTriggerStream>>(std::move(camera));
     }
@@ -73,8 +84,12 @@ Result<TriggerSource> arm(std::shared_ptr<WorkflowSession> session, const Soluti
 
 RunController::~RunController()
 {
+    cancel_installed_document();
     if (solution_stop_) { solution_stop_->request_stop(); }
     disarm_triggers();
+    for (const auto& [id, route] : camera_routes_) {
+        QThreadPool::globalInstance()->start([stream=route->stream] { (void)stream->close(); });
+    }
     for (auto& [id, source] : triggers_) {
         if (source.camera) {
             QThreadPool::globalInstance()->start([camera = std::move(source.camera)] { (void)camera->close(); });
@@ -84,6 +99,8 @@ RunController::~RunController()
 
 void RunController::disarm_triggers()
 {
+    stop_communication_events();
+    for (const auto& [id,route] : camera_routes_) { route->closing = true; route->stream->request_stop(); }
     for (auto& item : triggers_) {
         auto& source = item.second;
         source.stopping = true;
@@ -99,11 +116,13 @@ void RunController::disarm_triggers()
 
 bool RunController::can_arm_trigger(const Workflow& flow) const
 {
-    return !preparing_ && !retiring_ && flow.enabled && (flow.trigger || local_source(flow)) && !triggers_.contains(flow.id);
+    return !preparing_ && !retiring_ && flow.enabled && (flow.trigger || local_source(flow)) && !triggers_.contains(flow.id)
+        && !route_for(flow.id) && (!flow.trigger || !flow.trigger->camera || !camera_routes_.contains(flow.trigger->camera->device));
 }
 
 bool RunController::can_stop_trigger(WorkflowId id) const
 {
+    if (auto route=route_for(id)) { return !route->closing && route->armed.contains(id); }
     auto found = triggers_.find(id);
     return found != triggers_.end() && !found->second.stopping;
 }
@@ -116,8 +135,31 @@ bool RunController::can_send_frame(WorkflowId id) const
         && !found->second.dispatching && !found->second.stopping;
 }
 
+std::vector<std::pair<WorkflowId,QString>> RunController::armed_camera_flows(ResourceId camera) const
+{
+    std::vector<std::pair<WorkflowId,QString>> result;
+    const auto route=camera_routes_.find(camera);
+    if (route!=camera_routes_.end() && !route->second->closing) {
+        for (auto id:route->second->members) {
+            if (!route->second->armed.contains(id)) continue;
+            if (auto* flow=find_workflow(route->second->snapshot.solution(),id))
+                result.emplace_back(id,QString::fromStdString(flow->name));
+        }
+    }
+    for (const auto& [id,source]:triggers_) {
+        if (source.camera_device==camera && !source.stopping)
+            result.emplace_back(id,source.workflow_name);
+    }
+    return result;
+}
+
 QString RunController::trigger_status(WorkflowId id) const
 {
+    if (auto route=route_for(id)) {
+        const auto* flow=find_workflow(route->snapshot.solution(),id);
+        return flow && !flow->enabled ? tr("未启用") : route->closing || route->draining.contains(id) ? tr("正在停止")
+            : route->armed.contains(id) ? tr("已布防 · 顺序分派") : tr("本流程已撤防");
+    }
     const auto found = triggers_.find(id);
     if (found == triggers_.end()) { return tr("未启动"); }
     return found->second.stopping ? tr("正在停止") : tr("已启动");
@@ -125,34 +167,95 @@ QString RunController::trigger_status(WorkflowId id) const
 
 QString RunController::camera_status(WorkflowId id) const
 {
-    const auto status = camera_status_.find(id);
-    return status == camera_status_.end() ? QString{} : status->second;
+    const auto status=camera_status_.find(id);
+    QString text=status==camera_status_.end() ? QString{} : status->second;
+    const auto route=route_for(id);
+    const auto entry=triggers_.find(id);
+    const auto stream=route ? route->stream : entry!=triggers_.end() ? entry->second.camera : nullptr;
+    if (stream) {
+        const auto state=stream->statistics();
+        if(state.buffer_capacity){
+            text+=tr("\n软件缓存峰值 %1 / %2 · 满载未受理 %3").arg(state.buffer_peak).arg(state.buffer_capacity).arg(state.capacity_hits);
+            if(state.last_capacity_frame)text+=tr(" · 最近未受理帧 %1").arg(*state.last_capacity_frame);
+            if(state.last_full_frame)text+=tr(" · 达到上限 %1 次，最近帧 %2").arg(state.reached_capacity).arg(*state.last_full_frame);
+        }
+        if (state.batch_target>1) {
+            text+=tr("\n本批已收 %1 / %2 · 待交付 %3 · 已受理 %4 · 未检 %5")
+                .arg(state.collecting).arg(state.batch_target).arg(state.ready).arg(state.accepted).arg(state.rejected);
+            if (!state.skipped_batches.empty()) {
+                QStringList ranges;
+                for (const auto& span:state.skipped_batches) ranges << (span.first==span.last ? QString::number(span.first)
+                    : QStringLiteral("%1–%2").arg(span.first).arg(span.last));
+                text+=tr("\n未交付帧号 %1").arg(ranges.join(QStringLiteral(", ")));
+            }
+        }
+    }
+    return text;
 }
 
 void RunController::arm_trigger(Solution draft, RunDocument document, WorkflowId id)
 {
     const auto* flow = find_workflow(draft, id);
     if (!flow || !can_arm_trigger(*flow) || !ensure_session()) { return; }
+    std::vector<WorkflowId> members;
+    for (const auto& route : draft.camera_trigger_routes) {
+        if (std::ranges::find(route.workflows,id)==route.workflows.end()) { continue; }
+        if (std::ranges::any_of(route.workflows,[&](auto target) { return triggers_.contains(target) || route_for(target); })) {
+            emit operation_failed(Diagnostic{ErrorCode::InvalidState,Severity::Error,{},"路由包含已布防的流程，请先停止原触发源。"});
+            return;
+        }
+        members=route.workflows;
+    }
     document.archives = archives_;
+    document.devices = devices_;
     const auto configuration = flow->trigger;
-    if (configuration && configuration->camera) { camera_status_[id] = QStringLiteral("Opening camera…"); }
+    const auto order = camera_route_order(draft,id);
+    if (!order.isEmpty()) {
+        const auto notice=tr("正在按顺序布防 · %1").arg(order);
+        for (const auto target : members) { camera_status_[target]=notice; }
+        emit trigger_notice(notice);
+    } else if (configuration && configuration->camera) { camera_status_[id] = QStringLiteral("Opening camera…"); }
     else { camera_status_.erase(id); }
     preparing_ = true;
     emit changed();
     const auto edit_generation = document.edit_generation;
+    const auto workflow_name=QString::fromStdString(flow->name);
     on_worker(this, [session = session_, draft = std::move(draft), document = std::move(document), id] {
         return arm(session, draft, document, id);
-    }, [this, configuration, id, edit_generation](Result<TriggerSource> result) {
+    }, [this, configuration, workflow_name, id, edit_generation,members=std::move(members)](Result<TriggerSource> result) {
         preparing_ = false;
         if (const auto* failure = std::get_if<Diagnostic>(&result)) {
             if (retiring_) { close_session(); return; }
-            if (configuration && configuration->camera) { camera_status_[id] = QStringLiteral("Camera fault · %1").arg(QString::fromStdString(failure->message)); }
+            if (!members.empty()) {
+                const auto status=tr("路由未布防 · %1").arg(QString::fromStdString(failure->message));
+                for (auto candidate : members) { camera_status_[candidate]=status; }
+            } else if (configuration && configuration->camera) { camera_status_[id] = QStringLiteral("Camera fault · %1").arg(QString::fromStdString(failure->message)); }
             emit operation_failed(*failure);
         } else {
-            auto& source = triggers_[id];
             auto opened = std::get<TriggerSource>(std::move(result));
+            if (opened.route) {
+                const auto& snapshot = *opened.capture;
+                auto ordered_members = std::move(opened.route->workflows);
+                const auto armed = opened.camera->armed_candidates();
+                auto route = std::make_shared<ArmedCameraRoute>(ArmedCameraRoute{opened.route->camera,std::move(opened.camera),
+                    snapshot,std::move(ordered_members),std::set<WorkflowId>(armed.begin(),armed.end())});
+                camera_routes_.emplace(route->camera,route);
+                if (retiring_) { disarm_triggers(); close_session(); return; }
+                subscribe();
+                emit snapshot_published(snapshot.identity(),edit_generation);
+                show_route_status(*route);
+                emit trigger_notice(tr("已完成路由布防 · %1").arg(camera_route_order(snapshot.solution(),id)));
+                next_route_frame(route);
+                emit changed();
+                return;
+            }
+            auto& source = triggers_[id];
             source.control = std::move(opened.control);
             source.camera = std::move(opened.camera);
+            if (source.camera && configuration && configuration->camera) {
+                source.camera_device=configuration->camera->device;
+                source.workflow_name=workflow_name;
+            }
             source.directory = std::move(opened.directory);
             if (retiring_) { disarm_triggers(); close_session(); return; }
             if (const auto snapshot = session_->inspect().active) {
@@ -285,6 +388,7 @@ void RunController::dispatch_trigger(WorkflowId id, std::optional<std::int64_t> 
 void RunController::stop_trigger(WorkflowId id, TriggerStopMode mode)
 {
     if (!can_stop_trigger(id)) { return; }
+    if (auto route=route_for(id)) { stop_route(route,id,mode); return; }
     auto& source = triggers_.at(id);
     source.stopping = true;
     if (source.timer) { source.timer->stop(); }

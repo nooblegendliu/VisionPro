@@ -1,7 +1,10 @@
+#include <visionpro/core/communication_adapter.hpp>
+#include <visionpro/workflow/named_send.hpp>
 #include <visionpro/workflow/model.hpp>
 #include <visionpro/core/text.hpp>
 #include "model_shape.hpp"
 
+#include <visionpro/core/send_pattern.hpp>
 #include <algorithm>
 #include <cmath>
 #include <map>
@@ -399,13 +402,15 @@ Check validate_workflow_trigger(const Workflow& workflow)
         return fail(core::ErrorCode::TypeMismatch, "The trigger frame input must have type Int64.", frame->id);
     }
     if (const auto& camera = trigger.camera) {
-        if (trigger.mode != TriggerMode::External || camera->timeout_ms == 0 || camera->timeout_ms > 60000) {
+        if (trigger.mode != TriggerMode::External || (!camera->settings_from_device && (camera->timeout_ms == 0 || camera->timeout_ms > 60000))) {
             return fail(core::ErrorCode::ConstraintViolation, "Camera entries require external admission and a timeout of 1..60000 ms.");
         }
-        switch (camera->mode) {
-        case core::CameraMode::Single: case core::CameraMode::Continuous:
-        case core::CameraMode::Software: case core::CameraMode::Hardware: break;
-        default: return fail(core::ErrorCode::InvalidEnumValue, "Unknown camera acquisition mode.");
+        if (!camera->settings_from_device) {
+            switch (camera->mode) {
+            case core::CameraMode::Single: case core::CameraMode::Continuous:
+            case core::CameraMode::Software: case core::CameraMode::Hardware: break;
+            default: return fail(core::ErrorCode::InvalidEnumValue, "Unknown camera acquisition mode.");
+            }
         }
         const auto image = std::ranges::find(inputs, camera->image_input, &core::InputDescriptor::id);
         if (image == inputs.end() || image->type != core::DataType::image()) {
@@ -440,8 +445,191 @@ const std::vector<core::GlobalVariableDefinition>& local_variable_definitions(co
     return empty;
 }
 
+Check validate_communication_event_shape(const Solution& solution, const CommunicationEventRule& rule)
+{
+    const auto fail = [&](core::ErrorCode code, std::string message,
+        std::optional<core::WorkflowId> flow = {}, std::optional<core::InputId> input = {}) {
+        auto d = error(code, "通信事件 " + rule.name + " [" + rule.id.to_string() + "] " + message);
+        d.location.solution = solution.id; d.location.resource = rule.device;
+        d.location.workflow = flow; d.location.input = input;
+        return d;
+    };
+    if (!valid_name(rule.name)) { return fail(core::ErrorCode::InvalidModel, "需要有效的事件名称。"); }
+    if(rule.switch_solution && (rule.switch_solution->empty() || !core::is_valid_utf8(*rule.switch_solution)))
+        return fail(core::ErrorCode::InvalidValue,"切换方案需要有效路径。");
+    const auto definition = std::ranges::find(solution.resources, rule.device, &core::ResourceDefinition::id);
+    if (definition == solution.resources.end()) { return fail(core::ErrorCode::ResourceNotFound, "来源设备不存在。"); }
+    const auto* device = std::get_if<core::DeviceResource>(&definition->location);
+    const auto* tcp = std::get_if<TcpFrameEvent>(&rule.source);
+    if (tcp && tcp->uploaded && rule.targets.empty() && !rule.all_workflows && !rule.switch_solution) {
+        return fail(core::ErrorCode::MissingRequiredValue,"上传字符串触发需要至少一项执行动作。");
+    }
+    if (definition->kind != core::ResourceKind::Device || !device ||
+        !(tcp ? (core::is_byte_communication_adapter(device->adapter.text()) ||
+            (tcp->uploaded && core::is_plc_communication_adapter(device->adapter.text()))) : core::is_plc_communication_adapter(device->adapter.text()))) {
+        return fail(core::ErrorCode::ResourceKindMismatch, "事件来源与所选设备协议不符。");
+    }
+    if (tcp && tcp->uploaded && (tcp->parser || rule.reply)) {
+        return fail(core::ErrorCode::InvalidValue, "上传字符串触发不设置解析或设备回复。");
+    }
+    if (tcp && tcp->equals && tcp->equals->size() > communication_event_max_bytes) {
+        return fail(core::ErrorCode::SizeOverflow, "TCP 匹配正文超过 64 KiB。");
+    }
+    const auto* parser = tcp && tcp->parser ? &*tcp->parser : nullptr;
+    const auto* plc = std::get_if<PlcPollEvent>(&rule.source);
+    const auto* fields = parser ? &parser->columns : plc && !plc->columns.empty() ? &plc->columns : nullptr;
+    if (parser && (parser->columns.empty() || (parser->options.format==EventInputFormat::Text && (parser->delimiter.empty() || !core::is_valid_utf8(parser->delimiter))))) {
+        return fail(core::ErrorCode::InvalidValue, "按列解析需要非空 UTF-8 分隔符和至少一个字段。");
+    }
+    const auto options=parser ? parser->options : plc ? plc->options : EventMatchOptions{};
+    if(options.format!=EventInputFormat::Text && options.length && *options.length>512)
+        return fail(core::ErrorCode::ConstraintViolation,"字节长度比对最多 512 字节。");
+    if(plc && options.format==EventInputFormat::Text) return fail(core::ErrorCode::InvalidValue,"寄存器解析需要字节格式。");
+    if (fields) {
+        std::set<core::FieldId> ids;
+        for (const auto& field : *fields) {
+            if (!valid_name(field.name)) return fail(core::ErrorCode::InvalidValue,"字段需要有效名称。");
+            if (!ids.insert(field.id).second) return fail(core::ErrorCode::DuplicateIdentity,"解析字段 ID 重复。");
+            if (field.slice.has_value() != (options.format!=EventInputFormat::Text) || (field.type==EventColumnType::Bytes && !field.slice))
+                return fail(core::ErrorCode::InvalidValue,"按字节解析需要为每个字段指定范围。");
+            const bool edge=field.comparison==EventComparison::Rising || field.comparison==EventComparison::Falling;
+            if((edge && (field.type!=EventColumnType::Int64 || field.condition)) ||
+               (!edge && field.comparison!=EventComparison::Equal && !field.condition))
+                return fail(core::ErrorCode::InvalidValue,"变化沿需要整数字段；数值比较需要配置比较值。");
+            if(field.type==EventColumnType::Bytes && field.condition) {
+                const auto* hex=std::get_if<std::string>(&*field.condition);
+                if(!hex || !core::decode_hex(*hex)) return fail(core::ErrorCode::InvalidValue,"字节比较值应为十六进制。");
+            }
+            if (field.slice) {
+                const auto& s=*field.slice;
+                if (!s.size || (field.type!=EventColumnType::Bytes && (s.swap_bytes || s.reverse_words) && s.size%2) ||
+                    (field.type==EventColumnType::Int64 && s.size!=1 && s.size!=2 && s.size!=4) ||
+                    (field.type==EventColumnType::Float64 && s.size!=4 && s.size!=8))
+                    return fail(core::ErrorCode::InvalidValue,"字段「"+field.name+"」的字节数与类型或字序不符。");
+            }
+            if (field.condition) {
+                const auto& c=*field.condition;
+                const auto* i=std::get_if<EventIntegerBounds>(&c);
+                const auto* f=std::get_if<EventRealBounds>(&c);
+                if ((field.type==EventColumnType::Text && !std::holds_alternative<std::string>(c)) ||
+                    (field.type==EventColumnType::Int64 && (!i || i->min>i->max)) ||
+                    (field.type==EventColumnType::Float64 && (!f || !std::isfinite(f->min) || !std::isfinite(f->max) || f->min>f->max)))
+                    return fail(core::ErrorCode::InvalidValue,"字段「"+field.name+"」的匹配条件无效。");
+            }
+        }
+    }
+    if (rule.reply) {
+        const auto* raw = std::get_if<TcpEventReply>(&*rule.reply);
+        if ((raw != nullptr) != (tcp != nullptr)) return fail(core::ErrorCode::ResourceKindMismatch, "回复必须与事件来源设备协议一致。");
+        if (raw && raw->pattern) {
+            if (!raw->bytes.empty() || !fields) return fail(core::ErrorCode::InvalidValue,"字段回复需要字段解析规则。");
+            auto pattern=core::parse_send_pattern(*raw->pattern,false);
+            if (const auto* issue=std::get_if<core::Diagnostic>(&pattern)) return fail(issue->code,issue->message);
+            for (const auto& param:std::get<core::SendPattern>(pattern).fields) {
+                const auto col=std::ranges::find_if(*fields,[&](const auto& c){return c.id.text()==param.id.text();});
+                if (col==fields->end() || event_column_type(col->type)!=param.type)
+                    return fail(core::ErrorCode::TypeMismatch,"回复引用的字段不存在或类型不匹配。");
+            }
+        } else if (raw && (raw->bytes.empty() || raw->bytes.size() > communication_event_max_bytes))
+            return fail(core::ErrorCode::ConstraintViolation, "TCP 固定回复的长度必须为 1～65536 字节。");
+    }
+    std::set<std::pair<core::WorkflowId,std::optional<core::NodeId>>> seen;
+    for (const auto& target : rule.targets) {
+        const auto* flow = find_workflow(solution, target.workflow);
+        if (!flow) { return fail(core::ErrorCode::UnknownTarget, "目标流程不存在。", target.workflow); }
+        if (target.node && !find_node(*flow,*target.node)) return fail(core::ErrorCode::UnknownTarget,"模块不存在。",flow->id);
+        if(target.reset_state && !target.node) return fail(core::ErrorCode::UnknownTarget,"模块动作需要指定模块。",flow->id);
+        if (!seen.emplace(flow->id,target.node).second) { return fail(core::ErrorCode::DuplicateIdentity, "同一事件不能重复添加同一目标流程。", flow->id); }
+        if(target.node) {
+            // Tool input schemas live in the registry and are checked by RunRequest.
+            if(target.reset_state && (!target.fields.empty() || target.input))
+                return fail(core::ErrorCode::InvalidValue,"重置模块状态不接受数据输入。");
+            if(!target.fields.empty() && (!fields || std::ranges::any_of(target.fields,[&](const auto& m){
+                return std::ranges::find(*fields,m.field,&EventColumn::id)==fields->end();})))
+                return fail(core::ErrorCode::InvalidValue,"模块输入所用的字段已移除。");
+            continue;
+        }
+        std::set<core::InputId> bound;
+        if ((fields && target.input) || (!fields && !target.fields.empty())) {
+            return fail(core::ErrorCode::TypeMismatch, "输入映射与报文解析方式不一致。", flow->id);
+        }
+        if (target.input) {
+            bound.insert(*target.input);
+            const auto input = std::ranges::find(flow->interface.inputs, *target.input, &core::InputDescriptor::id);
+            if (input == flow->interface.inputs.end()) { return fail(core::ErrorCode::UnknownTarget, "目标公开输入不存在。", flow->id, target.input); }
+            if (input->type != (tcp ? core::DataType::binary() : core::DataType::integer())) {
+                return fail(core::ErrorCode::TypeMismatch, tcp ? "接收 TCP 正文的公开输入必须是 Binary。" : "接收寄存器数值的公开输入必须是 Int64。", flow->id, target.input);
+            }
+        }
+        for (const auto& m : target.fields) {
+            const auto column = std::ranges::find(*fields,m.field,&EventColumn::id);
+            const auto input = std::ranges::find(flow->interface.inputs,m.input,&core::InputDescriptor::id);
+            if (column == fields->end() || input == flow->interface.inputs.end()) {
+                return fail(core::ErrorCode::UnknownTarget, "关联的字段或流程公开输入不存在。",flow->id,m.input);
+            }
+            if (!bound.insert(m.input).second) { return fail(core::ErrorCode::DuplicateIdentity,"同一流程输入不能接收两个字段。",flow->id,m.input); }
+            if (input->type != event_column_type(column->type)) {
+                return fail(core::ErrorCode::TypeMismatch,"字段「"+column->name+"」与流程输入类型不一致。",flow->id,m.input);
+            }
+        }
+        for (const auto& input : flow->interface.inputs) {
+            if (!bound.contains(input.id) && (input.required || !input.default_value)) {
+                return fail(core::ErrorCode::MissingRequiredValue, "未映射的公开输入必须为非必填并提供默认值。", flow->id, input.id);
+            }
+        }
+    }
+    return std::monostate{};
+}
+
+Check validate_camera_trigger_route_shape(const Solution& solution, const CameraTriggerRoute& route)
+{
+    const auto fail = [&](core::ErrorCode code, std::string message, std::optional<core::WorkflowId> flow = {}) {
+        auto d = error(code, std::move(message));
+        d.location.solution = solution.id; d.location.resource = route.camera; d.location.workflow = flow; return d;
+    };
+    const auto resource = std::ranges::find(solution.resources, route.camera, &core::ResourceDefinition::id);
+    if (resource == solution.resources.end()) { return fail(core::ErrorCode::ResourceNotFound, "分派顺序所引用的相机不存在。"); }
+    const auto* device = std::get_if<core::DeviceResource>(&resource->location);
+    if (resource->kind != core::ResourceKind::Device || !device ||
+        (device->adapter.text() != "visionpro.camera.simulated" && device->adapter.text() != "visionpro.camera.mvs")) {
+        return fail(core::ErrorCode::ResourceKindMismatch, "硬触发分派必须引用相机设备。");
+    }
+    if (route.workflows.empty()) { return fail(core::ErrorCode::MissingRequiredValue, "已启用的硬触发顺序至少要选择一个流程。"); }
+    std::set<core::WorkflowId> seen;
+    std::optional<core::CoordinateSystemId> coordinates;
+    std::optional<std::uint32_t> legacy_timeout;
+    for (const auto id : route.workflows) {
+        if (!seen.insert(id).second) { return fail(core::ErrorCode::DuplicateIdentity, "同一相机的分派顺序中流程重复。", id); }
+        const auto* flow = find_workflow(solution, id);
+        if (!flow) { return fail(core::ErrorCode::UnknownTarget, "相机硬触发的候选流程不存在。", id); }
+        if (!flow->trigger || flow->trigger->mode != TriggerMode::External || !flow->trigger->camera ||
+            flow->trigger->camera->device != route.camera) {
+            return fail(core::ErrorCode::InvalidResource, "候选流程必须使用选定相机作为外部触发来源。", id);
+        }
+        if (auto shape = validate_workflow_trigger(*flow); auto* d = std::get_if<core::Diagnostic>(&shape)) {
+            d->location.resource = route.camera; d->location.solution = solution.id; return shape;
+        }
+        const auto& binding = *flow->trigger->camera;
+        const auto frame = std::ranges::find(solution.coordinates, binding.coordinate_frame, &core::CoordinateFrameDefinition::id);
+        if (frame == solution.coordinates.end() || frame->unit != core::MeasurementUnit::Pixel) {
+            return fail(core::ErrorCode::CoordinateMismatch, "分派所用的图像坐标系必须在方案中定义且单位为像素。", id);
+        }
+        if (coordinates && *coordinates != binding.coordinate_frame) {
+            return fail(core::ErrorCode::CoordinateMismatch, "共享同一帧的候选流程必须使用同一图像坐标系。", id);
+        }
+        coordinates = binding.coordinate_frame;
+        if (binding.settings_from_device) { continue; }
+        if (binding.mode != core::CameraMode::Hardware || (legacy_timeout && *legacy_timeout != binding.timeout_ms)) {
+            return fail(core::ErrorCode::ConstraintViolation, "候选流程须使用硬触发，且同一采集流的取帧超时须一致。", id);
+        }
+        legacy_timeout = binding.timeout_ms;
+    }
+    return std::monostate{};
+}
+
 Check validate_global_invariants(const Solution& solution)
 {
+    if (auto r = validate_send_definitions(solution); failed(r)) return r;
     const auto contextualize = [&](Check checked) {
         if (auto* failure = std::get_if<core::Diagnostic>(&checked)) { failure->location.solution = solution.id; }
         return checked;
@@ -502,6 +690,27 @@ Check validate_global_invariants(const Solution& solution)
     for (auto checked : {core::validate_resource_catalog(solution.resources),
         core::validate_global_variable_definitions(solution.variables), core::validate_queue_definitions(solution.queues)}) {
         if (failed(checked)) { return contextualize(std::move(checked)); }
+    }
+    std::set<core::CommunicationEventId> event_ids;
+    std::set<core::ResourceId> route_cameras;
+    for (const auto& route : solution.camera_trigger_routes) {
+        if (!route_cameras.insert(route.camera).second) {
+            auto d = error(core::ErrorCode::DuplicateIdentity, "同一相机只能保存一份硬触发流程顺序。");
+            d.location.resource = route.camera; return contextualize(std::move(d));
+        }
+    }
+    std::set<core::CommunicationSignalId> signal_ids;
+    for (const auto& rule : solution.communication_signals) {
+        if (!signal_ids.insert(rule.id).second) {
+            auto d = error(core::ErrorCode::DuplicateIdentity, "通信通知 ID 重复 " + rule.id.to_string());
+            d.location.resource = rule.device; return contextualize(std::move(d));
+        }
+    }
+    for (const auto& rule : solution.communication_events) {
+        if (!event_ids.insert(rule.id).second) {
+            auto d = error(core::ErrorCode::DuplicateIdentity, "通信事件 ID 重复：" + rule.id.to_string());
+            d.location.resource = rule.device; return contextualize(std::move(d));
+        }
     }
     std::set<core::CoordinateSystemId> coordinates;
     for (const auto& frame : solution.coordinates) {
@@ -585,6 +794,15 @@ Check detail::validate_layouts(const Solution& solution)
 Check validate_model_shape(const Solution& solution)
 {
     if (auto checked = validate_global_invariants(solution); failed(checked)) { return checked; }
+    for (const auto& route : solution.camera_trigger_routes) {
+        if (auto checked = validate_camera_trigger_route_shape(solution, route); failed(checked)) { return checked; }
+    }
+    for (const auto& rule : solution.communication_signals) {
+        if (auto checked = validate_communication_signal_shape(solution, rule); failed(checked)) { return checked; }
+    }
+    for (const auto& rule : solution.communication_events) {
+        if (auto checked = validate_communication_event_shape(solution, rule); failed(checked)) { return checked; }
+    }
     for (const auto& workflow : solution.workflows) {
         if (auto checked = detail::validate_workflow_shape(workflow); auto* failure = std::get_if<core::Diagnostic>(&checked)) {
             failure->location.solution = solution.id;

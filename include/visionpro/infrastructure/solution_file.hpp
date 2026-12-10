@@ -5,6 +5,8 @@
 
 namespace visionpro::infrastructure {
 
+class SolutionDevices;
+
 inline constexpr std::uint32_t solution_format_version = 1;
 inline constexpr std::uint32_t solution_graph_format_version = workflow::solution_graph_manifest_version;
 [[nodiscard]] constexpr bool supports_solution_format(std::uint32_t version) noexcept
@@ -23,6 +25,7 @@ public:
     [[nodiscard]] const workflow::Solution& solution() const noexcept { return solution_; }
     [[nodiscard]] const std::filesystem::path& directory() const noexcept { return directory_; }
     [[nodiscard]] std::span<const core::Diagnostic> diagnostics() const noexcept { return diagnostics_; }
+    [[nodiscard]] bool offline_device_draft() const noexcept { return offline_devices_; }
     [[nodiscard]] bool can_save() const noexcept { return complete_; }
     [[nodiscard]] bool matches_manifest(std::string_view text) const noexcept { return manifest_ == text; }
     [[nodiscard]] bool same_manifest(const SolutionDocument& other) const noexcept { return manifest_ == other.manifest_; }
@@ -33,14 +36,15 @@ private:
         std::span<const NamedResourceRoot>);
     friend core::Result<LoadedSolutionExecution> open_solution_execution(const SolutionDocument&,
         const core::ToolRegistry&, workflow::WorkflowEngineOptions);
-    friend core::Result<workflow::ConfigSnapshot> activate_solution(workflow::WorkflowSession&, const SolutionDocument&);
+    friend core::Result<workflow::ConfigSnapshot> activate_solution(workflow::WorkflowSession&, const SolutionDocument&,
+        std::shared_ptr<SolutionDevices>, std::stop_token);
 
     SolutionDocument(workflow::Solution solution, std::filesystem::path directory,
         std::vector<core::Diagnostic> diagnostics, bool complete, std::shared_ptr<FileResourceProvider> resources,
-        std::string manifest, std::span<const NamedResourceRoot> roots)
+        std::string manifest, std::span<const NamedResourceRoot> roots, bool offline_devices)
         : solution_(std::move(solution)), directory_(std::move(directory)), diagnostics_(std::move(diagnostics)),
           complete_(complete), resources_(std::move(resources)), manifest_(std::move(manifest)),
-          roots_(roots.begin(), roots.end()) {}
+          roots_(roots.begin(), roots.end()), offline_devices_(offline_devices) {}
 
     workflow::Solution solution_;
     std::filesystem::path directory_;
@@ -49,6 +53,7 @@ private:
     std::shared_ptr<FileResourceProvider> resources_;
     std::string manifest_;
     std::vector<NamedResourceRoot> roots_;
+    bool offline_devices_{};
 };
 
 // Reads solution.json under the explicit absolute directory. Known-format
@@ -56,6 +61,9 @@ private:
 [[nodiscard]] core::Result<SolutionDocument> load_solution(const std::filesystem::path& directory,
     const core::ToolRegistry& registry, std::span<const NamedResourceRoot> roots = {});
 // Obtains the exact committed manifest as the next save baseline.
+[[nodiscard]] core::Result<SolutionDocument> load_communication_switch(const std::filesystem::path& current_directory,
+    const std::filesystem::path& target, const core::ToolRegistry&, std::span<const NamedResourceRoot> roots = {});
+
 [[nodiscard]] core::Result<SolutionDocument> reload_saved_solution(const std::filesystem::path& directory,
     const workflow::Solution& saved, const core::ToolRegistry& registry, std::span<const NamedResourceRoot> roots = {});
 
@@ -122,12 +130,13 @@ struct SolutionSaveResult {
 // and named roots. The selected run and its capture are published together.
 [[nodiscard]] workflow::RunSubmission publish_solution_run(workflow::WorkflowSession& session,
     const workflow::ConfigSnapshot& base, const SolutionDocument& source, const workflow::Solution& draft,
-    const workflow::RunArguments& run, std::shared_ptr<ImageArchivePool> archives = {});
+    const workflow::RunArguments& run, std::shared_ptr<ImageArchivePool> archives = {},
+    std::shared_ptr<SolutionDevices> devices = {});
 
 // Activation requires a complete candidate and follows the session's strict
 // validation and drain protocol. Loading failure never changes the session.
 [[nodiscard]] core::Result<workflow::ConfigSnapshot> activate_solution(workflow::WorkflowSession& session,
-    const SolutionDocument& document);
+    const SolutionDocument& document, std::shared_ptr<SolutionDevices> devices = {}, std::stop_token lifetime = {});
 [[nodiscard]] core::Result<workflow::ConfigSnapshot> load_and_activate_solution(workflow::WorkflowSession& session,
     const std::filesystem::path& directory, const core::ToolRegistry& registry,
     std::span<const NamedResourceRoot> roots = {});

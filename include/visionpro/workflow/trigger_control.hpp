@@ -57,7 +57,12 @@ public:
 
     // Without an explicit workpiece key the controlled source uses its ID and decimal frame number.
     [[nodiscard]] TriggerReceipt external(std::int64_t frame, std::optional<core::CorrelationId> correlation = {});
-    [[nodiscard]] TriggerReceipt camera_frame(std::int64_t number, const core::ImageFrame& image, core::CorrelationId correlation);
+    [[nodiscard]] TriggerReceipt camera_frame(std::int64_t number, const core::ImageFrame& image, core::CorrelationId correlation,
+        const WorkflowSession::AdmissionGate* source_gate = nullptr);
+    // Dispatches one captured frame to at most one armed member, in the saved route order.
+    [[nodiscard]] static core::Result<TriggerReceipt> dispatch_camera_frame(const struct CameraTriggerRoute& route,
+        const std::vector<std::shared_ptr<TriggerControl>>& controls, std::int64_t number, const core::ImageFrame& image,
+        core::CorrelationId correlation, std::stop_token stream_stop = {}, const WorkflowSession::AdmissionGate* source_gate = nullptr);
     [[nodiscard]] bool matches_camera(core::WorkflowId workflow, const WorkflowTrigger& entry,
         const core::ResourceDefinition& device) const;
     // At most one frame per tick. A delayed host resumes its interval from now.

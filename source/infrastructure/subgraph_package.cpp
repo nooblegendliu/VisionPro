@@ -1,5 +1,6 @@
 #include "windows_path.hpp"
 #include <visionpro/infrastructure/subgraph_package.hpp>
+#include <visionpro/infrastructure/plc_address.hpp>
 #include <visionpro/workflow/copy.hpp>
 
 #include "resource_codec.hpp"
@@ -123,10 +124,17 @@ Solution extract(const Solution& draft, WorkflowId workflow, std::optional<NodeI
     return model;
 }
 
+struct SendDependency {
+    ResourceId device;
+    std::string pattern;
+    std::optional<PlcAddressId> address;
+    std::uint32_t timeout_ms{1000};
+};
 struct HostServices {
     std::map<VariableId, DataType> variables;
     std::map<QueueId, DataType> queues;
     std::map<ResourceId, ResourceKind> resources;
+    std::map<SendDefinitionId, SendDependency> sends;
     bool node_state{};
     bool file_leases{};
     bool shared_data{};
@@ -193,6 +201,11 @@ void resolve_dependencies(Package& pack, const Solution& source)
         } else if (const auto* queue = std::get_if<QueueId>(&external.reference)) {
             const auto& definition = by_id(source.queues, *queue, "Required host queue");
             pack.services.queues.emplace(*queue, definition.message_schema);
+        } else if (const auto* id = std::get_if<SendDefinitionId>(&external.reference)) {
+            const auto& d = by_id(source.send_definitions, *id, "Required host send definition");
+            const auto& device = by_id(source.resources, d.device, "Required send device");
+            pack.services.sends.emplace(*id, SendDependency{d.device, d.pattern, d.address,d.timeout_ms});
+            pack.services.resources.emplace(device.id, device.kind);
         } else if (const auto* ref = std::get_if<ResourceReference>(&external.reference)) {
             require(validate_resource_reference(*ref, source.resources));
             if (!resources.insert(ref->id).second) { continue; }
@@ -217,7 +230,7 @@ void validate_package(const Package& pack, const Solution& host, const ToolRegis
 {
     auto candidate = pack.model;
     if (candidate.workflows.size() != 1 || !supports_solution_format(candidate.format_version) || candidate.graph
-        || !candidate.variables.empty() || !candidate.queues.empty()) {
+        || !candidate.variables.empty() || !candidate.queues.empty() || !candidate.send_definitions.empty()) {
         fail(ErrorCode::InvalidModel, "A reusable package must contain exactly one workflow body and no embedded host state.");
     }
     if (pack.group && candidate.workflows.front().admission != WorkflowAdmission{}) {
@@ -250,6 +263,17 @@ void validate_package(const Package& pack, const Solution& host, const ToolRegis
         }
         candidate.resources.push_back(*it);
     }
+    for (const auto& [id, send] : pack.services.sends) {
+        const auto it = std::ranges::find(host.send_definitions, id, &SendDefinition::id);
+        if (it == host.send_definitions.end() || it->device != send.device ||
+            it->pattern != send.pattern || it->address != send.address || it->timeout_ms!=send.timeout_ms) {
+            DiagnosticLocation where; where.resource = send.device;
+            fail(ErrorCode::MissingCapability, "目标方案必须提供发送定义 " + id.to_string() +
+                "，且其设备、发送格式和 PLC 地址须与导出时一致。", where);
+        }
+        candidate.send_definitions.push_back(*it);
+    }
+    require(validate_send_addresses(candidate));
     add_host_variable_context(candidate, host);
     require(validate_solution(candidate, registry.descriptors()));
 }
@@ -274,6 +298,12 @@ Json encode(const Package& pack)
     for (const auto& [id, type] : pack.services.queues) {
         encoded["host"]["queues"].push_back({{"id", detail::write_id(id)}, {"type", detail::encode_type(type)}});
     }
+    for (const auto& [id, send] : pack.services.sends) {
+        Json dependency{{"id", detail::write_id(id)}, {"device", detail::write_id(send.device)}, {"pattern", send.pattern}};
+        if (send.address) { dependency["address"] = detail::write_id(*send.address); }
+        dependency["timeout_ms"]=send.timeout_ms;
+        encoded["host"]["send_definitions"].push_back(std::move(dependency));
+    }
     return encoded;
 }
 
@@ -290,7 +320,7 @@ Package decode(const fs::path& directory)
     if (kind != "group" && kind != "workflow") { fail(ErrorCode::UnsupportedSolutionContent, "Unknown subgraph package kind."); }
     Package pack{detail::decode_solution(root.field("model")), kind == "group", {}, {}};
     const auto host = root.field("host");
-    host.object({"variables", "resources", "node_state", "file_leases", "queues", "shared_data"});
+    host.object({"variables", "resources", "node_state", "file_leases", "queues", "shared_data", "send_definitions"});
     pack.services.shared_data = host.contains("shared_data") && host.field("shared_data").boolean();
     if (host.contains("queues")) {
         const auto queues = host.field("queues");
@@ -298,6 +328,18 @@ Package decode(const fs::path& directory)
             const auto service = queues.at(i); service.object({"id", "type"});
             if (!pack.services.queues.emplace(detail::read_id<QueueId>(service.field("id")),
                     detail::decode_type(service.field("type"))).second) { fail(ErrorCode::DuplicateIdentity, "Repeated host queue requirement."); }
+        }
+    }
+    if (host.contains("send_definitions")) {
+        const auto sends = host.field("send_definitions");
+        for (std::size_t i = 0; i < sends.size(); ++i) {
+            const auto item = sends.at(i); item.object({"id", "device", "pattern", "address","timeout_ms"});
+            SendDependency send{detail::read_id<ResourceId>(item.field("device")), std::string(item.field("pattern").text()), {}};
+            if (item.contains("address")) { send.address = detail::read_id<PlcAddressId>(item.field("address")); }
+            if (item.contains("timeout_ms")) send.timeout_ms=item.field("timeout_ms").u32();
+            if (!pack.services.sends.emplace(detail::read_id<SendDefinitionId>(item.field("id")), std::move(send)).second) {
+                fail(ErrorCode::DuplicateIdentity, "Repeated host send definition requirement.");
+            }
         }
     }
     pack.services.node_state = host.field("node_state").boolean();

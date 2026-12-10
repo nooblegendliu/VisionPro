@@ -1,6 +1,8 @@
 #pragma once
 
 #include <visionpro/workflow/binding.hpp>
+#include <visionpro/workflow/communication_event.hpp>
+#include <visionpro/workflow/communication_signal.hpp>
 #include <visionpro/core/camera_mode.hpp>
 
 #include <cstdint>
@@ -30,6 +32,7 @@ struct ToolConfiguration {
     core::ToolTypeId type;
     std::uint32_t config_version;
     std::vector<core::SharedTargetId> shared_targets{};
+    std::optional<core::SendDefinitionId> send_definition{};
 };
 enum class LoopExportMode { First, Last, Collect, Sum };
 struct LoopExport {
@@ -109,7 +112,15 @@ struct CameraTriggerBinding {
     core::CoordinateSystemId coordinate_frame;
     core::CameraMode mode;
     std::uint32_t timeout_ms;
+    // Legacy entries own mode/timeout. A migrated entry resolves them from its camera.
+    bool settings_from_device{false};
     bool operator==(const CameraTriggerBinding&) const = default;
+};
+struct CameraTriggerRoute {
+    core::ResourceId camera;
+    // First eligible, explicitly armed workflow wins. Absence of an entire route preserves legacy behavior.
+    std::vector<core::WorkflowId> workflows;
+    bool operator==(const CameraTriggerRoute&) const = default;
 };
 struct WorkflowTrigger {
     TriggerMode mode;
@@ -234,6 +245,15 @@ struct ImageArchivePolicy {
     std::uint32_t images_per_file{64};
     bool operator==(const ImageArchivePolicy&) const = default;
 };
+struct SendDefinition {
+    core::SendDefinitionId id;
+    std::string name;
+    core::ResourceId device;
+    std::string pattern;
+    std::optional<core::PlcAddressId> address{};
+    std::optional<std::string> direct_separator{}; // Direct mode, with this literal between adjacent fields.
+    std::uint32_t timeout_ms{1000};
+};
 struct Solution {
     core::SolutionId id;
     std::string name;
@@ -247,7 +267,19 @@ struct Solution {
     std::vector<WorkflowLayout> layouts;
     std::optional<SolutionGraph> graph{};
     std::optional<ImageArchivePolicy> image_archive{};
+    std::vector<CommunicationEventRule> communication_events{};
+    std::vector<CommunicationSignalRule> communication_signals{};
+    std::vector<CameraTriggerRoute> camera_trigger_routes{};
+    std::vector<SendDefinition> send_definitions{};
+    // Offline import decisions. A published solution and its manifest must have no pending entries.
+    std::vector<core::ResourceId> pending_tcp_send_review{};
 };
+[[nodiscard]] core::Result<std::monostate> validate_camera_trigger_route_shape(const Solution& solution, const CameraTriggerRoute& route);
+
+[[nodiscard]] core::Result<std::monostate> validate_communication_event_shape(const Solution& solution,
+    const CommunicationEventRule& rule);
+[[nodiscard]] core::Result<std::monostate> validate_communication_signal_shape(const Solution& solution,
+    const CommunicationSignalRule& rule);
 
 // Borrowed pointers remain valid only while their editable owner is unchanged/alive.
 [[nodiscard]] const Workflow* find_workflow(const Solution& solution, const core::WorkflowId& id) noexcept;

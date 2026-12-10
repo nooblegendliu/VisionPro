@@ -11,9 +11,9 @@ VisionPro 是一个采用 C++20、Qt、OpenCV 和 CMake 的桌面视觉算法软
 
 ## 当前状态
 
-正式节点可通过 `make_production_tool_registry()` 单独装配、链接和运行。桌面和 CLI 继续使用完整目录，保留实验、演示节点及旧方案迁移。[C1 依赖与验证](docs/acceptance/node-dependency-extraction.md)
+桌面和 CLI 通过 `make_production_tool_registry()` 装配同一组正式节点。基础构建提供图像源、条件检测、分支、格式化和发送数据，启用 OpenCV 时还提供图像二值化、Blob 分析和输出图像。桌面无参数启动进入空流程，工具箱另有工具组和循环两个结构入口。[节点装配](source/app/production_tool_catalog.cpp) · [节点退役范围](docs/plans/retire-experimental-nodes.md)
 
-工具箱首次打开使用「标准」目录。启用 OpenCV 的桌面版提供图像源、输出图像、图像二值化、Blob分析、条件检测、分支模块、格式化和发送数据，以及工具组和循环两个结构入口。在工具抽屉切换为「开发」，或勾选「视图 → 开发工具目录」，即可搜索当前构建注册的实验和演示工具。工作台记住这个偏好，两种目录都能编辑、订阅和运行旧方案中的节点。[目录与兼容性验收](docs/acceptance/node-design-foundation.md)
+旧方案加载时仍会迁移已支持的采集、阈值和图像输出配置。其他已退役节点在草稿中保留配置和连线，运行前需按 `UnknownTool` 诊断替换。模拟相机、PLC 设备管理、事件触发、队列和全局变量继续由各自服务提供。[方案加载](source/infrastructure/solution_file.cpp)
 
 采集工具箱使用「图像源」统一读取本地图像、采集相机帧或接收 SDK 图像。双击节点设置来源，单击节点后在工作台右上导入本地图片、查看当前图和模块结果，右下可回看历史。结果表可将本轮输出绑定到全局或局部变量，运行详情记录作用域和尝试次数。早期方案中的三个采集工具会在加载时迁移，保存后写入新工具类型。[参数与工作台设计](docs/design/image-origin-node.md)
 
@@ -25,15 +25,19 @@ VisionPro 是一个采用 C++20、Qt、OpenCV 和 CMake 的桌面视觉算法软
 
 「逻辑工具 → 条件检测」可订阅多个整数和浮点测量值，逐项检查有效范围，再按“全部”或“任意”输出 OK／NG。工作台可回看各项实测值和当时的阈值。示例将 Blob 的目标数和总面积用于判定，按结论分目录保存标注图。[可运行方案](samples/condition-detection/solution.json) · [参数与使用方法](docs/design/condition-detection-node.md)
 
-「逻辑工具 → 分支模块」支持按值索引和按位索引。视觉流程订阅条件检测的 `result_int`，合格时复测位置，不合格时保存复核图。按位示例接收标志 5，同时激活外观和尺寸复核，汇合后工件只计一次。工作台可回看每轮实际选中的路线和目标模块。[样例方案](samples/integer-branch/solution.json) · [使用方法与回放命令](docs/design/integer-branch-node.md) · [条件检测验收](docs/acceptance/condition-detection.md)
+「逻辑工具 → 分支模块」支持按值索引和按位索引。视觉流程订阅条件检测的 `result_int`，合格时复测位置，不合格时保存复核图。按位示例接收标志 5，同时激活外观和尺寸复核，汇合后生成一条合并文本。工作台可回看每轮实际选中的路线和目标模块。[样例方案](samples/integer-branch/solution.json) · [使用方法与回放命令](docs/design/integer-branch-node.md) · [条件检测验收](docs/acceptance/condition-detection.md)
 
-「逻辑工具 → 格式化」把本轮结果和常量编排为一条 UTF-8 消息，可订阅整数、浮点、文本和同类型数组。两个示例分别用检验消息标注图像，以及将本轮选中的分支结果合并后交给 UTF-8 编码节点。[使用说明与回放](docs/design/formatting-node.md)
+「逻辑工具 → 格式化」把本轮结果和常量编排为一条 UTF-8 消息，可订阅整数、浮点、文本和同类型数组。两个示例分别用检验消息标注图像，或将本轮选中的分支结果合并为一条文本输出。[使用说明与回放](docs/design/formatting-node.md)
 
 「通信 → 发送数据」可直接把格式化文本发给 TCP 客户端资源，也可写入一个 Modbus TCP 保持寄存器、向同结构队列投递完整记录，或一次更新多个全局变量。参数窗口可预览正文，结果页可查看所选调用的实际回执。[发送节点用法](docs/design/send-data-node.md) · [回环接收与共享数据样例](samples/send-data/README.md)
 
+通信设备样例提供 TCP 正文发送和 Modbus 单寄存器写入两条手动流程。方案级接收事件在收到 `PING` 时通过同一连接回复 `PONG`，无需启动流程。[通信样例与监听步骤](samples/s6-communication/README.md)
+
 工作台顶栏运行或取消整方案，流程页使用 `F5` 单次运行，模块配置窗口可单独调试所显示的模块。方案总览可定位最近一次方案运行的子流程。右侧可切换模块图像、流程图像和完整输出，锁定历史后可在同一迭代内比较不同模块。[工作台操作](docs/architecture.md#42-参考-visionmaster-的桌面工作区改版方案) · [工作台验收](docs/ui-workbench-acceptance.md)
 
-方案编排支持从显式入口运行多条流程，并追溯每条跨流程端口映射。可用 `run-solution` 运行磁盘样例，核对上游输出 6、9 以及失败时下游的启动记录。[A→B 样例](samples/f3-solution-graph/solution.json) · [复现命令](docs/development.md#1-当前阶段)
+方案编排支持从显式入口运行多条流程，并追溯跨流程端口映射。当前可运行方案位于 [samples](samples)。仓库保留旧图像、未知节点和旧通信设备配置的[兼容夹具](tests/fixtures/historical-samples)。其他 S6、F3 阶段样例随[退役前基线](https://github.com/nooblegendliu/VisionPro/tree/d3d1ab2153f59d96343a15327b01f2d4dc7d6f89/samples)复现。
+
+## 阶段验收记录
 
 S6.12 软件综合验收已通过。三套方案完成 GUI 编辑、保存重载与独立 CLI 对照，桌面基准与并发负载已复测。工业相机、实物 PLC 及整线联动待现场验证。[S6.12 验收记录与复现](docs/s6-acceptance.md)
 
@@ -51,27 +55,27 @@ S5.5 已接通桌面流程运行、取消、单节点隔离调试与有界结果
 
 S5.6 已完成第五阶段综合验收。三条 S4 流程在原始、语义修改和布局保存重载后通过 GUI/CLI 对照。桌面生命周期回归与 100 节点、300 条控制线、1920×1080 图像负载测量已通过。[S5 验收与交接](docs/s5-acceptance.md)
 
-S6.1 已跑通双 Blob 循环。桌面可编辑循环边界、逐次查看取项结果，并把质心按迭代顺序导出为点集。保存重载后，独立 CLI 复现相同点集和面积汇总。[可运行方案](samples/s6-loop/solution.json) · [复现与验收](docs/development.md#101-s61-循环与点集)
+S6.1 已跑通双 Blob 循环。桌面可编辑循环边界、逐次查看取项结果，并把质心按迭代顺序导出为点集。保存重载后，独立 CLI 复现相同点集和面积汇总。[阶段样例](https://github.com/nooblegendliu/VisionPro/blob/d3d1ab2153f59d96343a15327b01f2d4dc7d6f89/samples/s6-loop/solution.json) · [复现与验收](docs/development.md#101-s61-循环与点集)
 
-S6.2 已将双 Blob 检测封装为可调用的 Group。可在桌面独立调试、以活动状态运行、导出带图像资源的子图包，并在另一份方案中作为新实例导入。[Group 样例](samples/s6-group/solution.json) · [桌面操作与 CLI 命令](docs/development.md#102-s62-group-调用与跨方案复用)
+S6.2 已将双 Blob 检测封装为可调用的 Group。可在桌面独立调试、以活动状态运行、导出带图像资源的子图包，并在另一份方案中作为新实例导入。[Group 样例](https://github.com/nooblegendliu/VisionPro/blob/d3d1ab2153f59d96343a15327b01f2d4dc7d6f89/samples/s6-group/solution.json) · [桌面操作与 CLI 命令](docs/development.md#102-s62-group-调用与跨方案复用)
 
-S6.3 已实现整数计算与累加、动态下标绑定、五路判断分流和格式化。样例可在桌面保存后用独立 CLI 复现，也可在关闭 Qt 和 OpenCV 的配置中运行。[计算与判断样例](samples/s6-calculation/solution.json) · [复现与验收](docs/development.md#103-s63-计算与逻辑)
+S6.3 已实现整数计算与累加、动态下标绑定、五路判断分流和格式化。样例可在桌面保存后用独立 CLI 复现，也可在关闭 Qt 和 OpenCV 的配置中运行。[计算与判断样例](tests/fixtures/historical-samples/s6-calculation/solution.json) · [复现与验收](docs/development.md#103-s63-计算与逻辑)
 
-S6.4 已接入会话全局值、显式队列收发和按工件汇合。固定方案让 A、B 的宽高交错到达，依次交付 B=(20,2)、A=(10,1) 各一次。桌面可只读预览全局版本、队列消息和汇合统计，另存的方案可由独立 CLI 复现。[共享数据样例](samples/s6-shared/solution.json) · [复现与验收](docs/development.md#104-s64-共享值与工件汇合)
+S6.4 已接入会话全局值、显式队列收发和按工件汇合。固定方案让 A、B 的宽高交错到达，依次交付 B=(20,2)、A=(10,1) 各一次。桌面可只读预览全局版本、队列消息和汇合统计，另存的方案可由独立 CLI 复现。[共享数据样例](https://github.com/nooblegendliu/VisionPro/blob/d3d1ab2153f59d96343a15327b01f2d4dc7d6f89/samples/s6-shared/solution.json) · [复现与验收](docs/development.md#104-s64-共享值与工件汇合)
 
-S6.5 已支持多流程并行和同一流程的有界重入。每个流程可配置在途上限、FIFO 等待容量和满载响应。桌面可查看及取消选定轮次，旧方案继续使用单轮在途和 `Busy`。独占资源在工具实际退出后释放。[并行与重入样例](samples/s6-concurrency/solution.json) · [复现与验收](docs/development.md#105-s65-多流程并行与有界重入)
+S6.5 已支持多流程并行和同一流程的有界重入。每个流程可配置在途上限、FIFO 等待容量和满载响应。桌面可查看及取消选定轮次，旧方案继续使用单轮在途和 `Busy`。独占资源在工具实际退出后释放。[并行与重入样例](tests/fixtures/historical-samples/s6-concurrency/solution.json) · [复现与验收](docs/development.md#105-s65-多流程并行与有界重入)
 
-S6.6 已支持连续时钟和可控外部帧触发。桌面可为流程配置来源、帧号输入和间隔，并在停止时选择排空或取消。CLI 的 `trigger` 命令可重放同一方案，逐帧输出关联键、受理结果和运行摘要。[触发样例](samples/s6-trigger/solution.json) · [桌面与 CLI 复现](docs/development.md#106-s66-连续运行与外部触发)
+S6.6 已支持连续时钟和可控外部帧触发。桌面可为流程配置来源、帧号输入和间隔，并在停止时选择排空或取消。CLI 的 `trigger` 命令可重放同一方案，逐帧输出关联键、受理结果和运行摘要。[触发样例](https://github.com/nooblegendliu/VisionPro/blob/d3d1ab2153f59d96343a15327b01f2d4dc7d6f89/samples/s6-trigger/solution.json) · [桌面与 CLI 复现](docs/development.md#106-s66-连续运行与外部触发)
 
-S6.7 支持为工具节点设置每次尝试的超时、最大重试次数和错误出口。运行摘要保留每次尝试的状态，以及最终失败是否进入恢复分支。样例用整数溢出复现错误出口。[恢复样例](samples/s6-recovery/solution.json) · [桌面与 CLI 验收](docs/development.md#107-s67-超时错误出口和安全重试)
+S6.7 支持为工具节点设置每次尝试的超时、最大重试次数和错误出口。运行摘要保留每次尝试的状态，以及最终失败是否进入恢复分支。样例用整数溢出复现错误出口。[恢复样例](https://github.com/nooblegendliu/VisionPro/blob/d3d1ab2153f59d96343a15327b01f2d4dc7d6f89/samples/s6-recovery/solution.json) · [桌面与 CLI 验收](docs/development.md#107-s67-超时错误出口和安全重试)
 
-S6.8 支持圆、环、扇环和多边形 ROI，以及 N 点平面标定、像素点转毫米和两点测距。固定方案将 Blob 质心从 `(3,4) px` 转为 `(16,8) mm`，到参考点的距离为 `5 mm`。[测量样例](samples/s6-calibration/solution.json) · [桌面与 CLI 验收](docs/development.md#108-s68-roi-与标定测量)
+S6.8 支持圆、环、扇环和多边形 ROI，以及 N 点平面标定、像素点转毫米和两点测距。固定方案将 Blob 质心从 `(3,4) px` 转为 `(16,8) mm`，到参考点的距离为 `5 mm`。[测量样例](https://github.com/nooblegendliu/VisionPro/blob/d3d1ab2153f59d96343a15327b01f2d4dc7d6f89/samples/s6-calibration/solution.json) · [桌面与 CLI 验收](docs/development.md#108-s68-roi-与标定测量)
 
-S6.9 支持平移模板定位、随工件移动的 ROI 颜色测量、浮点闭区间判断和灰度分段类别图。固定方案从同一次定位取得五路测量，汇合后发送一次结果；类别图可在桌面查看标签、数量并按 ID 调色。[工件检测方案](samples/s6-inspection/solution.json) · [桌面与 CLI 验收](docs/development.md#109-s69-工件定位五路测量与类别图)
+S6.9 支持平移模板定位、随工件移动的 ROI 颜色测量、浮点闭区间判断和灰度分段类别图。固定方案从同一次定位取得五路测量，汇合后发送一次结果；类别图可在桌面查看标签、数量并按 ID 调色。[工件检测方案](https://github.com/nooblegendliu/VisionPro/blob/d3d1ab2153f59d96343a15327b01f2d4dc7d6f89/samples/s6-inspection/solution.json) · [桌面与 CLI 验收](docs/development.md#109-s69-工件定位五路测量与类别图)
 
 S6.10 已接入相机采集节点和相机帧触发入口，支持模拟设备与可选的海康 MVS 后端。一次触发向流程同时交付帧号和只读图像。模拟设备已验证缓冲复用、断连重连和停止后的迟到脉冲。实际 MVS SDK 已完成 GigE/USB 枚举，现场有工业相机后可继续真机验收。[相机样例](samples/s6-camera/solution.json) · [桌面与 CLI 验收](docs/development.md#1010-s610-相机采集与触发)
 
-S6.11 已接入 TCP 二进制帧收发和 Modbus TCP 保持寄存器读写。样例可在本机发送含零字节的帧、按工件号发送 UTF-8 消息，以及写入并读回寄存器。写后丢应答时，运行记录保留操作键并报告效果未知，可以单独读回核对。PLC 设备侧本轮使用回环模拟器。[通信样例](samples/s6-communication/solution.json) · [桌面与 CLI 验收](docs/development.md#1011-s611-tcp-与-modbus-通信)
+S6.11 使用回环模拟器验证了 TCP 二进制帧收发和 Modbus TCP 保持寄存器读写。原阶段方案已归档。[旧通信样例](tests/fixtures/historical-samples/s6-communication/solution.json) · [当前通信样例](samples/s6-communication/solution.json) · [桌面与 CLI 验收](docs/development.md#1011-s611-tcp-与-modbus-通信)
 
 - 已建立初始目录、开发规则及基础设计文档。
 - 已确定 C++20、Qt、OpenCV、CMake 技术栈。
@@ -201,7 +205,7 @@ S3.9 在 Windows x64、MSVC 19.51、CMake/CTest 4.4.0 环境完成 Release 验�
 `visionpro_cli run` 接受 `solution.json`、流程 UUID 与本次输入，实际退出后输出 JSON 追溯摘要。
 `visionpro_cli save` 提交方案的新修订。见 [命令行用法与闭环复现](docs/development.md#316-s39-构建与命令行验证)。
 
-`visionpro_cli replay` 按给定顺序在同一会话运行多条流程，适合复现共享队列和工件汇合。[输入序列与重放命令](docs/s6-acceptance.md#复现)
+`visionpro_cli replay` 按指定输入序列在同一会话运行流程，可用整数分支样例观察不同输入选中的出口。[重放输入](samples/integer-branch/runs.json)
 
 使用 `VISIONPRO_WITH_GUI=ON` 构建 `visionpro_gui`。点击左侧分类或搜索工具，双击或拖入画布即可添加。临时抽屉覆盖画布，固定后可调整宽度。流程标签下方可以运行当前流程，顶栏可以运行已配置流程间编排的整方案。画布首次以 100% 打开，点击或拖动右下角小地图可定位到其他节点。
 
@@ -211,7 +215,7 @@ S3.9 在 Windows x64、MSVC 19.51、CMake/CTest 4.4.0 环境完成 Release 验�
 
 `visionpro_cli cameras` 列出相机，`trigger --camera-frames N` 从方案配置的设备取 N 帧并逐帧提交。默认构建包含模拟相机。安装海康 MVS 开发包后可启用 `VISIONPRO_WITH_MVS=ON` 构建 GigE/USB 适配器。[相机配置与复现命令](docs/development.md#1010-s610-相机采集与触发)
 
-启用 OpenCV 的桌面版可直接运行 `visionpro_gui samples/s6-inspection`。选择 **Judge lane 5** 后点击 **单次运行**，即可看到第五路测量的 ROI、实测值和判断范围。点击历史行可查看旧轮，勾选 **跟随最新** 可回到最新轮次。单节点调试、重试记录和诊断仍可从 **运行详情** 查看。[五路案例与复现命令](docs/development.md#109-s69-工件定位五路测量与类别图)
+启用 OpenCV 的桌面版可直接运行 `visionpro_gui samples/blob-analysis`。选择「二值化后分析」并单次运行，可在结果中查看三个目标及其面积，在方案的 `results/` 中查看叠加图像。点击历史行可查看对应轮次。[样例与预期结果](samples/blob-analysis/README.md)
 
 ## 文档导航
 
@@ -221,6 +225,9 @@ S3.9 在 Windows x64、MSVC 19.51、CMake/CTest 4.4.0 环境完成 Release 验�
 - [架构设计](docs/architecture.md)
 - 节点完成情况按工具箱模块记录，见[采集模块](docs/node/采集模块.md)和[图像处理模块](docs/node/图像处理模块.md)。
 - [图像源节点设计与交互原型](docs/design/image-origin-node.md)（三个采集入口的替换方案、配置界面、输出与迁移验收）
+- [相机管理与通信管理改造方案](docs/plans/device-management.md)（含设备定义与迁移、PLC 轮询、TCP 拆包、通信事件触发流程和自动回复、状态通知和心跳、同相机硬触发的多流程分派、[原厂依据与项目选择](docs/plans/device-management.md#device-policies)及[待执行的三项实机验收](docs/plans/device-management.md#device-field-tests)）
+- [相机与通信设备的离线实现和验证](docs/plans/device-management-offline-compatibility.md)（共享连接、相机采集、通信协议、全局触发与旧报文兼容） · [原厂样本与实机待办](docs/plans/device-management-follow-up.md)
+- [现场设备管理操作与验收](docs/plans/device-management-field-gaps.md)（相机调焦、条件触发和机内用户集，TCP 按本次读取接收、PLC 连续寄存器、按字段回复及跨方案配置包）
 - [图像二值化节点开发方案](docs/design/image-binarization-node.md)（五种方式、ROI 与输出掩膜、旧阈值方案兼容及逐像素验收）
 - [参考 VisionMaster 的桌面工作区改版方案](docs/architecture.md#42-参考-visionmaster-的桌面工作区改版方案)
 - [VisionMaster 模块使用参考](docs/Manual/VisionMaster-模块使用参考.md)（按官方 15 组整理 164 个节点，含输入输出、配置、行为和重开发验证样例）

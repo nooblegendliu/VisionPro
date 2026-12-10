@@ -5,10 +5,18 @@
 
 #include <iostream>
 
-int main()
+int main(int argc,char** argv)
 {
     using namespace visionpro::core;
     using namespace visionpro::infrastructure;
+    if(argc==3 && std::string_view(argv[1])=="--cti"){
+        auto result=query_gentl_cameras(argv[2]);
+        if(auto* e=std::get_if<Diagnostic>(&result)){std::cerr<<e->message;return 1;}
+        const auto& inventory=std::get<MvsCameraInventory>(result);
+        std::cout<<"GenTL interfaces "<<inventory.interfaces.size()<<", devices "<<inventory.devices.size()<<'\n';
+        for(const auto& iface:inventory.interfaces)std::cout<<iface<<'\n';
+        return 0;
+    }
     const auto listed = query_mvs_cameras();
     if (const auto* failure = std::get_if<Diagnostic>(&listed)) {
         std::cerr << failure->message;

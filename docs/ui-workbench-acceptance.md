@@ -11,7 +11,7 @@
 | UI1 运行与历史 | 顶栏控制整方案，流程栏控制该流程的独立运行或触发。多轮并发时可选择取消对象。方案取消依次显示已请求、报告终态和子流程清理状态。锁定旧轮后，选择另一个模块仍按该次迭代查找。 | [控制器](../source/ui/run_controller.cpp) · [历史选择](../source/ui/module_history_panel.cpp) · [生命周期测试](../tests/ui/run_lifecycle_tests.cpp) |
 | UI2 结果与配置 | 上部查看模块图像、流程图像或全部声明输出，下部比较当前判定与历史。流程图像来源按当前文档、流程记忆。总览区分执行关系和端口映射，定位最近一次方案报告的子流程。资源窗口分列草稿定义、会话值和引用。独立配置窗口固定对象，可撤销字段提交并单独调试。 | [结果页](../source/ui/workspace_results.cpp) · [总览](../source/ui/solution_overview.cpp) · [资源](../source/ui/solution_resources.cpp) · [配置](../source/ui/editor_inspector.cpp) |
 | UI3 画布与布局 | 临时工具抽屉覆盖画布，固定后可调整宽度。节点文字区分执行状态和业务判定。显式整理只移动当前层级，撤销可恢复原布局。窗口、分割器和面板偏好保存在本机。 | [画布测试](../tests/ui/canvas_tests.cpp) · [工作台交互测试](../tests/ui/workspace_tests.cpp) · [设计约定](ui-design-system.md) |
-| UI4 编辑与重跑 | 五路样例从上限 40 调到 50，第五路实测 B 均为 50，判定 NG→OK。A→B 的输入 0、1 各交付一次，值为 6、9。输入 2 使 A 越界，B 启动次数为零。 | [复现和详细比对](ui-workbench-scenarios.md) · [跨进程保存重载](../tests/ui/acceptance_parity_tests.cpp) |
+| UI4 编辑与重跑 | 五路样例从上限 40 调到 50，第五路实测 B 均为 50，判定 NG→OK。A→B 的输入 0、1 各交付一次，值为 6、9。输入 2 使 A 越界，B 启动次数为零。 | [复现和详细比对](ui-workbench-scenarios.md) · [跨进程保存重载](https://github.com/nooblegendliu/VisionPro/blob/d3d1ab2153f59d96343a15327b01f2d4dc7d6f89/tests/ui/acceptance_parity_tests.cpp) |
 
 草稿编辑代次用于提示“结果来自此前配置”。撤销回到外观相同的值时仍可保留此提示。只有最近一份整方案报告提供父子关系，较早的独立流程记录仍按其自身快照浏览。资源窗口支持编辑相机、TCP/Modbus 连接和流程触发，共享值与队列提供只读查看。集合值按需分批展开。
 

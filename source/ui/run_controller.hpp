@@ -3,6 +3,8 @@
 #include "run_inputs.hpp"
 
 #include <visionpro/infrastructure/solution_file.hpp>
+#include <visionpro/infrastructure/solution_devices.hpp>
+#include <visionpro/infrastructure/communication_automation.hpp>
 #include <visionpro/infrastructure/camera_trigger.hpp>
 #include <visionpro/infrastructure/image_directory_trigger.hpp>
 #include <visionpro/infrastructure/image_archive.hpp>
@@ -13,15 +15,18 @@
 #include <QTimer>
 
 #include <map>
+#include <set>
 
 namespace visionpro::ui {
 
+bool supports_explicit_reset(const workflow::Node&,const core::ToolRegistry&);
 struct RunDocument {
     std::optional<infrastructure::SolutionDocument> source;
     std::optional<std::filesystem::path> directory;
     std::vector<infrastructure::NamedResourceRoot> roots;
     std::uint64_t edit_generation{};
     std::shared_ptr<infrastructure::ImageArchivePool> archives{};
+    std::shared_ptr<infrastructure::SolutionDevices> devices{};
 };
 
 struct SessionSharedPreview {
@@ -59,14 +64,28 @@ public:
     bool can_arm_trigger(const workflow::Workflow& flow) const;
     bool can_send_frame(core::WorkflowId workflow) const;
     bool can_stop_trigger(core::WorkflowId workflow) const;
+    std::vector<std::pair<core::WorkflowId,QString>> armed_camera_flows(core::ResourceId camera) const;
     QString trigger_status(core::WorkflowId workflow) const;
     QString camera_status(core::WorkflowId workflow) const;
+    static QString camera_route_order(const workflow::Solution&,core::WorkflowId);
+    void start_communication_events(workflow::Solution draft, RunDocument document);
+    void stop_communication_events();
+    bool communication_events_running() const;
+    bool can_start_communication_events() const;
+    void set_switch_availability(std::function<bool()> available) { switch_available_=std::move(available); }
+    QString communication_event_status() const;
+    QString communication_observation(const workflow::CommunicationEventRule&) const;
+    void clear_communication_observation(core::CommunicationEventId);
     core::Result<std::optional<SessionSharedPreview>> shared_preview() const;
     bool can_reset_state(const workflow::NodeTarget& target) const;
     core::Result<std::monostate> reset_state(const workflow::NodeTarget& target);
     void reset_document();
+    void document_installed(const infrastructure::SolutionDocument& document, std::uint64_t edit_generation);
+    void cancel_installed_document();
+    std::shared_ptr<infrastructure::SolutionDevices> device_manager();
+    std::shared_ptr<infrastructure::SolutionDevices> existing_device_manager() const noexcept { return retiring_ ? nullptr : devices_; }
     void flush_archive();
-    bool can_flush_archive() const noexcept { return archives_ && can_start() && triggers_.empty(); }
+    bool can_flush_archive() const noexcept { return archives_ && can_start() && triggers_.empty() && camera_routes_.empty(); }
     void set_observing(bool visible);
     void set_limits(std::size_t history, std::size_t notifications);
 
@@ -84,11 +103,13 @@ signals:
     void changed();
     void operation_failed(const visionpro::core::Diagnostic& diagnostic);
     void trigger_notice(const QString& message);
+    void communication_switch_requested(const infrastructure::CommunicationSolutionSwitch& request);
     void run_finished(const visionpro::workflow::RunHandle& run, visionpro::workflow::ExecutionStatus status);
 
 private:
     void refresh_progress();
     void close_session();
+    void activate_installed_document();
     void subscribe();
     void unsubscribe();
     void trim_history();
@@ -99,9 +120,33 @@ private:
     void dispatch_trigger(core::WorkflowId workflow, std::optional<std::int64_t> frame);
     void poll_directory(core::WorkflowId workflow);
     void disarm_triggers();
+    struct ArmedCameraRoute {
+        core::ResourceId camera;
+        std::shared_ptr<infrastructure::CameraTriggerStream> stream;
+        workflow::ConfigSnapshot snapshot;
+        std::vector<core::WorkflowId> members;
+        std::set<core::WorkflowId> armed, draining;
+        bool closing{},camera_closed{};
+        QString last_frame,last_accepted,fault;
+    };
+    std::map<core::ResourceId,std::shared_ptr<ArmedCameraRoute>> camera_routes_;
+    std::shared_ptr<ArmedCameraRoute> route_for(core::WorkflowId) const;
+    void next_route_frame(const std::shared_ptr<ArmedCameraRoute>&);
+    void show_route_status(const ArmedCameraRoute&,const QString& ended = {});
+    void stop_route(const std::shared_ptr<ArmedCameraRoute>&,std::optional<core::WorkflowId>,workflow::TriggerStopMode,QString fault = {});
+    bool camera_routes_compatible(const workflow::Solution&) const;
 
     core::ToolRegistry registry_;
     std::shared_ptr<workflow::WorkflowSession> session_;
+    std::shared_ptr<infrastructure::SolutionDevices> devices_;
+    std::optional<std::pair<infrastructure::SolutionDocument,std::uint64_t>> pending_install_;
+    std::optional<std::stop_source> install_lifetime_;
+    std::shared_ptr<infrastructure::CommunicationAutomation> communication_events_;
+    QTimer communication_refresh_;
+    std::function<bool()> switch_available_;
+    QString communication_status_;
+    bool communication_stopping_{};
+    std::optional<std::stop_source> communication_arm_stop_;
     std::shared_ptr<infrastructure::ImageArchivePool> archives_;
     struct ArmedTrigger {
         std::shared_ptr<workflow::TriggerControl> control;
@@ -111,6 +156,8 @@ private:
         std::unique_ptr<QChronoTimer> timer;
         QString camera_fault;
         QString camera_last_frame;
+        std::optional<core::ResourceId> camera_device;
+        QString workflow_name;
         bool dispatching{};
         bool stopping{};
     };

@@ -8,7 +8,6 @@
 #include <QStyledItemDelegate>
 #include <QStyle>
 #include <QSignalBlocker>
-#include "class_palette.hpp"
 
 #include <visionpro/core/schema_id_factory.hpp>
 #include <visionpro/core/id_factory.hpp>
@@ -20,7 +19,6 @@
 #include <QLabel>
 #include <QPainter>
 #include <QPushButton>
-#include <QTreeWidget>
 #include <QToolButton>
 #include <QVBoxLayout>
 
@@ -80,21 +78,13 @@ Id key(std::string_view name) { return std::get<Id>(SchemaIdFactory::parse<Id>(n
 
 Diagnostic issue(ErrorCode code, std::string message) { return {code, Severity::Error, {}, std::move(message)}; }
 
-QList<QRgb> color_table(const workflow::ClassPalette& palette)
-{
-    QList<QRgb> colors;
-    colors.reserve(256);
-    for (int id = 0; id < 256; ++id) { colors.append(class_color(palette, static_cast<std::uint8_t>(id)).rgb()); }
-    return colors;
-}
-
 const DataValue* output_value(const NodeResult& result, const OutputId& output)
 {
     const auto* slot = result.output(output);
     return slot ? std::get_if<DataValue>(&slot->content) : nullptr;
 }
 
-Result<std::vector<BlobAnnotation>> read_blobs(const NodeResult& result, const OutputId& port = key<OutputId>("components"))
+Result<std::vector<BlobAnnotation>> read_blobs(const NodeResult& result, const OutputId& port)
 {
     const auto* value = output_value(result, port);
     const auto* components = value ? value->elements() : nullptr;
@@ -182,7 +172,7 @@ private:
 
 ImagePanel::ImagePanel(QWidget* parent)
     : QWidget(parent), view_(new ImageView(this)), image_info_(new InfoLabel(this)), provenance_(new InfoLabel(this)),
-      pixel_info_(new InfoLabel(this)), legend_(new QTreeWidget(this))
+      pixel_info_(new InfoLabel(this))
 {
     auto* layout = new QVBoxLayout(this);
     layout->setContentsMargins(8, 6, 8, 4);
@@ -250,11 +240,6 @@ ImagePanel::ImagePanel(QWidget* parent)
         thumbnails_->setCurrentIndex(sources_->model()->index(row, 0));
         emit source_changed();
     });
-    legend_->setObjectName(QStringLiteral("classLegend"));
-    legend_->setHeaderLabels({tr("类别 ID"), tr("名称"), tr("像素数")});
-    legend_->setRootIsDecorated(false);
-    legend_->setMaximumHeight(130);
-    layout->addWidget(legend_);
     auto* inspection = new QHBoxLayout;
     inspection->setSpacing(workspace_size::small_gap);
     inspection->addWidget(image_info_, 1);
@@ -326,35 +311,17 @@ ImagePanel::ImagePanel(QWidget* parent)
     clear_frame();
 }
 
-Result<std::monostate> ImagePanel::set_pixels(const ImageHandle& image, const std::optional<RunImageSource>& source,
-    const QList<QRgb>& palette)
-{
-    auto shown = view_->set_image(image, palette, source && source == source_);
-    if (!std::holds_alternative<Diagnostic>(shown)) {
-        source_ = source;
-        overlay_notice_.clear();
-        threshold_presentation_.reset();
-        condition_presentation_.reset();
-        blob_result_.reset();
-        roi_toggle_->hide();
-        view_->set_roi_visible(true);
-    }
-    return shown;
-}
-
 Result<std::monostate> ImagePanel::set_frame(const ImageHandle& image, const std::optional<RunImageSource>& source)
 {
-    if (auto shown = set_pixels(image, source); std::holds_alternative<Diagnostic>(shown)) { return shown; }
-    class_producer_.reset();
-    palette_.clear();
-    legend_->clear();
-    legend_->hide();
-    describe_frame(image);
-    return std::monostate{};
-}
-
-void ImagePanel::describe_frame(const ImageHandle& image)
-{
+    auto shown = view_->set_image(image, source && source == source_);
+    if (const auto* failure = std::get_if<Diagnostic>(&shown)) { return *failure; }
+    source_ = source;
+    overlay_notice_.clear();
+    threshold_presentation_.reset();
+    condition_presentation_.reset();
+    blob_result_.reset();
+    roi_toggle_->hide();
+    view_->set_roi_visible(true);
     frame_ = image;
     const auto frame = image.coordinate_frame().text();
     image_info_->setText(QStringLiteral("%1 × %2 · %3").arg(image.width()).arg(image.height())
@@ -363,31 +330,7 @@ void ImagePanel::describe_frame(const ImageHandle& image)
     image_info_->setToolTip(image_info_->text() + QStringLiteral(" · ") + QString::fromUtf8(frame));
     set_provenance({});
     emit frame_changed();
-}
-
-Result<std::monostate> ImagePanel::present_class_map(const ClassMap& map, const RunImageSource& source,
-    workflow::ClassPalette palette)
-{
-    if (auto shown = set_pixels(map.pixels.image, source, color_table(palette)); std::holds_alternative<Diagnostic>(shown)) { return shown; }
-    class_producer_ = std::pair{source.workflow, source.node};
-    palette_ = std::move(palette);
-    legend_->clear();
-    for (const auto& item : map.classes) {
-        auto* row = new QTreeWidgetItem(legend_, {QString::number(item.id), QString::fromStdString(item.name), QString::number(item.count)});
-        row->setData(0, Qt::UserRole, item.id);
-    }
-    color_legend();
-    legend_->show();
-    describe_frame(map.pixels.image);
     return std::monostate{};
-}
-
-void ImagePanel::color_legend()
-{
-    for (int i = 0; i < legend_->topLevelItemCount(); ++i) {
-        auto* row = legend_->topLevelItem(i);
-        row->setData(0, Qt::DecorationRole, class_color(palette_, static_cast<std::uint8_t>(row->data(0, Qt::UserRole).toUInt())));
-    }
 }
 
 Result<std::monostate> ImagePanel::set_threshold_display(const workflow::Solution& draft, bool ok, DisplayValueReader read)
@@ -427,13 +370,6 @@ Result<std::monostate> ImagePanel::refresh_display(const workflow::Solution& dra
             ? text_position(display, read, frame_->coordinate_frame()) : std::nullopt;
         return view_->set_threshold_display(display, threshold_presentation_->ok, position);
     }
-    if (!class_producer_) { return std::monostate{}; }
-    const auto* saved = workflow::find_placement(draft, class_producer_->first, class_producer_->second);
-    auto colors = saved ? saved->class_palette : workflow::ClassPalette{};
-    if (colors == palette_) { return std::monostate{}; }
-    if (auto shown = view_->recolor_labels(color_table(colors)); std::holds_alternative<Diagnostic>(shown)) { return shown; }
-    palette_ = std::move(colors);
-    color_legend();
     return std::monostate{};
 }
 
@@ -501,23 +437,20 @@ Result<std::monostate> ImagePanel::set_overlays(const std::optional<RegionDefini
 }
 
 Result<std::monostate> ImagePanel::present_result(const NodeResult& image_result, const OutputId& image_output,
-    const NodeResult* roi_result, const NodeResult* blob_result)
+    const NodeResult* roi_result)
 {
-    for (const auto* result : {roi_result, blob_result}) {
-        if (result && result->data().identity.run != image_result.data().identity.run) {
-            return issue(ErrorCode::InvalidValue, "Image and overlays must come from the same run.");
-        }
+    if (roi_result && roi_result->data().identity.run != image_result.data().identity.run) {
+        return issue(ErrorCode::InvalidValue, "Image and overlays must come from the same run.");
     }
     const auto* image = output_value(image_result, image_output);
     const auto* frame = image ? image->as_image() : nullptr;
     if (!frame) { return issue(ErrorCode::InvalidValue, "The selected result has no image at this output."); }
     const auto& id = image_result.data().identity;
     return present_image(frame->image, {id.run.snapshot.session, id.run.workflow, id.invocation.node, image_output},
-        roi_result, blob_result);
+        roi_result);
 }
 
-Result<std::monostate> ImagePanel::present_image(const ImageHandle& image, const RunImageSource& source, const NodeResult* roi_result,
-    const NodeResult* blob_result)
+Result<std::monostate> ImagePanel::present_image(const ImageHandle& image, const RunImageSource& source, const NodeResult* roi_result)
 {
     std::optional<RegionDefinition> region;
     std::optional<RasterMask> mask;
@@ -530,14 +463,8 @@ Result<std::monostate> ImagePanel::present_image(const ImageHandle& image, const
         if (outline) { region = *outline->as_region2d(); }
         mask = *members->as_raster_mask();
     }
-    std::vector<BlobAnnotation> blobs;
-    if (blob_result) {
-        auto annotations = read_blobs(*blob_result);
-        if (auto* failure = std::get_if<Diagnostic>(&annotations)) { return std::move(*failure); }
-        blobs = std::get<std::vector<BlobAnnotation>>(std::move(annotations));
-    }
     if (auto shown = set_frame(image, source); std::holds_alternative<Diagnostic>(shown)) { return shown; }
-    auto shown = view_->set_overlays(region, mask, blobs);
+    auto shown = view_->set_overlays(region, mask);
     if (roi_result && !std::holds_alternative<Diagnostic>(shown)) {
         roi_toggle_->show();
         view_->set_roi_visible(roi_toggle_->isChecked());
@@ -648,10 +575,6 @@ void ImagePanel::clear_frame(bool retain_view)
     condition_presentation_.reset();
     threshold_presentation_.reset();
     if (!retain_view) { source_.reset(); }
-    class_producer_.reset();
-    palette_.clear();
-    legend_->clear();
-    legend_->hide();
     image_info_->setText(QStringLiteral("暂无图像"));
     image_info_->setToolTip({});
     set_provenance({});

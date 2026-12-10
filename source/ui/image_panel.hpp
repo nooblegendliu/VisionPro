@@ -2,7 +2,6 @@
 
 #include "image_view.hpp"
 #include "run_image.hpp"
-#include <visionpro/core/class_map.hpp>
 #include <visionpro/workflow/model.hpp>
 
 #include <QWidget>
@@ -11,7 +10,6 @@
 
 class QLabel;
 class QToolButton;
-class QTreeWidget;
 class QComboBox;
 class QListView;
 class QPushButton;
@@ -40,8 +38,6 @@ public:
     const std::optional<core::ImageHandle>& frame() const noexcept { return frame_; }
     [[nodiscard]] core::Result<std::monostate> set_frame(const core::ImageHandle& image,
         const std::optional<RunImageSource>& source = {});
-    [[nodiscard]] core::Result<std::monostate> present_class_map(const core::ClassMap& map, const RunImageSource& source,
-        workflow::ClassPalette palette);
     [[nodiscard]] core::Result<std::monostate> refresh_display(const workflow::Solution& draft);
     [[nodiscard]] core::Result<std::monostate> set_threshold_display(const workflow::Solution& draft, bool ok,
         DisplayValueReader read);
@@ -53,10 +49,9 @@ public:
     [[nodiscard]] core::Result<std::monostate> set_overlays(const std::optional<core::RegionDefinition>& region,
         const std::optional<core::RasterMask>& mask);
     [[nodiscard]] core::Result<std::monostate> present_result(const workflow::NodeResult& image_result,
-        const core::OutputId& image_output, const workflow::NodeResult* roi_result,
-        const workflow::NodeResult* blob_result);
+        const core::OutputId& image_output, const workflow::NodeResult* roi_result);
     [[nodiscard]] core::Result<std::monostate> present_image(const core::ImageHandle& image,
-        const RunImageSource& source, const workflow::NodeResult* roi_result, const workflow::NodeResult* blob_result);
+        const RunImageSource& source, const workflow::NodeResult* roi_result);
     void set_provenance(const QString& text);
     void set_overlay_notice(const QString& text);
     using ThumbnailProvider = std::function<core::Result<QImage>(int)>;
@@ -77,24 +72,17 @@ signals:
     void follow_requested();
 
 private:
-    void describe_frame(const core::ImageHandle& image);
-    void color_legend();
     void update_condition_display(const workflow::Solution& layout);
-    [[nodiscard]] core::Result<std::monostate> set_pixels(const core::ImageHandle& image,
-        const std::optional<RunImageSource>& source, const QList<QRgb>& palette = {});
-
     ImageView* view_;
     QLabel* image_info_;
     QLabel* provenance_;
     QString overlay_notice_;
     QLabel* pixel_info_;
-    QTreeWidget* legend_;
     QComboBox* sources_;
     QListView* thumbnails_;
     SourceThumbnailDelegate* thumbnail_delegate_;
     QPushButton* follow_;
     QToolButton* roi_toggle_;
-    std::optional<std::pair<core::WorkflowId, core::NodeId>> class_producer_;
     struct ThresholdPresentation { bool ok; DisplayValueReader read; };
     std::optional<ThresholdPresentation> threshold_presentation_;
     struct ConditionPresentation { workflow::NodeTarget target; bool ok; DisplayValueReader read; };
@@ -102,7 +90,6 @@ private:
     std::optional<workflow::NodeResult> blob_result_;
     std::optional<workflow::ResultIdentity> selected_blob_result_;
     int selected_blob_row_{-1};
-    workflow::ClassPalette palette_;
     std::optional<core::ImageHandle> frame_;
     std::optional<RunImageSource> source_;
 };

@@ -32,6 +32,7 @@ std::string_view trigger_kind_name(TriggerKind kind) noexcept
     case TriggerKind::Sdk: return "sdk";
     case TriggerKind::ImageDirectory: return "image_directory";
     case TriggerKind::ImageSequence: return "image_sequence";
+    case TriggerKind::Communication: return "communication";
     }
     return "unknown";
 }
@@ -58,10 +59,27 @@ Result<RunRequest> RunRequest::create(const ConfigSnapshot& snapshot, RunTarget 
         if (const auto* node = std::get_if<NodeTarget>(&target)) { diagnostic.location.node = node->node; }
         return diagnostic;
     };
-    if (!known(trigger.kind, TriggerKind::ImageSequence) || (debug_state && !known(*debug_state, DebugStatePolicy::IsolatedSession))) {
+    if (!known(trigger.kind, TriggerKind::Communication) || (debug_state && !known(*debug_state, DebugStatePolicy::IsolatedSession))) {
         return contextualize(error(ErrorCode::InvalidRunRequest, "Unknown trigger or debug state policy."));
     }
     const auto* workflow = find_workflow(snapshot.solution(), workflow_id);
+    if ((trigger.kind == TriggerKind::Communication) != trigger.communication_event.has_value()) {
+        return contextualize(error(ErrorCode::InvalidRunRequest, "通信触发必须指定已配置的接收事件。"));
+    }
+    if (trigger.communication_event) {
+        const auto& rules = snapshot.solution().communication_events;
+        const auto rule = std::ranges::find(rules, *trigger.communication_event, &CommunicationEventRule::id);
+        if (rule == rules.end() || !rule->enabled || !correlation) {
+            return contextualize(error(ErrorCode::InvalidRunRequest, "通信事件无效、未启用或缺少本次事件的关联标识。"));
+        }
+        const auto* node=std::get_if<NodeTarget>(&target);
+        const auto entry = std::ranges::find_if(rule->targets,[&](const auto& t) {
+            return !t.reset_state && t.workflow==workflow_id && (node ? t.node==node->node : !t.node);
+        });
+        if ((entry == rule->targets.end() && (node || !rule->all_workflows)) || (entry!=rule->targets.end() && entry->input && std::ranges::find(inputs, *entry->input, &RunInput::id) == inputs.end())) {
+            return contextualize(error(ErrorCode::InvalidRunRequest, "目标流程或提供的公开输入与通信事件规则不符。"));
+        }
+    }
     if (!workflow || !workflow->enabled) {
         return contextualize(error(ErrorCode::InvalidRunRequest, "Request workflow is absent or disabled in this snapshot."));
     }

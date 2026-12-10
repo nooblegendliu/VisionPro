@@ -20,7 +20,6 @@ public:
     std::vector<core::NodeId> selected_nodes() const;
 
     bool edit_draft(const QString& label, const DraftEdit& edit);
-    bool set_class_palette(const core::NodeId& node, workflow::ClassPalette palette);
     bool edit_threshold_display(core::WorkflowId flow, core::NodeId node, const std::function<void(workflow::ThresholdDisplay&)>& change);
     bool edit_blob_display(core::WorkflowId flow, core::NodeId node, const std::function<void(workflow::BlobDisplay&)>& change);
     bool edit_condition_display(core::WorkflowId flow, core::NodeId node, const std::function<void(workflow::ConditionDisplay&)>& change);

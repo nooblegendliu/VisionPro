@@ -474,20 +474,6 @@ bool ControlScene::edit_draft(const QString& label, const DraftEdit& edit)
     }
 }
 
-bool ControlScene::set_class_palette(const core::NodeId& node, workflow::ClassPalette palette)
-{
-    const auto* flow = model_.active_workflow();
-    if (!flow || !find_node(*flow, node)) { return false; }
-    const auto position = model_.position(model_.canvas_id(node));
-    return edit_draft(tr("Change class display color"), [&](workflow::Solution& draft) -> EditResult {
-        auto& nodes = layout_for(draft, flow->id).nodes;
-        const auto found = std::ranges::find(nodes, node, &workflow::NodePlacement::node);
-        if (found == nodes.end()) { nodes.push_back({node, position.x(), position.y(), std::move(palette)}); }
-        else { found->class_palette = std::move(palette); }
-        return std::monostate{};
-    });
-}
-
 bool ControlScene::edit_threshold_display(core::WorkflowId flow, core::NodeId node, const std::function<void(workflow::ThresholdDisplay&)>& change)
 {
     return edit_display(tr("修改二值化结果显示"), flow, node, &workflow::NodePlacement::threshold_display, change);

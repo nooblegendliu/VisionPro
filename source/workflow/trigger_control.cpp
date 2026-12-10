@@ -119,13 +119,10 @@ struct TriggerControl::Impl {
         });
     }
 
-    RunSubmission submit(const RunTrigger& trigger, std::int64_t frame, const std::optional<CorrelationId>& correlation,
+    std::variant<RunRequest, RunRejected> make_request(const std::shared_ptr<WorkflowSession>& owner,
+        const WorkflowSessionProgress& current, const RunTrigger& trigger, std::int64_t frame, const std::optional<CorrelationId>& correlation,
         const ImageFrame* image, std::span<const RunInput> supplied)
-    try
     {
-        const auto owner = session.lock();
-        if (!owner) { return stopped(); }
-        const auto current = owner->inspect();
         if (current.status != WorkflowSessionStatus::Active || !current.active
             || current.active->identity().session != session_id) {
             return RunRejected{failure(ErrorCode::ResultIdentityMismatch, workflow, "The trigger's solution session is no longer active.")};
@@ -199,6 +196,27 @@ struct TriggerControl::Impl {
             }
         }
 
+        return std::get<RunRequest>(std::move(request));
+    }
+    void reserve_receipt() {
+        if (accepted.size() == accepted.capacity()) {
+            prune_quiescent();
+            if (accepted.size() == accepted.capacity()) { accepted.reserve(accepted.empty() ? 1 : 2 * accepted.size()); }
+        }
+    }
+    RunSubmission submit(const RunTrigger& trigger, std::int64_t frame, const std::optional<CorrelationId>& correlation,
+        const ImageFrame* image, std::span<const RunInput> supplied, const WorkflowSession::AdmissionGate* source_gate)
+    try
+    {
+        const auto owner = session.lock();
+        if (!owner) { return stopped(); }
+        const auto current = owner->inspect();
+        if (entry.camera && current.active && std::ranges::any_of(current.active->solution().camera_trigger_routes,
+                [&](const CameraTriggerRoute& r) { return std::ranges::find(r.workflows, workflow) != r.workflows.end(); })) {
+            return RunRejected{failure(ErrorCode::ResourceVersionMismatch, workflow, "This workflow now belongs to a camera route. Arm the route instead.")};
+        }
+        auto request = make_request(owner, current, trigger, frame, correlation, image, supplied);
+        if (auto* bad = std::get_if<RunRejected>(&request)) { return *bad; }
         // Share a single ordering point with stop, without holding the subscription
         // lock across file/provider preflight. An event still preparing at stop cannot enter a slot.
         const WorkflowSession::AdmissionGate gate = [&](const auto& admit) -> RunSubmission {
@@ -207,12 +225,7 @@ struct TriggerControl::Impl {
             if (sdk_input && accepted_delivery && frame <= *accepted_delivery) {
                 return RunRejected{failure(ErrorCode::DuplicateIdentity, workflow, "SDK delivery was already accepted or is older than the last delivery.")};
             }
-            if (accepted.size() == accepted.capacity()) {
-                prune_quiescent();
-                if (accepted.size() == accepted.capacity()) {
-                    accepted.reserve(accepted.empty() ? 1 : 2 * accepted.size());
-                }
-            }
+            reserve_receipt();
             auto result = admit();
             if (const auto* handle = std::get_if<RunHandle>(&result)) {
                 accepted.push_back(*handle);
@@ -220,14 +233,18 @@ struct TriggerControl::Impl {
             }
             return result;
         };
-        return owner->submit_guarded(std::get<RunRequest>(request), &gate);
+        if (!source_gate) return owner->submit_guarded(std::get<RunRequest>(request),&gate);
+        const WorkflowSession::AdmissionGate camera_gate=[&](const auto& admit) {
+            return (*source_gate)([&]{return gate(admit);});
+        };
+        return owner->submit_guarded(std::get<RunRequest>(request),&camera_gate);
     }
     catch (...) {
         return RunRejected{failure(ErrorCode::ExecutionBoundaryFailure, workflow, "Could not prepare the trigger event.")};
     }
 
     TriggerReceipt dispatch(TriggerKind kind, std::int64_t frame, std::optional<CorrelationId> correlation,
-        const ImageFrame* image = nullptr, std::span<const RunInput> inputs = {}, std::vector<DirectoryChange> changes = {})
+        const ImageFrame* image = nullptr, std::span<const RunInput> inputs = {}, std::vector<DirectoryChange> changes = {}, const WorkflowSession::AdmissionGate* source_gate=nullptr)
     {
         const auto published_kind = !pinned ? kind : (sdk_input ? TriggerKind::Sdk :
             (entry.mode == TriggerMode::Continuous ? TriggerKind::ImageSequence : TriggerKind::ImageDirectory));
@@ -255,7 +272,7 @@ struct TriggerControl::Impl {
                 if (--self.preparing == 0) { self.idle.notify_all(); }
             }
         } finish{*this};
-        return {trigger, entry.frame_input, frame, correlation, submit(trigger, frame, correlation, image, inputs)};
+        return {trigger, entry.frame_input, frame, correlation, submit(trigger, frame, correlation, image, inputs,source_gate)};
     }
 };
 
@@ -385,8 +402,95 @@ TriggerReceipt TriggerControl::directory_changed(std::int64_t batch, std::vector
 TriggerReceipt TriggerControl::external(std::int64_t frame, std::optional<CorrelationId> correlation)
 { return impl_->dispatch(TriggerKind::External, frame, std::move(correlation)); }
 
-TriggerReceipt TriggerControl::camera_frame(std::int64_t number, const ImageFrame& image, CorrelationId correlation)
-{ return impl_->dispatch(TriggerKind::External, number, std::move(correlation), &image); }
+TriggerReceipt TriggerControl::camera_frame(std::int64_t number, const ImageFrame& image, CorrelationId correlation,const WorkflowSession::AdmissionGate* gate)
+{ return impl_->dispatch(TriggerKind::External,number,std::move(correlation),&image,{},{},gate); }
+
+Result<TriggerReceipt> TriggerControl::dispatch_camera_frame(const CameraTriggerRoute& route,
+    const std::vector<std::shared_ptr<TriggerControl>>& controls, std::int64_t number, const ImageFrame& image,
+    CorrelationId correlation, std::stop_token stream_stop, const WorkflowSession::AdmissionGate* source_gate)
+try
+{
+    const auto issue = [&](ErrorCode code, std::string message) {
+        Diagnostic d{code, Severity::Error, {}, std::move(message)};
+        d.location.resource = route.camera;
+        return d;
+    };
+    if (controls.empty() || stream_stop.stop_requested()) { return issue(ErrorCode::SourceCancelled, "Camera route is disarmed."); }
+    if (std::ranges::any_of(controls, [](const auto& c) { return !c; }) || !image.frame || number < 0 ||
+        image.frame->source != route.camera || image.frame->sequence != static_cast<std::uint64_t>(number)) {
+        return issue(ErrorCode::ResultIdentityMismatch, "Camera route requires the image and number from one capture.");
+    }
+    auto owner = controls.front()->impl_->session.lock();
+    if (!owner) { return issue(ErrorCode::SourceCancelled, "Camera route session closed."); }
+    const auto current = owner->inspect();
+    if (!current.active || current.status != WorkflowSessionStatus::Active ||
+        std::ranges::find(current.active->solution().camera_trigger_routes, route) == current.active->solution().camera_trigger_routes.end()) {
+        return issue(ErrorCode::ResourceVersionMismatch, "The active camera route has changed. Arm the configured route again.");
+    }
+    struct Pending {
+        std::vector<Impl*> entries;
+        ~Pending() {
+            for (auto* e : entries) {
+                const std::lock_guard lock(e->mutex);
+                if (--e->preparing == 0) { e->idle.notify_all(); }
+            }
+        }
+    } pending;
+    pending.entries.reserve(controls.size());
+    std::vector<RunRequest> requests;
+    requests.reserve(controls.size());
+    std::size_t found{};
+    for (const auto flow : route.workflows) {
+        const auto it = std::ranges::find_if(controls, [&](const auto& c) { return c->impl_->workflow == flow; });
+        if (it == controls.end()) { continue; }
+        ++found;
+        auto& e = *(*it)->impl_;
+        if (e.session.lock() != owner || !e.entry.camera || e.entry.camera->device != route.camera ||
+            e.entry.camera->coordinate_frame != image.image.coordinate_frame()) {
+            return issue(ErrorCode::ResultIdentityMismatch, "Camera subscription does not match this route and image.");
+        }
+        {
+            const std::lock_guard lock(e.mutex);
+            const auto* configured = find_workflow(current.active->solution(), flow);
+            if (!configured) { return issue(ErrorCode::ResourceVersionMismatch, "A camera route workflow is no longer present."); }
+            if (!e.accepting || !configured->enabled) { continue; }
+            pending.entries.push_back(&e);
+            ++e.preparing;
+        }
+        auto request = e.make_request(owner, current, {TriggerKind::External, e.entry.source}, number, correlation, &image, {});
+        if (auto* bad = std::get_if<RunRejected>(&request)) { return bad->diagnostic; }
+        requests.push_back(std::get<RunRequest>(std::move(request)));
+    }
+    if (found != controls.size()) { return issue(ErrorCode::ResultIdentityMismatch, "Duplicate or foreign camera subscription."); }
+    if (requests.empty()) { return issue(ErrorCode::SourceCancelled, "No enabled camera route candidate remains armed."); }
+    std::size_t selected{};
+    auto result = owner->submit_camera_candidates(requests, [&](const WorkflowSession::CameraCommit& commit) -> RunSubmission {
+        const auto guarded = [&]() -> RunSubmission {
+            if (stream_stop.stop_requested()) { return RunRejected{issue(ErrorCode::SourceCancelled, "Camera stream stopped during preflight.")}; }
+            std::vector<std::unique_lock<std::mutex>> locks;
+            std::vector<std::uint8_t> armed;
+            locks.reserve(requests.size()); armed.reserve(requests.size());
+            for (auto* e : pending.entries) {
+                locks.emplace_back(e->mutex);
+                armed.push_back(e->accepting);
+                if (e->accepting) { e->reserve_receipt(); }
+            }
+            auto submission = commit(armed);
+            if (const auto* handle = std::get_if<RunHandle>(&submission)) {
+                const auto it = std::ranges::find(pending.entries, handle->identity().workflow, &Impl::workflow);
+                selected = static_cast<std::size_t>(it - pending.entries.begin());
+                (*it)->accepted.push_back(*handle);
+            }
+            return submission;
+        };
+        return source_gate ? (*source_gate)(guarded) : guarded();
+    });
+    if (auto* bad = std::get_if<RunRejected>(&result)) { return bad->diagnostic; }
+    const auto& e = *pending.entries[selected];
+    return TriggerReceipt{{TriggerKind::External, e.entry.source}, e.entry.frame_input, number, correlation, std::move(result)};
+} catch (...) {
+    return Diagnostic{ErrorCode::ExecutionBoundaryFailure, Severity::Error, {}, "Could not dispatch the camera frame."};
+}
 
 std::optional<TriggerReceipt> TriggerControl::tick(Clock::time_point now)
 {

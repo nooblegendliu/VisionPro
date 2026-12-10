@@ -1,4 +1,5 @@
-#include "tool_catalog.hpp"
+#include "integer_branch.hpp"
+#include "simulation.hpp"
 
 #include <visionpro/core/id_factory.hpp>
 #include <visionpro/core/runtime_id_factory.hpp>
@@ -6,6 +7,7 @@
 #include <visionpro/workflow/workflow_engine.hpp>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <iostream>
 #include <limits>
@@ -52,21 +54,30 @@ GroupConfiguration region(std::string_view schema, NodeId child, std::string_vie
     std::int64_t start, std::int64_t end, std::int64_t step)
 {
     const auto values = key<OutputId>("values");
-    return {{key<SchemaId>(schema), 1, {integer_input("start", start), integer_input("end", end), integer_input("index", 0)},
+    const auto list = take(ConfigValue::list(DataType::integer(),
+        {ConfigValue::integer(6),ConfigValue::integer(9),ConfigValue::integer(11)}));
+    InputDescriptor items{key<InputId>("items"),"Values",list.type(),false,list};
+    return {{key<SchemaId>(schema), 1, {integer_input("start", start), integer_input("end", end), integer_input("index", 0),items},
             {{values, "Values", DataType::list(element)}}, {}},
         {child}, {{values, {id<WorkflowId>(), child, key<OutputId>(source), {}}}}, {},
         LoopConfiguration{step, false, 0, {{values, LoopExportMode::Collect}}}};
 }
+Binding selected_item(NodeId loop)
+{
+    const auto index = take(make_index_source(index_of(loop)));
+    return input_binding("value", ScopedInputReference{id<WorkflowId>(),loop,key<InputId>("items"),{DynamicElementSelection{index}}});
+}
+
 Solution scenario(std::int64_t start, std::int64_t end, std::int64_t step = 1)
 {
     const auto loop_id = id<NodeId>();
     const auto item_id = id<NodeId>('2');
-    const auto values = take(ConfigValue::list(DataType::integer(),
-        {ConfigValue::integer(6), ConfigValue::integer(9), ConfigValue::integer(11)}));
-    Node item{item_id, "Select item", ToolConfiguration{key<ToolTypeId>("visionpro.list.int64_at"), 1},
-        {input_binding("list", values), input_binding("index", index_of(loop_id))}};
+    namespace branch = visionpro::tools::integer_branch;
+    const std::array routes{branch::Route{key<ControlOutputId>("selected"),"Selected",6}};
+    Node item{item_id, "Selected item", ToolConfiguration{key<ToolTypeId>(branch::tool_id),1},
+        {selected_item(loop_id),{key<ParameterId>("routes"),{take(branch::encode_routes(routes))}}}};
     Workflow main{id<WorkflowId>(), "Main", {key<SchemaId>("loop.main"), 1, {}, {}, {}},
-        {{loop_id, "Loop", region("loop.outer", item_id, "item", DataType::integer(), start, end, step)}, item},
+        {{loop_id, "Loop", region("loop.outer", item_id, "transfer_flag", DataType::integer(), start, end, step)}, item},
         {}, {{loop_id, item_id}}, {loop_id}};
     const auto probe_id = id<NodeId>('4');
     Workflow probe{id<WorkflowId>('2'), "Probe", {key<SchemaId>("loop.probe"), 1, {}, {}, {}},
@@ -76,7 +87,11 @@ Solution scenario(std::int64_t start, std::int64_t end, std::int64_t step = 1)
 GroupConfiguration& outer(Solution& s) { return std::get<GroupConfiguration>(s.workflows[0].nodes[0].configuration); }
 
 struct Runner {
-    ToolRegistry registry{take(visionpro::app::make_tool_registry())};
+    ToolRegistry registry = [] {
+        auto registrations = visionpro::tools::simulation_registrations();
+        registrations.push_back(visionpro::tools::integer_branch::registration());
+        return take(ToolRegistry::create(registrations));
+    }();
     std::unique_ptr<WorkflowEngine> engine{take(WorkflowEngine::create(registry))};
     IdSequence<ConfigSnapshotId> snapshots;
 
@@ -195,10 +210,10 @@ void nested_break(Runner& runner)
     const auto selector_id = id<NodeId>('5');
     const auto break_id = id<NodeId>('6');
     outer(draft) = region("loop.outer", inner_id, "values", DataType::list(DataType::integer()), 0, 2, 1);
-    auto inner = region("loop.inner", item_id, "item", DataType::integer(), 0, 3, 1);
+    auto inner = region("loop.inner", item_id, "transfer_flag", DataType::integer(), 0, 3, 1);
     inner.entries.push_back(selector_id);
     inner.loop->break_source = break_id;
-    flow.nodes[1].bindings[1] = input_binding("index", index_of(inner_id));
+    flow.nodes[1].bindings.front() = selected_item(inner_id);
     flow.nodes.push_back({inner_id, "Inner loop", inner, {input_binding("start", index_of(outer_id))}});
     flow.nodes.push_back({selector_id, "Break when left is selected", ToolConfiguration{key<ToolTypeId>("visionpro.sim.select"), 1},
         {input_binding("mask", index_of(inner_id))}});
@@ -224,7 +239,7 @@ void failure_cases(Runner& runner)
 
     const auto max = std::numeric_limits<std::int64_t>::max();
     draft = scenario(max - 1, max, 2);
-    draft.workflows[0].nodes[1].bindings[1] = input_binding("index", ConfigValue::integer(0));
+    draft.workflows[0].nodes[1].bindings.front() = input_binding("value", ConfigValue::integer(6));
     const auto overflow = runner.start(draft);
     auto trace = done(overflow, ExecutionStatus::Failed);
     check(trace.iterations.size() == 1 && reports(trace, ErrorCode::ConstraintViolation), "Index overflow must stop before a wrapped iteration.");

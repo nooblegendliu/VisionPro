@@ -1255,14 +1255,401 @@
           "join": "all_activated",
           "configuration": {
             "kind": "tool",
-            "type": "visionpro.judge.float_range",
+            "type": "visionpro.logic.condition_detection",
             "config_version": 1
           },
           "bindings": [
             {
               "target": {
+                "kind": "parameter",
+                "id": "judge_mode"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "enum",
+                      "schema": "visionpro.logic.condition_detection.JudgeMode",
+                      "version": 1,
+                      "members": [
+                        {
+                          "id": "All",
+                          "display_name": "全部"
+                        },
+                        {
+                          "id": "Any",
+                          "display_name": "任意"
+                        }
+                      ]
+                    },
+                    "value": "All"
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "parameter",
+                "id": "conditions"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "list",
+                      "element": {
+                        "kind": "record",
+                        "schema": "visionpro.logic.condition_detection.ConditionDefinition",
+                        "version": 1,
+                        "fields": [
+                          {
+                            "id": "condition_id",
+                            "type": {
+                              "kind": "string"
+                            }
+                          },
+                          {
+                            "id": "name",
+                            "type": {
+                              "kind": "string"
+                            }
+                          },
+                          {
+                            "id": "comment",
+                            "type": {
+                              "kind": "string"
+                            }
+                          },
+                          {
+                            "id": "value_type",
+                            "type": {
+                              "kind": "enum",
+                              "schema": "visionpro.logic.condition_detection.ValueType",
+                              "version": 1,
+                              "members": [
+                                {
+                                  "id": "Int",
+                                  "display_name": "int"
+                                },
+                                {
+                                  "id": "Float",
+                                  "display_name": "float"
+                                }
+                              ]
+                            }
+                          },
+                          {
+                            "id": "integer_range",
+                            "type": {
+                              "kind": "optional",
+                              "element": {
+                                "kind": "record",
+                                "schema": "visionpro.logic.condition_detection.IntegerRange",
+                                "version": 1,
+                                "fields": [
+                                  {
+                                    "id": "minimum",
+                                    "type": {
+                                      "kind": "int64"
+                                    }
+                                  },
+                                  {
+                                    "id": "maximum",
+                                    "type": {
+                                      "kind": "int64"
+                                    }
+                                  }
+                                ]
+                              }
+                            }
+                          },
+                          {
+                            "id": "real_range",
+                            "type": {
+                              "kind": "optional",
+                              "element": {
+                                "kind": "record",
+                                "schema": "visionpro.logic.condition_detection.RealRange",
+                                "version": 1,
+                                "fields": [
+                                  {
+                                    "id": "minimum",
+                                    "type": {
+                                      "kind": "float64"
+                                    }
+                                  },
+                                  {
+                                    "id": "maximum",
+                                    "type": {
+                                      "kind": "float64"
+                                    }
+                                  }
+                                ]
+                              }
+                            }
+                          }
+                        ]
+                      }
+                    },
+                    "value": [
+                      {
+                        "type": {
+                          "kind": "record",
+                          "schema": "visionpro.logic.condition_detection.ConditionDefinition",
+                          "version": 1,
+                          "fields": [
+                            {
+                              "id": "condition_id",
+                              "type": {
+                                "kind": "string"
+                              }
+                            },
+                            {
+                              "id": "name",
+                              "type": {
+                                "kind": "string"
+                              }
+                            },
+                            {
+                              "id": "comment",
+                              "type": {
+                                "kind": "string"
+                              }
+                            },
+                            {
+                              "id": "value_type",
+                              "type": {
+                                "kind": "enum",
+                                "schema": "visionpro.logic.condition_detection.ValueType",
+                                "version": 1,
+                                "members": [
+                                  {
+                                    "id": "Int",
+                                    "display_name": "int"
+                                  },
+                                  {
+                                    "id": "Float",
+                                    "display_name": "float"
+                                  }
+                                ]
+                              }
+                            },
+                            {
+                              "id": "integer_range",
+                              "type": {
+                                "kind": "optional",
+                                "element": {
+                                  "kind": "record",
+                                  "schema": "visionpro.logic.condition_detection.IntegerRange",
+                                  "version": 1,
+                                  "fields": [
+                                    {
+                                      "id": "minimum",
+                                      "type": {
+                                        "kind": "int64"
+                                      }
+                                    },
+                                    {
+                                      "id": "maximum",
+                                      "type": {
+                                        "kind": "int64"
+                                      }
+                                    }
+                                  ]
+                                }
+                              }
+                            },
+                            {
+                              "id": "real_range",
+                              "type": {
+                                "kind": "optional",
+                                "element": {
+                                  "kind": "record",
+                                  "schema": "visionpro.logic.condition_detection.RealRange",
+                                  "version": 1,
+                                  "fields": [
+                                    {
+                                      "id": "minimum",
+                                      "type": {
+                                        "kind": "float64"
+                                      }
+                                    },
+                                    {
+                                      "id": "maximum",
+                                      "type": {
+                                        "kind": "float64"
+                                      }
+                                    }
+                                  ]
+                                }
+                              }
+                            }
+                          ]
+                        },
+                        "value": [
+                          {
+                            "id": "condition_id",
+                            "value": {
+                              "type": {
+                                "kind": "string"
+                              },
+                              "value": "condition_x"
+                            }
+                          },
+                          {
+                            "id": "name",
+                            "value": {
+                              "type": {
+                                "kind": "string"
+                              },
+                              "value": "质心 X"
+                            }
+                          },
+                          {
+                            "id": "comment",
+                            "value": {
+                              "type": {
+                                "kind": "string"
+                              },
+                              "value": "最大目标质心的横坐标（像素）"
+                            }
+                          },
+                          {
+                            "id": "value_type",
+                            "value": {
+                              "type": {
+                                "kind": "enum",
+                                "schema": "visionpro.logic.condition_detection.ValueType",
+                                "version": 1,
+                                "members": [
+                                  {
+                                    "id": "Int",
+                                    "display_name": "int"
+                                  },
+                                  {
+                                    "id": "Float",
+                                    "display_name": "float"
+                                  }
+                                ]
+                              },
+                              "value": "Float"
+                            }
+                          },
+                          {
+                            "id": "integer_range",
+                            "value": {
+                              "type": {
+                                "kind": "optional",
+                                "element": {
+                                  "kind": "record",
+                                  "schema": "visionpro.logic.condition_detection.IntegerRange",
+                                  "version": 1,
+                                  "fields": [
+                                    {
+                                      "id": "minimum",
+                                      "type": {
+                                        "kind": "int64"
+                                      }
+                                    },
+                                    {
+                                      "id": "maximum",
+                                      "type": {
+                                        "kind": "int64"
+                                      }
+                                    }
+                                  ]
+                                }
+                              },
+                              "value": null
+                            }
+                          },
+                          {
+                            "id": "real_range",
+                            "value": {
+                              "type": {
+                                "kind": "optional",
+                                "element": {
+                                  "kind": "record",
+                                  "schema": "visionpro.logic.condition_detection.RealRange",
+                                  "version": 1,
+                                  "fields": [
+                                    {
+                                      "id": "minimum",
+                                      "type": {
+                                        "kind": "float64"
+                                      }
+                                    },
+                                    {
+                                      "id": "maximum",
+                                      "type": {
+                                        "kind": "float64"
+                                      }
+                                    }
+                                  ]
+                                }
+                              },
+                              "value": {
+                                "type": {
+                                  "kind": "record",
+                                  "schema": "visionpro.logic.condition_detection.RealRange",
+                                  "version": 1,
+                                  "fields": [
+                                    {
+                                      "id": "minimum",
+                                      "type": {
+                                        "kind": "float64"
+                                      }
+                                    },
+                                    {
+                                      "id": "maximum",
+                                      "type": {
+                                        "kind": "float64"
+                                      }
+                                    }
+                                  ]
+                                },
+                                "value": [
+                                  {
+                                    "id": "minimum",
+                                    "value": {
+                                      "type": {
+                                        "kind": "float64"
+                                      },
+                                      "value": 25
+                                    }
+                                  },
+                                  {
+                                    "id": "maximum",
+                                    "value": {
+                                      "type": {
+                                        "kind": "float64"
+                                      },
+                                      "value": 30
+                                    }
+                                  }
+                                ]
+                              }
+                            }
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
                 "kind": "input",
-                "id": "value"
+                "id": "condition_x"
               },
               "sources": [
                 {
@@ -1292,47 +1679,7 @@
                 }
               ],
               "cardinality": "single_source",
-              "conversion": "exact",
-              "accepted_absence": []
-            },
-            {
-              "target": {
-                "kind": "parameter",
-                "id": "minimum"
-              },
-              "sources": [
-                {
-                  "kind": "constant",
-                  "value": {
-                    "type": {
-                      "kind": "float64"
-                    },
-                    "value": 25
-                  }
-                }
-              ],
-              "cardinality": "single_source",
-              "conversion": "exact",
-              "accepted_absence": []
-            },
-            {
-              "target": {
-                "kind": "parameter",
-                "id": "maximum"
-              },
-              "sources": [
-                {
-                  "kind": "constant",
-                  "value": {
-                    "type": {
-                      "kind": "float64"
-                    },
-                    "value": 30
-                  }
-                }
-              ],
-              "cardinality": "single_source",
-              "conversion": "exact",
+              "conversion": "wrap_optional",
               "accepted_absence": []
             }
           ],
@@ -1848,28 +2195,62 @@
         },
         {
           "id": "8b440f4a-8171-4909-ad77-000000000302",
-          "name": "累计外观复核件数",
+          "name": "外观复核文本",
           "enabled": true,
           "join": "all_activated",
-          "configuration": {
-            "kind": "tool",
-            "type": "visionpro.calc.int64_accumulate",
-            "config_version": 1
-          },
+          "configuration": {"kind": "tool", "type": "visionpro.logic.format", "config_version": 1},
           "bindings": [
             {
-              "target": {
-                "kind": "input",
-                "id": "value"
-              },
+              "target": {"kind": "parameter", "id": "groups"},
               "sources": [
                 {
                   "kind": "constant",
                   "value": {
-                    "type": {
-                      "kind": "int64"
-                    },
-                    "value": "1"
+                    "type": {"kind": "list", "element": {"kind": "record", "schema": "visionpro.logic.format.Group", "version": 1, "fields": [{"id": "group_id", "type": {"kind": "string"}}, {"id": "name", "type": {"kind": "string"}}, {"id": "rules", "type": {"kind": "list", "element": {"kind": "record", "schema": "visionpro.logic.format.Rule", "version": 1, "fields": [{"id": "rule_id", "type": {"kind": "string"}}, {"id": "type", "type": {"kind": "enum", "schema": "visionpro.logic.format.Scalar", "version": 1, "members": [{"id": "Integer", "display_name": "Integer"}, {"id": "Real", "display_name": "Real"}, {"id": "String", "display_name": "String"}]}}, {"id": "list", "type": {"kind": "bool"}}, {"id": "optional", "type": {"kind": "bool"}}, {"id": "integer_constant", "type": {"kind": "optional", "element": {"kind": "int64"}}}, {"id": "real_constant", "type": {"kind": "optional", "element": {"kind": "float64"}}}, {"id": "text_constant", "type": {"kind": "optional", "element": {"kind": "string"}}}, {"id": "conversion", "type": {"kind": "string"}}, {"id": "width", "type": {"kind": "int64"}}, {"id": "precision", "type": {"kind": "optional", "element": {"kind": "int64"}}}, {"id": "selection", "type": {"kind": "string"}}, {"id": "array_separator", "type": {"kind": "string"}}, {"id": "string_split", "type": {"kind": "optional", "element": {"kind": "string"}}}]}}}]}},
+                    "value": [
+                      {
+                        "type": {"kind": "record", "schema": "visionpro.logic.format.Group", "version": 1, "fields": [{"id": "group_id", "type": {"kind": "string"}}, {"id": "name", "type": {"kind": "string"}}, {"id": "rules", "type": {"kind": "list", "element": {"kind": "record", "schema": "visionpro.logic.format.Rule", "version": 1, "fields": [{"id": "rule_id", "type": {"kind": "string"}}, {"id": "type", "type": {"kind": "enum", "schema": "visionpro.logic.format.Scalar", "version": 1, "members": [{"id": "Integer", "display_name": "Integer"}, {"id": "Real", "display_name": "Real"}, {"id": "String", "display_name": "String"}]}}, {"id": "list", "type": {"kind": "bool"}}, {"id": "optional", "type": {"kind": "bool"}}, {"id": "integer_constant", "type": {"kind": "optional", "element": {"kind": "int64"}}}, {"id": "real_constant", "type": {"kind": "optional", "element": {"kind": "float64"}}}, {"id": "text_constant", "type": {"kind": "optional", "element": {"kind": "string"}}}, {"id": "conversion", "type": {"kind": "string"}}, {"id": "width", "type": {"kind": "int64"}}, {"id": "precision", "type": {"kind": "optional", "element": {"kind": "int64"}}}, {"id": "selection", "type": {"kind": "string"}}, {"id": "array_separator", "type": {"kind": "string"}}, {"id": "string_split", "type": {"kind": "optional", "element": {"kind": "string"}}}]}}}]},
+                        "value": [
+                          {"id": "group_id", "value": {"type": {"kind": "string"}, "value": "appearance"}},
+                          {"id": "name", "value": {"type": {"kind": "string"}, "value": "外观复核"}},
+                          {
+                            "id": "rules",
+                            "value": {
+                              "type": {"kind": "list", "element": {"kind": "record", "schema": "visionpro.logic.format.Rule", "version": 1, "fields": [{"id": "rule_id", "type": {"kind": "string"}}, {"id": "type", "type": {"kind": "enum", "schema": "visionpro.logic.format.Scalar", "version": 1, "members": [{"id": "Integer", "display_name": "Integer"}, {"id": "Real", "display_name": "Real"}, {"id": "String", "display_name": "String"}]}}, {"id": "list", "type": {"kind": "bool"}}, {"id": "optional", "type": {"kind": "bool"}}, {"id": "integer_constant", "type": {"kind": "optional", "element": {"kind": "int64"}}}, {"id": "real_constant", "type": {"kind": "optional", "element": {"kind": "float64"}}}, {"id": "text_constant", "type": {"kind": "optional", "element": {"kind": "string"}}}, {"id": "conversion", "type": {"kind": "string"}}, {"id": "width", "type": {"kind": "int64"}}, {"id": "precision", "type": {"kind": "optional", "element": {"kind": "int64"}}}, {"id": "selection", "type": {"kind": "string"}}, {"id": "array_separator", "type": {"kind": "string"}}, {"id": "string_split", "type": {"kind": "optional", "element": {"kind": "string"}}}]}},
+                              "value": [
+                                {
+                                  "type": {"kind": "record", "schema": "visionpro.logic.format.Rule", "version": 1, "fields": [{"id": "rule_id", "type": {"kind": "string"}}, {"id": "type", "type": {"kind": "enum", "schema": "visionpro.logic.format.Scalar", "version": 1, "members": [{"id": "Integer", "display_name": "Integer"}, {"id": "Real", "display_name": "Real"}, {"id": "String", "display_name": "String"}]}}, {"id": "list", "type": {"kind": "bool"}}, {"id": "optional", "type": {"kind": "bool"}}, {"id": "integer_constant", "type": {"kind": "optional", "element": {"kind": "int64"}}}, {"id": "real_constant", "type": {"kind": "optional", "element": {"kind": "float64"}}}, {"id": "text_constant", "type": {"kind": "optional", "element": {"kind": "string"}}}, {"id": "conversion", "type": {"kind": "string"}}, {"id": "width", "type": {"kind": "int64"}}, {"id": "precision", "type": {"kind": "optional", "element": {"kind": "int64"}}}, {"id": "selection", "type": {"kind": "string"}}, {"id": "array_separator", "type": {"kind": "string"}}, {"id": "string_split", "type": {"kind": "optional", "element": {"kind": "string"}}}]},
+                                  "value": [
+                                    {"id": "rule_id", "value": {"type": {"kind": "string"}, "value": "result"}},
+                                    {
+                                      "id": "type",
+                                      "value": {
+                                        "type": {"kind": "enum", "schema": "visionpro.logic.format.Scalar", "version": 1, "members": [{"id": "Integer", "display_name": "Integer"}, {"id": "Real", "display_name": "Real"}, {"id": "String", "display_name": "String"}]},
+                                        "value": "String"
+                                      }
+                                    },
+                                    {"id": "list", "value": {"type": {"kind": "bool"}, "value": false}},
+                                    {"id": "optional", "value": {"type": {"kind": "bool"}, "value": false}},
+                                    {"id": "integer_constant", "value": {"type": {"kind": "optional", "element": {"kind": "int64"}}, "value": null}},
+                                    {"id": "real_constant", "value": {"type": {"kind": "optional", "element": {"kind": "float64"}}, "value": null}},
+                                    {
+                                      "id": "text_constant",
+                                      "value": {"type": {"kind": "optional", "element": {"kind": "string"}}, "value": {"type": {"kind": "string"}, "value": "外观复核"}}
+                                    },
+                                    {"id": "conversion", "value": {"type": {"kind": "string"}, "value": "s"}},
+                                    {"id": "width", "value": {"type": {"kind": "int64"}, "value": "0"}},
+                                    {"id": "precision", "value": {"type": {"kind": "optional", "element": {"kind": "int64"}}, "value": null}},
+                                    {"id": "selection", "value": {"type": {"kind": "string"}, "value": "*"}},
+                                    {"id": "array_separator", "value": {"type": {"kind": "string"}, "value": ","}},
+                                    {"id": "string_split", "value": {"type": {"kind": "optional", "element": {"kind": "string"}}, "value": null}}
+                                  ]
+                                }
+                              ]
+                            }
+                          }
+                        ]
+                      }
+                    ]
                   }
                 }
               ],
@@ -1878,30 +2259,27 @@
               "accepted_absence": []
             },
             {
-              "target": {
-                "kind": "parameter",
-                "id": "mode"
-              },
+              "target": {"kind": "parameter", "id": "format_combine"},
+              "sources": [{"kind": "constant", "value": {"type": {"kind": "bool"}, "value": false}}],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {"kind": "parameter", "id": "group_separator"},
+              "sources": [{"kind": "constant", "value": {"type": {"kind": "string"}, "value": ""}}],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {"kind": "parameter", "id": "terminator"},
               "sources": [
                 {
                   "kind": "constant",
                   "value": {
-                    "type": {
-                      "kind": "enum",
-                      "members": [
-                        {
-                          "display_name": "PerRun",
-                          "id": "PerRun"
-                        },
-                        {
-                          "display_name": "Session",
-                          "id": "Session"
-                        }
-                      ],
-                      "schema": "visionpro.calc.int64_accumulate.mode",
-                      "version": 1
-                    },
-                    "value": "Session"
+                    "type": {"kind": "enum", "schema": "visionpro.logic.format.Terminator", "version": 1, "members": [{"id": "None", "display_name": "None"}, {"id": "CR", "display_name": "CR"}, {"id": "LF", "display_name": "LF"}, {"id": "CRLF", "display_name": "CRLF"}]},
+                    "value": "None"
                   }
                 }
               ],
@@ -1914,28 +2292,62 @@
         },
         {
           "id": "8b440f4a-8171-4909-ad77-000000000303",
-          "name": "累计尺寸复核件数",
+          "name": "尺寸复核文本",
           "enabled": true,
           "join": "all_activated",
-          "configuration": {
-            "kind": "tool",
-            "type": "visionpro.calc.int64_accumulate",
-            "config_version": 1
-          },
+          "configuration": {"kind": "tool", "type": "visionpro.logic.format", "config_version": 1},
           "bindings": [
             {
-              "target": {
-                "kind": "input",
-                "id": "value"
-              },
+              "target": {"kind": "parameter", "id": "groups"},
               "sources": [
                 {
                   "kind": "constant",
                   "value": {
-                    "type": {
-                      "kind": "int64"
-                    },
-                    "value": "1"
+                    "type": {"kind": "list", "element": {"kind": "record", "schema": "visionpro.logic.format.Group", "version": 1, "fields": [{"id": "group_id", "type": {"kind": "string"}}, {"id": "name", "type": {"kind": "string"}}, {"id": "rules", "type": {"kind": "list", "element": {"kind": "record", "schema": "visionpro.logic.format.Rule", "version": 1, "fields": [{"id": "rule_id", "type": {"kind": "string"}}, {"id": "type", "type": {"kind": "enum", "schema": "visionpro.logic.format.Scalar", "version": 1, "members": [{"id": "Integer", "display_name": "Integer"}, {"id": "Real", "display_name": "Real"}, {"id": "String", "display_name": "String"}]}}, {"id": "list", "type": {"kind": "bool"}}, {"id": "optional", "type": {"kind": "bool"}}, {"id": "integer_constant", "type": {"kind": "optional", "element": {"kind": "int64"}}}, {"id": "real_constant", "type": {"kind": "optional", "element": {"kind": "float64"}}}, {"id": "text_constant", "type": {"kind": "optional", "element": {"kind": "string"}}}, {"id": "conversion", "type": {"kind": "string"}}, {"id": "width", "type": {"kind": "int64"}}, {"id": "precision", "type": {"kind": "optional", "element": {"kind": "int64"}}}, {"id": "selection", "type": {"kind": "string"}}, {"id": "array_separator", "type": {"kind": "string"}}, {"id": "string_split", "type": {"kind": "optional", "element": {"kind": "string"}}}]}}}]}},
+                    "value": [
+                      {
+                        "type": {"kind": "record", "schema": "visionpro.logic.format.Group", "version": 1, "fields": [{"id": "group_id", "type": {"kind": "string"}}, {"id": "name", "type": {"kind": "string"}}, {"id": "rules", "type": {"kind": "list", "element": {"kind": "record", "schema": "visionpro.logic.format.Rule", "version": 1, "fields": [{"id": "rule_id", "type": {"kind": "string"}}, {"id": "type", "type": {"kind": "enum", "schema": "visionpro.logic.format.Scalar", "version": 1, "members": [{"id": "Integer", "display_name": "Integer"}, {"id": "Real", "display_name": "Real"}, {"id": "String", "display_name": "String"}]}}, {"id": "list", "type": {"kind": "bool"}}, {"id": "optional", "type": {"kind": "bool"}}, {"id": "integer_constant", "type": {"kind": "optional", "element": {"kind": "int64"}}}, {"id": "real_constant", "type": {"kind": "optional", "element": {"kind": "float64"}}}, {"id": "text_constant", "type": {"kind": "optional", "element": {"kind": "string"}}}, {"id": "conversion", "type": {"kind": "string"}}, {"id": "width", "type": {"kind": "int64"}}, {"id": "precision", "type": {"kind": "optional", "element": {"kind": "int64"}}}, {"id": "selection", "type": {"kind": "string"}}, {"id": "array_separator", "type": {"kind": "string"}}, {"id": "string_split", "type": {"kind": "optional", "element": {"kind": "string"}}}]}}}]},
+                        "value": [
+                          {"id": "group_id", "value": {"type": {"kind": "string"}, "value": "dimension"}},
+                          {"id": "name", "value": {"type": {"kind": "string"}, "value": "尺寸复核"}},
+                          {
+                            "id": "rules",
+                            "value": {
+                              "type": {"kind": "list", "element": {"kind": "record", "schema": "visionpro.logic.format.Rule", "version": 1, "fields": [{"id": "rule_id", "type": {"kind": "string"}}, {"id": "type", "type": {"kind": "enum", "schema": "visionpro.logic.format.Scalar", "version": 1, "members": [{"id": "Integer", "display_name": "Integer"}, {"id": "Real", "display_name": "Real"}, {"id": "String", "display_name": "String"}]}}, {"id": "list", "type": {"kind": "bool"}}, {"id": "optional", "type": {"kind": "bool"}}, {"id": "integer_constant", "type": {"kind": "optional", "element": {"kind": "int64"}}}, {"id": "real_constant", "type": {"kind": "optional", "element": {"kind": "float64"}}}, {"id": "text_constant", "type": {"kind": "optional", "element": {"kind": "string"}}}, {"id": "conversion", "type": {"kind": "string"}}, {"id": "width", "type": {"kind": "int64"}}, {"id": "precision", "type": {"kind": "optional", "element": {"kind": "int64"}}}, {"id": "selection", "type": {"kind": "string"}}, {"id": "array_separator", "type": {"kind": "string"}}, {"id": "string_split", "type": {"kind": "optional", "element": {"kind": "string"}}}]}},
+                              "value": [
+                                {
+                                  "type": {"kind": "record", "schema": "visionpro.logic.format.Rule", "version": 1, "fields": [{"id": "rule_id", "type": {"kind": "string"}}, {"id": "type", "type": {"kind": "enum", "schema": "visionpro.logic.format.Scalar", "version": 1, "members": [{"id": "Integer", "display_name": "Integer"}, {"id": "Real", "display_name": "Real"}, {"id": "String", "display_name": "String"}]}}, {"id": "list", "type": {"kind": "bool"}}, {"id": "optional", "type": {"kind": "bool"}}, {"id": "integer_constant", "type": {"kind": "optional", "element": {"kind": "int64"}}}, {"id": "real_constant", "type": {"kind": "optional", "element": {"kind": "float64"}}}, {"id": "text_constant", "type": {"kind": "optional", "element": {"kind": "string"}}}, {"id": "conversion", "type": {"kind": "string"}}, {"id": "width", "type": {"kind": "int64"}}, {"id": "precision", "type": {"kind": "optional", "element": {"kind": "int64"}}}, {"id": "selection", "type": {"kind": "string"}}, {"id": "array_separator", "type": {"kind": "string"}}, {"id": "string_split", "type": {"kind": "optional", "element": {"kind": "string"}}}]},
+                                  "value": [
+                                    {"id": "rule_id", "value": {"type": {"kind": "string"}, "value": "result"}},
+                                    {
+                                      "id": "type",
+                                      "value": {
+                                        "type": {"kind": "enum", "schema": "visionpro.logic.format.Scalar", "version": 1, "members": [{"id": "Integer", "display_name": "Integer"}, {"id": "Real", "display_name": "Real"}, {"id": "String", "display_name": "String"}]},
+                                        "value": "String"
+                                      }
+                                    },
+                                    {"id": "list", "value": {"type": {"kind": "bool"}, "value": false}},
+                                    {"id": "optional", "value": {"type": {"kind": "bool"}, "value": false}},
+                                    {"id": "integer_constant", "value": {"type": {"kind": "optional", "element": {"kind": "int64"}}, "value": null}},
+                                    {"id": "real_constant", "value": {"type": {"kind": "optional", "element": {"kind": "float64"}}, "value": null}},
+                                    {
+                                      "id": "text_constant",
+                                      "value": {"type": {"kind": "optional", "element": {"kind": "string"}}, "value": {"type": {"kind": "string"}, "value": "尺寸复核"}}
+                                    },
+                                    {"id": "conversion", "value": {"type": {"kind": "string"}, "value": "s"}},
+                                    {"id": "width", "value": {"type": {"kind": "int64"}, "value": "0"}},
+                                    {"id": "precision", "value": {"type": {"kind": "optional", "element": {"kind": "int64"}}, "value": null}},
+                                    {"id": "selection", "value": {"type": {"kind": "string"}, "value": "*"}},
+                                    {"id": "array_separator", "value": {"type": {"kind": "string"}, "value": ","}},
+                                    {"id": "string_split", "value": {"type": {"kind": "optional", "element": {"kind": "string"}}, "value": null}}
+                                  ]
+                                }
+                              ]
+                            }
+                          }
+                        ]
+                      }
+                    ]
                   }
                 }
               ],
@@ -1944,30 +2356,27 @@
               "accepted_absence": []
             },
             {
-              "target": {
-                "kind": "parameter",
-                "id": "mode"
-              },
+              "target": {"kind": "parameter", "id": "format_combine"},
+              "sources": [{"kind": "constant", "value": {"type": {"kind": "bool"}, "value": false}}],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {"kind": "parameter", "id": "group_separator"},
+              "sources": [{"kind": "constant", "value": {"type": {"kind": "string"}, "value": ""}}],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {"kind": "parameter", "id": "terminator"},
               "sources": [
                 {
                   "kind": "constant",
                   "value": {
-                    "type": {
-                      "kind": "enum",
-                      "members": [
-                        {
-                          "display_name": "PerRun",
-                          "id": "PerRun"
-                        },
-                        {
-                          "display_name": "Session",
-                          "id": "Session"
-                        }
-                      ],
-                      "schema": "visionpro.calc.int64_accumulate.mode",
-                      "version": 1
-                    },
-                    "value": "Session"
+                    "type": {"kind": "enum", "schema": "visionpro.logic.format.Terminator", "version": 1, "members": [{"id": "None", "display_name": "None"}, {"id": "CR", "display_name": "CR"}, {"id": "LF", "display_name": "LF"}, {"id": "CRLF", "display_name": "CRLF"}]},
+                    "value": "None"
                   }
                 }
               ],
@@ -1980,28 +2389,152 @@
         },
         {
           "id": "8b440f4a-8171-4909-ad77-000000000304",
-          "name": "累计进入复核的工件数",
+          "name": "合并本轮复核结果",
           "enabled": true,
           "join": "all_activated",
-          "configuration": {
-            "kind": "tool",
-            "type": "visionpro.calc.int64_accumulate",
-            "config_version": 1
-          },
+          "configuration": {"kind": "tool", "type": "visionpro.logic.format", "config_version": 1},
           "bindings": [
             {
-              "target": {
-                "kind": "input",
-                "id": "value"
-              },
+              "target": {"kind": "parameter", "id": "groups"},
               "sources": [
                 {
                   "kind": "constant",
                   "value": {
-                    "type": {
-                      "kind": "int64"
-                    },
-                    "value": "1"
+                    "type": {"kind": "list", "element": {"kind": "record", "schema": "visionpro.logic.format.Group", "version": 1, "fields": [{"id": "group_id", "type": {"kind": "string"}}, {"id": "name", "type": {"kind": "string"}}, {"id": "rules", "type": {"kind": "list", "element": {"kind": "record", "schema": "visionpro.logic.format.Rule", "version": 1, "fields": [{"id": "rule_id", "type": {"kind": "string"}}, {"id": "type", "type": {"kind": "enum", "schema": "visionpro.logic.format.Scalar", "version": 1, "members": [{"id": "Integer", "display_name": "Integer"}, {"id": "Real", "display_name": "Real"}, {"id": "String", "display_name": "String"}]}}, {"id": "list", "type": {"kind": "bool"}}, {"id": "optional", "type": {"kind": "bool"}}, {"id": "integer_constant", "type": {"kind": "optional", "element": {"kind": "int64"}}}, {"id": "real_constant", "type": {"kind": "optional", "element": {"kind": "float64"}}}, {"id": "text_constant", "type": {"kind": "optional", "element": {"kind": "string"}}}, {"id": "conversion", "type": {"kind": "string"}}, {"id": "width", "type": {"kind": "int64"}}, {"id": "precision", "type": {"kind": "optional", "element": {"kind": "int64"}}}, {"id": "selection", "type": {"kind": "string"}}, {"id": "array_separator", "type": {"kind": "string"}}, {"id": "string_split", "type": {"kind": "optional", "element": {"kind": "string"}}}]}}}]}},
+                    "value": [
+                      {
+                        "type": {"kind": "record", "schema": "visionpro.logic.format.Group", "version": 1, "fields": [{"id": "group_id", "type": {"kind": "string"}}, {"id": "name", "type": {"kind": "string"}}, {"id": "rules", "type": {"kind": "list", "element": {"kind": "record", "schema": "visionpro.logic.format.Rule", "version": 1, "fields": [{"id": "rule_id", "type": {"kind": "string"}}, {"id": "type", "type": {"kind": "enum", "schema": "visionpro.logic.format.Scalar", "version": 1, "members": [{"id": "Integer", "display_name": "Integer"}, {"id": "Real", "display_name": "Real"}, {"id": "String", "display_name": "String"}]}}, {"id": "list", "type": {"kind": "bool"}}, {"id": "optional", "type": {"kind": "bool"}}, {"id": "integer_constant", "type": {"kind": "optional", "element": {"kind": "int64"}}}, {"id": "real_constant", "type": {"kind": "optional", "element": {"kind": "float64"}}}, {"id": "text_constant", "type": {"kind": "optional", "element": {"kind": "string"}}}, {"id": "conversion", "type": {"kind": "string"}}, {"id": "width", "type": {"kind": "int64"}}, {"id": "precision", "type": {"kind": "optional", "element": {"kind": "int64"}}}, {"id": "selection", "type": {"kind": "string"}}, {"id": "array_separator", "type": {"kind": "string"}}, {"id": "string_split", "type": {"kind": "optional", "element": {"kind": "string"}}}]}}}]},
+                        "value": [
+                          {"id": "group_id", "value": {"type": {"kind": "string"}, "value": "appearance"}},
+                          {"id": "name", "value": {"type": {"kind": "string"}, "value": "外观分支"}},
+                          {
+                            "id": "rules",
+                            "value": {
+                              "type": {"kind": "list", "element": {"kind": "record", "schema": "visionpro.logic.format.Rule", "version": 1, "fields": [{"id": "rule_id", "type": {"kind": "string"}}, {"id": "type", "type": {"kind": "enum", "schema": "visionpro.logic.format.Scalar", "version": 1, "members": [{"id": "Integer", "display_name": "Integer"}, {"id": "Real", "display_name": "Real"}, {"id": "String", "display_name": "String"}]}}, {"id": "list", "type": {"kind": "bool"}}, {"id": "optional", "type": {"kind": "bool"}}, {"id": "integer_constant", "type": {"kind": "optional", "element": {"kind": "int64"}}}, {"id": "real_constant", "type": {"kind": "optional", "element": {"kind": "float64"}}}, {"id": "text_constant", "type": {"kind": "optional", "element": {"kind": "string"}}}, {"id": "conversion", "type": {"kind": "string"}}, {"id": "width", "type": {"kind": "int64"}}, {"id": "precision", "type": {"kind": "optional", "element": {"kind": "int64"}}}, {"id": "selection", "type": {"kind": "string"}}, {"id": "array_separator", "type": {"kind": "string"}}, {"id": "string_split", "type": {"kind": "optional", "element": {"kind": "string"}}}]}},
+                              "value": [
+                                {
+                                  "type": {"kind": "record", "schema": "visionpro.logic.format.Rule", "version": 1, "fields": [{"id": "rule_id", "type": {"kind": "string"}}, {"id": "type", "type": {"kind": "enum", "schema": "visionpro.logic.format.Scalar", "version": 1, "members": [{"id": "Integer", "display_name": "Integer"}, {"id": "Real", "display_name": "Real"}, {"id": "String", "display_name": "String"}]}}, {"id": "list", "type": {"kind": "bool"}}, {"id": "optional", "type": {"kind": "bool"}}, {"id": "integer_constant", "type": {"kind": "optional", "element": {"kind": "int64"}}}, {"id": "real_constant", "type": {"kind": "optional", "element": {"kind": "float64"}}}, {"id": "text_constant", "type": {"kind": "optional", "element": {"kind": "string"}}}, {"id": "conversion", "type": {"kind": "string"}}, {"id": "width", "type": {"kind": "int64"}}, {"id": "precision", "type": {"kind": "optional", "element": {"kind": "int64"}}}, {"id": "selection", "type": {"kind": "string"}}, {"id": "array_separator", "type": {"kind": "string"}}, {"id": "string_split", "type": {"kind": "optional", "element": {"kind": "string"}}}]},
+                                  "value": [
+                                    {"id": "rule_id", "value": {"type": {"kind": "string"}, "value": "prefix_a"}},
+                                    {
+                                      "id": "type",
+                                      "value": {
+                                        "type": {"kind": "enum", "schema": "visionpro.logic.format.Scalar", "version": 1, "members": [{"id": "Integer", "display_name": "Integer"}, {"id": "Real", "display_name": "Real"}, {"id": "String", "display_name": "String"}]},
+                                        "value": "String"
+                                      }
+                                    },
+                                    {"id": "list", "value": {"type": {"kind": "bool"}, "value": false}},
+                                    {"id": "optional", "value": {"type": {"kind": "bool"}, "value": false}},
+                                    {"id": "integer_constant", "value": {"type": {"kind": "optional", "element": {"kind": "int64"}}, "value": null}},
+                                    {"id": "real_constant", "value": {"type": {"kind": "optional", "element": {"kind": "float64"}}, "value": null}},
+                                    {
+                                      "id": "text_constant",
+                                      "value": {"type": {"kind": "optional", "element": {"kind": "string"}}, "value": {"type": {"kind": "string"}, "value": "A="}}
+                                    },
+                                    {"id": "conversion", "value": {"type": {"kind": "string"}, "value": "s"}},
+                                    {"id": "width", "value": {"type": {"kind": "int64"}, "value": "0"}},
+                                    {"id": "precision", "value": {"type": {"kind": "optional", "element": {"kind": "int64"}}, "value": null}},
+                                    {"id": "selection", "value": {"type": {"kind": "string"}, "value": "*"}},
+                                    {"id": "array_separator", "value": {"type": {"kind": "string"}, "value": ","}},
+                                    {"id": "string_split", "value": {"type": {"kind": "optional", "element": {"kind": "string"}}, "value": null}}
+                                  ]
+                                },
+                                {
+                                  "type": {"kind": "record", "schema": "visionpro.logic.format.Rule", "version": 1, "fields": [{"id": "rule_id", "type": {"kind": "string"}}, {"id": "type", "type": {"kind": "enum", "schema": "visionpro.logic.format.Scalar", "version": 1, "members": [{"id": "Integer", "display_name": "Integer"}, {"id": "Real", "display_name": "Real"}, {"id": "String", "display_name": "String"}]}}, {"id": "list", "type": {"kind": "bool"}}, {"id": "optional", "type": {"kind": "bool"}}, {"id": "integer_constant", "type": {"kind": "optional", "element": {"kind": "int64"}}}, {"id": "real_constant", "type": {"kind": "optional", "element": {"kind": "float64"}}}, {"id": "text_constant", "type": {"kind": "optional", "element": {"kind": "string"}}}, {"id": "conversion", "type": {"kind": "string"}}, {"id": "width", "type": {"kind": "int64"}}, {"id": "precision", "type": {"kind": "optional", "element": {"kind": "int64"}}}, {"id": "selection", "type": {"kind": "string"}}, {"id": "array_separator", "type": {"kind": "string"}}, {"id": "string_split", "type": {"kind": "optional", "element": {"kind": "string"}}}]},
+                                  "value": [
+                                    {"id": "rule_id", "value": {"type": {"kind": "string"}, "value": "appearance"}},
+                                    {
+                                      "id": "type",
+                                      "value": {
+                                        "type": {"kind": "enum", "schema": "visionpro.logic.format.Scalar", "version": 1, "members": [{"id": "Integer", "display_name": "Integer"}, {"id": "Real", "display_name": "Real"}, {"id": "String", "display_name": "String"}]},
+                                        "value": "String"
+                                      }
+                                    },
+                                    {"id": "list", "value": {"type": {"kind": "bool"}, "value": false}},
+                                    {"id": "optional", "value": {"type": {"kind": "bool"}, "value": false}},
+                                    {"id": "integer_constant", "value": {"type": {"kind": "optional", "element": {"kind": "int64"}}, "value": null}},
+                                    {"id": "real_constant", "value": {"type": {"kind": "optional", "element": {"kind": "float64"}}, "value": null}},
+                                    {"id": "text_constant", "value": {"type": {"kind": "optional", "element": {"kind": "string"}}, "value": null}},
+                                    {"id": "conversion", "value": {"type": {"kind": "string"}, "value": "s"}},
+                                    {"id": "width", "value": {"type": {"kind": "int64"}, "value": "0"}},
+                                    {"id": "precision", "value": {"type": {"kind": "optional", "element": {"kind": "int64"}}, "value": null}},
+                                    {"id": "selection", "value": {"type": {"kind": "string"}, "value": "*"}},
+                                    {"id": "array_separator", "value": {"type": {"kind": "string"}, "value": ","}},
+                                    {"id": "string_split", "value": {"type": {"kind": "optional", "element": {"kind": "string"}}, "value": null}}
+                                  ]
+                                }
+                              ]
+                            }
+                          }
+                        ]
+                      },
+                      {
+                        "type": {"kind": "record", "schema": "visionpro.logic.format.Group", "version": 1, "fields": [{"id": "group_id", "type": {"kind": "string"}}, {"id": "name", "type": {"kind": "string"}}, {"id": "rules", "type": {"kind": "list", "element": {"kind": "record", "schema": "visionpro.logic.format.Rule", "version": 1, "fields": [{"id": "rule_id", "type": {"kind": "string"}}, {"id": "type", "type": {"kind": "enum", "schema": "visionpro.logic.format.Scalar", "version": 1, "members": [{"id": "Integer", "display_name": "Integer"}, {"id": "Real", "display_name": "Real"}, {"id": "String", "display_name": "String"}]}}, {"id": "list", "type": {"kind": "bool"}}, {"id": "optional", "type": {"kind": "bool"}}, {"id": "integer_constant", "type": {"kind": "optional", "element": {"kind": "int64"}}}, {"id": "real_constant", "type": {"kind": "optional", "element": {"kind": "float64"}}}, {"id": "text_constant", "type": {"kind": "optional", "element": {"kind": "string"}}}, {"id": "conversion", "type": {"kind": "string"}}, {"id": "width", "type": {"kind": "int64"}}, {"id": "precision", "type": {"kind": "optional", "element": {"kind": "int64"}}}, {"id": "selection", "type": {"kind": "string"}}, {"id": "array_separator", "type": {"kind": "string"}}, {"id": "string_split", "type": {"kind": "optional", "element": {"kind": "string"}}}]}}}]},
+                        "value": [
+                          {"id": "group_id", "value": {"type": {"kind": "string"}, "value": "dimension"}},
+                          {"id": "name", "value": {"type": {"kind": "string"}, "value": "尺寸分支"}},
+                          {
+                            "id": "rules",
+                            "value": {
+                              "type": {"kind": "list", "element": {"kind": "record", "schema": "visionpro.logic.format.Rule", "version": 1, "fields": [{"id": "rule_id", "type": {"kind": "string"}}, {"id": "type", "type": {"kind": "enum", "schema": "visionpro.logic.format.Scalar", "version": 1, "members": [{"id": "Integer", "display_name": "Integer"}, {"id": "Real", "display_name": "Real"}, {"id": "String", "display_name": "String"}]}}, {"id": "list", "type": {"kind": "bool"}}, {"id": "optional", "type": {"kind": "bool"}}, {"id": "integer_constant", "type": {"kind": "optional", "element": {"kind": "int64"}}}, {"id": "real_constant", "type": {"kind": "optional", "element": {"kind": "float64"}}}, {"id": "text_constant", "type": {"kind": "optional", "element": {"kind": "string"}}}, {"id": "conversion", "type": {"kind": "string"}}, {"id": "width", "type": {"kind": "int64"}}, {"id": "precision", "type": {"kind": "optional", "element": {"kind": "int64"}}}, {"id": "selection", "type": {"kind": "string"}}, {"id": "array_separator", "type": {"kind": "string"}}, {"id": "string_split", "type": {"kind": "optional", "element": {"kind": "string"}}}]}},
+                              "value": [
+                                {
+                                  "type": {"kind": "record", "schema": "visionpro.logic.format.Rule", "version": 1, "fields": [{"id": "rule_id", "type": {"kind": "string"}}, {"id": "type", "type": {"kind": "enum", "schema": "visionpro.logic.format.Scalar", "version": 1, "members": [{"id": "Integer", "display_name": "Integer"}, {"id": "Real", "display_name": "Real"}, {"id": "String", "display_name": "String"}]}}, {"id": "list", "type": {"kind": "bool"}}, {"id": "optional", "type": {"kind": "bool"}}, {"id": "integer_constant", "type": {"kind": "optional", "element": {"kind": "int64"}}}, {"id": "real_constant", "type": {"kind": "optional", "element": {"kind": "float64"}}}, {"id": "text_constant", "type": {"kind": "optional", "element": {"kind": "string"}}}, {"id": "conversion", "type": {"kind": "string"}}, {"id": "width", "type": {"kind": "int64"}}, {"id": "precision", "type": {"kind": "optional", "element": {"kind": "int64"}}}, {"id": "selection", "type": {"kind": "string"}}, {"id": "array_separator", "type": {"kind": "string"}}, {"id": "string_split", "type": {"kind": "optional", "element": {"kind": "string"}}}]},
+                                  "value": [
+                                    {"id": "rule_id", "value": {"type": {"kind": "string"}, "value": "prefix_b"}},
+                                    {
+                                      "id": "type",
+                                      "value": {
+                                        "type": {"kind": "enum", "schema": "visionpro.logic.format.Scalar", "version": 1, "members": [{"id": "Integer", "display_name": "Integer"}, {"id": "Real", "display_name": "Real"}, {"id": "String", "display_name": "String"}]},
+                                        "value": "String"
+                                      }
+                                    },
+                                    {"id": "list", "value": {"type": {"kind": "bool"}, "value": false}},
+                                    {"id": "optional", "value": {"type": {"kind": "bool"}, "value": false}},
+                                    {"id": "integer_constant", "value": {"type": {"kind": "optional", "element": {"kind": "int64"}}, "value": null}},
+                                    {"id": "real_constant", "value": {"type": {"kind": "optional", "element": {"kind": "float64"}}, "value": null}},
+                                    {
+                                      "id": "text_constant",
+                                      "value": {"type": {"kind": "optional", "element": {"kind": "string"}}, "value": {"type": {"kind": "string"}, "value": "B="}}
+                                    },
+                                    {"id": "conversion", "value": {"type": {"kind": "string"}, "value": "s"}},
+                                    {"id": "width", "value": {"type": {"kind": "int64"}, "value": "0"}},
+                                    {"id": "precision", "value": {"type": {"kind": "optional", "element": {"kind": "int64"}}, "value": null}},
+                                    {"id": "selection", "value": {"type": {"kind": "string"}, "value": "*"}},
+                                    {"id": "array_separator", "value": {"type": {"kind": "string"}, "value": ","}},
+                                    {"id": "string_split", "value": {"type": {"kind": "optional", "element": {"kind": "string"}}, "value": null}}
+                                  ]
+                                },
+                                {
+                                  "type": {"kind": "record", "schema": "visionpro.logic.format.Rule", "version": 1, "fields": [{"id": "rule_id", "type": {"kind": "string"}}, {"id": "type", "type": {"kind": "enum", "schema": "visionpro.logic.format.Scalar", "version": 1, "members": [{"id": "Integer", "display_name": "Integer"}, {"id": "Real", "display_name": "Real"}, {"id": "String", "display_name": "String"}]}}, {"id": "list", "type": {"kind": "bool"}}, {"id": "optional", "type": {"kind": "bool"}}, {"id": "integer_constant", "type": {"kind": "optional", "element": {"kind": "int64"}}}, {"id": "real_constant", "type": {"kind": "optional", "element": {"kind": "float64"}}}, {"id": "text_constant", "type": {"kind": "optional", "element": {"kind": "string"}}}, {"id": "conversion", "type": {"kind": "string"}}, {"id": "width", "type": {"kind": "int64"}}, {"id": "precision", "type": {"kind": "optional", "element": {"kind": "int64"}}}, {"id": "selection", "type": {"kind": "string"}}, {"id": "array_separator", "type": {"kind": "string"}}, {"id": "string_split", "type": {"kind": "optional", "element": {"kind": "string"}}}]},
+                                  "value": [
+                                    {"id": "rule_id", "value": {"type": {"kind": "string"}, "value": "dimension"}},
+                                    {
+                                      "id": "type",
+                                      "value": {
+                                        "type": {"kind": "enum", "schema": "visionpro.logic.format.Scalar", "version": 1, "members": [{"id": "Integer", "display_name": "Integer"}, {"id": "Real", "display_name": "Real"}, {"id": "String", "display_name": "String"}]},
+                                        "value": "String"
+                                      }
+                                    },
+                                    {"id": "list", "value": {"type": {"kind": "bool"}, "value": false}},
+                                    {"id": "optional", "value": {"type": {"kind": "bool"}, "value": false}},
+                                    {"id": "integer_constant", "value": {"type": {"kind": "optional", "element": {"kind": "int64"}}, "value": null}},
+                                    {"id": "real_constant", "value": {"type": {"kind": "optional", "element": {"kind": "float64"}}, "value": null}},
+                                    {"id": "text_constant", "value": {"type": {"kind": "optional", "element": {"kind": "string"}}, "value": null}},
+                                    {"id": "conversion", "value": {"type": {"kind": "string"}, "value": "s"}},
+                                    {"id": "width", "value": {"type": {"kind": "int64"}, "value": "0"}},
+                                    {"id": "precision", "value": {"type": {"kind": "optional", "element": {"kind": "int64"}}, "value": null}},
+                                    {"id": "selection", "value": {"type": {"kind": "string"}, "value": "*"}},
+                                    {"id": "array_separator", "value": {"type": {"kind": "string"}, "value": ","}},
+                                    {"id": "string_split", "value": {"type": {"kind": "optional", "element": {"kind": "string"}}, "value": null}}
+                                  ]
+                                }
+                              ]
+                            }
+                          }
+                        ]
+                      }
+                    ]
                   }
                 }
               ],
@@ -2010,36 +2543,67 @@
               "accepted_absence": []
             },
             {
-              "target": {
-                "kind": "parameter",
-                "id": "mode"
-              },
+              "target": {"kind": "parameter", "id": "format_combine"},
+              "sources": [{"kind": "constant", "value": {"type": {"kind": "bool"}, "value": true}}],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {"kind": "parameter", "id": "group_separator"},
+              "sources": [{"kind": "constant", "value": {"type": {"kind": "string"}, "value": ";"}}],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {"kind": "parameter", "id": "terminator"},
               "sources": [
                 {
                   "kind": "constant",
                   "value": {
-                    "type": {
-                      "kind": "enum",
-                      "members": [
-                        {
-                          "display_name": "PerRun",
-                          "id": "PerRun"
-                        },
-                        {
-                          "display_name": "Session",
-                          "id": "Session"
-                        }
-                      ],
-                      "schema": "visionpro.calc.int64_accumulate.mode",
-                      "version": 1
-                    },
-                    "value": "Session"
+                    "type": {"kind": "enum", "schema": "visionpro.logic.format.Terminator", "version": 1, "members": [{"id": "None", "display_name": "None"}, {"id": "CR", "display_name": "CR"}, {"id": "LF", "display_name": "LF"}, {"id": "CRLF", "display_name": "CRLF"}]},
+                    "value": "None"
                   }
                 }
               ],
               "cardinality": "single_source",
               "conversion": "exact",
               "accepted_absence": []
+            },
+            {
+              "target": {"kind": "input", "id": "appearance"},
+              "sources": [
+                {
+                  "kind": "run_output",
+                  "value": {
+                    "workflow": "8b440f4a-8171-4909-ad77-000000000300",
+                    "node": "8b440f4a-8171-4909-ad77-000000000302",
+                    "output": {"kind": "port", "id": "text"},
+                    "selector": []
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "wrap_optional",
+              "accepted_absence": ["not_selected"]
+            },
+            {
+              "target": {"kind": "input", "id": "dimension"},
+              "sources": [
+                {
+                  "kind": "run_output",
+                  "value": {
+                    "workflow": "8b440f4a-8171-4909-ad77-000000000300",
+                    "node": "8b440f4a-8171-4909-ad77-000000000303",
+                    "output": {"kind": "port", "id": "text"},
+                    "selector": []
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "wrap_optional",
+              "accepted_absence": ["not_selected"]
             }
           ],
           "resources": []

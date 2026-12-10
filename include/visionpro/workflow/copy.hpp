@@ -17,10 +17,13 @@ struct IdentityRemap {
     std::map<core::VariableId, core::VariableId> variables;
     std::map<core::QueueId, core::QueueId> queues;
     std::map<core::RegionId, core::RegionId> regions;
+    std::map<core::SendDefinitionId, core::SendDefinitionId> send_definitions;
+    std::map<core::CommunicationEventId, core::CommunicationEventId> communication_events;
+    std::map<core::CommunicationSignalId, core::CommunicationSignalId> communication_signals;
 };
 struct ControlExportReference { core::WorkflowId workflow; ControlOutputMapping mapping; };
 using ExternalCopyReference = std::variant<OutputReference, ScopedInputReference,
-    core::ResourceReference, GlobalReference, Containment, ControlExportReference, core::QueueId>;
+    core::ResourceReference, GlobalReference, Containment, ControlExportReference, core::QueueId, core::SendDefinitionId>;
 struct PreservedReference {
     // Source node identity when applicable; other references retain their own
     // structured location (for example Containment carries its original child).

@@ -1,6 +1,7 @@
 #include <visionpro/core/id_factory.hpp>
 #include <visionpro/core/schema_id_factory.hpp>
 #include <visionpro/infrastructure/solution_file.hpp>
+#include <visionpro/infrastructure/solution_devices.hpp>
 #include <visionpro/workflow/execution_plan.hpp>
 
 #include <algorithm>
@@ -411,12 +412,31 @@ void publication()
     auto model = fixture.model(ResourceFixtures::ExternalFiles);
     // Both selected workflows use the same resource ID from their own captures.
     model.workflows[0].nodes.back().resources.front().resource.id = id<ResourceId>('2');
+    const ResourceDefinition camera{id<ResourceId>('9'), "Inspection camera", ResourceKind::Device,
+        DeviceResource{key<SchemaId>("visionpro.camera.simulated"), take(camera_device_config("SIM-001"))}};
+    model.resources.push_back(camera);
     take(write_new_solution(fixture.package, model));
     const auto manifest = fixture.package / solution_manifest_name;
     const auto original = read(manifest);
     const auto source = take(load_solution(fixture.package, fixture.registry, fixture.roots));
     auto session = take(WorkflowSession::create(fixture.registry));
     const auto base = take(activate_solution(*session, source));
+    const auto manager = [](WorkflowSession& session, const ConfigSnapshot& capture) {
+        const auto files = std::dynamic_pointer_cast<const FileResourceProvider>(take(session.resource_provider(capture)));
+        check(static_cast<bool>(files), "A published file-backed capture exposes its own resource view.");
+        return files->device_manager();
+    };
+    const auto devices = manager(*session, base);
+    const auto simulator = simulated_camera();
+    take(devices->connect(camera));
+    const auto connected = simulator->connection_counts();
+    {
+        auto second_session = take(WorkflowSession::create(fixture.registry));
+        const auto other = take(activate_solution(*second_session, source));
+        check(manager(*second_session, other) != devices, "Two sessions opened from the same document have independent device managers.");
+        take(second_session->close());
+        check(devices->status(camera).phase == DevicePhase::Connected, "Closing an independent session leaves this camera connected.");
+    }
 
     auto draft = source.solution();
     draft.name = "Edited file-backed draft";
@@ -450,11 +470,13 @@ void publication()
     check(read(manifest) == original, "Publishing the draft leaves the manifest bytes intact.");
 
     const auto& active = current.request().snapshot();
+    check(manager(*session, active) == devices, "Republishing a file-backed draft retains the live solution device manager.");
     const int before = *fixture.calls;
     check(std::holds_alternative<RunRejected>(publish_solution_run(*session, base, source, draft, run)),
         "Preparation for a stale base cannot publish again.");
     auto missing = draft;
     std::get<ExternalFileResource>(missing.resources[1].location).path.path = "missing.bin";
+    std::get<DeviceResource>(missing.resources.back().location).configuration = take(camera_device_config("SIM-OTHER"));
     const auto refused = publish_solution_run(*session, active, source, missing, run);
     rejected_run(refused, ErrorCode::ResourceNotFound, "A missing file in the chosen workflow prevents admission.");
     check(std::get<RunRejected>(refused).diagnostic.location.resource == id<ResourceId>('2'),
@@ -467,6 +489,12 @@ void publication()
         "Refused drafts start no tools and preserve the previously published capture.");
     output_is(session->submit(request(active, '2')), 'n');
     check(read(manifest) == original, "Failed drafts and resubmission preserve the on-disk revision.");
+    const auto after = simulator->connection_counts();
+    check(devices->status(camera).phase == DevicePhase::Connected && connected.opens == after.opens && connected.closes == after.closes,
+        "A stale publication or rejected device change never disconnects or reopens the active camera.");
+    take(session->close());
+    check(simulator->connection_counts().closes == connected.closes + 1,
+        "Closing the owning session releases the physical camera even while the previous capture is retained.");
 }
 
 void diagnostics(ResourceFixtures files)

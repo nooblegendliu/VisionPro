@@ -395,8 +395,8 @@ ctest --test-dir <实际构建目录> -N
 
 | 样例 | 操作 | 核对结果 |
 |---|---|---|
-| [五路检测](../samples/s6-inspection/solution.json) | 运行五路检测流程，选中 `Judge lane 5`。将 `maximum` 从 40 改为 50 后再运行，点回第一轮。 | 两轮实测 B 均为 50，来源均为 `Measure lane 5`。第一轮范围 [10,40]、NG，第二轮 [10,50]、OK。回看第一轮应恢复其 ROI、范围和判定。 |
-| [方案 A→B](../samples/f3-solution-graph/solution.json) | 用 `run-solution` 将入口 A 的 `index` 依次设为 0、1、2，检查 B 的输入 `fifth` 和子运行记录。 | 前两次 B 各启动一次，分别收到 A 的 `area=6`、`area=9`，走合格、不合格后继。第三次 A 报 `IndexOutOfRange`，CLI 非零退出，B 的启动次数为 0。 |
+| [五路检测](https://github.com/nooblegendliu/VisionPro/blob/d3d1ab2153f59d96343a15327b01f2d4dc7d6f89/samples/s6-inspection/solution.json) | 运行五路检测流程，选中 `Judge lane 5`。将 `maximum` 从 40 改为 50 后再运行，点回第一轮。 | 两轮实测 B 均为 50，来源均为 `Measure lane 5`。第一轮范围 [10,40]、NG，第二轮 [10,50]、OK。回看第一轮应恢复其 ROI、范围和判定。 |
+| [方案 A→B](https://github.com/nooblegendliu/VisionPro/blob/d3d1ab2153f59d96343a15327b01f2d4dc7d6f89/samples/f3-solution-graph/solution.json) | 用 `run-solution` 将入口 A 的 `index` 依次设为 0、1、2，检查 B 的输入 `fifth` 和子运行记录。 | 前两次 B 各启动一次，分别收到 A 的 `area=6`、`area=9`，走合格、不合格后继。第三次 A 报 `IndexOutOfRange`，CLI 非零退出，B 的启动次数为 0。 |
 
 五路检测的桌面与 CLI 对照步骤见[开发说明 §10.9](development.md#109-s69-工件定位五路测量与类别图)，A→B 的入口 ID 和命令见[开发说明 §1](development.md#1-当前阶段)。缺少 Qt 或 OpenCV 时，先跑可用的 A→B CLI 用例，并记录视觉链所缺的依赖。
 

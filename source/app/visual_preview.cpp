@@ -51,7 +51,6 @@ template<class Target> const BindingSource* single_source(const Node& node, std:
 
 bool is_local_image_source(const Node& node)
 {
-    if (is_tool(node, "visionpro.image.read_file")) { return true; }
     if (!is_tool(node, "visionpro.image.source")) { return false; }
     const auto source = single_source<ParameterId>(node, "source_type");
     if (!source) {
@@ -102,7 +101,7 @@ Result<NodeId> image_reader(const Solution& solution, const Workflow& flow, cons
     const Node* consumer = &target;
     std::set<NodeId> visited{consumer->id};
     for (;;) {
-        const auto* input = single_source<InputId>(*consumer, is_tool(*consumer, "visionpro.image.blob") ? "binary" : "image");
+        const auto* input = single_source<InputId>(*consumer, "image");
         const auto* reference = input ? std::get_if<OutputReference>(input) : nullptr;
         const auto* port = reference ? std::get_if<OutputId>(&reference->output) : nullptr;
         if (!port || !reference->selector.empty()) { break; }

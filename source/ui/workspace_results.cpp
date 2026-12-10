@@ -76,7 +76,7 @@ std::span<const OutputDescriptor> declarations(const Node* node, const ToolDescr
 
 bool image_type(const DataType& type)
 {
-    return type.kind() == TypeKind::Image || type.kind() == TypeKind::RasterMask || type == class_map_type();
+    return type.kind() == TypeKind::Image || type.kind() == TypeKind::RasterMask;
 }
 
 QString absence(OutputAbsenceReason reason)
@@ -97,10 +97,6 @@ const ImageHandle* image_pixels(const DataValue& value)
 {
     if (const auto* image = value.as_image()) { return &image->image; }
     if (const auto* mask = value.as_raster_mask()) { return &mask->pixels; }
-    if (value.type() == class_map_type()) {
-        static const auto pixels = std::get<FieldId>(SchemaIdFactory::parse<FieldId>("pixels"));
-        return &value.field(pixels)->as_image()->image;
-    }
     return nullptr;
 }
 

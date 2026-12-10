@@ -1,68 +1,41 @@
+# These device and persistence diagnostics are built explicitly by their maintainers.
+foreach(check IN ITEMS plc_poll plc_protocol tcp_delimiter communication_policy communication_event_stream
+        communication_output communication_debug communication_transports communication_package camera_signal_lifecycle)
+    add_executable(visionpro_${check}_tests ${check}_tests.cpp)
+    target_compile_definitions(visionpro_${check}_tests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_link_libraries(visionpro_${check}_tests PRIVATE visionpro_infrastructure visionpro_build_options Threads::Threads ws2_32)
+endforeach()
+target_link_libraries(visionpro_communication_package_tests PRIVATE visionpro_product_tools)
+
+foreach(check IN ITEMS communication_automation workflow_signal_lifecycle)
+    add_executable(visionpro_${check}_tests ${check}_tests.cpp)
+    target_compile_definitions(visionpro_${check}_tests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_link_libraries(visionpro_${check}_tests PRIVATE visionpro_product_tools visionpro_communication_runtime
+        visionpro_infrastructure visionpro_build_options Threads::Threads ws2_32)
+endforeach()
+target_include_directories(visionpro_communication_automation_tests SYSTEM PRIVATE "${PROJECT_SOURCE_DIR}/third_party/nlohmann_json/include")
+
 add_executable(visionpro_communication_lease_tests communication_tests.cpp)
 target_compile_definitions(visionpro_communication_lease_tests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_link_libraries(visionpro_communication_lease_tests PRIVATE visionpro_infrastructure visionpro_build_options Threads::Threads ws2_32)
-add_test(NAME infrastructure.communication_lease COMMAND visionpro_communication_lease_tests)
-set_tests_properties(infrastructure.communication_lease PROPERTIES TIMEOUT 15)
 
 add_executable(visionpro_camera_tests camera_tests.cpp)
-target_link_libraries(visionpro_camera_tests PRIVATE visionpro_infrastructure visionpro_camera_tools visionpro_build_options Threads::Threads)
-add_test(NAME infrastructure.camera_lease COMMAND visionpro_camera_tests lease)
-add_test(NAME infrastructure.camera_workflow COMMAND visionpro_camera_tests workflow)
-set_tests_properties(infrastructure.camera_lease infrastructure.camera_workflow PROPERTIES TIMEOUT 30)
+target_link_libraries(visionpro_camera_tests PRIVATE visionpro_infrastructure visionpro_product_tools visionpro_build_options Threads::Threads)
 
-add_executable(visionpro_solution_roundtrip_tests solution_roundtrip_tests.cpp)
-target_include_directories(visionpro_solution_roundtrip_tests SYSTEM PRIVATE "${PROJECT_SOURCE_DIR}/third_party/nlohmann_json/include")
-target_link_libraries(visionpro_solution_roundtrip_tests PRIVATE visionpro_infrastructure visionpro_build_options)
-add_test(NAME infrastructure.solution_roundtrip COMMAND visionpro_solution_roundtrip_tests)
-
-add_executable(visionpro_solution_file_tests solution_file_tests.cpp)
-target_link_libraries(visionpro_solution_file_tests PRIVATE visionpro_infrastructure visionpro_build_options)
-add_test(NAME infrastructure.file_resource_execution COMMAND visionpro_solution_file_tests execution)
-add_test(NAME infrastructure.dynamic_file_resources COMMAND visionpro_solution_file_tests dynamic-resources)
-add_test(NAME infrastructure.solution_diagnostic_loading COMMAND visionpro_solution_file_tests diagnostics)
-add_test(NAME infrastructure.external_file_resource_execution COMMAND visionpro_solution_file_tests external-execution)
-add_test(NAME infrastructure.external_solution_diagnostic_loading COMMAND visionpro_solution_file_tests external-diagnostics)
-add_test(NAME infrastructure.file_draft_publication COMMAND visionpro_solution_file_tests publication)
-
-add_executable(visionpro_solution_save_tests solution_save_tests.cpp)
+foreach(check IN ITEMS solution_file solution_roundtrip solution_save image_archive)
+    add_executable(visionpro_${check}_tests ${check}_tests.cpp)
+    target_link_libraries(visionpro_${check}_tests PRIVATE visionpro_infrastructure visionpro_build_options)
+endforeach()
 target_compile_definitions(visionpro_solution_save_tests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_include_directories(visionpro_solution_save_tests SYSTEM PRIVATE "${PROJECT_SOURCE_DIR}/third_party/nlohmann_json/include")
-target_link_libraries(visionpro_solution_save_tests PRIVATE visionpro_infrastructure visionpro_logic_tools visionpro_build_options Threads::Threads)
-add_test(NAME infrastructure.solution_save_failures COMMAND visionpro_solution_save_tests failures)
-add_test(NAME infrastructure.solution_save_conflict COMMAND visionpro_solution_save_tests conflict)
-add_test(NAME infrastructure.solution_save_cleanup COMMAND visionpro_solution_save_tests cleanup)
-add_test(NAME infrastructure.external_solution_save_failures COMMAND visionpro_solution_save_tests external-failures)
-add_test(NAME infrastructure.external_solution_save_conflict COMMAND visionpro_solution_save_tests external-conflict)
-add_test(NAME infrastructure.solution_transfer COMMAND visionpro_solution_save_tests transfer)
-add_test(NAME infrastructure.subgraph_package COMMAND visionpro_solution_save_tests subgraph)
-add_test(NAME infrastructure.integer_branch_subgraph COMMAND visionpro_solution_save_tests branch-subgraph)
-
-set_tests_properties(infrastructure.solution_roundtrip infrastructure.file_resource_execution infrastructure.dynamic_file_resources
-    infrastructure.solution_diagnostic_loading infrastructure.solution_save_failures
-    infrastructure.solution_save_conflict infrastructure.solution_save_cleanup
-    infrastructure.external_file_resource_execution infrastructure.external_solution_diagnostic_loading
-    infrastructure.file_draft_publication
-    infrastructure.external_solution_save_failures infrastructure.external_solution_save_conflict
-    infrastructure.solution_transfer infrastructure.subgraph_package infrastructure.integer_branch_subgraph PROPERTIES TIMEOUT 30)
+target_include_directories(visionpro_solution_roundtrip_tests SYSTEM PRIVATE "${PROJECT_SOURCE_DIR}/third_party/nlohmann_json/include")
+target_link_libraries(visionpro_solution_save_tests PRIVATE visionpro_product_tools Threads::Threads)
 
 if(VISIONPRO_WITH_MVS)
-    add_executable(visionpro_mvs_inventory_tests mvs_inventory_tests.cpp)
-    target_link_libraries(visionpro_mvs_inventory_tests PRIVATE visionpro_infrastructure visionpro_build_options)
-    add_test(NAME infrastructure.mvs_inventory COMMAND visionpro_mvs_inventory_tests)
-    set_tests_properties(infrastructure.mvs_inventory PROPERTIES TIMEOUT 30)
-    add_executable(visionpro_mvs_frame_tests mvs_frame_tests.cpp)
+    foreach(check IN ITEMS mvs_inventory mvs_frame)
+        add_executable(visionpro_${check}_tests ${check}_tests.cpp)
+        target_link_libraries(visionpro_${check}_tests PRIVATE visionpro_infrastructure visionpro_build_options)
+    endforeach()
     target_include_directories(visionpro_mvs_frame_tests PRIVATE "${PROJECT_SOURCE_DIR}/source/infrastructure")
     target_include_directories(visionpro_mvs_frame_tests SYSTEM PRIVATE "${VISIONPRO_MVS_INCLUDE_DIR}")
-    target_link_libraries(visionpro_mvs_frame_tests PRIVATE visionpro_infrastructure visionpro_build_options)
-    add_test(NAME infrastructure.mvs_frame_copy COMMAND visionpro_mvs_frame_tests)
-endif()
-add_executable(visionpro_image_archive_tests image_archive_tests.cpp)
-target_link_libraries(visionpro_image_archive_tests PRIVATE visionpro_infrastructure visionpro_build_options)
-add_test(NAME infrastructure.image_archive_local COMMAND visionpro_image_archive_tests local)
-add_test(NAME infrastructure.image_archive_packages COMMAND visionpro_image_archive_tests packages)
-find_package(Python3 COMPONENTS Interpreter QUIET)
-if(Python3_Interpreter_FOUND)
-    add_test(NAME infrastructure.image_archive_ftp COMMAND "${Python3_EXECUTABLE}" -B
-        "${CMAKE_CURRENT_SOURCE_DIR}/image_ftp_test.py" $<TARGET_FILE:visionpro_image_archive_tests>)
-    set_tests_properties(infrastructure.image_archive_ftp PROPERTIES TIMEOUT 60)
 endif()

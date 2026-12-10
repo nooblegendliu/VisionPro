@@ -1,5 +1,9 @@
+#include <visionpro/infrastructure/device_migration.hpp>
+#include <visionpro/infrastructure/communication.hpp>
+#include <visionpro/infrastructure/camera.hpp>
 #include "windows_path.hpp"
 #include <visionpro/infrastructure/solution_file.hpp>
+#include <visionpro/infrastructure/solution_devices.hpp>
 #include <visionpro/core/runtime_id_factory.hpp>
 #include <visionpro/workflow/validation.hpp>
 
@@ -28,6 +32,44 @@ Diagnostic unknown_content(const SolutionDocument& document)
 {
     return error(ErrorCode::UnsupportedSolutionContent,
         "The loaded solution contains unknown manifest fields.", document.solution().id);
+}
+
+// Work on the captured legacy manifest so nested typed resource constants, bindings and
+// camera/communication rule references all keep their original revision and other fields.
+bool merge_identical_devices(detail::Json& manifest,const Solution& model,std::vector<Diagnostic>& notes)
+{
+    std::map<std::string,std::string> aliases;
+    for(auto it=model.resources.begin();it!=model.resources.end();++it) {
+        const auto* device=std::get_if<DeviceResource>(&it->location);
+        if(!device || (!is_communication_adapter(device->adapter) && !device->adapter.text().starts_with("visionpro.camera.")) ||
+           device->adapter.text()=="visionpro.controller.simulated") continue;
+        const auto match=std::find_if(model.resources.begin(),it,[&](const ResourceDefinition& other){
+            return other.id!=it->id && other.kind==it->kind && other.location==it->location;
+        });
+        if(match==it) continue;
+        aliases.emplace(it->id.to_string(),match->id.to_string());
+        notes.push_back({ErrorCode::InvalidResource,Severity::Info,{},"合并相同设备「"+it->name+"」到「"+match->name+"」，引用改用 "+match->id.to_string()+"。"});
+    }
+    if(aliases.empty()) return false;
+    auto& catalog=manifest.at("resources");
+    catalog.erase(std::remove_if(catalog.begin(),catalog.end(),[&](const auto& entry) {
+        return aliases.contains(entry.at("id").template get<std::string>());
+    }),catalog.end());
+    const auto rebind=[&](detail::Json& value) {
+        if(const auto* key=value.get_ptr<const std::string*>()) {
+            const auto it=aliases.find(*key);
+            if(it!=aliases.end()) value=it->second;
+        }
+    };
+    const auto visit=[&](auto&& self,detail::Json& item)->void {
+        if(item.is_object()) {
+            if(item.contains("kind") && item["kind"]=="device" && item.contains("revision") && item.contains("id")) rebind(item["id"]);
+            for(const auto key:{"device","camera"}) if(item.contains(key)) rebind(item[key]);
+        }
+        if(item.is_array() || item.is_object()) for(auto& child:item) self(self,child);
+    };
+    visit(visit,manifest);
+    return true;
 }
 
 void diagnose_tool_support(const Solution& solution, const ToolRegistry& registry, std::vector<Diagnostic>& diagnostics)
@@ -102,17 +144,46 @@ core::Result<SolutionDocument> load_solution(const fs::path& directory, const To
         auto bytes = detail::read_manifest(manifest);
         if (auto* failure = std::get_if<Diagnostic>(&bytes)) { return std::move(*failure); }
         auto& text = std::get<std::string>(bytes);
-        const auto json = detail::parse_manifest(text);
+        auto json = detail::parse_manifest(text);
         std::vector<Diagnostic> diagnostics;
         auto solution = detail::decode_solution(detail::Reader{json, diagnostics});
-        const bool complete = diagnostics.empty();
+        const bool complete = std::ranges::all_of(diagnostics,[](const auto& item){return item.severity==Severity::Info;});
+        const bool offline_devices=has_solution_devices(solution) && !json.contains("device_format_version");
+        if(offline_devices) {
+            std::vector<Diagnostic> merged;
+            if(complete && merge_identical_devices(json,solution,merged)) {
+                diagnostics.clear();
+                solution=detail::decode_solution(detail::Reader{json,diagnostics});
+                diagnostics.insert(diagnostics.end(),merged.begin(),merged.end());
+            }
+            // Older TCP send nodes always added a length header, independently of the receive delimiter.
+            for(const auto& flow:solution.workflows) for(const auto& node:flow.nodes) {
+                const auto* tool=std::get_if<ToolConfiguration>(&node.configuration);
+                if(!tool || tool->type.text()!="visionpro.tcp.send") continue;
+                for(const auto& binding:node.resources) {
+                    if(binding.slot.text()!="endpoint") continue;
+                    const auto id=binding.resource.id;
+                    if(std::ranges::find(solution.pending_tcp_send_review,id)==solution.pending_tcp_send_review.end())
+                        solution.pending_tcp_send_review.push_back(id);
+                }
+            }
+            DeviceMigrationReport report;
+            for(auto& resource:solution.resources) migrate_plc_read_order(resource,report);
+            migrate_camera_devices(solution,report);
+            migrate_plc_devices(solution,report);
+            migrate_device_sends(solution,report);
+            review_device_settings(solution,report);
+            for(const auto& item:report.applied) diagnostics.push_back({ErrorCode::InvalidResource,Severity::Info,{},item.source+"："+item.detail});
+            for(const auto& item:report.conflicts) diagnostics.push_back({ErrorCode::InvalidResource,Severity::Error,{},item.source+"："+item.detail});
+            diagnostics.push_back({ErrorCode::InvalidResource,Severity::Info,{},"设备配置已作为离线迁移草稿打开。确认后保存新版方案。"});
+        }
         detail::migrate_persisted_tools(solution, &registry);
         auto diagnosed = diagnose_solution(solution, registry.descriptors());
         if (auto* failure = std::get_if<Diagnostic>(&diagnosed)) { return std::move(*failure); }
         const auto& edit = std::get<std::vector<Diagnostic>>(diagnosed);
         diagnostics.insert(diagnostics.end(), edit.begin(), edit.end());
         diagnose_tool_support(solution, registry, diagnostics);
-        auto resolved = FileResourceProvider::create(solution, base, roots);
+        auto resolved = FileResourceProvider::create(solution, base, roots, {}, {}, true);
         if (auto* failure = std::get_if<Diagnostic>(&resolved)) { return std::move(*failure); }
         auto provider = std::get<std::shared_ptr<FileResourceProvider>>(std::move(resolved));
         const auto resource_diagnostics = provider->diagnostics();
@@ -127,7 +198,7 @@ core::Result<SolutionDocument> load_solution(const fs::path& directory, const To
             return error(ErrorCode::SolutionSaveConflict, "The manifest changed while its resources were being loaded.", solution.id);
         }
         return SolutionDocument{std::move(solution), std::move(base), std::move(diagnostics), complete, std::move(provider),
-            std::move(text), roots};
+            std::move(text), roots, offline_devices};
     } catch (detail::CodecError& failure) {
         return std::move(failure.diagnostic);
     } catch (const detail::Json::parse_error& failure) {
@@ -180,6 +251,24 @@ core::Result<std::monostate> write_new_solution(const fs::path& directory, const
     return write_new_solution(directory, edited);
 }
 
+core::Result<SolutionDocument> load_communication_switch(const fs::path& current_directory,
+    const fs::path& target, const ToolRegistry& registry, std::span<const NamedResourceRoot> roots)
+{
+    if (target.empty() || (!target.is_absolute() && !current_directory.is_absolute())) {
+        return error(ErrorCode::InvalidPath,"相对切换路径需要当前方案已保存的目录。");
+    }
+    auto directory=current_directory/target;
+    if (directory.filename()==solution_manifest_name) { directory=directory.parent_path(); }
+    auto loaded=load_solution(directory,registry,roots);
+    if (auto* doc=std::get_if<SolutionDocument>(&loaded)) {
+        if (!doc->can_save()) { return unknown_content(*doc); }
+        const auto issues=doc->diagnostics();
+        const auto issue=std::ranges::find(issues,Severity::Error,&Diagnostic::severity);
+        if (issue!=issues.end()) { return *issue; }
+    }
+    return loaded;
+}
+
 core::Result<SolutionDocument> reload_saved_solution(const fs::path& directory,
     const Solution& saved, const ToolRegistry& registry, std::span<const NamedResourceRoot> roots)
 {
@@ -202,18 +291,27 @@ core::Result<LoadedSolutionExecution> open_solution_execution(const SolutionDocu
     const ToolRegistry& registry, WorkflowEngineOptions options)
 {
     if (!document.can_save()) { return unknown_content(document); }
-    auto created = WorkflowEngine::create(registry, document.resources_, options);
+    if(auto valid=validate_device_design(document.solution()); auto* issue=std::get_if<Diagnostic>(&valid)) return *issue;
+    if(document.offline_device_draft()) return error(ErrorCode::InvalidResource,"请先保存已确认的设备迁移草稿。",document.solution().id);
+    // A document owns immutable file provenance and its archive writer. Two
+    // execution sessions opened from that same document must not share devices.
+    auto provider = document.resources_->with_devices(std::make_shared<SolutionDevices>());
+    auto created = WorkflowEngine::create(registry, provider, options);
     if (auto* failure = std::get_if<Diagnostic>(&created)) { return std::move(*failure); }
     auto engine = std::get<std::unique_ptr<WorkflowEngine>>(std::move(created));
     const auto version = std::get<ConfigSnapshotId>(RuntimeIdFactory::from_value<ConfigSnapshotId>(1));
     auto snapshot = ConfigSnapshot::capture(document.solution(), registry.descriptors(), {engine->session(), version});
     if (auto* failure = std::get_if<Diagnostic>(&snapshot)) { return std::move(*failure); }
+    provider->activate_devices(std::get<ConfigSnapshot>(snapshot));
+    if (std::ranges::none_of(document.diagnostics(), [](const auto& d) { return d.severity == Severity::Error; })) {
+        provider->device_manager()->solution_loaded(std::get<ConfigSnapshot>(snapshot).identity());
+    }
     return LoadedSolutionExecution{std::get<ConfigSnapshot>(std::move(snapshot)), std::move(engine)};
 }
 
 workflow::RunSubmission publish_solution_run(WorkflowSession& session, const ConfigSnapshot& base,
     const SolutionDocument& source, const Solution& draft, const RunArguments& run,
-    std::shared_ptr<ImageArchivePool> archives)
+    std::shared_ptr<ImageArchivePool> archives, std::shared_ptr<SolutionDevices> devices)
 {
     try {
         if (!source.can_save()) { return RunRejected{unknown_content(source)}; }
@@ -225,7 +323,16 @@ workflow::RunSubmission publish_solution_run(WorkflowSession& session, const Con
             return RunRejected{error(ErrorCode::UnsupportedSolutionFormat,
                 "The draft's solution format version is unsupported.", draft.id)};
         }
-        auto prepared = FileResourceProvider::create(draft, source.directory(), source.resource_roots(), std::move(archives));
+        if (!devices) {
+            auto previous = session.resource_provider(base);
+            if (auto* failure = std::get_if<Diagnostic>(&previous)) { return RunRejected{std::move(*failure)}; }
+            if (auto files = std::dynamic_pointer_cast<const FileResourceProvider>(
+                    std::get<std::shared_ptr<const InvocationResourceProvider>>(previous))) {
+                devices = files->device_manager();
+            }
+        }
+        if (!devices) { devices = std::make_shared<SolutionDevices>(); }
+        auto prepared = FileResourceProvider::create(draft, source.directory(), source.resource_roots(), std::move(archives), std::move(devices));
         if (auto* failure = std::get_if<Diagnostic>(&prepared)) { return RunRejected{std::move(*failure)}; }
         return session.publish_and_submit(base, draft, run, std::get<std::shared_ptr<FileResourceProvider>>(std::move(prepared)));
     } catch (...) {
@@ -233,13 +340,22 @@ workflow::RunSubmission publish_solution_run(WorkflowSession& session, const Con
     }
 }
 
-core::Result<workflow::ConfigSnapshot> activate_solution(WorkflowSession& session, const SolutionDocument& document)
+core::Result<workflow::ConfigSnapshot> activate_solution(WorkflowSession& session, const SolutionDocument& document,
+    std::shared_ptr<SolutionDevices> devices, std::stop_token lifetime)
 {
     if (!document.can_save()) { return unknown_content(document); }
+    if(auto valid=validate_device_design(document.solution()); auto* issue=std::get_if<Diagnostic>(&valid)) return *issue;
+    if(document.offline_device_draft()) return error(ErrorCode::InvalidResource,"请先保存已确认的设备迁移草稿。",document.solution().id);
     const auto resources = document.resources_->diagnostics();
     const auto failed = std::ranges::find(resources, Severity::Error, &Diagnostic::severity);
     if (failed != resources.end()) { return *failed; }
-    return session.activate(document.solution(), document.resources_);
+    if (!devices) { devices = std::make_shared<SolutionDevices>(); }
+    if (lifetime.stop_requested()) { return error(ErrorCode::SourceCancelled, "方案安装已取消。", document.solution().id); }
+    auto snapshot = session.activate(document.solution(), document.resources_->with_devices(devices, lifetime));
+    if (const auto* installed = std::get_if<ConfigSnapshot>(&snapshot); installed && !lifetime.stop_requested()) {
+        devices->solution_loaded(installed->identity());
+    }
+    return snapshot;
 }
 
 core::Result<workflow::ConfigSnapshot> load_and_activate_solution(WorkflowSession& session, const fs::path& directory,

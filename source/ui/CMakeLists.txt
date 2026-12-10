@@ -1,8 +1,13 @@
 add_library(visionpro_ui STATIC
+    camera_debug_panel.cpp camera_debug_panel.hpp communication_debug.cpp communication_debug.hpp
+    named_send_editor.cpp named_send_editor.hpp send_composition.cpp send_composition.hpp
+    communication_package_dialog.cpp communication_package_dialog.hpp
+    communication_field_editor.cpp communication_field_editor.hpp
     background_result.hpp camera_editor.cpp camera_editor.hpp
+    camera_profile_editor.cpp camera_profile_editor.hpp
+    camera_trigger_route_editor.cpp camera_trigger_route_editor.hpp
     canvas_overview.cpp canvas_overview.hpp
     binary_editor.cpp binary_editor.hpp endpoint_editor.cpp endpoint_editor.hpp
-    class_palette.cpp class_palette.hpp
     blob_result_model.cpp blob_result_model.hpp blob_graphics.cpp blob_graphics.hpp
     display_style_editor.cpp display_style_editor.hpp
     condition_editor.cpp condition_editor.hpp
@@ -13,7 +18,7 @@ add_library(visionpro_ui STATIC
     module_display_settings.cpp module_display_settings.hpp
     control_graph_model.cpp control_graph_model.hpp
     control_scene.cpp control_scene.hpp
-    editor_window.cpp editor_window.hpp editor_documents.cpp editor_runs.cpp
+    editor_window.cpp editor_window.hpp editor_documents.cpp editor_runs.cpp empty_solution.cpp empty_solution.hpp
     workspace_toolbox.cpp workspace_toolbox.hpp
     workspace_style.cpp workspace_style.hpp
     workspace_appearance.cpp workspace_appearance.hpp
@@ -30,8 +35,10 @@ add_library(visionpro_ui STATIC
     module_history_panel.cpp module_history_panel.hpp
     workspace_results.cpp workspace_results.hpp data_type_text.hpp
     roi_editor.cpp roi_editor.hpp
-    run_controller.cpp run_controller.hpp run_triggers.cpp
-    solution_resources.cpp
+    run_controller.cpp run_controller.hpp run_triggers.cpp run_camera_routes.cpp run_communication_events.cpp
+    solution_resources.cpp device_reference_editor.cpp controller_editor.cpp global_trigger_editor.cpp communication_automation_editor.cpp communication_signal_editor.cpp
+    device_migration_dialog.cpp
+    plc_address_fields.cpp
     solution_run_actions.cpp solution_run_actions.hpp
     solution_overview.cpp
     run_image.cpp run_image.hpp
@@ -52,11 +59,8 @@ if(VISIONPRO_WITH_OPENCV)
     target_link_libraries(visionpro_ui PRIVATE visionpro_visual_preview)
 endif()
 
-qt_add_executable(visionpro_gui WIN32
-    main.cpp
-    canvas_example.cpp canvas_example.hpp
-)
-target_link_libraries(visionpro_gui PRIVATE visionpro_ui visionpro_app_tools visionpro_build_options)
+qt_add_executable(visionpro_gui WIN32 main.cpp)
+target_link_libraries(visionpro_gui PRIVATE visionpro_ui visionpro_product_catalog visionpro_build_options)
 
 include(GNUInstallDirs)
 install(TARGETS visionpro_gui RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}" COMPONENT VisionProGui)

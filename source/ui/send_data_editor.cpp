@@ -3,6 +3,7 @@
 #include "formatting.hpp"
 #include "data_type_text.hpp"
 #include "endpoint_editor.hpp"
+#include "plc_address_fields.hpp"
 #include "formatting_text.hpp"
 #include "image_source_fields.hpp"
 #include "run_panel.hpp"
@@ -118,9 +119,10 @@ SendDataEditor::SendDataEditor(SendDraft draft, const Solution& solution, std::m
     auto* header = form(*layout);
     auto* modes = new QHBoxLayout;
     modes->addWidget(destination, 1);
-    auto* resources = button(*modes, tr("管理…"), "sendManage", [manage] { if (manage) { manage(); } });
+    const bool device_target = draft_.settings.destination == Destination::Device;
+    auto* resources = button(*modes, device_target ? tr("通信管理…") : tr("方案资源…"), "sendManage", [manage] { if (manage) { manage(); } });
     resources->setEnabled(bool(manage));
-    resources->setAccessibleName(tr("管理方案资源"));
+    resources->setAccessibleName(device_target ? tr("管理关联的通信设备") : tr("管理方案资源"));
     header->addRow(tr("发送至"), modes);
     auto* hint = new QLabel(tr("切换类别会清除当前目标和来源，可撤销。"), this);
     hint->setWordWrap(true);
@@ -134,7 +136,10 @@ SendDataEditor::SendDataEditor(SendDraft draft, const Solution& solution, std::m
     });
 
     const auto& settings = draft_.settings;
-    if (settings.destination == Destination::Device) { device(*layout, solution); }
+    if (settings.destination == Destination::Device) {
+        header->addRow(new QLabel(tr("请在通信管理建立发送定义，再从上方选择。"),this));
+        return;
+    }
     else if (settings.destination == Destination::Queue) { queues(*layout, solution); }
     else { variables(*layout, solution); }
 
@@ -221,71 +226,11 @@ SendDataEditor::SendDataEditor(SendDraft draft, const Solution& solution, std::m
     layout->addWidget(group);
 }
 
-int SendDataEditor::row_index() const { return rows_->indexOfTopLevelItem(rows_->currentItem()); }
+int SendDataEditor::row_index() const { return rows_?rows_->indexOfTopLevelItem(rows_->currentItem()):-1; }
 QString SendDataEditor::selected_row() const
 {
     if (property("preferredRow").isValid()) { return property("preferredRow").toString(); }
     return rows_ && rows_->currentItem() ? rows_->currentItem()->data(0, Qt::UserRole).toString() : QString{};
-}
-
-void SendDataEditor::device(QVBoxLayout& layout, const Solution& solution)
-{
-    auto* fields = form(layout);
-    auto* endpoints = new QComboBox(this);
-    endpoints->setObjectName("sendEndpoint");
-    endpoints->addItem(tr("请选择设备"));
-    struct Endpoint { ResourceReference ref; DeviceMode mode; };
-    std::vector<Endpoint> choices;
-    for (const auto& resource : solution.resources) {
-        const bool tcp = matches_endpoint(resource, "visionpro.tcp");
-        if (!tcp && !matches_endpoint(resource, "visionpro.modbus.tcp")) { continue; }
-        choices.push_back({{resource.id, ResourceKind::Device, {}}, tcp ? DeviceMode::TcpRaw : DeviceMode::ModbusSingleRegister});
-        endpoints->addItem(tr("%1 · %2 · %3").arg(QString::fromStdString(resource.name),
-            tcp ? tr("TCP 客户端") : QStringLiteral("Modbus TCP"), endpoint_address(resource)));
-        if (draft_.endpoint && draft_.endpoint->id == resource.id) { endpoints->setCurrentIndex(endpoints->count() - 1); }
-    }
-    if (endpoints->currentIndex() > 0) { target_names_ << endpoints->currentText(); }
-    fields->addRow(tr("关联设备"), endpoints);
-    connect(endpoints, &QComboBox::currentIndexChanged, this, [this, choices](int index) {
-        auto next = draft_;
-        next.endpoint = index ? std::optional{choices.at(index - 1).ref} : std::nullopt;
-        const auto mode = index ? choices.at(index - 1).mode : DeviceMode::TcpRaw;
-        if (mode != next.settings.device_mode) {
-            next.settings.device_mode = mode;
-            next.settings.string_hex = false;
-            next.settings.rows = {{row_key(), mode == DeviceMode::TcpRaw ? DataType::string() : DataType::integer()}};
-        }
-        save_(next);
-    });
-    auto* timeout = new QSpinBox(this);
-    timeout->setRange(1, 60000);
-    timeout->setValue(draft_.settings.timeout_ms);
-    timeout->setSuffix(tr(" ms"));
-    fields->addRow(tr("设备操作超时"), timeout);
-    connect(timeout, &QSpinBox::editingFinished, this, [this, timeout] {
-        if (timeout->value() != draft_.settings.timeout_ms) { auto next = draft_; next.settings.timeout_ms = timeout->value(); save_(next); }
-    });
-    if (draft_.settings.device_mode == DeviceMode::TcpRaw) {
-        auto* hex = new QCheckBox(tr("字符串16进制"), this);
-        hex->setObjectName("sendStringHex");
-        hex->setChecked(draft_.settings.string_hex);
-        hex->setEnabled(!draft_.settings.rows.empty() && processed_type(draft_.settings.rows.front()) == DataType::string());
-        fields->addRow(hex);
-        connect(hex, &QCheckBox::toggled, this, [this](bool enable) { auto next = draft_; next.settings.string_hex = enable; save_(next); });
-        labels_.push_back(tr("TCP 正文"));
-        target_types_.push_back(DataType::string());
-    } else {
-        auto* address = new QSpinBox(this);
-        address->setRange(0, 65535);
-        address->setValue(draft_.settings.register_address);
-        fields->addRow(tr("保持寄存器地址（从 0 开始）"), address);
-        connect(address, &QSpinBox::editingFinished, this, [this, address] {
-            if (address->value() != draft_.settings.register_address) { auto next = draft_; next.settings.register_address = address->value(); save_(next); }
-        });
-        labels_.push_back(tr("寄存器值（0–65535）"));
-        target_types_.push_back(DataType::integer());
-    }
-    fields->addRow(new QLabel(tr("执行本模块会真实写入所选设备。"), this));
 }
 
 void SendDataEditor::queues(QVBoxLayout& layout, const Solution& solution)
@@ -521,6 +466,7 @@ void SendDataEditor::edit_processing()
 
 void SendDataEditor::set_preview_inputs(std::vector<FixedToolInput> inputs)
 {
+    if(!preview_) return;
     for (const auto& constant : constants_) {
         std::erase_if(inputs, [&](const auto& input) { return input.id == constant.id; });
         inputs.push_back(constant);

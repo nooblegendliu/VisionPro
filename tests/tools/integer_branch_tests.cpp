@@ -1,5 +1,4 @@
 #include "integer_branch.hpp"
-#include "logic_tools.hpp"
 
 #include <visionpro/core/id_factory.hpp>
 #include <visionpro/core/runtime_id_factory.hpp>
@@ -58,7 +57,7 @@ class GateFactory final : public ToolInstanceFactory {
 
 ToolRegistry registry()
 {
-    auto registrations = visionpro::tools::logic_registrations();
+    std::vector<ToolRegistration> registrations{branch::registration()};
     ToolDescriptor gate{key<ToolTypeId>("test.gate"), "Concurrency gate", 1, {key<SchemaId>("test.gate"), 1}};
     registrations.push_back({gate, {gate.schema.id, 1, 1, {}}, std::make_shared<GateFactory>()});
     return take(ToolRegistry::create(registrations));
@@ -88,12 +87,13 @@ struct Fixture {
         GroupConfiguration body{{key<SchemaId>("test.group"), 1, {list}, {}, {{yes, "Accept"}, {no, "Review"}}},
             {choose}, {}, {{yes, choose, a}, {no, choose, b}}};
         Node parent{group, "Group", body, {{flags, {ScopedInputReference{flow, {}, flags, {}}}}}};
-        const auto calculation = [&](NodeId id, std::int64_t n) {
-            return Node{id, "Calculation", ToolConfiguration{key<ToolTypeId>("visionpro.calc.int64"), 1},
-                {{key<InputId>("left"), {ConfigValue::integer(n)}}, {key<InputId>("right"), {ConfigValue::integer(2)}}}};
+        const auto downstream = [&](NodeId id, std::int64_t flag) {
+            return Node{id, "Downstream branch", ToolConfiguration{key<ToolTypeId>(branch::tool_id), 1},
+                {{value, {ConfigValue::integer(flag)}},
+                 {key<ParameterId>("routes"), {take(branch::encode_routes(routes))}}}};
         };
         Workflow workflow{flow, "Workflow", {key<SchemaId>("test.flow"), 1, {list}},
-            {parent, decision, calculation(left, 10), calculation(right, 90)},
+            {parent, decision, downstream(left, 10), downstream(right, 90)},
             {{fresh<ControlLinkId>(), group, yes, left}, {fresh<ControlLinkId>(), group, no, right}}, {{group, choose}}, {group}};
         if (gate) {
             const auto entry = fresh<NodeId>();
@@ -164,7 +164,7 @@ void verify(const Fixture& f, const RunHandle& run, std::int64_t expected, const
               "An incorrect downstream node ran through a Group control export.");
         if (hit) {
             const auto post = *take(run.lookup(*downstream.invocation));
-            check(*output(post, "value").as_int64() == (target == f.left ? 12 : 92), "Unexpected downstream result.");
+            check(*output(post, "transfer_flag").as_int64() == (target == f.left ? 10 : 90), "Unexpected downstream result.");
         }
     }
 }

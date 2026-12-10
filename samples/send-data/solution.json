@@ -696,7 +696,12 @@
           "name": "发送数据",
           "enabled": true,
           "join": "all_activated",
-          "configuration": {"kind": "tool", "type": "visionpro.communication.send_data", "config_version": 1},
+          "configuration": {
+            "config_version": 1,
+            "kind": "tool",
+            "send_definition": "478c6499-15e2-4ffe-acc3-a70bcbeaa9f9",
+            "type": "visionpro.communication.send_data"
+          },
           "bindings": [
             {
               "target": {"kind": "input", "id": "data.message"},
@@ -716,12 +721,7 @@
               "accepted_absence": []
             }
           ],
-          "resources": [
-            {
-              "slot": "endpoint",
-              "resource": {"kind": "device", "id": "5ca4f87a-ea1e-4d62-89b0-000000061101", "revision": null}
-            }
-          ]
+          "resources": []
         }
       ],
       "control_links": [
@@ -756,7 +756,7 @@
     },
     {
       "id": "d0f81a11-eda7-4e56-8a47-262fe65546dc",
-      "name": "队列发送与读回",
+      "name": "队列发送",
       "enabled": true,
       "interface": {
         "id": "send_data.queue",
@@ -1560,20 +1560,6 @@
             }
           ],
           "resources": []
-        },
-        {
-          "id": "b032043d-6503-43c9-a2a1-cfae8abdafd6",
-          "name": "读回检验消息",
-          "enabled": true,
-          "join": "all_activated",
-          "configuration": {
-            "kind": "tool",
-            "type": "visionpro.shared.queue_receive_text",
-            "config_version": 1,
-            "shared_targets": [{"kind": "queue", "id": "ddf9be61-0073-4845-8715-0b4f03302836"}]
-          },
-          "bindings": [],
-          "resources": []
         }
       ],
       "control_links": [
@@ -1600,12 +1586,6 @@
           "source": "ecad60e5-0f5d-4027-b26c-e43e40fde8a9",
           "output": null,
           "target": "7834a133-f519-49ab-9ea5-d61fcc23b61c"
-        },
-        {
-          "id": "c5e3054d-4359-4ae9-938f-7fbe23096bdd",
-          "source": "7834a133-f519-49ab-9ea5-d61fcc23b61c",
-          "output": null,
-          "target": "b032043d-6503-43c9-a2a1-cfae8abdafd6"
         }
       ],
       "containment": [],
@@ -2436,8 +2416,7 @@
         {"node": "17e6e0b8-af94-4629-b6ea-f7c894af75db", "x": 0, "y": 120},
         {"node": "3f172a80-bd8b-435b-8bd3-6a2bd1748dca", "x": 0, "y": 240},
         {"node": "ecad60e5-0f5d-4027-b26c-e43e40fde8a9", "x": 0, "y": 360},
-        {"node": "7834a133-f519-49ab-9ea5-d61fcc23b61c", "x": 0, "y": 480},
-        {"node": "b032043d-6503-43c9-a2a1-cfae8abdafd6", "x": 0, "y": 600}
+        {"node": "7834a133-f519-49ab-9ea5-d61fcc23b61c", "x": 0, "y": 480}
       ]
     },
     {
@@ -2472,14 +2451,313 @@
         "kind": "device",
         "adapter": "visionpro.tcp",
         "configuration": {
-          "type": {"kind": "record", "schema": "visionpro.communication.endpoint", "version": 1, "fields": [{"id": "host", "type": {"kind": "string"}}, {"id": "port", "type": {"kind": "int64"}}, {"id": "unit", "type": {"kind": "int64"}}]},
+          "type": {
+            "fields": [
+              {
+                "id": "addresses",
+                "type": {
+                  "element": {
+                    "element": {
+                      "fields": [
+                        {
+                          "id": "address",
+                          "type": {
+                            "kind": "int64"
+                          }
+                        },
+                        {
+                          "id": "function",
+                          "type": {
+                            "kind": "int64"
+                          }
+                        },
+                        {
+                          "id": "id",
+                          "type": {
+                            "kind": "string"
+                          }
+                        },
+                        {
+                          "id": "name",
+                          "type": {
+                            "kind": "string"
+                          }
+                        },
+                        {
+                          "id": "poll",
+                          "type": {
+                            "kind": "bool"
+                          }
+                        },
+                        {
+                          "id": "quantity",
+                          "type": {
+                            "kind": "int64"
+                          }
+                        },
+                        {
+                          "id": "response_timeout_ms",
+                          "type": {
+                            "element": {
+                              "kind": "int64"
+                            },
+                            "kind": "optional"
+                          }
+                        },
+                        {
+                          "id": "suppress_duplicates",
+                          "type": {
+                            "kind": "bool"
+                          }
+                        }
+                      ],
+                      "kind": "record",
+                      "schema": "visionpro.modbus.holding_register",
+                      "version": 3
+                    },
+                    "kind": "list"
+                  },
+                  "kind": "optional"
+                }
+              },
+              {
+                "id": "auto_reconnect",
+                "type": {
+                  "kind": "bool"
+                }
+              },
+              {
+                "id": "enabled",
+                "type": {
+                  "kind": "bool"
+                }
+              },
+              {
+                "id": "host",
+                "type": {
+                  "kind": "string"
+                }
+              },
+              {
+                "id": "managed",
+                "type": {
+                  "kind": "bool"
+                }
+              },
+              {
+                "id": "poll_interval_ms",
+                "type": {
+                  "element": {
+                    "kind": "int64"
+                  },
+                  "kind": "optional"
+                }
+              },
+              {
+                "id": "port",
+                "type": {
+                  "kind": "int64"
+                }
+              },
+              {
+                "id": "read_chunk",
+                "type": {
+                  "kind": "bool"
+                }
+              },
+              {
+                "id": "receive_delimiter",
+                "type": {
+                  "element": {
+                    "kind": "binary"
+                  },
+                  "kind": "optional"
+                }
+              },
+              {
+                "id": "unit",
+                "type": {
+                  "kind": "int64"
+                }
+              }
+            ],
+            "kind": "record",
+            "schema": "visionpro.communication.endpoint",
+            "version": 5
+          },
           "value": [
-            {"id": "host", "value": {"type": {"kind": "string"}, "value": "127.0.0.1"}},
-            {"id": "port", "value": {"type": {"kind": "int64"}, "value": "19123"}},
-            {"id": "unit", "value": {"type": {"kind": "int64"}, "value": "1"}}
+            {
+              "id": "addresses",
+              "value": {
+                "type": {
+                  "element": {
+                    "element": {
+                      "fields": [
+                        {
+                          "id": "address",
+                          "type": {
+                            "kind": "int64"
+                          }
+                        },
+                        {
+                          "id": "function",
+                          "type": {
+                            "kind": "int64"
+                          }
+                        },
+                        {
+                          "id": "id",
+                          "type": {
+                            "kind": "string"
+                          }
+                        },
+                        {
+                          "id": "name",
+                          "type": {
+                            "kind": "string"
+                          }
+                        },
+                        {
+                          "id": "poll",
+                          "type": {
+                            "kind": "bool"
+                          }
+                        },
+                        {
+                          "id": "quantity",
+                          "type": {
+                            "kind": "int64"
+                          }
+                        },
+                        {
+                          "id": "response_timeout_ms",
+                          "type": {
+                            "element": {
+                              "kind": "int64"
+                            },
+                            "kind": "optional"
+                          }
+                        },
+                        {
+                          "id": "suppress_duplicates",
+                          "type": {
+                            "kind": "bool"
+                          }
+                        }
+                      ],
+                      "kind": "record",
+                      "schema": "visionpro.modbus.holding_register",
+                      "version": 3
+                    },
+                    "kind": "list"
+                  },
+                  "kind": "optional"
+                },
+                "value": null
+              }
+            },
+            {
+              "id": "auto_reconnect",
+              "value": {
+                "type": {
+                  "kind": "bool"
+                },
+                "value": true
+              }
+            },
+            {
+              "id": "enabled",
+              "value": {
+                "type": {
+                  "kind": "bool"
+                },
+                "value": true
+              }
+            },
+            {
+              "id": "host",
+              "value": {
+                "type": {
+                  "kind": "string"
+                },
+                "value": "127.0.0.1"
+              }
+            },
+            {
+              "id": "managed",
+              "value": {
+                "type": {
+                  "kind": "bool"
+                },
+                "value": true
+              }
+            },
+            {
+              "id": "poll_interval_ms",
+              "value": {
+                "type": {
+                  "element": {
+                    "kind": "int64"
+                  },
+                  "kind": "optional"
+                },
+                "value": null
+              }
+            },
+            {
+              "id": "port",
+              "value": {
+                "type": {
+                  "kind": "int64"
+                },
+                "value": "19123"
+              }
+            },
+            {
+              "id": "read_chunk",
+              "value": {
+                "type": {
+                  "kind": "bool"
+                },
+                "value": true
+              }
+            },
+            {
+              "id": "receive_delimiter",
+              "value": {
+                "type": {
+                  "element": {
+                    "kind": "binary"
+                  },
+                  "kind": "optional"
+                },
+                "value": null
+              }
+            },
+            {
+              "id": "unit",
+              "value": {
+                "type": {
+                  "kind": "int64"
+                },
+                "value": "1"
+              }
+            }
           ]
         }
       }
+    }
+  ],
+  "device_format_version": 2,
+  "send_definitions": [
+    {
+      "device": "5ca4f87a-ea1e-4d62-89b0-000000061101",
+      "direct_separator": "",
+      "id": "478c6499-15e2-4ffe-acc3-a70bcbeaa9f9",
+      "name": "检验消息",
+      "output_mode": "direct",
+      "pattern": "{data.message:text}",
+      "timeout_ms": 1000
     }
   ]
 }

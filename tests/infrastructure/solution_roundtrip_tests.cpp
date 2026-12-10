@@ -2,6 +2,12 @@
 #include <visionpro/core/runtime_id_factory.hpp>
 #include <visionpro/core/schema_id_factory.hpp>
 #include <visionpro/infrastructure/solution_file.hpp>
+#include <visionpro/infrastructure/communication.hpp>
+#include <visionpro/infrastructure/communication_event_validation.hpp>
+#include <visionpro/infrastructure/communication_signal_validation.hpp>
+#include <visionpro/infrastructure/camera.hpp>
+#include <visionpro/infrastructure/camera_trigger_route.hpp>
+#include <visionpro/infrastructure/device_migration.hpp>
 #include <visionpro/infrastructure/subgraph_package.hpp>
 #include <visionpro/workflow/copy.hpp>
 #include <visionpro/workflow/threshold_migration.hpp>
@@ -363,6 +369,258 @@ void loop_roundtrip(Solution draft, const ToolRegistry& registry, const PackageD
         && read_manifest(directory) == unsupported, "An unknown reduction cannot be interpreted or overwrite the manifest.");
 }
 
+void communication_event_roundtrip(const ToolRegistry& registry, const PackageDirectories& directories)
+{
+    const auto tcp = uuid<ResourceId>('a'), plc = uuid<ResourceId>('b');
+    const auto read = uuid<PlcAddressId>('c'), write = uuid<PlcAddressId>('d');
+    const auto flow_a = uuid<WorkflowId>('a'), flow_b = uuid<WorkflowId>('b'), no_input = uuid<WorkflowId>('c');
+    const auto data = key<InputId>("data");
+    const std::vector<PlcAddressItem> rows{
+        {read, "count", PlcFunction::ReadHolding, 33, {}, 1000, true},
+        {write, "ack", PlcFunction::WriteSingle, 34}};
+    Solution draft{uuid<SolutionId>(), "事件往返", 1, 1,
+        {{flow_a, "bytes", {key<SchemaId>("event.bytes"), 1, {{data, "报文", DataType::binary()}}}},
+         {flow_b, "count", {key<SchemaId>("event.plc"), 1, {integer_input("data", 0)}}},
+         {no_input, "start", {key<SchemaId>("event.start"), 1}}},
+        {{tcp, "TCP", ResourceKind::Device, DeviceResource{key<SchemaId>("visionpro.tcp"), take(communication_config("127.0.0.1", 1111, 1))}},
+         {plc, "PLC", ResourceKind::Device, DeviceResource{key<SchemaId>("visionpro.modbus.tcp"),
+            take(communication_config("127.0.0.1", 2222, 1, {}, rows))}}}};
+    const auto directory = directories.package(u8"通信事件");
+    take(write_new_solution(directory, draft));
+    const auto base = take(load_solution(directory, registry));
+    check(base.solution().communication_events.empty() && !nlohmann::json::parse(read_manifest(directory)).contains("communication_events"),
+        "Legacy manifests must keep their original representation and create no receive events.");
+    draft.communication_events = {
+        {uuid<CommunicationEventId>('1'), "启动两条流程", true, tcp, TcpFrameEvent{}, {{flow_a, data}, {no_input}}, TcpEventReply{{0, 65, 0xff}}},
+        {uuid<CommunicationEventId>('2'), "仅匹配空报文", false, tcp, TcpFrameEvent{std::vector<std::uint8_t>{}}, {}, TcpEventReply{{0}}},
+        {uuid<CommunicationEventId>('3'), "阈值回复", true, plc, PlcPollEvent{read, 65535}, {{flow_b, data}}, PlcEventReply{write, 0}},
+        {uuid<CommunicationEventId>('4'), "只触发", false, plc, PlcPollEvent{read}, {{no_input}}}};
+    const auto sequence=key<FieldId>("column.sequence");
+    draft.communication_events.push_back({uuid<CommunicationEventId>('5'),"分隔整数",true,tcp,
+        TcpFrameEvent{{},DelimitedEventText{",",{{key<FieldId>("column.code"),"代号",EventColumnType::Text},
+            {sequence,"序号",EventColumnType::Int64}}}},{{flow_b,{},{{sequence,data}}},{no_input}}});
+    take(save_solution(base, draft));
+    const auto loaded = take(load_solution(directory, registry));
+    check(loaded.can_save() && loaded.diagnostics().empty() && loaded.solution().communication_events == draft.communication_events,
+        "Match-all, exact-empty frames, multiple targets, disabled rules and typed replies must all survive reopening.");
+    const auto cloned = take(clone_solution(loaded.solution(), ExternalReferencePolicy::Reject));
+    const auto& copied_fields=cloned.solution.communication_events.back();
+    const auto& original_fields=draft.communication_events.back();
+    check(copied_fields.id!=original_fields.id && copied_fields.device==cloned.identities.resources.at(tcp) &&
+        copied_fields.source==original_fields.source && copied_fields.targets[0].workflow==cloned.identities.workflows.at(flow_b) &&
+        copied_fields.targets[1].workflow==cloned.identities.workflows.at(no_input) &&
+        copied_fields.targets[0].fields==original_fields.targets[0].fields &&
+        std::holds_alternative<std::monostate>(validate_communication_event(cloned.solution,copied_fields)),
+        "Cloning must remap the flow and device but retain the field schema and its input associations.");
+    const auto& remapped = cloned.solution.communication_events[2];
+    check(remapped.id != draft.communication_events[2].id && remapped.device == cloned.identities.resources.at(plc)
+        && remapped.targets[0].workflow == cloned.identities.workflows.at(flow_b)
+        && std::get<PlcPollEvent>(remapped.source).address == read
+        && std::holds_alternative<std::monostate>(validate_communication_event(cloned.solution, remapped)),
+        "A copied event must address the copied device, its local address table and copied workflows.");
+    const auto reject = [&](const CommunicationEventRule& rule, ErrorCode code) {
+        const auto result = validate_communication_event(draft, rule);
+        const auto* failure = std::get_if<Diagnostic>(&result);
+        check(failure && failure->code == code && failure->location.resource == rule.device, "Expected a located event validation diagnostic.");
+    };
+    auto bad = draft.communication_events[0];
+    auto broken_fields=draft.communication_events.back();
+    auto& mappings=broken_fields.targets[0].fields;
+    mappings.push_back(mappings.front()); reject(broken_fields,ErrorCode::DuplicateIdentity);
+    mappings.pop_back(); mappings[0].field=key<FieldId>("unknown"); reject(broken_fields,ErrorCode::UnknownTarget);
+    mappings[0].field=key<FieldId>("column.code"); reject(broken_fields,ErrorCode::TypeMismatch);
+    bad.targets.push_back(bad.targets.front()); reject(bad, ErrorCode::DuplicateIdentity);
+    bad.targets = {{flow_b, data}}; reject(bad, ErrorCode::TypeMismatch);
+    bad.targets = {{flow_a}}; reject(bad, ErrorCode::MissingRequiredValue);
+    bad.targets = {{no_input, data}}; reject(bad, ErrorCode::UnknownTarget);
+    bad.targets.clear(); bad.reply.reset(); reject(bad, ErrorCode::MissingRequiredValue);
+    bad.reply = PlcEventReply{write, 1}; reject(bad, ErrorCode::ResourceKindMismatch);
+    bad.reply = TcpEventReply{}; reject(bad, ErrorCode::ConstraintViolation);
+    bad = draft.communication_events[2];
+    bad.reply = PlcEventReply{read, 1}; reject(bad, ErrorCode::ResourceKindMismatch);
+    bad.source = PlcPollEvent{uuid<PlcAddressId>('f')}; reject(bad, ErrorCode::ResourceNotFound);
+    auto duplicate = draft;
+    duplicate.communication_events.back().id = bad.id;
+    check(std::get<Diagnostic>(validate_model_shape(duplicate)).code == ErrorCode::DuplicateIdentity,
+        "A reused communication event identity must be rejected.");
+    auto disabled_poll = rows;
+    disabled_poll[0].poll_interval_ms.reset();
+    disabled_poll[0].suppress_duplicates = false;
+    std::get<DeviceResource>(draft.resources.back().location).configuration =
+        take(communication_config("127.0.0.1", 2222, 1, {}, disabled_poll));
+    reject(draft.communication_events[2], ErrorCode::InvalidResource);
+
+    const auto original = nlohmann::json::parse(read_manifest(directory));
+    auto dangling = original;
+    dangling["communication_events"][0]["device"] = uuid<ResourceId>('f').to_string();
+    { std::ofstream(directory / "solution.json", std::ios::binary | std::ios::trunc) << dangling.dump(); }
+    const auto repairable = take(load_solution(directory, registry));
+    check(std::ranges::any_of(repairable.diagnostics(), [](const Diagnostic& d) { return d.code == ErrorCode::ResourceNotFound; })
+        && std::holds_alternative<Diagnostic>(save_solution(repairable, repairable.solution())),
+        "A missing referenced device should remain visible for repair and never be silently resaved.");
+    auto unknown = original;
+    unknown["communication_events"][0]["future_action"] = "leave intact";
+    { std::ofstream(directory / "solution.json", std::ios::binary | std::ios::trunc) << unknown.dump(); }
+    const auto unsupported = take(load_solution(directory, registry));
+    check(!unsupported.can_save() && std::holds_alternative<Diagnostic>(save_solution(unsupported, unsupported.solution())),
+        "Unknown rule fields must block lossy writes.");
+    auto bad_value = original;
+    bad_value["communication_events"][2]["reply"]["value"] = 65536;
+    { std::ofstream(directory / "solution.json", std::ios::binary | std::ios::trunc) << bad_value.dump(); }
+    check(std::get<Diagnostic>(load_solution(directory, registry)).code == ErrorCode::ConstraintViolation,
+        "An out-of-range PLC reply in the manifest must not wrap to zero.");
+}
+
+void communication_signal_roundtrip(const ToolRegistry& registry, const PackageDirectories& directories)
+{
+    const auto tcp = uuid<ResourceId>('1'), plc = uuid<ResourceId>('2'), camera = uuid<ResourceId>('3');
+    const auto write = uuid<PlcAddressId>('a'), read = uuid<PlcAddressId>('b'), alias = uuid<PlcAddressId>('c'),
+        separate = uuid<PlcAddressId>('d');
+    const auto flow = uuid<WorkflowId>('5'), flow2 = uuid<WorkflowId>('6');
+    const std::vector<PlcAddressItem> rows{{write, "灯", PlcFunction::WriteSingle, 9}, {read, "值", PlcFunction::ReadHolding, 8},
+        {alias, "同一寄存器", PlcFunction::WriteSingle, 9}, {separate, "另一寄存器", PlcFunction::WriteSingle, 10}};
+    Solution draft{uuid<SolutionId>(), "状态通知与心跳", 1, 1,
+        {{flow, "检测", {key<SchemaId>("notify.inspect"), 1}}, {flow2, "测量", {key<SchemaId>("notify.measure"), 1}}},
+        {{tcp, "TCP", ResourceKind::Device, DeviceResource{key<SchemaId>("visionpro.tcp"), take(communication_config("127.0.0.1", 1111, 1))}},
+         {plc, "PLC", ResourceKind::Device, DeviceResource{key<SchemaId>("visionpro.modbus.tcp"), take(communication_config("127.0.0.1", 2222, 1, {}, rows))}},
+         {camera, "模拟相机", ResourceKind::Device, DeviceResource{key<SchemaId>("visionpro.camera.simulated"), take(camera_device_config("SIM-0001"))}}}};
+    const auto directory = directories.package(u8"状态通知与心跳");
+    take(write_new_solution(directory, draft));
+    const auto base = take(load_solution(directory, registry));
+    check(base.solution().communication_signals.empty() && !nlohmann::json::parse(read_manifest(directory)).contains("communication_signals"),
+        "Legacy manifests must keep their representation and must not opt in to notifications or heartbeat.");
+    const auto id = [](char digit) { return uuid<CommunicationSignalId>(digit); };
+    draft.communication_signals = {
+        {id('1'), "已加载", true, tcp, SolutionLoadedSignal{1250}, TcpSignalPayload{{}, {}, {'\r', '\n'}}},
+        {id('2'), "忙", true, tcp, WorkflowStateSignal{WorkflowSignalState::Busy, flow, 0}, TcpSignalPayload{{0xff}, {'|'}, {'\r', '\n'}}},
+        {id('3'), "闲", true, tcp, WorkflowStateSignal{WorkflowSignalState::Idle, flow, 0}, TcpSignalPayload{{'I'}, {':'}}},
+        {id('4'), "上线", false, tcp, CameraStateSignal{CameraSignalState::Connected, camera, 4294967295u}, TcpSignalPayload{{'+'}}},
+        {id('5'), "掉线", true, plc, CameraStateSignal{CameraSignalState::Disconnected, camera, 0}, PlcSignalPayload{write, 65535}},
+        {id('6'), "TCP心跳", true, tcp, HeartbeatSignal{}, TcpSignalPayload{{0}, {}, {}, std::vector<std::uint8_t>{0, 0xff}}},
+        {id('7'), "PLC心跳", false, plc, HeartbeatSignal{40}, PlcSignalPayload{write, 0, 65535}},
+        {id('9'), "单值心跳", true, plc, HeartbeatSignal{1000}, PlcSignalPayload{separate, 17}}};
+    take(save_solution(base, draft));
+    const auto loaded = take(load_solution(directory, registry));
+    check(loaded.can_save() && loaded.diagnostics().empty() && loaded.solution().communication_signals == draft.communication_signals,
+        "All six signal conditions, intervals, disabled signals, wire IDs, separators, terminators and alternating outputs must round trip.");
+    const auto cloned = take(clone_solution(loaded.solution(), ExternalReferencePolicy::Reject));
+    const auto& copied = cloned.solution.communication_signals;
+    check(copied[1].id == cloned.identities.communication_signals.at(id('2')) && copied[1].id != id('2') &&
+        copied[1].device == cloned.identities.resources.at(tcp) &&
+        std::get<WorkflowStateSignal>(copied[1].source).workflow == cloned.identities.workflows.at(flow) &&
+        std::get<WorkflowStateSignal>(copied[1].source).wire_id == 0 &&
+        std::get<CameraStateSignal>(copied[3].source).camera == cloned.identities.resources.at(camera) &&
+        std::get<CameraStateSignal>(copied[3].source).wire_id == 4294967295u &&
+        std::get<PlcSignalPayload>(copied[6].output).address == write &&
+        std::holds_alternative<std::monostate>(validate_communication_signal(cloned.solution, copied[6])),
+        "Copies must remap source, target and rule identities without changing the external numeric IDs or register selection.");
+    const auto reject = [&](const CommunicationSignalRule& rule, ErrorCode code) {
+        const auto checked = validate_communication_signal(draft, rule);
+        const auto* d = std::get_if<Diagnostic>(&checked);
+        check(d && d->code == code && d->location.resource == rule.device, rule.name + " expected " +
+            std::string(error_code_name(code)) + ", got " + (d ? std::string(error_code_name(d->code)) + ": " + d->message : "success"));
+    };
+    auto bad = draft.communication_signals[6];
+    bad.id = id('8'); reject(bad, ErrorCode::DuplicateIdentity);
+    bad.output = PlcSignalPayload{alias, 9}; reject(bad, ErrorCode::DuplicateIdentity);
+    bad.output = PlcSignalPayload{read, 9}; reject(bad, ErrorCode::ResourceKindMismatch);
+    bad.output = PlcSignalPayload{uuid<PlcAddressId>('f'), 9}; reject(bad, ErrorCode::ResourceNotFound);
+    bad = draft.communication_signals[5];
+    bad.id = id('8'); reject(bad, ErrorCode::DuplicateIdentity);
+    bad.id = id('6'); bad.source = HeartbeatSignal{0}; reject(bad, ErrorCode::ConstraintViolation);
+    bad = draft.communication_signals[1];
+    bad.source = WorkflowStateSignal{WorkflowSignalState::Busy, flow2, 0}; reject(bad, ErrorCode::DuplicateIdentity);
+    bad.source = WorkflowStateSignal{WorkflowSignalState::Busy, flow, 123}; reject(bad, ErrorCode::DuplicateIdentity);
+    bad.source = CameraStateSignal{CameraSignalState::Connected, tcp, 1}; reject(bad, ErrorCode::InvalidResource);
+    bad = draft.communication_signals[3];
+    std::get<TcpSignalPayload>(bad.output).terminator = {'\n'}; reject(bad, ErrorCode::InvalidModel);
+    bad = draft.communication_signals[0]; bad.output = TcpSignalPayload{{}, {}, {}}; reject(bad, ErrorCode::ConstraintViolation);
+    bad.output = PlcSignalPayload{write, 1}; reject(bad, ErrorCode::ResourceKindMismatch);
+    bad = draft.communication_signals[1]; bad.output = TcpSignalPayload{std::vector<std::uint8_t>(65535, 0)};
+    check(std::holds_alternative<std::monostate>(validate_communication_signal(draft, bad)), "Payload plus ASCII ID at the byte limit should fit.");
+    std::get<TcpSignalPayload>(bad.output).terminator = {'\n'}; reject(bad, ErrorCode::ConstraintViolation);
+    const auto wire = nlohmann::json::parse(read_manifest(directory));
+    auto unknown = wire;
+    unknown["communication_signals"][0]["source"]["unknown_option"] = true;
+    { std::ofstream(directory / "solution.json", std::ios::binary | std::ios::trunc) << unknown.dump(); }
+    const auto protected_doc = take(load_solution(directory, registry));
+    check(!protected_doc.can_save() && std::holds_alternative<Diagnostic>(save_solution(protected_doc, protected_doc.solution())),
+        "Unknown notification settings must block lossy writes.");
+    auto bad_number = wire;
+    bad_number["communication_signals"][6]["output"]["alternate"] = 65536;
+    { std::ofstream(directory / "solution.json", std::ios::binary | std::ios::trunc) << bad_number.dump(); }
+    check(std::get<Diagnostic>(load_solution(directory, registry)).code == ErrorCode::ConstraintViolation,
+        "Overrange heartbeat values must not truncate.");
+}
+
+void camera_route_roundtrip(const ToolRegistry& registry, const PackageDirectories& directories)
+{
+    const auto camera = uuid<ResourceId>('c'), other = uuid<ResourceId>('d');
+    const auto pixel = key<CoordinateSystemId>("camera");
+    const auto a = uuid<WorkflowId>('a'), b = uuid<WorkflowId>('b');
+    const auto config = take(camera_device_config("SIM-001", 0, CameraAcquisitionSettings{CameraMode::Hardware, std::chrono::milliseconds{250}}));
+    const auto flow = [&](WorkflowId id, const char* schema, bool unified, const char* p) {
+        const auto frame = key<InputId>(p), image = key<InputId>(std::string(p) + "_image");
+        Workflow value{id, schema, {key<SchemaId>(schema), 1, {{frame, "帧号", DataType::integer()}, {image, "图像", DataType::image()}}}};
+        value.trigger = WorkflowTrigger{TriggerMode::External, key<SchemaId>(std::string(schema) + ".trigger"), frame, 0,
+            CameraTriggerBinding{camera, image, pixel, unified ? CameraMode::Single : CameraMode::Hardware, unified ? 1000u : 250u, unified}};
+        return value;
+    };
+    Solution draft{uuid<SolutionId>(), "硬触发分派", 1, 1,
+        {flow(a, "route.first", true, "a"), flow(b, "route.second", false, "b")},
+        {{camera, "触发相机", ResourceKind::Device, DeviceResource{key<SchemaId>("visionpro.camera.simulated"), config}}}};
+    draft.coordinates = {{pixel, CoordinateKind::Image, MeasurementUnit::Pixel, {0, 0}, {1, 0}, {0, -1}, Handedness::LeftHanded}};
+    const auto directory = directories.package(u8"硬触发分派");
+    take(write_new_solution(directory, draft));
+    const auto legacy = take(load_solution(directory, registry));
+    check(legacy.solution().camera_trigger_routes.empty() && !nlohmann::json::parse(read_manifest(directory)).contains("camera_trigger_routes"),
+        "Existing multi-entry files must not acquire a route from workflow order.");
+    auto previous = draft;
+    DeviceMigrationReport ambiguous;
+    migrate_camera_devices(previous, ambiguous);
+    check(previous.camera_trigger_routes.empty() && !ambiguous.conflicts.empty(), "Migration must leave ambiguous legacy entries untouched.");
+    const auto old_bindings = std::pair{draft.workflows[0].trigger, draft.workflows[1].trigger};
+    const CameraTriggerRoute order{camera, {b, a}};
+    draft.camera_trigger_routes = {order};
+    take(validate_camera_trigger_route(draft, order));
+    take(save_solution(legacy, draft));
+    const auto loaded = take(load_solution(directory, registry));
+    check(loaded.diagnostics().empty() && loaded.solution().camera_trigger_routes == draft.camera_trigger_routes &&
+        loaded.solution().workflows[0].trigger == old_bindings.first && loaded.solution().workflows[1].trigger == old_bindings.second,
+        "Explicit B-before-A order must preserve independent trigger schemas and input mappings.");
+    const auto cloned = take(clone_solution(loaded.solution(), ExternalReferencePolicy::Reject));
+    check(cloned.solution.camera_trigger_routes == std::vector<CameraTriggerRoute>{{cloned.identities.resources.at(camera),
+        {cloned.identities.workflows.at(b), cloned.identities.workflows.at(a)}}}, "Copy lost the physical device, explicit priority or candidate remap.");
+    auto configured = draft;
+    DeviceMigrationReport confirmed;
+    migrate_camera_devices(configured, confirmed);
+    check(configured.camera_trigger_routes == draft.camera_trigger_routes &&
+        std::ranges::none_of(confirmed.conflicts, [](const auto& issue) { return issue.detail.find("未记录") != std::string::npos; }),
+        "A confirmed order was forgotten or reported as ambiguous.");
+    const auto reject = [&](const Solution& candidate, const CameraTriggerRoute& route, ErrorCode code) {
+        const auto checked = validate_camera_trigger_route(candidate, route);
+        const auto* d = std::get_if<Diagnostic>(&checked);
+        check(d && d->code == code, std::string{"Expected route diagnostic "} + std::string(error_code_name(code)));
+    };
+    reject(draft, {camera, {a, a}}, ErrorCode::DuplicateIdentity);
+    reject(draft, {camera, {}}, ErrorCode::MissingRequiredValue);
+    reject(draft, {camera, {uuid<WorkflowId>('f')}}, ErrorCode::UnknownTarget);
+    auto invalid = draft;
+    invalid.workflows[1].trigger->camera->device = other;
+    reject(invalid, order, ErrorCode::InvalidResource);
+    invalid = draft; invalid.workflows[1].trigger->camera->coordinate_frame = key<CoordinateSystemId>("other");
+    reject(invalid, order, ErrorCode::CoordinateMismatch);
+    invalid = draft; invalid.workflows[1].trigger->camera->timeout_ms = 30;
+    reject(invalid, order, ErrorCode::ConstraintViolation);
+    invalid = draft;
+    std::get<DeviceResource>(invalid.resources[0].location).configuration = take(camera_device_config("SIM-001", 0,
+        CameraAcquisitionSettings{CameraMode::Software, std::chrono::milliseconds{250}}));
+    reject(invalid, order, ErrorCode::ConstraintViolation);
+    invalid = draft; invalid.camera_trigger_routes.push_back({camera, {a}});
+    check(std::get<Diagnostic>(validate_model_shape(invalid)).code == ErrorCode::DuplicateIdentity,
+        "A camera must not acquire two priority lists.");
+}
+
 void trigger_roundtrip(const ToolRegistry& registry, const PackageDirectories& directories)
 {
     Solution draft{uuid<SolutionId>(), "受控源", 1, 1,
@@ -650,6 +908,9 @@ void roundtrip()
         "Both Int64 boundaries reopen exactly and configuration handling leaves the tool factory unused.");
     loop_roundtrip(original, registry, directories);
     trigger_roundtrip(registry, directories);
+    camera_route_roundtrip(registry, directories);
+    communication_event_roundtrip(registry, directories);
+    communication_signal_roundtrip(registry, directories);
     solution_graph_roundtrip(original, registry, directories);
     auto timed = original;
     auto& timed_node = timed.workflows.front().nodes.at(1);

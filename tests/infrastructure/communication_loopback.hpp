@@ -43,26 +43,33 @@ struct Listener {
         check(getsockname(socket.value, reinterpret_cast<sockaddr*>(&address), &length) == 0, "No bound loopback port.");
         if (listening) { check(listen(socket.value, 2) == 0, "Loopback listen failed."); }
     }
-    Socket accept_client()
+    bool has_client(std::chrono::milliseconds timeout = {}) const
     {
         fd_set ready;
         FD_ZERO(&ready);
         FD_SET(socket.value, &ready);
-        const timeval wait{2, 0};
-        check(select(0, &ready, nullptr, nullptr, &wait) == 1, "The communication client did not connect.");
+        const timeval wait{static_cast<long>(timeout.count() / 1000), static_cast<long>(timeout.count() % 1000 * 1000)};
+        const int result = select(0, &ready, nullptr, nullptr, &wait);
+        check(result >= 0, "Could not inspect pending loopback connections.");
+        return result == 1;
+    }
+    Socket accept_client(std::chrono::milliseconds timeout = std::chrono::seconds(2))
+    {
+        check(has_client(timeout), "The communication client did not connect.");
         const auto handle = accept(socket.value, nullptr, nullptr);
-        const DWORD timeout = 2000;
+        const DWORD receive_timeout = 2000;
         if (handle != INVALID_SOCKET && setsockopt(handle, SOL_SOCKET, SO_RCVTIMEO,
-                reinterpret_cast<const char*>(&timeout), sizeof(timeout)) == SOCKET_ERROR) {
+                reinterpret_cast<const char*>(&receive_timeout), sizeof(receive_timeout)) == SOCKET_ERROR) {
             closesocket(handle);
             throw std::runtime_error("Could not set fixture deadline.");
         }
         return Socket{handle};
     }
-    ResourceDefinition resource(std::string_view adapter) const
+    ResourceDefinition resource(std::string_view adapter, std::optional<CommunicationSettings> settings = CommunicationSettings{}) const
     {
         return {take(IdFactory::generate<ResourceId>()), "local peer", ResourceKind::Device,
-            DeviceResource{take(SchemaIdFactory::parse<SchemaId>(adapter)), take(communication_config("127.0.0.1", ntohs(address.sin_port), 255))}};
+            DeviceResource{take(SchemaIdFactory::parse<SchemaId>(adapter)), take(communication_config("127.0.0.1", ntohs(address.sin_port), 255, settings, {}, {}, {},
+                adapter=="visionpro.tcp"?TcpReceiveMode::ReadChunk:TcpReceiveMode::Unspecified))}};
     }
 };
 

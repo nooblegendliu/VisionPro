@@ -1,6 +1,5 @@
 #include "formatting.hpp"
 #include "integer_branch.hpp"
-#include "logic_tools.hpp"
 
 #include <visionpro/core/id_factory.hpp>
 #include <visionpro/core/runtime_id_factory.hpp>
@@ -8,6 +7,7 @@
 #include <visionpro/workflow/workflow_engine.hpp>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <iostream>
 #include <limits>
@@ -155,7 +155,7 @@ void optional_sources()
 
 void branch_runs()
 {
-    const auto registry = take(ToolRegistry::create(visionpro::tools::logic_registrations()));
+    const auto registry = take(ToolRegistry::create(std::array{registration(), branch::registration()}));
     const auto engine = take(WorkflowEngine::create(registry));
     const auto flow_id = fresh<WorkflowId>();
     const auto choose = fresh<NodeId>(), a = fresh<NodeId>(), b = fresh<NodeId>(), merge = fresh<NodeId>();

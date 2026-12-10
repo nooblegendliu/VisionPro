@@ -1,9 +1,9 @@
-#include "canvas_example.hpp"
+#include "empty_solution.hpp"
 #include "editor_window.hpp"
 #include "workspace_appearance.hpp"
 #include "workspace_style.hpp"
 
-#include <tool_catalog.hpp>
+#include <production_tool_catalog.hpp>
 
 #include <QApplication>
 #include <QCommandLineParser>
@@ -24,13 +24,17 @@ int main(int argc, char** argv)
     parser.addPositionalArgument(QStringLiteral("solution"), QStringLiteral("要打开的方案目录或 solution.json"), QStringLiteral("[solution]"));
     parser.process(application);
     try {
-        auto registered = visionpro::app::make_tool_registry();
+        auto registered = visionpro::app::make_production_tool_registry();
         if (const auto* failure = std::get_if<visionpro::core::Diagnostic>(&registered)) {
             throw std::runtime_error(failure->message);
         }
         QSettings preferences(QSettings::defaultFormat(), QSettings::UserScope,
             QStringLiteral("VisionPro"), QStringLiteral("VisionPro"));
-        visionpro::ui::EditorWindow window(visionpro::ui::canvas_example(),
+        auto initial = visionpro::ui::make_empty_solution(QObject::tr("未命名方案").toStdString());
+        if (const auto* failure = std::get_if<visionpro::core::Diagnostic>(&initial)) {
+            throw std::runtime_error(failure->message);
+        }
+        visionpro::ui::EditorWindow window(std::get<visionpro::workflow::Solution>(std::move(initial)),
             std::get<visionpro::core::ToolRegistry>(std::move(registered)), nullptr, &preferences);
         window.show();
         const auto paths = parser.positionalArguments();

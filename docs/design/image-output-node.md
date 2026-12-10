@@ -131,7 +131,7 @@
 | 前项显示与成图 | 让支持结果显示的工具声明可选项，输出节点保存选中的稳定标识。可用 Blob 的包围框、质心和 ROI 掩膜验证多项组合。现有工作台绘图负责查看，需要在无 GUI 的流程执行端生成实际结果像素，桌面、CLI 和订阅方共用成图。使用同轮匹配的图像与坐标，保留原图像素，按 MONO8／RGB24 正确转换内部 BGR 等通道顺序。[当前图像追溯与显示](../../source/ui/run_image.cpp) · [图像所有权](../../include/visionpro/core/image.hpp) |
 | 归档与并发 | 复用 `OutputPathResource` 的资源标识和路径基准，补齐写入能力、手册的三种命名后缀、容量处理、两类缓存及保留期。按节点配置本地和 FTP 存图，由共享存储服务执行全局打包。文件与调用关联，多个节点同目录写入时避免误覆盖。FTP 上传确认后才删除本地缓存。记录实际写入、部分失败和取消的结果，保留手册指定的 FTP 连接失败界面行为。[输出路径模型](../../include/visionpro/core/resource.hpp) · [文件资源提供者](../../source/infrastructure/file_resources.cpp) |
 | 结果、历史与变量 | 为第 6 节各项提供稳定引用。输出图像以项目 `ImageFrame` 承载，结果树展示图像数据和可订阅的宽、高、格式。耗时按 ms 投影。显式区分节点自身的模块状态、绑定的工件判定和执行错误。文件信息对应本次实际产物。回看历史不会补跑、重新合成或写盘。[工作台结果页](../../source/ui/workspace_results.cpp) · [运行结果句柄](../../include/visionpro/workflow/run_handle.hpp) |
-| 保存方案与运行 | 持久化节点参数、来源引用、选择的前项和路径资源，运行使用配置快照。界面可录入 FTP 凭据并校验连接，方案保存凭据引用，密码由凭据存储管理。生产图像、临时队列和传输连接由运行侧管理。GUI 和无 GUI 执行使用一致的绑定、存储和结果规则。[方案资源编解码](../../source/infrastructure/resource_codec.cpp) · [工具注册](../../source/app/tool_catalog.cpp) |
+| 保存方案与运行 | 持久化节点参数、来源引用、选择的前项和路径资源，运行使用配置快照。界面可录入 FTP 凭据并校验连接，方案保存凭据引用，密码由凭据存储管理。生产图像、临时队列和传输连接由运行侧管理。GUI 和无 GUI 执行使用一致的绑定、存储和结果规则。[方案资源编解码](../../source/infrastructure/resource_codec.cpp) · [工具注册](../../source/app/production_tool_catalog.cpp) |
 
 第 6 节的结果在工作台和无 GUI 接口中使用以下稳定端口。
 

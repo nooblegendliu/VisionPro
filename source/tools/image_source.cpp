@@ -264,7 +264,7 @@ SourceFrame capture(const Settings& settings, std::stop_token stop, ToolCompleti
 {
     const auto& leases = settings.call.resources;
     const auto* lease = leases.size() == 1 ? dynamic_cast<const CameraLease*>(leases.front().lease.get()) : nullptr;
-    if (!lease) { fail(ErrorCode::InvalidResource, "Camera acquisition requires an exclusive camera lease."); }
+    if (!lease) { fail(ErrorCode::InvalidResource, "Camera acquisition requires its solution camera resource."); }
     auto acquisition = lease->acquisition_settings();
     if (!acquisition) {
         const auto choice = settings.choice("mode");

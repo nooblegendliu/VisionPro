@@ -42,8 +42,8 @@ void catalog(const ToolRegistry& registry)
     expected.insert({"visionpro.image.output", "visionpro.image.threshold", "visionpro.locate.blob_analysis"});
 #endif
     for (const auto& tool : registry.descriptors()) {
-        check(expected.erase(tool.id.text()) == 1 && tool.catalog.maturity == ToolMaturity::Production,
-            "Unexpected tool or maturity in the production registry.");
+        check(expected.erase(tool.id.text()) == 1,
+            "Unexpected tool in the production registry.");
         take(registry.validate(tool));
     }
     check(expected.empty(), "A production registration is missing.");

@@ -2,6 +2,8 @@
 #include "formatting.hpp"
 
 #include <visionpro/core/schema_id_factory.hpp>
+#include <visionpro/core/send_data_schema.hpp>
+#include <visionpro/infrastructure/plc_address.hpp>
 #include <visionpro/core/text.hpp>
 
 #include <algorithm>
@@ -24,46 +26,7 @@ Diagnostic issue(ErrorCode code, std::string message, std::optional<InputId> row
     return {code, Severity::Error, std::move(where), std::move(message)};
 }
 
-constexpr auto destinations = std::to_array<std::string_view>({"Device", "Queue", "GlobalVariables"});
-constexpr auto devices = std::to_array<std::string_view>({"TcpRaw", "ModbusSingleRegister"});
-constexpr auto operations = std::to_array<std::string_view>({"Original", "ToString", "Substring", "ToReal"});
-constexpr auto endings = std::to_array<std::string_view>({"End", "Count", "Marker"});
-constexpr auto type_names = std::to_array<std::string_view>({
-    "Integer", "Real", "String", "IntegerList", "RealList", "StringList", "Binary", "Record"});
-
-DataType enumeration(std::string_view name, std::span<const std::string_view> values)
-{
-    std::vector<EnumMember> members;
-    for (auto value : values) { members.push_back({key<EnumMemberId>(value), std::string(value)}); }
-    return std::get<DataType>(DataType::enumeration(key<SchemaId>(std::string(tool_id) + "." + std::string(name)), 1, members));
-}
-
-DataType record(std::string_view name, std::initializer_list<std::pair<std::string_view, DataType>> members)
-{
-    std::vector<FieldSchema> fields;
-    for (const auto& [id, type] : members) { fields.push_back({key<FieldId>(id), type}); }
-    return std::get<DataType>(DataType::record(key<SchemaId>(std::string(tool_id) + "." + std::string(name)), 1, fields));
-}
-
-struct Types {
-    DataType destination = enumeration("Destination", destinations);
-    DataType device = enumeration("DeviceMode", devices);
-    DataType operation = enumeration("Processing", operations);
-    DataType ending = enumeration("SliceEnd", endings);
-    DataType value_type = enumeration("ValueType", type_names);
-    DataType field = record("Field", {{"id", DataType::string()}, {"type", value_type}});
-    DataType schema = record("QueueSchema", {{"id", DataType::string()}, {"version", DataType::integer()}, {"fields", DataType::list(field)}});
-    DataType row = record("Row", {{"id", DataType::string()}, {"type", value_type}, {"field", DataType::optional(DataType::string())},
-        {"optional", DataType::boolean()}, {"processing", operation}, {"precision", DataType::integer()},
-        {"separator", DataType::string()}, {"start", DataType::integer()}, {"end", ending},
-        {"count", DataType::integer()}, {"marker", DataType::string()}});
-    DataType settings = record("Settings", {{"destination", destination}, {"device_mode", device}, {"ignore_invalid", DataType::boolean()},
-        {"string_hex", DataType::boolean()}, {"timeout_ms", DataType::integer()}, {"register_address", DataType::integer()},
-        {"whole_record", DataType::boolean()}, {"explicit_correlation", DataType::boolean()},
-        {"queue_schema", DataType::optional(schema)}, {"rows", DataType::list(row)}});
-};
-
-const Types& types() { static const Types value; return value; }
+using namespace core::send_data_schema;
 
 // The six scalar/list contracts can be represented in a shared target. Binary and
 // the selected complete Record are additionally permitted at a device/record input.
@@ -226,7 +189,7 @@ void specialize(ToolDescriptor& descriptor, std::span<const FixedToolParameter> 
     };
     for (const auto& row : c->rows) {
         const auto type = row.optional ? DataType::optional(row.type) : row.type;
-        auto& port = input(row.id, row.field ? std::string(row.field->text()) : "发送数据", DataType::optional(type));
+        auto& port = input(row.id, c->named_pattern ? std::string(row.id.text()) : row.field ? std::string(row.field->text()) : "发送数据", DataType::optional(type));
         port.binding.allowed_conversions = {ConversionKind::WrapOptional};
         port.binding.allow_bound_none = c->ignore_invalid;
         port.binding.required_absence = accepted_absence(c->ignore_invalid);
@@ -342,8 +305,28 @@ Result<Configuration> decode(const ConfigValue& v)
     return c;
 }
 
+Result<Configuration> named_configuration(std::string_view pattern, bool plc)
+{
+    auto parsed = parse_send_pattern(pattern, plc);
+    if (auto* e = std::get_if<Diagnostic>(&parsed)) return *e;
+    Configuration c;
+    c.device_mode = plc ? DeviceMode::ModbusSingleRegister : DeviceMode::TcpRaw;
+    c.named_pattern = std::get<SendPattern>(std::move(parsed));
+    for (const auto& f : c.named_pattern->fields) c.rows.push_back({f.id, f.type});
+    return c;
+}
 Result<Configuration> configuration(std::span<const FixedToolParameter> parameters)
 {
+    auto p = std::ranges::find(parameters, key<ParameterId>("send_pattern"), &FixedToolParameter::id);
+    if (p != parameters.end() && p->value.as_string() && !p->value.as_string()->empty()) {
+        auto address = infrastructure::plc_address_selection(parameters);
+        if (auto* e = std::get_if<Diagnostic>(&address)) return *e;
+        auto named=named_configuration(*p->value.as_string(), std::get<std::optional<PlcAddressId>>(address).has_value());
+        auto limit=std::ranges::find(parameters,key<ParameterId>("send_timeout_ms"),&FixedToolParameter::id);
+        if(auto* config=std::get_if<Configuration>(&named);config && limit!=parameters.end())
+            config->timeout_ms=static_cast<int>(*limit->value.as_int64());
+        return named;
+    }
     auto i = std::ranges::find(parameters, key<ParameterId>(settings_id), &FixedToolParameter::id);
     return i == parameters.end() ? Result<Configuration>{default_configuration()} : decode(i->value);
 }
@@ -371,7 +354,11 @@ ToolRegistration registration()
     settings.binding.time = BindingTime::SnapshotBuild;
     settings.structural = true;
     settings.validate_value = validate_settings;
-    descriptor.parameters = {std::move(settings)};
+    ParameterDescriptor pattern{key<ParameterId>("send_pattern"), "方案发送格式", DataType::string(), false, text(""), {}, {}, {}};
+    pattern.structural = true; pattern.binding.time = BindingTime::SnapshotBuild;
+    ParameterDescriptor limit{key<ParameterId>("send_timeout_ms"),"方案设备发送时限",DataType::integer(),false,ConfigValue::integer(1000),{},{},{}};
+    limit.binding.time=BindingTime::SnapshotBuild;
+    descriptor.parameters = {std::move(settings), infrastructure::plc_address_parameter(), std::move(pattern),std::move(limit)};
     descriptor.specialize = specialize;
     specialize(descriptor, {}, {});
     descriptor.outputs = {{key<OutputId>("module_status"), "模块状态", DataType::integer(), {}},

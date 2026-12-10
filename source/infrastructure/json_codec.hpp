@@ -37,8 +37,16 @@ public:
     [[nodiscard]] std::uint32_t u32() const;
     [[nodiscard]] std::uint64_t u64() const;
     [[nodiscard]] std::int64_t i64() const;
+    [[nodiscard]] std::int64_t event_integer_bound() const {
+        if(value_.is_number_unsigned() && value_.get<std::uint64_t>()>std::uint64_t(INT64_MAX))
+            fail(core::ErrorCode::InvalidValue,"整数比较值超出 int64 范围。");
+        return value_.is_number_integer() ? value_.get<std::int64_t>() : i64();
+    }
     [[nodiscard]] std::size_t size_value() const;
     [[nodiscard]] double number() const;
+    void migration_note(std::string text) const {
+        unknown_.push_back({core::ErrorCode::InvalidResource, core::Severity::Info, {}, describe(std::move(text))});
+    }
     [[nodiscard]] bool is_null() const noexcept { return value_.is_null(); }
     [[noreturn]] void fail(core::ErrorCode code, std::string message) const;
 

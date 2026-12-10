@@ -1,0 +1,69 @@
+#pragma once
+
+#include <QObject>
+#include <QTemporaryDir>
+
+namespace visionpro::ui {
+
+class NodeUiTests final : public QObject {
+    Q_OBJECT
+
+private slots:
+    void initTestCase();
+    void preserves_full_width_values_and_defaults();
+    void locates_workflow_input_from_inside_group();
+    void edits_and_reloads_workflow_admission();
+    void edits_loop_settings_and_collects_a_selected_field();
+    void commits_binding_and_group_outlet_through_dialogs();
+    void edits_threshold_inline_then_binds_output();
+    void keyboard_connects_steps_and_undoes();
+    void drag_icon_onto_canvas();
+    void canvas_remembers_workflow_and_group_views();
+    void saves_explicitly_arranged_positions();
+    void imports_reusable_subgraphs_as_undoable_edits();
+    void workflow_and_clipboard_share_history();
+    void locates_cross_scope_link();
+    void file_operations_use_the_editor_draft();
+    void saved_canvas_runs_in_cli_process();
+    void edits_previews_and_reopens_formatting_rules();
+    void edits_and_reopens_send_node();
+    void configures_image_output_and_selects_upstream_marks();
+    void replays_integer_branch_choices_by_run();
+    void replays_formatting_text_and_previews_current_rules();
+    void selects_each_iteration_of_the_same_node();
+    void canvas_zoom_controls_stay_visible_when_scrolling();
+    void toolbox_search_add_and_compact_view();
+    void new_document_creates_empty_workflow();
+    void browses_and_extracts_image_package();
+    void configures_binarization_methods_and_default_roi();
+    void edits_integer_branch_routes();
+    void edits_and_subscribes_condition_rows();
+    void reopens_feature_roi_and_display_configuration();
+    void subscribes_to_blob_centroid_from_result_tree();
+    void configures_blob_analysis();
+    void subscribes_to_a_shield_vertex_coordinate();
+    void arming_preserves_session_state();
+    void runs_and_debugs_selected_group_with_public_inputs();
+    void debugs_formatting_optional_list_and_measurement();
+    void debugs_dynamic_condition_inputs();
+    void publishes_draft_and_isolates_debug();
+    void blob_analysis_result_history_and_display();
+    void upstream_display_uses_selected_invocation();
+    void browses_ten_thousand_blob_results();
+    void displays_binarized_image_and_roi_mask_separately();
+    void panels_float_and_redock();
+    void toolbar_icons_keep_transparent_margins();
+    void remembers_and_resets_workspace_layout();
+    void blob_analysis_workspace_layout();
+    void condition_detection_history_and_overlay();
+    void image_output_keeps_exact_history_and_result_fields();
+    void binarization_shield_vertices_display_and_export_coordinates();
+    void image_source_workbench();
+    void edits_image_result_variables();
+    void restricts_image_result_variables_to_direct_group();
+
+private:
+    QTemporaryDir settings_directory_;
+};
+
+} // namespace visionpro::ui

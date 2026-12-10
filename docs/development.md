@@ -1,6 +1,33 @@
 # 开发与验证
 
-## 1. 当前阶段
+## 当前产品的关键节点测试
+
+启用 OpenCV 时，默认 CTest 登记正式目录检查、八节点工作流和 CLI 二值化存图三项。关闭 OpenCV 时，前两项检查该构建支持的五个节点。使用已配置的 Release 构建目录，在 MSVC 开发终端执行以下命令。
+
+```powershell
+cmake --build out/build/s67-gui --target visionpro_gui visionpro_cli visionpro_production_dependency_tests --parallel 4
+ctest --test-dir out/build/s67-gui -C Release --output-on-failure --no-tests=error
+```
+
+维护单个正式节点时，可单独构建其测试可执行文件，例如 `cmake --build out/build/s67-gui --target visionpro_threshold_tests`。当前可运行的方案在 [samples](../samples)，兼容性复核使用[代表性旧方案](../tests/fixtures/historical-samples)。下文各阶段的 CTest 名称与完整样例适用于[退役前基线](https://github.com/nooblegendliu/VisionPro/tree/d3d1ab2153f59d96343a15327b01f2d4dc7d6f89/samples)。
+
+## 方案设备管理的离线验证
+
+使用启用 Qt、OpenCV、MVS 和测试的 Release 构建。下列命令在已设置 Qt、OpenCV 和 MVS 运行库路径的开发终端中执行。通信对端只绑定到本机，测试自己分配端口。相机使用有帧号的模拟设备，串口时序和串行 PLC 用例使用带时间或固定字节的对端。
+
+```powershell
+cmake --build out/build/s67-gui --target visionpro_camera_route_tests visionpro_plc_protocol_tests --parallel 4
+& ./out/build/s67-gui/tests/app/visionpro_camera_route_tests.exe
+& ./out/build/s67-gui/tests/infrastructure/visionpro_plc_protocol_tests.exe
+```
+
+需要单独验证通信触发或换方案时，使用 `visionpro_cli listen --solution <solution.json> --duration-ms 5000`。相对切换路径以当前方案目录为基准。目标加载失败时原方案继续监听，成功切换到没有接收规则的方案后 CLI 结束监听。
+
+旧 PLC 方案的专项检查迁移后的设备、地址和节点引用，并核对退役节点的 `UnknownTool` 诊断、原文件及对端零连接。正式节点写寄存器可使用通信样例。TCP 事件专项通过结束符接收两条含 NUL 和 `FF` 的报文，核对同一连接实际返回的字节。[旧 PLC 迁移](../tests/app/device_migration_loopback.py) · [正式通信样例](../samples/s6-communication/README.md) · [TCP 结束符](../tests/app/tcp_delimited_cli.py) · [协议字节向量](../tests/infrastructure/plc_protocol_tests.cpp) · [实机与原厂样本待办](plans/device-management-follow-up.md)
+
+<a id="1-当前阶段"></a>
+
+## 1. 阶段实现与历史验证
 
 核查正式节点是否能脱离旧工具库时，先在新的无 GUI Release 目录只构建 `visionpro_production_dependency_tests`，再执行 `app.production_catalog` 和 `app.production_dependency_smoke`。分别启用和关闭 OpenCV，之后再构建完整产品。具体命令、旧方案用例和独立预览目标见 [C1 验收](acceptance/node-dependency-extraction.md)。
 
@@ -2334,7 +2361,7 @@ ROI 专用编辑见 §9.8，GUI/CLI 结果对照见 §9.10。
 
 2026-11-18 在 Windows x64 Release 上完成全量回归。Qt 与 OpenCV 配置 **120/120** 项 CTest 通过，无 GUI、无 OpenCV 配置 **95/95** 项通过。桌面对照通过 Qt offscreen 平台操作编辑器、保存和重载，CLI 由独立进程运行。两套构建的回归日志分别位于 `out/build/s61-gui/ctest.log` 和 `out/build/s61-headless/ctest.log`。
 
-[双 Blob 循环方案](../samples/s6-loop/solution.json)复用 S4 的「双区域 输入.png」。从桌面打开方案，运行「按 Blob 个数遍历组件」，在运行面板查看「遍历组件，汇集质心」的公开输出。在标有迭代 0 和 1 的两行取项调用间切换，可查看各次的调用身份和导出来源。用 **File → Save As** 保存到新目录，重新打开后运行。独立 CLI 读取另存目录的 `solution.json`，将下方 `$solution` 替换为它的绝对路径即可对照。
+[双 Blob 循环方案](https://github.com/nooblegendliu/VisionPro/blob/d3d1ab2153f59d96343a15327b01f2d4dc7d6f89/samples/s6-loop/solution.json)复用 S4 的「双区域 输入.png」。从桌面打开方案，运行「按 Blob 个数遍历组件」，在运行面板查看「遍历组件，汇集质心」的公开输出。在标有迭代 0 和 1 的两行取项调用间切换，可查看各次的调用身份和导出来源。用 **File → Save As** 保存到新目录，重新打开后运行。独立 CLI 读取另存目录的 `solution.json`，将下方 `$solution` 替换为它的绝对路径即可对照。
 
 | 场景 | 验收依据与结果 |
 |---|---|
@@ -2360,7 +2387,7 @@ ctest --test-dir $coreBuild -C Release -R 'app.structured_loops|workflow.loop_st
 
 2026-11-18 完成 Windows x64 Release 回归。Qt 与 OpenCV 配置 **125/125** 项 CTest 通过，无 GUI、无 OpenCV 配置 **99/99** 项通过。Qt offscreen 编辑器将 Group 导出后在另一个方案内导入两次、接线、保存并重载。移走源方案和导出包后，桌面和独立 CLI 仍从目标方案得到同一组像素质心 (2, 1.5)、(8, 6) 和总面积 15，导出来源可追溯至各自的子作用域。包测试覆盖必需宿主服务或资产缺失、摘要不匹配、同名异 ID、坐标定义冲突与失败回滚。完整日志见 `out/build/s62-gui/ctest.log` 和 `out/build/s62-headless/ctest.log`。
 
-[双 Blob Group 方案](../samples/s6-group/solution.json)以 `threshold` 为公开输入，默认 128。Group 内的分叉分别启动图像处理和会话计数。公开数据端口包括点集、面积列表、首末面积、总面积和实例调用次数 `calls`。控制出口 `measured` 激活宿主中的面积读取节点。
+[双 Blob Group 方案](https://github.com/nooblegendliu/VisionPro/blob/d3d1ab2153f59d96343a15327b01f2d4dc7d6f89/samples/s6-group/solution.json)以 `threshold` 为公开输入，默认 128。Group 内的分叉分别启动图像处理和会话计数。公开数据端口包括点集、面积列表、首末面积、总面积和实例调用次数 `calls`。控制出口 `measured` 激活宿主中的面积读取节点。
 
 1. 从桌面打开样例，运行「双 Blob Group 调用」。查看 Group 的 `points`、`total_area` 和 `calls`。选择 Group，在 **Run** 菜单中独立调试，将公开阈值改为 255，可见空点集和总面积 0。**Run Selected Group** 可单独推进该实例的活动计数。
 2. 选中普通 Group，经 **File** 菜单导出到新目录。包内的 `subgraph.json` 和资产子目录须一起保留。在另一份已保存方案中选中目标流程，通过 **Import Subgraph Package** 导入两次。每次导入选中新实例。将 A 设为流程入口，将 A 的 `measured` 出口连到 B，再保存并重载。
@@ -2383,7 +2410,7 @@ ctest --test-dir $coreBuild -C Release -R 'infrastructure.subgraph_package|workf
 
 ### 10.3 S6.3 计算与逻辑
 
-2026-11-19 在 Windows x64 完成两组 Release 构建和全量 CTest。启用 Qt 与 OpenCV 的配置通过 **130/130** 项，关闭二者的配置通过 **103/103** 项。Qt offscreen 桌面测试将方案另存、重载，再让独立 CLI 在另一个工作目录运行三个流程，逐节点比较状态、输出、OK/NG 和所选控制出口。[固定验收方案](../samples/s6-calculation/solution.json)
+2026-11-19 在 Windows x64 完成两组 Release 构建和全量 CTest。启用 Qt 与 OpenCV 的配置通过 **130/130** 项，关闭二者的配置通过 **103/103** 项。Qt offscreen 桌面测试将方案另存、重载，再让独立 CLI 在另一个工作目录运行三个流程，逐节点比较状态、输出、OK/NG 和所选控制出口。[固定验收方案](../tests/fixtures/historical-samples/s6-calculation/solution.json)
 
 | 样例流程 | 输入或操作 | 预期结果 |
 |---|---|---|
@@ -2414,7 +2441,7 @@ ctest --test-dir out/build/s63-gui -C Release -R 'visionpro_(calculation_parity|
 
 ### 10.4 S6.4 共享值与工件汇合
 
-2026-11-19 在 Windows x64 完成 Release 构建与全量 CTest。启用 Qt 和 OpenCV 的配置通过 **136/136** 项，关闭二者的配置通过 **108/108** 项。桌面测试使用 Qt offscreen，执行另存、重开和运行，再让独立 CLI 从另一工作目录运行保存的方案。[固定验收方案](../samples/s6-shared/solution.json)
+2026-11-19 在 Windows x64 完成 Release 构建与全量 CTest。启用 Qt 和 OpenCV 的配置通过 **136/136** 项，关闭二者的配置通过 **108/108** 项。桌面测试使用 Qt offscreen，执行另存、重开和运行，再让独立 CLI 从另一工作目录运行保存的方案。[固定验收方案](https://github.com/nooblegendliu/VisionPro/blob/d3d1ab2153f59d96343a15327b01f2d4dc7d6f89/samples/s6-shared/solution.json)
 
 | 样例流程 | 新会话首次运行的预期结果 |
 |---|---|
@@ -2454,7 +2481,7 @@ ctest --test-dir out/build/s64-gui -C Release -R 'visionpro_(inspector|shared_pa
 | 排队后的文件与配置 | 首轮和等待轮共用原快照。修改文件并发布另一目录的提供方后，原等待轮仍使用原参数和目录。SnapshotLocked 读到原字节，PerInvocation 读到原目录下更新后的字节，后续新轮读取新目录。 |
 | 桌面与既有流程 | Qt offscreen 验证桌面并发提交、定点取消、清理后晋升和换方案。另存、重开样例后，独立 CLI 复现两条流程的节点输出和循环作用域。S6.4 的宽高乱序样例仍依次交付 B=(20,2)、A=(10,1)。 |
 
-打开[并行与重入样例](../samples/s6-concurrency/solution.json)，选择「有界重入与每轮累计」。在流程画布的空白处取消节点选择，可在 **Properties → Workflow → Admission** 查看或修改在途上限、等待容量和满载响应。样例为 2 个在途和 1 个等待名额，两次循环之间间隔 2 秒。每次提交可以输入不同的 `delta`，流程结束时「读取本轮加数」输出相应输入。切换到「独立流程与会话累计」运行两次，可在同一桌面会话中看到 1、2。运行面板选中待取消的轮次后使用 **Run → Cancel Selected Run**。
+打开[并行与重入样例](../tests/fixtures/historical-samples/s6-concurrency/solution.json)，选择「有界重入与每轮累计」。在流程画布的空白处取消节点选择，可在 **Properties → Workflow → Admission** 查看或修改在途上限、等待容量和满载响应。样例为 2 个在途和 1 个等待名额，两次循环之间间隔 2 秒。每次提交可以输入不同的 `delta`，流程结束时「读取本轮加数」输出相应输入。切换到「独立流程与会话累计」运行两次，可在同一桌面会话中看到 1、2。运行面板选中待取消的轮次后使用 **Run → Cancel Selected Run**。
 
 下列命令在仓库根目录执行，Release 配置参数沿用 [§3.28](#328-s55-release-构建与测试)。CLI 每次启动时建立一个新会话。保持同一会话的并发、排队与累计由桌面或下列 CTest 复现。
 
@@ -2469,7 +2496,7 @@ ctest --test-dir out/build/s65-gui -C Release -R 'visionpro_(run_lifecycle|inspe
 
 ### 10.6 S6.6 连续运行与外部触发
 
-2026-11-19 通过 Windows x64 Release 全量 CTest。启用 Qt 和 OpenCV 的构建通过 **147/147** 项，关闭二者的构建通过 **118/118** 项。样例的两个流程均将 Int64 帧号送入逐轮累加节点，输出即本轮帧号。外部事件由宿主提供，连续时钟可在 CLI 中手动推进。真实相机信号的验证安排在 S6.10。[样例方案](../samples/s6-trigger/solution.json) · [触发与并发测试](../tests/workflow/concurrency_tests.cpp)
+2026-11-19 通过 Windows x64 Release 全量 CTest。启用 Qt 和 OpenCV 的构建通过 **147/147** 项，关闭二者的构建通过 **118/118** 项。样例的两个流程均将 Int64 帧号送入逐轮累加节点，输出即本轮帧号。外部事件由宿主提供，连续时钟可在 CLI 中手动推进。真实相机信号的验证安排在 S6.10。[样例方案](https://github.com/nooblegendliu/VisionPro/blob/d3d1ab2153f59d96343a15327b01f2d4dc7d6f89/samples/s6-trigger/solution.json) · [触发与并发测试](../tests/workflow/concurrency_tests.cpp)
 
 | 验收场景 | 实测结果 |
 |---|---|
@@ -2503,7 +2530,7 @@ ctest --test-dir out/build/s66-gui -C Release -R 'visionpro_(editor_run|run_life
 | 发送成功、响应丢失 | 普通端点只发送一次，未知效果诊断可查到操作键。支持协议去重的端点两次接收同一键，只产生一次效果。新一轮调用获得新键。 |
 | 桌面保存与 CLI | Qt 验收通过属性面板设置 5000 ms、1 次重试和 `fault` 出口，连接恢复节点后另存并重开。桌面和独立 CLI 的源节点均记录两次失败，标记 `error_handled=true`，恢复节点均输出 42。[桌面对照测试](../tests/ui/inspector_tests.cpp) |
 
-打开[恢复样例](../samples/s6-recovery/solution.json)，选中加法节点后，在 **Properties → Execution policy** 可编辑超时、重试上限和错误出口。样例默认输入 `delta=1`，计算 `INT64_MAX + 1` 两次失败，恢复节点输出 `-1`。将输入改为 `0`，正常后继输出 `10`。两条路径的流程最终状态均为 `Succeeded`，可用源节点的 `status`、`attempts` 及 `error_handled` 区分。[CLI 回归](../tests/app/cli_tests.cpp)
+打开[恢复样例](https://github.com/nooblegendliu/VisionPro/blob/d3d1ab2153f59d96343a15327b01f2d4dc7d6f89/samples/s6-recovery/solution.json)，选中加法节点后，在 **Properties → Execution policy** 可编辑超时、重试上限和错误出口。样例默认输入 `delta=1`，计算 `INT64_MAX + 1` 两次失败，恢复节点输出 `-1`。将输入改为 `0`，正常后继输出 `10`。两条路径的流程最终状态均为 `Succeeded`，可用源节点的 `status`、`attempts` 及 `error_handled` 区分。[CLI 回归](../tests/app/cli_tests.cpp)
 
 从仓库根目录执行以下命令，Release 配置方法见 [§3.28](#328-s55-release-构建与测试)。
 
@@ -2521,7 +2548,7 @@ ctest --test-dir out/build/s67-gui -C Release -R '^visionpro_inspector_tests$' -
 
 2026-11-19，Windows x64 Release 全量回归通过，启用 GUI 与 OpenCV 时为 **154/154** 项，关闭两者时为 **123/123** 项。Qt 交互与像素对照使用 offscreen，测量精度使用合成点对和固定图像验收。
 
-使用启用 OpenCV 的 Windows x64 Release 构建。桌面操作另需启用 GUI。打开[测量方案](../samples/s6-calibration/solution.json)，从 **Run → Run Workflow** 运行，在运行面板依次查看阈值、Blob、平面标定、两次坐标转换和测距结果。
+使用启用 OpenCV 的 Windows x64 Release 构建。桌面操作另需启用 GUI。打开[测量方案](https://github.com/nooblegendliu/VisionPro/blob/d3d1ab2153f59d96343a15327b01f2d4dc7d6f89/samples/s6-calibration/solution.json)，从 **Run → Run Workflow** 运行，在运行面板依次查看阈值、Blob、平面标定、两次坐标转换和测距结果。
 
 | 固定输入或操作 | 预期与实测 |
 |---|---|
@@ -2530,9 +2557,9 @@ ctest --test-dir out/build/s67-gui -C Release -R '^visionpro_inspector_tests$' -
 | 在桌面将 **Map reference point → Properties → point** 的常量改为 (3,6) px，另存并重开 | 桌面和独立 CLI 均得到参考点 (16,14) mm、距离 6 mm；两边都读到同一 Calibration UUID 的修订 1 |
 | 像素点移到源域 [0,8]×[0,8] 外，或修改已锁定文件的内容 | 分别报告 `InvalidTransform` 和 `ResourceVersionMismatch` |
 
-**编辑 ROI。** 在阈值或 Blob 的属性面板打开 **Edit ROI…**，选择 Circle、Ring、Annular sector 或 Polygon。角度以度输入，正方向从图像 +X 朝 +Y。预览显示实际成员掩膜。四种形状的测试分别核对手列像素、阈值结果和 Blob 面积；桌面测试另存、重开后逐像素读取显示的掩膜。斜边、跨零、内孔、排除和继承修正另有边界用例。[ROI 求值测试](../tests/tools/roi_tests.cpp) · [阈值与 Blob 对照](../tests/tools/blob_tests.cpp) · [桌面测试](../tests/ui/visual_tests.cpp)
+**编辑 ROI。** 在阈值或 Blob 的属性面板打开 **Edit ROI…**，选择 Circle、Ring、Annular sector 或 Polygon。角度以度输入，正方向从图像 +X 朝 +Y。预览显示实际成员掩膜。四种形状的测试分别核对手列像素、阈值结果和 Blob 面积；桌面测试另存、重开后逐像素读取显示的掩膜。斜边、跨零、内孔、排除和继承修正另有边界用例。[ROI 求值测试](../tests/tools/roi_tests.cpp) · [阈值与 Blob 对照](https://github.com/nooblegendliu/VisionPro/blob/d3d1ab2153f59d96343a15327b01f2d4dc7d6f89/tests/tools/blob_tests.cpp) · [桌面测试](../tests/ui/visual_tests.cpp)
 
-**使用自己的标定。** 按[版本 1 文件](../samples/s6-calibration/resources/affine.json)填写模型、源/目标坐标系、源域 `[xmin,ymin,xmax,ymax]` 及 `[[x_px,y_px],[X_mm,Y_mm]]` 点对。模型名为 `Similarity`、`Affine` 或 `Projective`，退化点组和穿越投影无穷线的有效域会产生诊断。桌面通过 **Edit → Add Coordinate Frame…** 声明文件中使用的坐标系，在 **N-point planar calibration → Resources → File…** 选择文件。文件选择器记录 SHA-256 并锁定该资源修订。将标定节点的 `transform` 输出接到坐标转换工具的同名输入，将转换出的两点绑定到距离工具的 `first` 与 `second`。[模型与误差测试](../tests/tools/calibration_tests.cpp)
+**使用自己的标定。** 按[版本 1 文件](https://github.com/nooblegendliu/VisionPro/blob/d3d1ab2153f59d96343a15327b01f2d4dc7d6f89/samples/s6-calibration/resources/affine.json)填写模型、源/目标坐标系、源域 `[xmin,ymin,xmax,ymax]` 及 `[[x_px,y_px],[X_mm,Y_mm]]` 点对。模型名为 `Similarity`、`Affine` 或 `Projective`，退化点组和穿越投影无穷线的有效域会产生诊断。桌面通过 **Edit → Add Coordinate Frame…** 声明文件中使用的坐标系，在 **N-point planar calibration → Resources → File…** 选择文件。文件选择器记录 SHA-256 并锁定该资源修订。将标定节点的 `transform` 输出接到坐标转换工具的同名输入，将转换出的两点绑定到距离工具的 `first` 与 `second`。[模型与误差测试](https://github.com/nooblegendliu/VisionPro/blob/d3d1ab2153f59d96343a15327b01f2d4dc7d6f89/tests/tools/calibration_tests.cpp)
 
 本次复用 `out/build/s67-gui` 和 `out/build/s67-headless` 两个 Release 目录；新环境可按 §3.28 配置。运行独立 CLI 时，将 OpenCV 的 Release DLL 目录加入当前进程的 `PATH`。下列命令从仓库根目录执行。
 
@@ -2581,7 +2608,7 @@ ctest --test-dir out/build/s67-gui -R '^visionpro_workspace_tests$' --output-on-
 
 2026-11-19，Windows x64 Release 全量 CTest 通过。启用 Qt 与 OpenCV 时为 **158/158** 项，关闭两者时为 **123/123** 项。桌面验收使用 Qt Widgets 的 offscreen 平台，CLI 验收使用独立进程和固定图像。在临时方案中换入无法匹配的非恒定模板时，只有读图和定位两个节点执行；定位返回 NG，其余测量和投递均未启动。
 
-使用启用 OpenCV 的 Release 构建。桌面打开[工件检测方案](../samples/s6-inspection/solution.json)，另存至新目录并重开。选择 **Locate and inspect five regions → Run Workflow**。在运行结果中查看 **Locate workpiece** 的模板资源、平移矩阵及各 **Measure lane** 的输入来源，选择测量调用可在现场图上查看实际 ROI 掩膜。
+使用启用 OpenCV 的 Release 构建。桌面打开[工件检测方案](https://github.com/nooblegendliu/VisionPro/blob/d3d1ab2153f59d96343a15327b01f2d4dc7d6f89/samples/s6-inspection/solution.json)，另存至新目录并重开。选择 **Locate and inspect five regions → Run Workflow**。在运行结果中查看 **Locate workpiece** 的模板资源、平移矩阵及各 **Measure lane** 的输入来源，选择测量调用可在现场图上查看实际 ROI 掩膜。
 
 | 固定输入或桌面编辑 | 验收值 |
 |---|---|
@@ -2603,6 +2630,14 @@ ctest --test-dir $guiBuild -C Release -R '^tools\.(template_and_color|class_map|
 ```
 
 ### 10.10 S6.10 相机采集与触发
+
+同一台相机硬触发多个流程时，可用下列命令运行模拟验收。不需要真实相机。
+
+```powershell
+ctest --test-dir $guiBuild -C Release -R 'app\.(camera_route_stream|camera_route_preflight|cli_camera|camera_stream_lifecycle|camera_migration)|infrastructure.solution_roundtrip|visionpro_(editor_run|run_lifecycle)_tests' --no-tests=error --output-on-failure
+```
+
+`app.camera_route_stream` 用 SIM-001 的原始帧号、像素和运行身份核对优先分派、全忙未检及重连重新布防。`app.camera_route_preflight` 把真实采到的帧停在受理前，再撤防候选、断开重连或停止整组，核对只有当时仍有资格的流程取得运行编号。`app.cli_camera` 还对照没有顺序的旧文件及保存了两种相反顺序的新文件。桌面在已有入口上布防，运行面板和事件记录显示实际接收该帧的流程或未检原因。命令行在运行已配置顺序中的任一流程时使用同一顺序，例如 `visionpro_cli trigger --solution <目录>/solution.json --workflow <候选流程ID> --camera-frames 5`。报告中的 `camera.candidate_order` 为保存的顺序，受理事件的 `workflow` 为实际运行的流程，`all_busy_not_inspected` 表示全忙未检。
 
 2026-11-19，Windows x64 Release 全量 CTest 通过。启用 Qt、OpenCV 和 MVS 时为 **166/166** 项，关闭三者时为 **127/127** 项。桌面使用 Qt Widgets offscreen 打开、编辑、另存并重开[相机方案](../samples/s6-camera/solution.json)，独立 CLI 从保存后的文件复现单次采集和逐帧触发。两个流程共用设备资源“检测相机”，默认序列号为 `SIM-001`。
 
@@ -2661,6 +2696,14 @@ cmake --build $guiBuild --config Release
 cmake --build $headlessBuild --config Release
 ctest --test-dir $guiBuild -C Release -R 'communication|visionpro_(tcp|plc)_parity' --output-on-failure --no-tests=error
 ctest --test-dir $headlessBuild -C Release -R 'communication' -V --no-tests=error
+```
+
+验证通信管理可用下列专项回归。CTest 自行启动本机对端，不需要配置现场设备。覆盖分段、连续报文、接收事件的真实流程运行与自动回复、停用与重连、桌面手动启停、旧方案报文和配置往返。
+
+`infrastructure.workflow_signal_lifecycle` 让完整流程实际排队并对照忙闲字节，同时运行一次单节点调试。`infrastructure.camera_signal_lifecycle` 用 SIM-001 的实际连接变化产生通知。`infrastructure.communication_output` 从 TCP／Modbus 回环对端检查通知、心跳和停用重连。`visionpro_installed_solution_notice_tests` 用桌面真正打开、切换和关闭文件验证加载通知。
+
+```powershell
+ctest --test-dir $guiBuild -C Release -R 'workflow\.(parallel_dispatch|bounded_admission|queued_file_snapshots|atomic_admission|solution_rounds|async|run|session|trigger|copy)|communication|tcp|plc|send_data|editor_run|signal|installed_solution_notice|solution_roundtrip|camera_lease|camera_workflow|camera_stream_lifecycle|run_lifecycle_tests|file_resource_execution|solution_diagnostic_loading' --output-on-failure --no-tests=error -j 3
 ```
 
 手工复现时，在两个终端分别运行以下两条命令，保留两个对端进程。它们仅监听本机回环地址。

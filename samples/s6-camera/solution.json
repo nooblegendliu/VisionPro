@@ -34,19 +34,137 @@
         "adapter": "visionpro.camera.simulated",
         "configuration": {
           "type": {
-            "kind": "record",
-            "schema": "visionpro.camera.device",
-            "version": 1,
             "fields": [
+              {
+                "id": "auto_reconnect",
+                "type": {
+                  "kind": "bool"
+                }
+              },
+              {
+                "id": "enabled",
+                "type": {
+                  "kind": "bool"
+                }
+              },
+              {
+                "id": "mode",
+                "type": {
+                  "kind": "enum",
+                  "members": [
+                    {
+                      "display_name": "Continuous",
+                      "id": "Continuous"
+                    },
+                    {
+                      "display_name": "Hardware",
+                      "id": "Hardware"
+                    },
+                    {
+                      "display_name": "Single",
+                      "id": "Single"
+                    },
+                    {
+                      "display_name": "Software",
+                      "id": "Software"
+                    }
+                  ],
+                  "schema": "visionpro.camera.device.mode",
+                  "version": 1
+                }
+              },
+              {
+                "id": "reconnect_timeout_ms",
+                "type": {
+                  "kind": "int64"
+                }
+              },
               {
                 "id": "serial",
                 "type": {
                   "kind": "string"
                 }
+              },
+              {
+                "id": "strobe_channels",
+                "type": {
+                  "kind": "int64"
+                }
+              },
+              {
+                "id": "timeout_ms",
+                "type": {
+                  "kind": "int64"
+                }
+              },
+              {
+                "id": "use_device_acquisition",
+                "type": {
+                  "kind": "bool"
+                }
               }
-            ]
+            ],
+            "kind": "record",
+            "schema": "visionpro.camera.device",
+            "version": 4
           },
           "value": [
+            {
+              "id": "auto_reconnect",
+              "value": {
+                "type": {
+                  "kind": "bool"
+                },
+                "value": true
+              }
+            },
+            {
+              "id": "enabled",
+              "value": {
+                "type": {
+                  "kind": "bool"
+                },
+                "value": true
+              }
+            },
+            {
+              "id": "mode",
+              "value": {
+                "type": {
+                  "kind": "enum",
+                  "members": [
+                    {
+                      "display_name": "Continuous",
+                      "id": "Continuous"
+                    },
+                    {
+                      "display_name": "Hardware",
+                      "id": "Hardware"
+                    },
+                    {
+                      "display_name": "Single",
+                      "id": "Single"
+                    },
+                    {
+                      "display_name": "Software",
+                      "id": "Software"
+                    }
+                  ],
+                  "schema": "visionpro.camera.device.mode",
+                  "version": 1
+                },
+                "value": "Hardware"
+              }
+            },
+            {
+              "id": "reconnect_timeout_ms",
+              "value": {
+                "type": {
+                  "kind": "int64"
+                },
+                "value": "30000"
+              }
+            },
             {
               "id": "serial",
               "value": {
@@ -54,6 +172,33 @@
                   "kind": "string"
                 },
                 "value": "SIM-001"
+              }
+            },
+            {
+              "id": "strobe_channels",
+              "value": {
+                "type": {
+                  "kind": "int64"
+                },
+                "value": "0"
+              }
+            },
+            {
+              "id": "timeout_ms",
+              "value": {
+                "type": {
+                  "kind": "int64"
+                },
+                "value": "1000"
+              }
+            },
+            {
+              "id": "use_device_acquisition",
+              "value": {
+                "type": {
+                  "kind": "bool"
+                },
+                "value": true
               }
             }
           ]
@@ -88,7 +233,7 @@
   "workflows": [
     {
       "id": "5ca4f87a-ea1e-4d62-89b0-000000061010",
-      "name": "单帧采集",
+      "name": "等待一次硬触发取帧",
       "enabled": true,
       "interface": {
         "id": "s610.sample.capture",
@@ -129,16 +274,15 @@
           "id": "5ca4f87a-ea1e-4d62-89b0-000000061011",
           "name": "采集一帧",
           "configuration": {
+            "config_version": 1,
             "kind": "tool",
-            "type": "visionpro.camera.acquire",
-            "config_version": 1
+            "type": "visionpro.image.source"
           },
           "bindings": [
             {
-              "target": {
-                "id": "frame_origin",
-                "kind": "parameter"
-              },
+              "accepted_absence": [],
+              "cardinality": "single_source",
+              "conversion": "exact",
               "sources": [
                 {
                   "kind": "constant",
@@ -149,15 +293,120 @@
                     "value": {
                       "coordinate_frame": "camera",
                       "unit": "pixel",
-                      "x": 0,
-                      "y": 0
+                      "x": 0.0,
+                      "y": 0.0
                     }
                   }
                 }
               ],
-              "cardinality": "single_source",
+              "target": {
+                "id": "frame_origin",
+                "kind": "parameter"
+              }
+            },
+            {
               "accepted_absence": [],
-              "conversion": "exact"
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "enum",
+                      "members": [
+                        {
+                          "display_name": "Camera",
+                          "id": "Camera"
+                        },
+                        {
+                          "display_name": "Local",
+                          "id": "Local"
+                        },
+                        {
+                          "display_name": "SDK",
+                          "id": "SDK"
+                        }
+                      ],
+                      "schema": "visionpro.image.source.source_type",
+                      "version": 1
+                    },
+                    "value": "Camera"
+                  }
+                }
+              ],
+              "target": {
+                "id": "source_type",
+                "kind": "parameter"
+              }
+            },
+            {
+              "accepted_absence": [],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "enum",
+                      "members": [
+                        {
+                          "display_name": "Acquire",
+                          "id": "Acquire"
+                        },
+                        {
+                          "display_name": "Delivered",
+                          "id": "Delivered"
+                        }
+                      ],
+                      "schema": "visionpro.image.source.camera_input",
+                      "version": 1
+                    },
+                    "value": "Acquire"
+                  }
+                }
+              ],
+              "target": {
+                "id": "camera_input",
+                "kind": "parameter"
+              }
+            },
+            {
+              "accepted_absence": [],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "enum",
+                      "members": [
+                        {
+                          "display_name": "Gray8",
+                          "id": "Gray8"
+                        },
+                        {
+                          "display_name": "Native8",
+                          "id": "Native8"
+                        },
+                        {
+                          "display_name": "RGB24",
+                          "id": "RGB24"
+                        }
+                      ],
+                      "schema": "visionpro.image.source.decode_mode",
+                      "version": 1
+                    },
+                    "value": "Native8"
+                  }
+                }
+              ],
+              "target": {
+                "id": "decode_mode",
+                "kind": "parameter"
+              }
             }
           ],
           "resources": [
@@ -313,16 +562,15 @@
           "id": "5ca4f87a-ea1e-4d62-89b0-000000061021",
           "name": "使用本次触发图像",
           "configuration": {
+            "config_version": 1,
             "kind": "tool",
-            "type": "visionpro.camera.frame",
-            "config_version": 1
+            "type": "visionpro.image.source"
           },
           "bindings": [
             {
-              "target": {
-                "id": "image",
-                "kind": "input"
-              },
+              "accepted_absence": [],
+              "cardinality": "single_source",
+              "conversion": "exact",
               "sources": [
                 {
                   "kind": "public_input",
@@ -334,9 +582,114 @@
                   }
                 }
               ],
-              "cardinality": "single_source",
+              "target": {
+                "id": "image",
+                "kind": "input"
+              }
+            },
+            {
               "accepted_absence": [],
-              "conversion": "exact"
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "enum",
+                      "members": [
+                        {
+                          "display_name": "Camera",
+                          "id": "Camera"
+                        },
+                        {
+                          "display_name": "Local",
+                          "id": "Local"
+                        },
+                        {
+                          "display_name": "SDK",
+                          "id": "SDK"
+                        }
+                      ],
+                      "schema": "visionpro.image.source.source_type",
+                      "version": 1
+                    },
+                    "value": "Camera"
+                  }
+                }
+              ],
+              "target": {
+                "id": "source_type",
+                "kind": "parameter"
+              }
+            },
+            {
+              "accepted_absence": [],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "enum",
+                      "members": [
+                        {
+                          "display_name": "Acquire",
+                          "id": "Acquire"
+                        },
+                        {
+                          "display_name": "Delivered",
+                          "id": "Delivered"
+                        }
+                      ],
+                      "schema": "visionpro.image.source.camera_input",
+                      "version": 1
+                    },
+                    "value": "Delivered"
+                  }
+                }
+              ],
+              "target": {
+                "id": "camera_input",
+                "kind": "parameter"
+              }
+            },
+            {
+              "accepted_absence": [],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "enum",
+                      "members": [
+                        {
+                          "display_name": "Gray8",
+                          "id": "Gray8"
+                        },
+                        {
+                          "display_name": "Native8",
+                          "id": "Native8"
+                        },
+                        {
+                          "display_name": "RGB24",
+                          "id": "RGB24"
+                        }
+                      ],
+                      "schema": "visionpro.image.source.decode_mode",
+                      "version": 1
+                    },
+                    "value": "Native8"
+                  }
+                }
+              ],
+              "target": {
+                "id": "decode_mode",
+                "kind": "parameter"
+              }
             }
           ],
           "resources": [],
@@ -382,18 +735,18 @@
         "overflow": "reject"
       },
       "trigger": {
-        "mode": "external",
-        "source": "s610.camera",
-        "frame_input": "frame",
-        "interval_ms": 0,
         "camera": {
+          "coordinate_frame": "camera",
           "device": "5ca4f87a-ea1e-4d62-89b0-000000061001",
           "image_input": "image",
-          "coordinate_frame": "camera",
-          "mode": "hardware",
-          "timeout_ms": 1000
-        }
+          "settings_source": "device"
+        },
+        "frame_input": "frame",
+        "interval_ms": 0,
+        "mode": "external",
+        "source": "s610.camera"
       }
     }
-  ]
+  ],
+  "device_format_version": 2
 }

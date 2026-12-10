@@ -21,8 +21,10 @@ class ControlScene;
 class EditorInspector final : public QWidget {
 public:
     using HashFile = std::function<void(const QString&, std::function<void(std::string)>)>;
+    using DeviceManager = std::function<void(std::optional<core::ResourceId>)>;
     EditorInspector(ControlGraphModel& model, ControlScene& scene, const core::ToolRegistry& registry,
-        QWidget* parent = nullptr, HashFile hash_file = {}, std::function<void()> camera_manager = {}, std::function<void()> resource_manager = {});
+        QWidget* parent = nullptr, HashFile hash_file = {}, DeviceManager camera_manager = {},
+        DeviceManager communication_manager = {}, std::function<void()> resource_manager = {});
     void set_preview_image(std::optional<core::ImageHandle> image);
     using FormatPreviewInputs = std::function<std::vector<core::FixedToolInput>(const workflow::Workflow&, const workflow::Node&)>;
     void set_format_preview_inputs(FormatPreviewInputs inputs);
@@ -46,7 +48,8 @@ private:
     ControlScene& scene_;
     const core::ToolRegistry& registry_;
     HashFile hash_file_;
-    std::function<void()> camera_manager_;
+    DeviceManager camera_manager_;
+    DeviceManager communication_manager_;
     std::function<void()> resource_manager_;
     std::optional<core::NodeId> send_result_node_;
     QString send_result_text_;

@@ -1,6 +1,5 @@
 #include "../../source/infrastructure/solution_save.hpp"
 #include "integer_branch.hpp"
-#include "logic_tools.hpp"
 
 #include <visionpro/core/id_factory.hpp>
 #include <visionpro/core/schema_id_factory.hpp>
@@ -970,15 +969,15 @@ void named_branch_packages()
 {
     namespace branch = visionpro::tools::integer_branch;
     ScratchDirectory scratch;
-    const auto tools = take(ToolRegistry::create(visionpro::tools::logic_registrations()));
+    const auto tools = take(ToolRegistry::create(std::array{branch::registration()}));
     const auto flow_id = id<WorkflowId>(), host_flow = id<WorkflowId>('9');
     const auto group = id<NodeId>(), choose = id<NodeId>('2'), a = id<NodeId>('3'), b = id<NodeId>('4');
     const std::array<branch::Route, 2> routes{{{key<ControlOutputId>("route.accept"), "通过", 1},
                                                {key<ControlOutputId>("route.review"), "复核", 0}}};
     const auto fixed_routes = take(branch::encode_routes(routes));
     const auto action = [&](NodeId node, std::string name) {
-        return Node{node, std::move(name), ToolConfiguration{key<ToolTypeId>("visionpro.calc.int64"), 1},
-            {{key<InputId>("left"), {ConfigValue::integer(1)}}, {key<InputId>("right"), {ConfigValue::integer(2)}}}};
+        return Node{node, std::move(name), ToolConfiguration{key<ToolTypeId>(branch::tool_id), 1},
+            {{key<InputId>("value"), {ConfigValue::integer(1)}}, {key<ParameterId>("routes"), {fixed_routes}}}};
     };
     const Workflow source{flow_id, "Inspection", {key<SchemaId>("test.host"), 1},
         {{group, "Branch Group", GroupConfiguration{{key<SchemaId>("test.branch_group"), 1}, {choose}}},

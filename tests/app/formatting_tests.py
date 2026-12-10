@@ -1,4 +1,4 @@
-"""Run both shipped formatting workflows, including their image and UTF-8 consumers."""
+"""Run both shipped formatting workflows, including image annotation and branch text merging."""
 
 import json
 from pathlib import Path
@@ -28,7 +28,7 @@ def exercise(cli, folder):
         model = json.loads(manifest.read_bytes())
         a, b = model["workflows"]
         _, _, condition, formatter, image = a["nodes"]
-        branch, left, right, merge, encoder = b["nodes"]
+        branch, left, right, merge = b["nodes"]
         inspection, *cases = command("replay", "--sequence", folder / "runs.json")["runs"]
         data = outputs(inspection, formatter)
         assert data["text"].encode("utf-8") == b"SN=000123,RESULT=NG,COUNT=3,AREA=62.000\r\n"
@@ -40,20 +40,20 @@ def exercise(cli, folder):
         path = Path(receipt["rendered_path"]) / receipt["rendered_name"]
         assert path.parent.samefile(folder / "results/NG") and path.read_bytes().startswith(b"\x89PNG")
 
-        expected = [(["appearance"], "A=外观复核"), (["dimension"], "B=尺寸复核"),
-                    (["appearance", "dimension"], "A=外观复核;B=尺寸复核"), ([], None)]
+        appearance = bytes.fromhex("41 3d e5 a4 96 e8 a7 82 e5 a4 8d e6 a0 b8")  # A=外观复核
+        dimension = bytes.fromhex("42 3d e5 b0 ba e5 af b8 e5 a4 8d e6 a0 b8")  # B=尺寸复核
+        expected = [(["appearance"], appearance), (["dimension"], dimension),
+                    (["appearance", "dimension"], appearance + b";" + dimension), ([], None)]
         assert len(cases) == len(expected)
-        for report, (selected, text) in zip(cases, expected):
+        for report, (selected, expected_bytes) in zip(cases, expected):
             assert record(report, branch)["selected_outputs"] == selected
             for route, node in (("appearance", left), ("dimension", right)):
                 assert record(report, node)["status"] == ("Succeeded" if route in selected else "Skipped")
-            if text is None:
+            if expected_bytes is None:
                 assert record(report, merge)["status"] == "Skipped" and not outputs(report, merge)
-                assert not outputs(report, encoder)
                 continue
-            assert report["call_order"].count(merge["id"]) == 1 and outputs(report, merge)["text"] == text
-            encoded = outputs(report, encoder)["payload"]
-            assert bytes.fromhex(encoded["hex"]) == text.encode("utf-8") and encoded["size"] == len(text.encode("utf-8"))
+            assert report["call_order"].count(merge["id"]) == 1
+            assert outputs(report, merge)["text"].encode("utf-8") == expected_bytes
         return model, path.read_bytes()
 
     replay()
@@ -61,7 +61,7 @@ def exercise(cli, folder):
     model, first_png = replay()
     a, b = model["workflows"]
     _, blob, condition, formatter, image = a["nodes"]
-    _, _, _, merge, encoder = b["nodes"]
+    _, _, _, merge = b["nodes"]
 
     def run(flow, *args, error=None):
         manifest.write_text(json.dumps(model, ensure_ascii=False), encoding="utf-8")
@@ -74,7 +74,7 @@ def exercise(cli, folder):
 
     value(merge, "format_combine")["value"] = False
     strict = run(b, "--input", "flags=1", error="InputUnavailable")
-    assert record(strict, merge)["status"] == "Failed" and not outputs(strict, merge) and not outputs(strict, encoder)
+    assert record(strict, merge)["status"] == "Failed" and not outputs(strict, merge)
     strict_both = run(b, "--input", "flags=5")
     assert outputs(strict_both, merge)["text"] == "A=外观复核;B=尺寸复核"
 

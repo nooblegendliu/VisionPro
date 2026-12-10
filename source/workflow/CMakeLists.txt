@@ -1,6 +1,8 @@
 add_library(visionpro_workflow STATIC
+    named_send.cpp
     binding.cpp
     model.cpp
+    communication_signal.cpp
     threshold_migration.cpp
     image_output_migration.cpp
     snapshot.cpp

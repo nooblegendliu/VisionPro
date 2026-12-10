@@ -1,6 +1,7 @@
 #pragma once
 
 #include <visionpro/core/tool_registry.hpp>
+#include <visionpro/core/send_pattern.hpp>
 
 namespace visionpro::tools::send_data {
 
@@ -36,9 +37,11 @@ struct Configuration {
     bool explicit_correlation{}; // Additional String input "correlation".
     std::optional<core::DataType> queue_schema{};
     std::vector<Row> rows;
+    std::optional<core::SendPattern> named_pattern{};
 };
 
 [[nodiscard]] Configuration default_configuration();
+[[nodiscard]] core::Result<Configuration> named_configuration(std::string_view pattern, bool plc);
 [[nodiscard]] core::DataType processed_type(const Row& row);
 [[nodiscard]] core::Result<std::monostate> validate_configuration(const Configuration& settings);
 [[nodiscard]] core::Result<core::ConfigValue> encode(const Configuration& settings);

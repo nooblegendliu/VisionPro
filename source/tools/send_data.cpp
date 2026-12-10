@@ -5,6 +5,7 @@
 #include <visionpro/core/schema_id_factory.hpp>
 #include <visionpro/core/shared_data.hpp>
 #include <visionpro/infrastructure/communication.hpp>
+#include <visionpro/infrastructure/plc_address.hpp>
 
 #include <charconv>
 
@@ -82,24 +83,40 @@ Check send_device(const Configuration& settings, const InvocationContextData& ca
         return issue;
     }
     const auto& name = lease->display_name();
-    const auto row = settings.rows.front().id.text();
+    const auto row = settings.rows.empty() ? std::string_view{"template"} : settings.rows.front().id.text();
+    std::uint16_t address{};
+    std::optional<infrastructure::PlcAddressItem> item;
+    if (modbus) {
+        auto choice = infrastructure::plc_address_selection(call.configuration.data().parameters);
+        if (auto error = std::get_if<Diagnostic>(&choice)) { return *error; }
+        if (const auto& id = std::get<std::optional<PlcAddressId>>(choice)) {
+            auto resolved = lease->resolve_write_address(*id);
+            if (auto error = std::get_if<Diagnostic>(&resolved)) { return *error; }
+            address = std::get<infrastructure::PlcAddressItem>(resolved).address;
+            item = std::get<infrastructure::PlcAddressItem>(resolved);
+        } else return error(ErrorCode::InvalidResource,"请选择方案中的 PLC 写地址项。");
+    }
     if (!prepared.message) {
         receipt.note(row, name, "skipped", "无有效数据，未发送");
         return std::monostate{};
     }
     const auto timeout = std::chrono::milliseconds{settings.timeout_ms};
+    const auto& fixed=call.configuration.data();
+    infrastructure::NamedSendRecord record{*fixed.send_definition,fixed.workflow,call.identity,{},
+        item ? name+" / "+item->name+" ("+std::to_string(address)+")" : name,modbus};
     if (modbus) {
-        const auto word = *prepared.message->as_int64();
-        auto wrote = lease->write_register(static_cast<std::uint16_t>(settings.register_address),
-            static_cast<std::uint16_t>(word), timeout, stop);
+        const auto& v=*prepared.message;
+        const infrastructure::PlcValue value=v.as_string()?infrastructure::PlcValue{*v.as_string()}:
+            v.as_float64()?infrastructure::PlcValue{*v.as_float64()}:infrastructure::PlcValue{*v.as_int64()};
+        auto wrote = lease->write_plc(*item,value,timeout,stop,&record);
+        lease->finish_named_send(std::move(record),wrote);
         if (auto* issue = std::get_if<Diagnostic>(&wrote)) { return *issue; }
-        receipt.note(row, name, "sent", "FC06 已确认，地址 " + std::to_string(settings.register_address) + "，值 " + std::to_string(word));
+        receipt.note(row, name, "sent", std::string(item && item->function==infrastructure::PlcFunction::WriteMultiple?"块写已确认，地址 ":"FC06 已确认，地址 ") + std::to_string(address) + "，值 " + (v.as_string() ? *v.as_string() : v.as_float64() ? std::to_string(*v.as_float64()) : std::to_string(*v.as_int64())));
     } else {
         const auto& bytes = *prepared.message->as_binary();
-        if (!bytes.empty()) {
-            auto wrote = lease->send_raw(bytes, timeout, stop);
-            if (auto* issue = std::get_if<Diagnostic>(&wrote)) { return *issue; }
-        }
+        auto wrote = lease->send_raw(bytes, timeout, stop,&record);
+        lease->finish_named_send(std::move(record),wrote);
+        if (auto* issue = std::get_if<Diagnostic>(&wrote)) { return *issue; }
         receipt.bytes = prepared.message;
         receipt.note(row, name, bytes.empty() ? "empty" : "sent", std::to_string(bytes.size()) + " 字节");
     }
@@ -221,6 +238,9 @@ class Factory final : public ToolInstanceFactory {
     {
         auto settings = configuration(fixed.data().parameters);
         if (auto* issue = std::get_if<Diagnostic>(&settings)) { return *issue; }
+        if(std::get<Configuration>(settings).destination==Destination::Device &&
+           (!fixed.data().send_definition || !std::get<Configuration>(settings).named_pattern))
+            return error(ErrorCode::InvalidResource,"设备输出需要引用有效的方案发送定义。");
         return std::shared_ptr<ToolInstance>{std::make_shared<Sender>(fixed, std::get<Configuration>(std::move(settings)))};
     }
 };

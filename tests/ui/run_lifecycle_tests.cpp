@@ -23,6 +23,7 @@
 #include <QMessageBox>
 #include <QPointer>
 #include <QPushButton>
+#include <QScopeGuard>
 #include <QTemporaryDir>
 #include <QTimer>
 #include <QToolBar>
@@ -262,6 +263,7 @@ class RunLifecycleTests final : public QObject {
     Q_OBJECT
 
 private slots:
+    void routes_one_camera_stream_across_busy_workflows();
     void cancel_with_slow_panel_and_resume_after_hiding();
     void admits_multiple_runs_and_cancels_only_the_selected_identity();
     void workspace_cancel_shortcut_keeps_its_flow_data();
@@ -273,7 +275,143 @@ private slots:
     void invalid_output_diagnostic();
     void late_completion_after_window_destruction();
     void trigger_busy_diagnostic_and_cancel_wait_for_cleanup();
+    void retires_manually_connected_devices_without_a_run();
 };
+
+void RunLifecycleTests::routes_one_camera_stream_across_busy_workflows() try
+{
+    const auto driver=std::make_shared<Driver>();
+    const auto registry=registry_for(driver);
+    auto solution=solution_for('1');
+    auto other=solution_for('2').workflows.front();
+    other.nodes.front().id=uuid<NodeId>('2');
+    other.entries={other.nodes.front().id};
+    solution.workflows.front().name="Lane A"; other.name="Lane B";
+    solution.workflows.push_back(std::move(other));
+    const auto a=solution.workflows[0].id,b=solution.workflows[1].id;
+    const auto image=key<InputId>("image"), number=key<InputId>("frame");
+    const auto camera_id=uuid<ResourceId>('a');
+    for (auto& flow : solution.workflows) {
+        flow.interface.inputs={{number,"Frame",DataType::integer()},{image,"Image",DataType::image()}};
+        flow.trigger=WorkflowTrigger{TriggerMode::External,key<SchemaId>("test.camera.route"),number,0,
+            CameraTriggerBinding{camera_id,image,frame(),CameraMode::Hardware,5000,true}};
+    }
+    solution.coordinates={{frame(),CoordinateKind::Image,MeasurementUnit::Pixel,{0,0},{1,0},{0,-1},Handedness::LeftHanded}};
+    solution.resources={{camera_id,"Camera",ResourceKind::Device,DeviceResource{key<SchemaId>("visionpro.camera.simulated"),
+        take(camera_device_config("SIM-001",0,CameraAcquisitionSettings{CameraMode::Hardware,5000ms},CameraConnectionSettings{}))}}};
+    solution.camera_trigger_routes.push_back({camera_id,{b,a}}); // Deliberately different from canvas order.
+    QTemporaryDir tmp;
+    const auto root=fs::path(tmp.path().toStdU16String());
+    take(write_new_solution(root,solution));
+    EditorWindow window(solution,registry);
+    window.show();
+    const auto camera=simulated_camera();
+    camera->set_connected(true);
+    camera->set_periodic_hardware_pulses(false);
+    const auto before=camera->connection_counts();
+    const auto cleanup=qScopeGuard([&]{ camera->set_connected(true); camera->set_periodic_hardware_pulses(true); driver->drain(); });
+    window.open_document(root);
+    QTRY_VERIFY(!window.file_busy());
+    auto& controller=control<RunController>(window,"runController");
+    auto& arm=control<QAction>(window,"armWorkflowTrigger");
+    QTRY_VERIFY(arm.text().contains("Lane B → Lane A") && arm.isEnabled() && controller.existing_device_manager());
+    QTRY_VERIFY(controller.existing_device_manager()->status(solution.resources.front()).phase==DevicePhase::Connected);
+    arm.trigger();
+    QTRY_VERIFY(controller.can_stop_trigger(a) && controller.can_stop_trigger(b));
+    const auto pulse=[&] {
+        if (!camera->wait_until_armed(std::chrono::steady_clock::now()+2s)) { return false; }
+        camera->pulse(); return true;
+    };
+    QVERIFY(pulse());
+    QTRY_VERIFY(driver->call(0) && controller.runs().size()==1);
+    QCOMPARE(controller.runs()[0].identity().workflow,b);
+    QVERIFY(pulse());
+    QTRY_VERIFY(driver->call(1) && controller.runs().size()==2);
+    QCOMPARE(controller.runs()[1].identity().workflow,a);
+    QVERIFY(controller.camera_status(b).contains(QStringLiteral("受理流程 Lane A")));
+    QVERIFY(pulse());
+    QTRY_VERIFY(controller.camera_status(a).contains(QStringLiteral("全忙未检 1")));
+    QVERIFY(controller.camera_status(b).contains(QStringLiteral("本帧未检")));
+    const auto busy_frame=controller.camera_status(b).section(QLatin1Char('\n'),-1);
+    QVERIFY(busy_frame.contains(QStringLiteral("相机原始帧号")) && busy_frame.contains(QStringLiteral("采集关联 camera.route / ")));
+    QCOMPARE(controller.runs().size(),std::size_t{2});
+    QCOMPARE(camera->connection_counts().opens,before.opens+1);
+    auto& canvas=control<QGraphicsView>(window,"workflowCanvas");
+    QVERIFY(dynamic_cast<ControlScene&>(*canvas.scene()).select_workflow(b));
+    control<QAction>(window,"globalCameraManagement").trigger();
+    auto& manager=control<QDialog>(window,"cameraManagementDialog");
+    auto& tree=control<QTreeWidget>(manager,"solutionResourceTree");
+    const auto rows=tree.findItems("Camera",Qt::MatchExactly|Qt::MatchRecursive,0);
+    QCOMPARE(rows.size(),1);tree.setCurrentItem(rows.front());
+    auto& owners=control<QComboBox>(manager,"armedCameraWorkflows");
+    QTRY_COMPARE(owners.count(),2);
+    owners.setCurrentIndex(owners.findData(QString::fromStdString(a.to_string())));
+    control<QPushButton>(manager,"disarmCameraWorkflow").click();
+    QTRY_VERIFY(!controller.can_stop_trigger(a) && controller.can_stop_trigger(b));
+    QTRY_COMPARE(owners.count(),1);
+    QCOMPARE(owners.currentData().toString(),QString::fromStdString(b.to_string()));
+    for (const auto i : {0,1}) {
+        const auto call=driver->call(i).value();
+        take(call.completion.complete(succeeded(call))); take(call.completion.mark_exited());
+    }
+    QTRY_VERIFY(controller.can_start() && controller.trigger_status(a).contains(QStringLiteral("已撤防")));
+    QVERIFY(pulse());
+    QTRY_VERIFY(driver->call(2) && controller.runs().size()==3);
+    QCOMPARE(controller.runs()[2].identity().workflow,b);
+    QCOMPARE(camera->connection_counts().closes,before.closes);
+    manager.close();
+    const auto call=driver->call(2).value();
+    take(call.completion.complete(succeeded(call))); take(call.completion.mark_exited());
+    QVERIFY(camera->wait_until_armed(std::chrono::steady_clock::now()+2s));
+    camera->set_connected(false);
+    QTRY_VERIFY(controller.camera_status(b).contains(QStringLiteral("请手动重新布防")) && !controller.can_stop_trigger(b));
+    const auto devices=controller.existing_device_manager();
+    // The read failure revokes the route immediately. The independent connection
+    // monitor may still show the previous online sample until it retires that handle.
+    QTRY_VERIFY(devices->status(solution.resources.front()).phase==DevicePhase::Reconnecting &&
+        camera->connection_counts().closes==before.closes+1);
+    camera->set_connected(true);
+    QTRY_VERIFY(camera->connection_counts().opens==before.opens+2);
+    QTRY_VERIFY(devices->status(solution.resources.front()).phase==DevicePhase::Connected && arm.isEnabled());
+    QVERIFY(!controller.can_stop_trigger(a) && !controller.can_stop_trigger(b));
+    camera->pulse(800);
+    QCOMPARE(controller.runs().size(),std::size_t{3});
+    arm.trigger();
+    QTRY_VERIFY(controller.can_stop_trigger(a) && controller.can_stop_trigger(b));
+    QVERIFY(camera->wait_until_armed(std::chrono::steady_clock::now()+2s));camera->pulse(801);
+    QTRY_VERIFY(driver->call(3) && controller.runs().size()==4);
+    QCOMPARE(controller.runs()[3].identity().workflow,b);
+    QTRY_VERIFY(controller.camera_status(b).contains(QStringLiteral("相机原始帧号 801")));
+    const auto restored=driver->call(3).value();
+    take(restored.completion.complete(succeeded(restored)));take(restored.completion.mark_exited());
+    controller.stop_trigger(a,TriggerStopMode::Drain);
+    controller.stop_trigger(b,TriggerStopMode::Drain);
+    QTRY_VERIFY(arm.isEnabled() && controller.camera_status(b).startsWith(QStringLiteral("已撤防")));
+}
+catch(const std::exception& error) { QFAIL(error.what()); }
+
+void RunLifecycleTests::retires_manually_connected_devices_without_a_run()
+{
+    const ResourceDefinition camera{uuid<ResourceId>('3'), "Camera", ResourceKind::Device,
+        DeviceResource{key<SchemaId>("visionpro.camera.simulated"), take(camera_device_config("SIM-001"))}};
+    RunController controller(registry_for(std::make_shared<Driver>()));
+    QVERIFY(!controller.existing_device_manager() && !controller.has_session_work());
+    const auto devices = controller.device_manager();
+    QVERIFY(devices);
+    take(devices->connect(camera));
+    QVERIFY(devices->status(camera).phase == DevicePhase::Connected);
+    controller.reset_document();
+    QVERIFY(!controller.existing_device_manager());
+    QVERIFY(!controller.device_manager());
+    QTRY_VERIFY(!controller.has_session_work());
+    QVERIFY(std::holds_alternative<Diagnostic>(devices->connect(camera)));
+    const auto next = controller.device_manager();
+    QVERIFY(next && next != devices);
+    take(next->connect(camera));
+    QVERIFY(next->status(camera).phase == DevicePhase::Connected);
+    controller.reset_document();
+    QTRY_VERIFY(!controller.has_session_work());
+}
 
 void RunLifecycleTests::trigger_busy_diagnostic_and_cancel_wait_for_cleanup()
 {

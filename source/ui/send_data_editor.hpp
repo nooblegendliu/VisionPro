@@ -19,6 +19,7 @@ struct SendDraft {
     tools::send_data::Configuration settings;
     std::vector<core::SharedTargetId> targets;
     std::optional<core::ResourceReference> endpoint;
+    std::optional<core::PlcAddressId> plc_address;
 };
 
 class SendDataEditor final : public QWidget {
@@ -33,7 +34,6 @@ public:
     void set_preview_inputs(std::vector<core::FixedToolInput> inputs);
 
 private:
-    void device(QVBoxLayout& layout, const workflow::Solution& solution);
     void queues(QVBoxLayout& layout, const workflow::Solution& solution);
     void variables(QVBoxLayout& layout, const workflow::Solution& solution);
     int row_index() const;

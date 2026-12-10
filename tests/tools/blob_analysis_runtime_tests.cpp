@@ -1,4 +1,5 @@
-#include "vision/vision_tools.hpp"
+#include "vision/blob_analysis_registration.hpp"
+#include "vision/threshold.hpp"
 
 #include <visionpro/core/id_factory.hpp>
 #include <visionpro/core/runtime_id_factory.hpp>
@@ -58,7 +59,9 @@ Transform2D affine(std::array<double, 9> matrix)
 { return {frame(), frame(), pixels, pixels, TransformModel::Affine, matrix}; }
 
 struct Fixture {
-    ToolRegistry registry = take(ToolRegistry::create(visionpro::tools::vision::registrations()));
+    ToolRegistry registry = take(ToolRegistry::create(std::array{
+        visionpro::tools::vision::blob_analysis_registration(visionpro::tools::vision::blob_analysis_descriptor()),
+        visionpro::tools::vision::threshold_registration(visionpro::tools::vision::threshold_descriptor())}));
     std::unique_ptr<WorkflowEngine> engine = take(WorkflowEngine::create(registry));
     ToolTypeId tool = key<ToolTypeId>("visionpro.locate.blob_analysis");
     std::uint64_t revision{};

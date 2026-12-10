@@ -4,7 +4,6 @@
 #include "image_output_settings.hpp"
 #include "image_source_fields.hpp"
 #include "toolbox_catalog.hpp"
-#include "class_palette.hpp"
 
 #include <visionpro/core/schema_id_factory.hpp>
 #include <visionpro/workflow/run_handle.hpp>
@@ -252,12 +251,12 @@ const OutputSlot* display_output(const NodeResult& result)
     const auto& outputs = result.data().outputs;
     const auto found = std::ranges::find_if(outputs, [](const OutputSlot& output) {
         const auto* value = std::get_if<DataValue>(&output.content);
-        return value && (value->as_image() || value->as_raster_mask() || value->type() == class_map_type());
+        return value && (value->as_image() || value->as_raster_mask());
     });
     return found != outputs.end() ? &*found : nullptr;
 }
 
-Result<QImage> sample_thumbnail(const ImageHandle& image, const RasterMask* mask, const ClassPalette* palette,
+Result<QImage> sample_thumbnail(const ImageHandle& image, const RasterMask* mask,
     QRgb tint = qRgba(16, 211, 166, 100))
 {
     const bool mono = image.format() == PixelFormat{PixelDepth::UInt8, ChannelOrder::Mono};
@@ -297,7 +296,7 @@ Result<QImage> sample_thumbnail(const ImageHandle& image, const RasterMask* mask
             QRgb color;
             if (mono) {
                 const auto gray = std::to_integer<std::uint8_t>(pixels[sx]);
-                color = palette ? class_color(*palette, gray).rgb() : qRgb(gray, gray, gray);
+                color = qRgb(gray, gray, gray);
             } else {
                 const auto* channels = pixels.data() + sx * 3;
                 color = qRgb(std::to_integer<int>(channels[rgb ? 0 : 2]), std::to_integer<int>(channels[1]), std::to_integer<int>(channels[rgb ? 2 : 0]));
@@ -321,10 +320,8 @@ std::optional<ImageHandle> display_image_origin(const RunHandle& run, const RunP
     std::set<InvocationKey> visited;
     while (visited.insert(call).second) {
         const auto* tool = run_tool(run, call.node);
-        const bool binary = version_one_tool(tool, "visionpro.image.blob");
-        if (!binary && !is_image_threshold(tool) && !version_one_tool(tool, "visionpro.locate.blob_analysis")
-            && !version_one_tool(tool, "visionpro.measure.color_mean")) { break; }
-        auto traced = traced_input_value(run, progress, call, source_key<InputId>(binary ? "binary" : "image"));
+        if (!is_image_threshold(tool) && !version_one_tool(tool, "visionpro.locate.blob_analysis")) { break; }
+        auto traced = traced_input_value(run, progress, call, source_key<InputId>("image"));
         const auto* value = std::get_if<TracedValue>(&traced);
         if (!value || !value->value.as_image()) { return {}; }
         image = value->value.as_image()->image;
@@ -488,14 +485,10 @@ std::vector<WorkspaceImageSource> workspace_image_sources(const RunHandle& run, 
             }
             return;
         }
-        if (version_one_tool(tool, "visionpro.image.blob") || version_one_tool(tool, "visionpro.measure.color_mean")) {
-            sources.push_back({result.identity, {}, name + QStringLiteral(" · 检测图"), upstream});
-            return;
-        }
         for (const auto& slot : result.outputs) {
             if (referenced && &slot != referenced) { continue; }
             const auto* value = std::get_if<DataValue>(&slot.content);
-            if (value && (value->as_image() || value->as_raster_mask() || value->type() == class_map_type())) {
+            if (value && (value->as_image() || value->as_raster_mask())) {
                 auto channel = QString::fromUtf8(slot.id.text());
                 if (is_image_threshold(tool)) {
                     // The image and geometry ports share the same ROI membership pixels.
@@ -564,11 +557,10 @@ Result<QImage> workspace_thumbnail(const RunHandle& run, const WorkspaceImageSou
     };
     const auto* tool = run_tool(run, source.result.invocation.node);
     if (!source.output) {
-        const bool blob = version_one_tool(tool, "visionpro.image.blob");
-        auto traced = traced_input_image(run, source.result.invocation, blob ? "binary" : "image");
+        auto traced = traced_input_image(run, source.result.invocation, "image");
         if (const auto* error = std::get_if<Diagnostic>(&traced)) { return *error; }
         const bool analysis = version_one_tool(tool, "visionpro.locate.blob_analysis");
-        return sample_thumbnail(std::get<TracedImage>(traced).image, blob || analysis ? nullptr : mask(), nullptr);
+        return sample_thumbnail(std::get<TracedImage>(traced).image, analysis ? nullptr : mask());
     }
     const auto available = available_output(record->output(*source.output));
     if (const auto* error = std::get_if<Diagnostic>(&available)) { return *error; }
@@ -580,19 +572,11 @@ Result<QImage> workspace_thumbnail(const RunHandle& run, const WorkspaceImageSou
             const auto layer = placement && placement->threshold_display ? placement->threshold_display->mask : ThresholdDisplay{}.mask;
             auto tint = overlay_color(layer.style, "#10D3A6", record->data().status == ExecutionStatus::Succeeded);
             tint.setAlphaF(layer.style.opacity / 100.0F);
-            return sample_thumbnail(image->image, layer.visible ? mask() : nullptr, nullptr, tint.rgba());
+            return sample_thumbnail(image->image, layer.visible ? mask() : nullptr, tint.rgba());
         }
-        return sample_thumbnail(image->image, nullptr, nullptr);
+        return sample_thumbnail(image->image, nullptr);
     }
-    if (const auto* raster = value.as_raster_mask()) { return sample_thumbnail(raster->pixels, nullptr, nullptr); }
-    if (value.type() == class_map_type()) {
-        const auto* pixels = value.field(std::get<FieldId>(SchemaIdFactory::parse<FieldId>("pixels")));
-        if (pixels && pixels->as_image()) {
-            const auto* placement = find_placement(display_config, source.result.run.workflow, source.result.invocation.node);
-            static const ClassPalette defaults;
-            return sample_thumbnail(pixels->as_image()->image, nullptr, placement ? &placement->class_palette : &defaults);
-        }
-    }
+    if (const auto* raster = value.as_raster_mask()) { return sample_thumbnail(raster->pixels, nullptr); }
     return issue(ErrorCode::TypeMismatch, "The selected result has no preview image.");
 }
 
@@ -606,7 +590,7 @@ static Result<std::monostate> show_image_channel(ImagePanel& panel, const RunHan
     const auto* tool = run_tool(run, invocation.node);
     if (background) {
         if (!output) {
-            const auto input = traced_input_image(run, invocation, version_one_tool(tool, "visionpro.image.blob") ? "binary" : "image");
+            const auto input = traced_input_image(run, invocation, "image");
             if (const auto* failure = std::get_if<Diagnostic>(&input)) { return *failure; }
             const auto& traced = std::get<TracedImage>(input);
             return panel.set_frame(traced.image, RunImageSource{run.identity().snapshot.session, run.identity().workflow, invocation.node, traced.source});
@@ -625,50 +609,28 @@ static Result<std::monostate> show_image_channel(ImagePanel& panel, const RunHan
             if (const auto* failure = std::get_if<Diagnostic>(&input)) { return *failure; }
             const auto& traced = std::get<TracedImage>(input);
             shown = panel.present_image(traced.image,
-                {run.identity().snapshot.session, run.identity().workflow, invocation.node, traced.source}, &*selected, nullptr);
+                {run.identity().snapshot.session, run.identity().workflow, invocation.node, traced.source}, &*selected);
         } else if (output->text() == "roi_mask") {
             const auto mask = available_output(selected->output(*output));
             if (const auto* failure = std::get_if<Diagnostic>(&mask)) { return *failure; }
             const auto& pixels = std::get<DataValue>(mask).as_raster_mask()->pixels;
-            shown = panel.present_image(pixels, {run.identity().snapshot.session, run.identity().workflow, invocation.node, *output}, &*selected, nullptr);
+            shown = panel.present_image(pixels, {run.identity().snapshot.session, run.identity().workflow, invocation.node, *output}, &*selected);
         } else {
             if (!selected->output(*output)) { return issue(ErrorCode::InputUnavailable, "此调用未启用所选图像输出。"); }
-            shown = panel.present_result(*selected, *output, &*selected, nullptr);
+            shown = panel.present_result(*selected, *output, &*selected);
         }
         if (std::holds_alternative<Diagnostic>(shown)) { return shown; }
         const auto& layout = display_config ? *display_config : run.request().snapshot().solution();
         return panel.set_blob_display(layout, *selected, display_value_reader(run, invocation));
     }
-    const bool blob = version_one_tool(tool, "visionpro.image.blob");
-    if (!exact_port && (blob || version_one_tool(tool, "visionpro.measure.color_mean"))) {
-        if (output) {
-            const auto value = available_output(selected->output(*output));
-            if (const auto* failure = std::get_if<Diagnostic>(&value)) { return *failure; }
-        }
-        const auto input = traced_input_image(run, invocation, blob ? "binary" : "image");
-        if (const auto* failure = std::get_if<Diagnostic>(&input)) { return *failure; }
-        const auto& traced = std::get<TracedImage>(input);
-        const RunImageSource source{run.identity().snapshot.session, run.identity().workflow, invocation.node, traced.source};
-        return panel.present_image(traced.image, source, blob ? nullptr : &*selected, blob ? &*selected : nullptr);
-    }
-
     const auto* slot = output ? selected->output(*output) : display_output(*selected);
     if (!slot && !output) { return issue(ErrorCode::InputUnavailable, "The selected result has no published image or raster mask."); }
     const auto value = available_output(slot);
     if (const auto* failure = std::get_if<Diagnostic>(&value)) { return *failure; }
     const auto& data = std::get<DataValue>(value);
-    if (data.type() == class_map_type()) {
-        auto map = read_class_map(data);
-        if (const auto* failure = std::get_if<Diagnostic>(&map)) { return *failure; }
-        const auto& layout = display_config ? *display_config : run.request().snapshot().solution();
-        const auto* placement = find_placement(layout, run.identity().workflow, invocation.node);
-        return panel.present_class_map(std::get<ClassMap>(map),
-            {run.identity().snapshot.session, run.identity().workflow, invocation.node, slot->id},
-            placement ? placement->class_palette : ClassPalette{});
-    }
     if (data.as_image()) {
         const bool threshold = is_image_threshold(tool) && slot->id.text() == "binary";
-        auto shown = panel.present_result(*selected, slot->id, threshold ? &*selected : nullptr, nullptr);
+        auto shown = panel.present_result(*selected, slot->id, threshold ? &*selected : nullptr);
         if (!threshold || std::holds_alternative<Diagnostic>(shown)) { return shown; }
         const auto& layout = display_config ? *display_config : run.request().snapshot().solution();
         return panel.set_threshold_display(layout, selected->data().status == ExecutionStatus::Succeeded,

@@ -1,3 +1,4 @@
+#include <visionpro/infrastructure/device_migration.hpp>
 #include <visionpro/infrastructure/solution_file.hpp>
 
 #include <visionpro/core/id_factory.hpp>
@@ -245,6 +246,7 @@ core::Result<SolutionTransferResult> transfer_solution(const fs::path& destinati
         if (!supports_solution_format(draft.format_version)) {
             return error(ErrorCode::UnsupportedSolutionFormat, draft.id, "The edited manifest format version is unsupported.");
         }
+        if(auto checked=validate_device_design(draft); auto* issue=std::get_if<Diagnostic>(&checked)) return *issue;
         if (auto checked = validate_model_shape(draft); auto* failure = std::get_if<Diagnostic>(&checked)) { return std::move(*failure); }
         if (!destination.is_absolute() || destination.native().find(L'\0') != std::wstring::npos) {
             return error(ErrorCode::InvalidPath, draft.id, "The destination must be an explicit absolute package directory.");

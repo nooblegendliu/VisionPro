@@ -5,6 +5,7 @@
 #include "branch_editor.hpp"
 #include "formatting_editor.hpp"
 #include "send_data_editor.hpp"
+#include <visionpro/workflow/named_send.hpp>
 #include <QPlainTextEdit>
 #include "collapsible_form.hpp"
 #include "image_source_fields.hpp"
@@ -14,10 +15,8 @@
 #include "toolbox_catalog.hpp"
 #include "workspace_icons.hpp"
 #include "binary_editor.hpp"
-#include "endpoint_editor.hpp"
+#include <visionpro/infrastructure/plc_address.hpp>
 #include "camera_editor.hpp"
-#include "class_palette.hpp"
-#include <visionpro/core/class_map.hpp>
 #include "coordinate_text.hpp"
 #include "control_scene.hpp"
 #include "roi_editor.hpp"
@@ -1215,7 +1214,8 @@ struct InspectorContext {
     const EditorInspector::HashFile& hash_file;
     const bool& refresh_pending;
     const std::optional<NodeTarget>& pin;
-    const std::function<void()>& camera_manager;
+    const EditorInspector::DeviceManager& camera_manager;
+    const EditorInspector::DeviceManager& communication_manager;
     const EditorInspector* inspector{};
 
     template<class Change>
@@ -1924,13 +1924,11 @@ void select_resource(const InspectorContext& context, const WorkflowId& id, cons
     if (!node) { return; }
     const auto found = std::ranges::find(node->resources, slot.slot, &NodeResourceBinding::slot);
     const auto old = found == node->resources.end() ? std::nullopt : std::optional{found->resource};
-    const auto* config = std::get_if<ToolConfiguration>(&node->configuration);
-    const bool camera = config && (is_image_source(node) || config->type.text() == "visionpro.camera.acquire") && slot.kind == ResourceKind::Device;
-    const auto endpoint = config && slot.kind == ResourceKind::Device ? endpoint_adapter(config->type) : std::nullopt;
+    const bool camera = is_image_source(node) && slot.kind == ResourceKind::Device;
     Choices<std::optional<ResourceReference>> choices{{QStringLiteral("Unbound"), std::nullopt}};
     std::size_t current = 0;
     for (const auto& resource : solution.resources) {
-        if (resource.kind != slot.kind || (camera && !is_camera_device(resource)) || (endpoint && !matches_endpoint(resource, *endpoint))) { continue; }
+        if (resource.kind != slot.kind || (camera && !is_camera_device(resource))) { continue; }
         auto pin = old && old->id == resource.id ? old->revision : std::nullopt;
         if ((slot.kind == ResourceKind::Calibration || slot.kind == ResourceKind::Template) && !pin) {
             if (const auto* file = std::get_if<ManagedResource>(&resource.location)) { pin = file->revision; }
@@ -1939,7 +1937,6 @@ void select_resource(const InspectorContext& context, const WorkflowId& id, cons
         ResourceReference ref{resource.id, resource.kind, pin};
         if (old && old->id == resource.id) { current = choices.size(); }
         auto label = QStringLiteral("%1 [%2]").arg(qtext(resource.name), short_id(resource.id));
-        if (endpoint) { label += QStringLiteral(" · ") + endpoint_address(resource); }
         choices.emplace_back(std::move(label), ref);
     }
     auto choice = choose(context.owner, QStringLiteral("Choose resource"), QStringLiteral("Resource"), choices, current);
@@ -1974,22 +1971,21 @@ void select_external_file(const InspectorContext& context, const WorkflowId& id,
     } else { apply(std::nullopt); }
 }
 
+std::optional<ResourceId> bound_device(const ControlGraphModel& model, WorkflowId workflow, NodeId node, SchemaId slot)
+{
+    const auto* flow = find_workflow(model.draft(), workflow);
+    const auto* target = flow ? find_node(*flow, node) : nullptr;
+    if (!target) { return {}; }
+    const auto binding = std::ranges::find(target->resources, slot, &NodeResourceBinding::slot);
+    return binding == target->resources.end() ? std::nullopt : std::optional{binding->resource.id};
+}
+
 void resource_row(QFormLayout& form, QWidget* owner, const InspectorContext& context, const Workflow& flow,
     const Node& node, const ResourceRequirement& slot, const QString& row_label = {})
 {
     const auto bound = std::ranges::find(node.resources, slot.slot, &NodeResourceBinding::slot);
-    const auto* configuration = std::get_if<ToolConfiguration>(&node.configuration);
-    const auto endpoint = configuration && slot.kind == ResourceKind::Device ? endpoint_adapter(configuration->type) : std::nullopt;
     auto summary = bound == node.resources.end() ? QStringLiteral("Unbound")
         : source_text(context.model.draft(), bound->resource);
-    bool compatible_endpoint = true;
-    if (endpoint && bound != node.resources.end()) {
-        const auto& resources = context.model.draft().resources;
-        const auto item = std::ranges::find(resources, bound->resource.id, &ResourceDefinition::id);
-        compatible_endpoint = item != resources.end() && matches_endpoint(*item, *endpoint);
-        summary += compatible_endpoint ? QStringLiteral(" · ") + endpoint_address(*item)
-                                       : QStringLiteral(" · Expected %1").arg(qtext(*endpoint));
-    }
     auto* row = new QHBoxLayout;
     const bool source_camera = is_image_source(&node) && slot.kind == ResourceKind::Device;
     if (source_camera) {
@@ -2077,16 +2073,15 @@ void resource_row(QFormLayout& form, QWidget* owner, const InspectorContext& con
         row->addWidget(action(owner, QStringLiteral("File…"), "chooseExternalResource",
             [context, id = flow.id, selected = node.id, slot] { select_external_file(context, id, selected, slot); }));
     }
-    const bool camera = configuration && (is_image_source(&node) || configuration->type.text() == "visionpro.camera.acquire") && slot.kind == ResourceKind::Device;
-    if (camera || endpoint) {
-        const auto save_device = [context, id = flow.id, selected = node.id, slot, endpoint](std::optional<ResourceId> original) {
+    if (source_camera) {
+        const auto save_device = [context, id = flow.id, selected = node.id, slot](std::optional<ResourceId> original) {
             const auto& catalog = context.model.draft().resources;
             const auto found = original ? std::ranges::find(catalog, *original, &ResourceDefinition::id) : catalog.end();
-            if (original && (found == catalog.end() || (endpoint ? !matches_endpoint(*found, *endpoint) : !is_camera_device(*found)))) { return; }
+            if (original && (found == catalog.end() || !is_camera_device(*found))) { return; }
             const auto* previous = original ? &*found : nullptr;
-            auto edited = endpoint ? edit_endpoint(context.owner, *endpoint, previous) : edit_camera_device(context.owner, previous);
+            auto edited = edit_camera_device(context.owner, previous, &context.model.draft());
             if (!edited) { return; }
-            context.edit_node(id, selected, endpoint ? QStringLiteral("Configure endpoint") : QStringLiteral("Configure camera device"),
+            context.edit_node(id, selected, QStringLiteral("Configure camera device"),
                 [&](Solution& solution, Workflow&, Node& draft) -> Check {
                 const auto entry = std::ranges::find(solution.resources, edited->id, &ResourceDefinition::id);
                 if (entry == solution.resources.end()) { solution.resources.push_back(*edited); }
@@ -2095,23 +2090,26 @@ void resource_row(QFormLayout& form, QWidget* owner, const InspectorContext& con
                 return std::monostate{};
             });
         };
-        if (source_camera && context.camera_manager) {
+        const auto& open = context.camera_manager;
+        if (open) {
             auto* manager = new QToolButton(owner);
             manager->setObjectName(QStringLiteral("openSourceCameraManager"));
             manager->setIcon(workspace_icon(WorkspaceIcon::Camera));
             manager->setToolTip(QObject::tr("相机管理"));
             manager->setAccessibleName(manager->toolTip());
-            QObject::connect(manager, &QToolButton::clicked, owner, [context] { guarded(context.owner, context.camera_manager); });
+            QObject::connect(manager, &QToolButton::clicked, owner, [context, open, id = flow.id, selected = node.id, slot] {
+                guarded(context.owner, [&] { open(bound_device(context.model, id, selected, slot.slot)); });
+            });
             row->addWidget(manager);
         } else {
-            row->addWidget(action(owner, QStringLiteral("New…"), endpoint ? "newEndpoint" : "newCameraDevice", [save_device] { save_device({}); }));
-            if (bound != node.resources.end() && compatible_endpoint) {
-                row->addWidget(action(owner, QStringLiteral("Edit device…"), endpoint ? "editEndpoint" : "editCameraDevice",
+            row->addWidget(action(owner, QStringLiteral("New…"), "newCameraDevice", [save_device] { save_device({}); }));
+            if (bound != node.resources.end()) {
+                row->addWidget(action(owner, QStringLiteral("Edit device…"), "editCameraDevice",
                     [save_device, resource = bound->resource.id] { save_device(resource); }));
             }
         }
     }
-    form.addRow(!row_label.isEmpty() ? row_label : camera ? QObject::tr("关联相机") : id_text(slot.slot), row);
+    form.addRow(!row_label.isEmpty() ? row_label : source_camera ? QObject::tr("关联相机") : id_text(slot.slot), row);
 }
 
 Choices<SharedTargetId> compatible_targets(const Solution& solution, const SharedTargetRequirement& requirement)
@@ -2280,7 +2278,8 @@ void edit_source_camera_trigger(const InspectorContext& context, WorkflowId flow
                 std::chrono::milliseconds{timeout && timeout->as_int64() ? *timeout->as_int64() : 1000}});
         offered.trigger = WorkflowTrigger{TriggerMode::External, source_id, default_frame, 0,
             CameraTriggerBinding{camera->id, prior.value_or(default_image), coordinates, settings.mode,
-                static_cast<std::uint32_t>(settings.timeout.count())}};
+                static_cast<std::uint32_t>(settings.timeout.count()),
+                std::get<std::optional<infrastructure::CameraAcquisitionSettings>>(configured).has_value()}};
     }
     QDialog dialog(context.owner);
     dialog.setWindowTitle(QObject::tr("相机帧启动流程"));
@@ -2294,7 +2293,7 @@ void edit_source_camera_trigger(const InspectorContext& context, WorkflowId flow
     auto* header = new QFormLayout;
     header->addRow(QObject::tr("帧号输入"), number);
     layout->addLayout(header);
-    auto* setup = new CameraTriggerEditor(&dialog, choices, offered);
+    auto* setup = new CameraTriggerEditor(&dialog, choices, offered, current.has_value());
     layout->addWidget(setup);
     // Existing workflow inputs can also feed other nodes. Keep their identities when editing from one node.
     if (current) {
@@ -2537,6 +2536,13 @@ void image_source_settings(QVBoxLayout& panel, QVBoxLayout* connection, const In
             if (settings && !settings->has_value()) {
                 fixed("mode", "采集模式");
                 fixed("timeout_ms", "超时（ms）");
+            } else if (settings) {
+                const auto mode = (*settings)->mode;
+                const auto text = mode == CameraMode::Single ? QObject::tr("单次采集") : mode == CameraMode::Continuous ?
+                    QObject::tr("连续采集") : mode == CameraMode::Software ? QObject::tr("软触发") : QObject::tr("硬触发");
+                auto* value = new QLabel(QObject::tr("%1，取帧超时 %2 ms").arg(text).arg((*settings)->timeout.count()), form->parentWidget());
+                value->setObjectName(QStringLiteral("sourceSharedAcquisition"));
+                form->addRow(QObject::tr("方案相机设置"), value);
             }
         }
     }
@@ -2622,6 +2628,75 @@ SendDataEditor* send_settings(QVBoxLayout& layout, const InspectorContext& conte
     const Node& node, QString selection, const std::function<void()>& manage)
 {
     namespace send = tools::send_data;
+    const auto& scheme = context.model.draft();
+    const auto ref = std::get<ToolConfiguration>(node.configuration).send_definition;
+    {
+        auto* choices = new QComboBox(layout.parentWidget());
+        choices->setAccessibleName(QObject::tr("方案发送定义"));
+        choices->addItem(QObject::tr("未选择设备发送定义"));
+        for (const auto& d : scheme.send_definitions) choices->addItem(QString::fromStdString(d.name),QString::fromStdString(d.id.to_string()));
+        if (ref) choices->setCurrentIndex(choices->findData(QString::fromStdString(ref->to_string())));
+        layout.addWidget(choices);
+        QObject::connect(choices,&QComboBox::activated,choices,[context,id=flow.id,nid=node.id,choices,ref](int index) {
+            std::optional<SendDefinitionId> selected;
+            if(index>0) selected=std::get<SendDefinitionId>(IdFactory::parse<SendDefinitionId>(choices->itemData(index).toString().toStdString()));
+            if (selected == ref) return;
+            const auto& s=context.model.draft();
+            const auto* f=find_workflow(s,id);
+            const auto* current=f?find_node(*f,nid):nullptr;
+            if(!current)return;
+            const auto* descriptor=metadata(context.registry,*current);
+            Node previous=*current, proposed=*current;
+            (void)project_named_send(previous,s);
+            auto& t=std::get<ToolConfiguration>(proposed.configuration);
+            t.send_definition=selected; t.shared_targets.clear(); proposed.resources.clear(); proposed.bindings.clear();
+            (void)project_named_send(proposed,s);
+            const auto before=specialize_tool(*descriptor,previous);
+            const auto after=specialize_tool(*descriptor,proposed);
+            std::vector<Binding> retained;
+            QStringList lost;
+            for(const auto& b:current->bindings) {
+                auto* key=std::get_if<InputId>(&b.target);
+                if(!key)continue;
+                auto old=std::ranges::find(before.inputs,*key,&InputDescriptor::id);
+                auto next=std::ranges::find(after.inputs,*key,&InputDescriptor::id);
+                if(old!=before.inputs.end() && next!=after.inputs.end() && old->type==next->type)retained.push_back(b);
+                else lost<<id_text(*key);
+            }
+            const bool replace_direct=!ref && (!current->resources.empty() || !std::get<ToolConfiguration>(current->configuration).shared_targets.empty() ||
+                std::ranges::any_of(current->bindings,[](const Binding& b){return std::holds_alternative<ParameterId>(b.target);}));
+            if(replace_direct || !lost.isEmpty()) {
+                QStringList changes;
+                if(replace_direct)changes<<QObject::tr("原节点的目标和发送格式将由方案定义替换。");
+                if(!lost.isEmpty())changes<<QObject::tr("以下输入与新格式不相容，需要重新绑定：%1。").arg(lost.join(QStringLiteral("、")));
+                if(QMessageBox::question(context.owner,QObject::tr("切换发送配置"),changes.join(u'\n'))!=QMessageBox::Yes) {
+                    choices->setCurrentIndex(ref?choices->findData(QString::fromStdString(ref->to_string())):0); return;
+                }
+            }
+            context.edit_node(id,nid,QObject::tr("选择发送定义"),[&](Solution&,Workflow&,Node& n)->Check {
+                std::get<ToolConfiguration>(n.configuration)=t;
+                n.resources.clear(); n.bindings=std::move(retained);
+                return std::monostate{};
+            });
+        });
+    }
+    if (ref) {
+        Node projected=node;
+        auto check=project_named_send(projected,scheme);
+        if(auto* e=std::get_if<Diagnostic>(&check)) { layout.addWidget(new QLabel(qtext(e->message))); return nullptr; }
+        const auto* desc=metadata(context.registry,projected);
+        const auto tool=specialize_tool(*desc,projected);
+        const auto d=std::ranges::find(scheme.send_definitions,*ref,&SendDefinition::id);
+        const auto target=std::ranges::find(scheme.resources,d->device,&ResourceDefinition::id);
+        auto* summary=new QLabel(QObject::tr("目标设备  %1\n发送格式  %2").arg(target==scheme.resources.end()?QObject::tr("缺失"):qtext(target->name),qtext(d->pattern)));
+        summary->setTextFormat(Qt::PlainText); summary->setWordWrap(true);layout.addWidget(summary);
+        auto* open=new QPushButton(QObject::tr("打开关联设备…"),layout.parentWidget());
+        layout.addWidget(open);
+        QObject::connect(open,&QPushButton::clicked,open,[context,device=d->device] { if(context.communication_manager)context.communication_manager(device); });
+        auto* fields=new QFormLayout; layout.addLayout(fields);
+        for(const auto& input:tool.inputs)binding_row(*fields,layout.parentWidget(),context,flow,node,input);
+        return nullptr;
+    }
     auto config = send::default_configuration();
     if (const auto* stored = source_value(node, send::settings_id)) {
         auto parsed = send::decode(*stored);
@@ -2630,6 +2705,9 @@ SendDataEditor* send_settings(QVBoxLayout& layout, const InspectorContext& conte
     }
     const auto& solution = context.model.draft();
     SendDraft state{config, std::get<ToolConfiguration>(node.configuration).shared_targets};
+    auto address = infrastructure::plc_node_address(node);
+    if (const auto* issue = std::get_if<Diagnostic>(&address)) { layout.addWidget(new QLabel(qtext(issue->message))); return nullptr; }
+    state.plc_address = std::get<std::optional<PlcAddressId>>(address);
     const auto slot = source_key<SchemaId>("endpoint");
     const auto resource = std::ranges::find(node.resources, slot, &NodeResourceBinding::slot);
     if (resource != node.resources.end()) { state.endpoint = resource->resource; }
@@ -2650,6 +2728,10 @@ SendDataEditor* send_settings(QVBoxLayout& layout, const InspectorContext& conte
             std::get<ToolConfiguration>(draft.configuration).shared_targets = next.targets;
             std::erase_if(draft.resources, [&](const auto& item) { return item.slot == slot; });
             if (next.endpoint) { draft.resources.push_back({slot, *next.endpoint}); }
+            if (next.plc_address && next.settings.destination == send::Destination::Device &&
+                next.settings.device_mode == send::DeviceMode::ModbusSingleRegister) {
+                infrastructure::set_plc_node_address(draft, *next.plc_address);
+            } else { replace_binding(draft, source_key<ParameterId>("plc_address_id"), {}); }
             for (const auto& old : config.rows) {
                 const auto found = std::ranges::find(next.settings.rows, old.id, &send::Row::id);
                 if (found == next.settings.rows.end() || found->type != old.type || found->optional != old.optional
@@ -2714,8 +2796,14 @@ SendDataEditor* send_settings(QVBoxLayout& layout, const InspectorContext& conte
         });
     };
     const auto tool = specialize_tool(*metadata(context.registry, node), node);
+    std::function<void()> open = manage;
+    if (config.destination == send::Destination::Device && context.communication_manager) {
+        open = [context, id = flow.id, selected = node.id, slot] {
+            context.communication_manager(bound_device(context.model, id, selected, slot));
+        };
+    }
     auto* editor = new SendDataEditor(std::move(state), solution, std::move(sources), send_constant_inputs(node, tool),
-        std::move(selection), save, source, manage, layout.parentWidget());
+        std::move(selection), save, source, std::move(open), layout.parentWidget());
     layout.addWidget(editor);
     return editor;
 }
@@ -3398,18 +3486,6 @@ void tool_settings(QVBoxLayout& panel, QVBoxLayout* source_connection, const Ins
     }
     if (is_image_source(&node)) { image_source_settings(panel, source_connection, context, flow, node, *tool); return; }
     if (tool->shared_target) { shared_targets(panel, context, flow, node, *tool->shared_target); }
-    if (std::ranges::any_of(tool->outputs, [](const auto& output) { return output.type == class_map_type(); })) {
-        auto* group = section(panel, QStringLiteral("Display"));
-        auto* layout = new QVBoxLayout(group);
-        layout->addWidget(action(group, QStringLiteral("Edit class color…"), "editClassColor", [context, flow_id = flow.id, id = node.id] {
-            const auto* placement = find_placement(context.model.draft(), flow_id, id);
-            const auto palette = placement ? placement->class_palette : ClassPalette{};
-            auto edited = edit_class_color(context.owner, palette);
-            if (edited && *edited != palette && context.scene.reveal_node(id)) {
-                context.scene.set_class_palette(id, std::move(*edited));
-            }
-        }));
-    }
     if (!tool->inputs.empty()) {
         auto* group = section(panel, QObject::tr("输入"));
         auto* form = new QFormLayout(group);
@@ -3966,9 +4042,10 @@ QString output_field_label(const RoiEditContext& context, const workflow::Output
 }
 
 EditorInspector::EditorInspector(ControlGraphModel& model, ControlScene& scene, const core::ToolRegistry& registry,
-    QWidget* parent, HashFile hash_file, std::function<void()> camera_manager, std::function<void()> resource_manager)
+    QWidget* parent, HashFile hash_file, DeviceManager camera_manager, DeviceManager communication_manager, std::function<void()> resource_manager)
     : QWidget(parent), model_(model), scene_(scene), registry_(registry), hash_file_(std::move(hash_file)),
-      camera_manager_(std::move(camera_manager)), resource_manager_(std::move(resource_manager)), scroll_(new QScrollArea(this))
+      camera_manager_(std::move(camera_manager)), communication_manager_(std::move(communication_manager)),
+      resource_manager_(std::move(resource_manager)), scroll_(new QScrollArea(this))
 {
     auto* layout = new QVBoxLayout(this);
     layout->setContentsMargins(0, 0, 0, 0);
@@ -4035,7 +4112,7 @@ void EditorInspector::set_roi_preview(const std::optional<NodeResult>& result,
 
 void EditorInspector::edit_workflow_trigger(QWidget* owner, WorkflowId flow)
 {
-    edit_trigger({model_, scene_, registry_, owner, preview_image_, hash_file_, refresh_pending_, pinned_, camera_manager_}, flow);
+    edit_trigger({model_, scene_, registry_, owner, preview_image_, hash_file_, refresh_pending_, pinned_, camera_manager_, communication_manager_}, flow);
 }
 
 void EditorInspector::pin(std::optional<NodeTarget> target)
@@ -4128,7 +4205,7 @@ void EditorInspector::refresh()
     displayed_node_ = node_id;
     auto content = std::make_unique<QWidget>();
     auto* layout = new QVBoxLayout(content.get());
-    const InspectorContext context{model_, scene_, registry_, this, preview_image_, hash_file_, refresh_pending_, pinned_, camera_manager_, this};
+    const InspectorContext context{model_, scene_, registry_, this, preview_image_, hash_file_, refresh_pending_, pinned_, camera_manager_, communication_manager_, this};
     const auto flow_id = pinned_ ? std::optional{pinned_->workflow} : model_.workflow_id();
     const auto* flow = flow_id ? find_workflow(model_.draft(), *flow_id) : nullptr;
     tabs_->setVisible(pinned_ && flow && find_node(*flow, pinned_->node));

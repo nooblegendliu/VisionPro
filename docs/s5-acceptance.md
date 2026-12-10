@@ -1,5 +1,7 @@
 # 第五阶段验收与交接
 
+本文的桌面结果对应 S5 完成时的节点目录。原输入保存在 [S4 历史夹具](../tests/fixtures/historical-samples/s4)，当前桌面验收采用[正式节点样例](../samples)。
+
 2026-11-16，S5.6 综合验收通过。三条固定流程完成 **9 对** GUI/CLI 结果对照，桌面生命周期回归和本机负载门限通过。验收范围见 [需求 §7.2](requirements.md#72-验收要求) 和 [开发与验证 §9.3](development.md#93-验收基准与证据)。
 
 ## 环境与构建
@@ -15,7 +17,7 @@ Windows x64 Release `/MD`，系统构建号 26300.9974，AMD Ryzen 9 7945HX，32
 
 ## GUI/CLI 结果对照
 
-`visionpro_acceptance_parity_tests` 从 S4 方案另存临时副本，字节对比确认 12×10 UInt8 PNG 和 9×9 UInt8 BMP 被复制到新包，原方案清单保持原样。方案格式、四个视觉工具配置及 Blob Record Schema 均为版本 1。文件读取、阈值、Blob 和整数范围判断分别使用 `visionpro.image.read_file`、`visionpro.image.threshold`、`visionpro.image.blob` 和 `visionpro.judge.integer_range`。五路汇合使用现有模拟收集和交付工具。[固定方案](../samples/s4/solution.json) [输入清单](../samples/s4/inputs.json)
+`visionpro_acceptance_parity_tests` 从 S4 方案另存临时副本，字节对比确认 12×10 UInt8 PNG 和 9×9 UInt8 BMP 被复制到新包，原方案清单保持原样。方案格式、四个视觉工具配置及 Blob Record Schema 均为版本 1。文件读取、阈值、Blob 和整数范围判断分别使用 `visionpro.image.read_file`、`visionpro.image.threshold`、`visionpro.image.blob` 和 `visionpro.judge.integer_range`。五路汇合使用现有模拟收集和交付工具。[固定方案](../tests/fixtures/historical-samples/s4/solution.json) [输入清单](../tests/fixtures/historical-samples/s4/inputs.json)
 
 | 流程 | 原始配置 | GUI 编辑并保存后 | 布局保存与重载 |
 |---|---|---|---|
@@ -23,7 +25,7 @@ Windows x64 Release `/MD`，系统构建号 26300.9974，AMD Ryzen 9 7945HX，32
 | 五路阈值汇合（18 次调用） | 汇合和交付各一次，按绑定次序得到 `[2,2,2,0,0]`，各路判定为 `[OK,OK,OK,NG,NG]` | 第四路阈值由 210 改为 150，交付 `[2,2,2,2,0]`，第四路判定变为 OK | 读图节点位置恢复，编辑后结果一致 |
 | 旋转 ROI 继承（5 次调用） | 阈值掩膜 7 点，Blob 面积 6，质心 `(5,4)`，判定 OK | ROI 的 X 修正从 +1 改为 −1。阈值掩膜仍为 7 点，Blob 面积 7，质心 `(3,4)`，判定 NG | 读图节点位置恢复，编辑后结果一致 |
 
-每组从桌面运行并由独立 CLI 进程加载同一磁盘方案运行。两边分别核对修订、调用顺序、控制边状态、技术状态、判定、输出摘要、诊断及来源。每条结果来源都指向本轮较早的实际调用，继承 ROI 另核对来源端口和区域 ID。逐轮验证会话、快照、轮次、执行作用域、调用及尝试身份后，对照时只忽略各进程生成的会话、快照、轮次和调用标识。布局阶段还核对新修订及保存的坐标，跨修订比较时只额外忽略文档修订号。CLI 图像摘要包括尺寸、格式和样本统计，固定像素与叠加位置由图像/ROI 用例校验。[双入口测试](../tests/ui/acceptance_parity_tests.cpp)
+每组从桌面运行并由独立 CLI 进程加载同一磁盘方案运行。两边分别核对修订、调用顺序、控制边状态、技术状态、判定、输出摘要、诊断及来源。每条结果来源都指向本轮较早的实际调用，继承 ROI 另核对来源端口和区域 ID。逐轮验证会话、快照、轮次、执行作用域、调用及尝试身份后，对照时只忽略各进程生成的会话、快照、轮次和调用标识。布局阶段还核对新修订及保存的坐标，跨修订比较时只额外忽略文档修订号。CLI 图像摘要包括尺寸、格式和样本统计，固定像素与叠加位置由图像/ROI 用例校验。[双入口测试](https://github.com/nooblegendliu/VisionPro/blob/d3d1ab2153f59d96343a15327b01f2d4dc7d6f89/tests/ui/acceptance_parity_tests.cpp)
 
 ## 交互与生命周期
 

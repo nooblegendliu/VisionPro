@@ -5,7 +5,6 @@
 #include "formatting_text.hpp"
 #include "integer_branch.hpp"
 #include "toolbox_catalog.hpp"
-#include <visionpro/core/class_map.hpp>
 
 #include <QComboBox>
 #include <QHeaderView>
@@ -250,7 +249,7 @@ QString output_text(const OutputSlot& output, const QString& label = {})
 bool is_image(const OutputSlot& output)
 {
     const auto* data = std::get_if<DataValue>(&output.content);
-    return data && (data->as_image() || data->as_raster_mask() || data->type() == class_map_type());
+    return data && (data->as_image() || data->as_raster_mask());
 }
 
 QLabel* panel_label(QWidget* parent, const char* name)
@@ -701,6 +700,9 @@ void RunPanel::refresh_call()
             if (const auto& id = request.correlation()) {
                 lines.append(QStringLiteral("Correlation · %1 / %2").arg(id_text(id->domain()), text(id->key())));
             }
+            if (const auto& event = request.trigger().communication_event) {
+                lines.append(tr("通信事件 · %1").arg(QString::fromStdString(event->to_string())));
+            }
         }
         if (const auto* target = std::get_if<NodeTarget>(&request.target())) {
             const auto policy = request.debug_state() == DebugStatePolicy::Active ? QStringLiteral("Active") : QStringLiteral("Isolated");
@@ -880,12 +882,6 @@ void RunPanel::refresh_output_buttons()
                 available = is_image(output);
                 const auto* value = std::get_if<DataValue>(&output.content);
                 binary = value && value->as_binary();
-            }
-            if (const auto run = selected_run(); !available && run && result.status == ExecutionStatus::Succeeded) {
-                const auto* flow = find_workflow(run->request().snapshot().solution(), run->identity().workflow);
-                const auto* node = flow ? find_node(*flow, result.identity.invocation.node) : nullptr;
-                const auto* tool = node ? std::get_if<ToolConfiguration>(&node->configuration) : nullptr;
-                available = tool && (tool->type.text() == "visionpro.image.blob" || tool->type.text() == "visionpro.measure.color_mean");
             }
         }
         show_image_->setEnabled(available);

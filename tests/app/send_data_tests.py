@@ -55,14 +55,16 @@ def exercise(cli, sample, folder):
         assert bytes.fromhex(receipt["payload"]["hex"]) == message.encode()
         assert int(receipt["bytes_sent"]) == len(message.encode())
 
-    enqueued = outputs(reports[2], queue["nodes"][-2])
-    received = outputs(reports[2], queue["nodes"][-1])["messages"]
-    assert enqueued["sent_count"] == "1" and received[0]["payload"] == {"text": expected[0]}
+    enqueued = outputs(reports[2], queue["nodes"][-1])
+    assert outputs(reports[2], queue["nodes"][-2])["text"] == expected[0]
+    item, = enqueued["receipt"]["items"]
+    assert enqueued["sent_count"] == "1" and enqueued["receipt"]["destination"] == "queue"
+    assert item["state"] == "enqueued" and item["row_id"] == model["queues"][0]["id"]
     updated = outputs(reports[3], variables["nodes"][-1])["receipt"]
     assert updated["items"][0]["state"] == "updated" and updated["items"][0]["summary"] == expected[0]
     assert not outputs(reports[4], tcp["nodes"][-1])
     assert "InputUnavailable" in {d["code"] for d in reports[4]["diagnostics"]}
-    print("K5 passed: two exact TCP messages, queue readback, variable update and no stale send.")
+    print("K5 passed: two exact TCP messages, queue delivery, variable update and no stale send.")
 
 
 if __name__ == "__main__":

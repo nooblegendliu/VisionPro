@@ -87,9 +87,18 @@ public:
     [[nodiscard]] RunSubmission publish_and_submit(const ConfigSnapshot& base, const Solution& draft,
         const RunArguments& run, std::shared_ptr<InvocationResourceProvider> provider);
     [[nodiscard]] WorkflowSessionProgress inspect() const;
+    // Return the provider for exactly this active capture. Hosts preparing a
+    // replacement file view can retain the same solution-owned device service.
+    [[nodiscard]] core::Result<std::shared_ptr<const InvocationResourceProvider>> resource_provider(
+        const ConfigSnapshot& capture) const;
     [[nodiscard]] core::Result<std::shared_ptr<const core::SharedData>> shared_preview() const;
     [[nodiscard]] core::Result<std::shared_ptr<const core::CorrelationJoinAccess>> correlation_preview() const;
     [[nodiscard]] RunSubmission submit(const RunRequest& request) override;
+    // External subscriptions may revoke delivery during resource preparation.
+    // The gate only encloses final admission; it must invoke admit synchronously, at most once.
+    using AdmissionGate = std::function<RunSubmission(const std::function<RunSubmission()>&)>;
+    [[nodiscard]] RunSubmission submit_guarded(const RunRequest& request, const AdmissionGate& gate)
+    { return submit_guarded(request, &gate); }
     // Blocking host entry point. Each admitted child uses this round's capture;
     // its handle remains available for result lookup after physical cleanup.
     [[nodiscard]] core::Result<SolutionRunReport> run_solution(const ConfigSnapshot& snapshot,
@@ -99,14 +108,18 @@ public:
     [[nodiscard]] core::Result<std::optional<NodeResult>> lookup_result(
         const RunIdentity& run, const core::InvocationKey& invocation) const;
     [[nodiscard]] core::Result<std::monostate> reset_node_state(const NodeTarget& target);
+    [[nodiscard]] core::Result<std::monostate> reset_node_state(const NodeTarget& target, const ConfigSnapshot& capture,
+        const std::function<bool(const std::function<void()>&)>& while_current);
 
     // Blocking management call. Existing handles survive the closed session.
     [[nodiscard]] core::Result<std::monostate> close();
 
 private:
     friend class TriggerControl;
+    using CameraCommit = std::function<RunSubmission(std::span<const std::uint8_t>)>;
+    using CameraGate = std::function<RunSubmission(const CameraCommit&)>;
+    [[nodiscard]] RunSubmission submit_camera_candidates(const std::vector<RunRequest>& requests, const CameraGate& gate);
     // Called only at final admission, after resource preparation and capture revalidation.
-    using AdmissionGate = std::function<RunSubmission(const std::function<RunSubmission()>&)>;
     [[nodiscard]] RunSubmission submit_guarded(const RunRequest& request, const AdmissionGate* gate);
     [[nodiscard]] core::Result<std::monostate> register_sdk_sender(const SnapshotIdentity& target,
         core::WorkflowId workflow, core::InputId input, core::SchemaId sender, const std::shared_ptr<TriggerControl>& subscription);

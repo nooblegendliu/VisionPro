@@ -18,7 +18,7 @@ namespace visionpro::app {
 
 core::Result<core::ToolRegistry> make_production_tool_registry()
 {
-    std::array registrations{
+    const std::array registrations{
         tools::image_source_registration(),
         tools::condition_detection::registration(),
         tools::integer_branch::registration(),
@@ -30,7 +30,6 @@ core::Result<core::ToolRegistry> make_production_tool_registry()
         tools::vision::image_output_registration(tools::vision::image_output_descriptor()),
 #endif
     };
-    for (auto& entry : registrations) { entry.descriptor.catalog.maturity = core::ToolMaturity::Production; }
     return core::ToolRegistry::create(registrations);
 }
 

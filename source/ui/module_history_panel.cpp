@@ -19,14 +19,13 @@
 #include <QVBoxLayout>
 
 #include <algorithm>
-#include <set>
 
 namespace visionpro::ui {
 namespace {
 using namespace core;
 using namespace workflow;
 
-enum HistoryColumn { Round, Execution, Verdict, Summary, Measured, Range, Elapsed };
+enum HistoryColumn { Round, Execution, Verdict, Summary, Elapsed };
 
 void set_verdict_ink(QTreeWidgetItem& item, const QString& verdict)
 {
@@ -84,24 +83,6 @@ QString algorithm_time(const NodeResultData& result)
     return times.isEmpty() ? dash() : times.join(QStringLiteral(" / "));
 }
 
-QString traced_number(const RunNodeProgress& call, std::string_view name, bool parameter)
-{
-    for (const auto& binding : call.bindings) {
-        if (std::holds_alternative<ParameterId>(binding.target) != parameter) { continue; }
-        if (!std::visit([name](const auto& id) { return id.text() == name; }, binding.target)) { continue; }
-        if (const auto* integer = std::get_if<std::int64_t>(&binding.numeric_value)) { return QString::number(*integer); }
-        if (const auto* real = std::get_if<double>(&binding.numeric_value)) { return QString::number(*real, 'g', 17); }
-    }
-    return dash();
-}
-
-bool is_range_judge(const Node& definition)
-{
-    const auto* tool = std::get_if<ToolConfiguration>(&definition.configuration);
-    return tool && tool->config_version == 1 && (tool->type.text() == "visionpro.judge.float_range"
-        || tool->type.text() == "visionpro.judge.integer_range");
-}
-
 QString result_summary(const NodeResultData& result)
 {
     QStringList fields;
@@ -148,11 +129,9 @@ ModuleHistoryPanel::ModuleHistoryPanel(QWidget* parent) : QWidget(parent)
     table_->setUniformRowHeights(true);
     table_->setSelectionMode(QAbstractItemView::SingleSelection);
     table_->setHeaderLabels({QStringLiteral("轮次"), QStringLiteral("执行"), QStringLiteral("判定"),
-        QStringLiteral("结果摘要"), QStringLiteral("实测"), QStringLiteral("允许范围"), QStringLiteral("模块耗时")});
+        QStringLiteral("结果摘要"), QStringLiteral("模块耗时")});
     table_->header()->setFont(workspace_font(WorkspaceText::Secondary));
-    for (const auto column : {Measured, Range, Elapsed}) {
-        table_->headerItem()->setTextAlignment(column, Qt::AlignRight | Qt::AlignVCenter);
-    }
+    table_->headerItem()->setTextAlignment(Elapsed, Qt::AlignRight | Qt::AlignVCenter);
     table_->header()->setStretchLastSection(false);
     table_->header()->setSectionResizeMode(QHeaderView::ResizeToContents);
     table_->header()->setSectionResizeMode(Summary, QHeaderView::Stretch);
@@ -192,7 +171,6 @@ void ModuleHistoryPanel::clear()
     workflow_.reset();
     node_.reset();
     node_name_.clear();
-    range_judge_ = false;
     image_source_ = false;
     summaries_.clear();
     refresh();
@@ -203,10 +181,9 @@ void ModuleHistoryPanel::set_selection(const Workflow* workflow, const Node* nod
     const auto flow_id = workflow ? std::optional{workflow->id} : std::nullopt;
     const auto node_id = node ? std::optional{node->id} : std::nullopt;
     const auto node_name = node ? QString::fromStdString(node->name) : QString{};
-    const bool range_judge = node && is_range_judge(*node);
     const bool source = is_image_source(node);
     if (workflow_ == flow_id && node_ == node_id && node_name_ == node_name
-        && range_judge_ == range_judge && image_source_ == source) { return; }
+        && image_source_ == source) { return; }
     if (workflow_ != flow_id) {
         pinned_run_.reset();
         pinned_row_.reset();
@@ -219,7 +196,6 @@ void ModuleHistoryPanel::set_selection(const Workflow* workflow, const Node* nod
     workflow_ = flow_id;
     node_ = node_id;
     node_name_ = node_name;
-    range_judge_ = range_judge;
     image_source_ = source;
     refresh();
 }
@@ -248,7 +224,6 @@ ModuleHistoryPanel::RunSummary ModuleHistoryPanel::summarize(const RunHandle& ru
     if (flow) { summary.flow_name = QString::fromStdString(flow->name); }
     if (definition) {
         summary.node_name = QString::fromStdString(definition->name);
-        summary.range_judge = is_range_judge(*definition);
         summary.integer_branch = is_integer_branch(definition);
     }
     auto inspected = run.inspect();
@@ -264,25 +239,6 @@ ModuleHistoryPanel::RunSummary ModuleHistoryPanel::summarize(const RunHandle& ru
     }
     summary.run_statistics = QStringLiteral("执行%1").arg(state);
     summary.dispatch_count = QStringLiteral("已派发 %1 次").arg(progress.call_order.size());
-    // Count only explicit range decisions; feature-location OK is a different judgement.
-    std::set<NodeId> judges;
-    if (flow) {
-        for (const auto& node : flow->nodes) {
-            if (is_range_judge(node)) { judges.insert(node.id); }
-        }
-    }
-    if (!judges.empty()) {
-        int ok = 0, ng = 0;
-        for (const auto& call : progress.nodes) {
-            if (!call.invocation || call.status != ExecutionStatus::Succeeded || !judges.contains(call.node)) { continue; }
-            auto result = run.lookup(*call.invocation);
-            if (const auto* record = std::get_if<std::optional<NodeResult>>(&result); record && *record) {
-                if ((*record)->data().judgement == Judgement::OK) { ++ok; }
-                else if ((*record)->data().judgement == Judgement::NG) { ++ng; }
-            }
-        }
-        summary.run_statistics += QStringLiteral(" · %1 OK / %2 NG").arg(ok).arg(ng);
-    }
     if (progress.elapsed) { summary.run_statistics += QStringLiteral(" · 流程 %1").arg(elapsed_text(progress.elapsed)); }
     if (!definition) { return summary; }
     // Body calls are appended as their scopes are created. Present the last iteration first.
@@ -300,7 +256,7 @@ ModuleHistoryPanel::RunSummary ModuleHistoryPanel::summarize(const RunHandle& ru
             else if (call.scope->value() != 0) { label += QStringLiteral(" · 域 %1").arg(call.scope->value()); }
         }
         Row row{call.scope, call.invocation, false,
-            {label, node_execution_text(call), dash(), dash(), dash(), dash(), dash()}, tooltip, dash()};
+            {label, node_execution_text(call), dash(), dash(), dash()}, tooltip, dash()};
         if ((summary.integer_branch || is_formatting(definition) || is_send_data(definition)) && call.status == ExecutionStatus::Failed && !call.invocation) {
             // An unhandled preparation failure stops the run before the call receives an address.
             // Recovered failures for earlier calls are also retained, with their invocation attached.
@@ -319,14 +275,7 @@ ModuleHistoryPanel::RunSummary ModuleHistoryPanel::summarize(const RunHandle& ru
                     row.published = true;
                     if (published.judgement == Judgement::OK) { row.cells[Verdict] = QStringLiteral("OK"); }
                     else if (published.judgement == Judgement::NG) { row.cells[Verdict] = QStringLiteral("NG"); }
-                    if (summary.range_judge) {
-                        row.cells[Measured] = traced_number(call, "value", false);
-                        const auto minimum = traced_number(call, "minimum", true);
-                        const auto maximum = traced_number(call, "maximum", true);
-                        if (minimum != dash() || maximum != dash()) {
-                            row.cells[Range] = QStringLiteral("[%1, %2]").arg(minimum, maximum);
-                        }
-                    } else if (is_send_data(definition)) {
+                    if (is_send_data(definition)) {
                         row.cells[Summary] = send_result_text(**record).section(u'\n', 0, 0);
                     } else if (is_formatting(definition)) {
                         if (const auto raw = formatting_output(**record)) {
@@ -450,17 +399,11 @@ void ModuleHistoryPanel::refresh()
     follow_->setChecked(!pinned_run_);
     addresses_.clear();
     int selected_index = -1;
-    bool show_range = range_judge_;
-    bool show_summary = !range_judge_;
     bool show_elapsed = false;
     for (const auto& run : visible) {
         const auto& id = run.identity();
         auto& summary = summaries_[id];
         if (!summary.complete) { summary = summarize(run); }
-        if (!summary.rows.empty()) {
-            show_range |= summary.range_judge;
-            show_summary |= !summary.range_judge;
-        }
         const bool selected = selected_run_->identity() == id;
         if (selected) {
             selected_integer_branch_ = summary.integer_branch;
@@ -493,12 +436,11 @@ void ModuleHistoryPanel::refresh()
             for (int col = 0; col < row.cells.size(); ++col) {
                 if (item->text(col) != row.cells[col]) {
                     item->setText(col, row.cells[col]);
-                    if (col >= Measured) { item->setTextAlignment(col, Qt::AlignRight | Qt::AlignVCenter); }
+                    if (col == Elapsed) { item->setTextAlignment(col, Qt::AlignRight | Qt::AlignVCenter); }
                     if (col >= Summary) { item->setToolTip(col, row.cells[col]); }
                 }
             }
             if (item->toolTip(Round) != row.tooltip) { item->setToolTip(Round, row.tooltip); }
-            show_summary |= row.cells[Summary] != dash();
             show_elapsed |= row.cells[Elapsed] != dash();
             addresses_.push_back({id, row.scope, row.invocation});
             if (selected && !ambiguous && selected_index < 0 && (!pinned_row_ || (pinned_row_->scope == row.scope
@@ -515,21 +457,12 @@ void ModuleHistoryPanel::refresh()
     while (table_->topLevelItemCount() > static_cast<int>(addresses_.size())) {
         delete table_->takeTopLevelItem(table_->topLevelItemCount() - 1);
     }
-    table_->setColumnHidden(Summary, !show_summary);
-    table_->setColumnHidden(Measured, !show_range);
-    table_->setColumnHidden(Range, !show_range);
     table_->setColumnHidden(Elapsed, !show_elapsed);
     table_->headerItem()->setText(Round, image_source_ ? tr("执行序号") : tr("轮次"));
     table_->headerItem()->setText(Execution, image_source_ ? tr("时间") : tr("执行"));
     table_->headerItem()->setText(Summary, image_source_ ? tr("模块数据") : tr("结果摘要"));
     table_->setColumnHidden(Verdict, image_source_ || selected_integer_branch_);
     if (image_source_) { table_->setColumnHidden(Elapsed, true); }
-    const auto mode = show_summary ? QHeaderView::ResizeToContents : QHeaderView::Stretch;
-    for (const auto col : {Execution, Verdict, Measured}) {
-        if (table_->header()->sectionResizeMode(col) != mode) {
-            table_->header()->setSectionResizeMode(col, mode);
-        }
-    }
     auto* selection = selected_index >= 0 ? table_->topLevelItem(selected_index) : nullptr;
     if (table_->currentItem() != selection) { table_->setCurrentItem(selection); }
     if (title.isEmpty()) { title = node_ ? QStringLiteral("所选模块") : QStringLiteral("请选择一个模块"); }
@@ -559,7 +492,6 @@ QString ModuleHistoryPanel::current_result() const
     const auto verdict = row->text(Verdict);
     QStringList lines{QStringLiteral("%1 · %2").arg(module_->text(), row->text(Round)),
         tr("执行状态：%1　检测判定：%2").arg(row->text(Execution), verdict == dash() ? tr("未评价") : verdict)};
-    if (row->text(Measured) != dash()) { lines << tr("实测 %1　允许范围 %2").arg(row->text(Measured), row->text(Range)); }
     return lines.join(u'\n');
 }
 

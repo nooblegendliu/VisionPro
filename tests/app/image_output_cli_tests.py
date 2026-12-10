@@ -56,20 +56,15 @@ class Fixture:
         shutil.copytree(sample, root, dirs_exist_ok=True)
         self.command("save", "--solution", self.manifest)
         self.solution = json.loads(self.manifest.read_bytes())
-        self.flow = self.solution["workflows"][0]
+        self.flow = self.solution["workflows"][1]
         self.flow_id = self.flow["id"]
-        source, threshold, blob, judge = self.flow["nodes"]
-        assert source["configuration"]["type"] == "visionpro.image.source"
-        self.judge = judge
-        self.output = {"id": identifier(), "name": "输出图像 A", "enabled": True, "join": "all_activated",
-                       "configuration": {"kind": "tool", "type": "visionpro.image.output", "config_version": 1},
-                       "resources": [], "bindings": [
-                           subscribe(self.flow_id, source["id"], "image", "image"),
-                           subscribe(self.flow_id, blob["id"], "components", "bounds", True),
-                           subscribe(self.flow_id, threshold["id"], "roi_mask", "masks", True),
-                           constant("original_prefix", "底图"), constant("rendered_prefix", "标注")]}
-        self.flow["nodes"].append(self.output)
-        self.link(judge, self.output)
+        source, threshold, self.blob, self.output = self.flow["nodes"]
+        self.output["resources"] = []
+        self.output["bindings"] = [
+            subscribe(self.flow_id, source["id"], "image", "image"),
+            subscribe(self.flow_id, self.blob["id"], "items", "blob_contours", True),
+            subscribe(self.flow_id, threshold["id"], "roi_mask", "masks", True),
+            constant("original_prefix", "底图"), constant("rendered_prefix", "标注")]
         for slot in ("original_path", "rendered_path", "original_ok_path", "rendered_ok_path",
                      "original_ng_path", "rendered_ng_path"):
             key = identifier()
@@ -116,7 +111,7 @@ def local(f):
     initial = result()
     assert initial["image"]["status"] == "Produced" and not f.files()
     assert initial["pixel_format"]["value"] == "35127316" and initial["module_status"]["value"] == "1"
-    assert (initial["image_width"]["value"], initial["image_height"]["value"]) == ("12", "10")
+    assert (initial["image_width"]["value"], initial["image_height"]["value"]) == ("40", "30")
     assert float(initial["elapsed_ms"]["value"]) >= 0 and initial["big_file_path"]["status"] != "Produced"
     for original, rendered in [(True, False), (False, True), (True, True)]:
         f.configure(save_enabled=True, save_original=original, save_rendered=rendered)
@@ -142,12 +137,12 @@ def local(f):
         f.output["bindings"].pop()
 
     f.configure(trigger_enabled=True, date_directory=True)
-    f.output["bindings"].append(subscribe(f.flow_id, f.judge["id"], "judgement", "trigger", system=True))
+    f.output["bindings"].append(subscribe(f.flow_id, f.blob["id"], "judgement", "trigger", system=True))
     for verdict in ["OK", "NG"]:
-        # The two known components pass [2,2] and fail [0,0].
-        for arg in f.judge["bindings"]:
-            if arg["target"]["id"] in ("minimum", "maximum"):
-                arg["sources"][0]["value"]["value"] = "2" if verdict == "OK" else "0"
+        # The three filtered components pass [3,3] and fail [0,0].
+        for arg in f.blob["bindings"]:
+            if arg["target"]["id"] in ("judge_count_min", "judge_count_max"):
+                arg["sources"][0]["value"]["value"] = "3" if verdict == "OK" else "0"
         for condition in ("All", "OK", "NG", "None"):
             f.output["bindings"].append(enum_value("save_condition", condition, ["All", "OK", "NG", "None"]))
             before = f.files()
@@ -174,12 +169,12 @@ def local(f):
     dynamic_prefix = subscribe(f.flow_id, source["id"], "file_name", "original_prefix")
     dynamic_prefix["target"]["kind"] = "parameter"
     f.output["bindings"].append(dynamic_prefix)
-    level = next(item for item in threshold["bindings"] if item["target"]["id"] == "threshold")
+    level = next(item for item in threshold["bindings"] if item["target"]["id"] == "high_threshold")
     saved_level = level["sources"][0]["value"]["value"]
-    level["sources"][0]["value"]["value"] = "255"
+    level["sources"][0]["value"]["value"] = "5"
     processed = result()
     processed_path = Path(processed["original_path"]["value"]) / processed["original_name"]["value"]
-    assert processed_path.name.startswith("双区域 输入.png")
+    assert processed_path.name.startswith("parts.png")
     assert all(processed[field]["status"] != "Produced" for field in ("image", "image_width", "image_height", "pixel_format"))
     assert processed_path.read_bytes() != original_file.read_bytes()
     f.configure(original_prefix="")

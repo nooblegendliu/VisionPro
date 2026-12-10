@@ -90,6 +90,9 @@ public:
         if (failure) { return; }
         if (policy_ == ExternalReferencePolicy::Reject) {
             auto invalid = error(ErrorCode::ExternalReference, "Copy contains a reference outside the copied ownership boundary.");
+            if constexpr (std::same_as<Reference, SendDefinitionId>) {
+                invalid.message = "复制的节点引用方案级发送定义 " + reference.to_string() + "，当前复制策略不允许保留外部引用。";
+            }
             invalid.location.node = owner_;
             failure = std::move(invalid);
         } else { report.preserved_references.push_back({owner_, reference}); }
@@ -248,6 +251,11 @@ public:
             mapping.variable = global({mapping.variable, {}, {}}).variable;
         }
         if (auto* tool = std::get_if<ToolConfiguration>(&result.configuration)) {
+            if (tool->send_definition) {
+                auto it = identities.send_definitions.find(*tool->send_definition);
+                if (it != identities.send_definitions.end()) { tool->send_definition = it->second; }
+                else { external(*tool->send_definition); }
+            }
             for (auto& target : tool->shared_targets) {
                 if (auto* variable = std::get_if<VariableId>(&target)) {
                     *variable = global(GlobalReference{*variable, {}, {}}).variable;
@@ -366,10 +374,32 @@ Result<SolutionCopy> clone_solution(const Solution& solution, ExternalReferenceP
     if (destination_workflow && solution.workflows.size() != 1) {
         return error(ErrorCode::InvalidModel, "Rebasing a copied scope requires exactly one source workflow.");
     }
-    if (auto checked = validate_model_shape(solution); const auto* invalid = std::get_if<Diagnostic>(&checked)) { return *invalid; }
+    std::set<SendDefinitionId> send_ids;
+    for (const auto& d : solution.send_definitions) { send_ids.insert(d.id); }
+    // A detached package body has no host declarations. Validate its local shape,
+    // then let Copier::node apply the caller's external-reference policy to the
+    // original links. Owned definitions and invalid tool types are still checked.
+    std::optional<Solution> local_shape;
+    for (std::size_t w = 0; w < solution.workflows.size(); ++w) {
+        const auto& flow = solution.workflows[w];
+        for (std::size_t n = 0; n < flow.nodes.size(); ++n) {
+            const auto* t = std::get_if<ToolConfiguration>(&flow.nodes[n].configuration);
+            if (t && t->send_definition && !send_ids.contains(*t->send_definition) &&
+                t->type.text() == "visionpro.communication.send_data") {
+                if (!local_shape) { local_shape = solution; }
+                std::get<ToolConfiguration>(local_shape->workflows[w].nodes[n].configuration).send_definition.reset();
+            }
+        }
+    }
+    if (auto checked = validate_model_shape(local_shape ? *local_shape : solution);
+        const auto* invalid = std::get_if<Diagnostic>(&checked)) { return *invalid; }
     if (auto checked = validate_solution_graph(solution); const auto* invalid = std::get_if<Diagnostic>(&checked)) { return *invalid; }
     Copier copier(external_policy);
     std::set<SolutionId> solution_ids{solution.id};
+    std::set<CommunicationEventId> event_ids;
+    std::set<CommunicationSignalId> signal_ids;
+    for (const auto& rule : solution.communication_signals) { signal_ids.insert(rule.id); }
+    for (const auto& rule : solution.communication_events) { event_ids.insert(rule.id); }
     std::set<WorkflowId> workflow_ids;
     std::set<NodeId> node_ids;
     std::set<ControlLinkId> link_ids;
@@ -401,6 +431,9 @@ Result<SolutionCopy> clone_solution(const Solution& solution, ExternalReferenceP
     copier.collect(solution.variables);
     for (const auto& queue : solution.queues) { queue_ids.insert(queue.id); }
     copier.assign(solution.id, copier.identities.solutions, solution_ids);
+    copier.allocate(send_ids, copier.identities.send_definitions, send_ids);
+    copier.allocate(event_ids, copier.identities.communication_events, event_ids);
+    copier.allocate(signal_ids, copier.identities.communication_signals, signal_ids);
     for (const auto& workflow : solution.workflows) {
         if (destination_workflow) { copier.identities.workflows.emplace(workflow.id, *destination_workflow); }
         else { copier.assign(workflow.id, copier.identities.workflows, workflow_ids); }
@@ -414,6 +447,25 @@ Result<SolutionCopy> clone_solution(const Solution& solution, ExternalReferenceP
     if (copier.failure) { return *copier.failure; }
     auto result = solution;
     result.id = copier.identities.solutions.at(solution.id);
+    for (auto& route : result.camera_trigger_routes) {
+        route.camera = copier.identities.resources.at(route.camera);
+        for (auto& flow : route.workflows) { flow = copier.identities.workflows.at(flow); }
+    }
+    for (auto& rule : result.communication_signals) {
+        rule.id = copier.identities.communication_signals.at(rule.id);
+        rule.device = copier.identities.resources.at(rule.device);
+        if (auto* f = std::get_if<WorkflowStateSignal>(&rule.source)) { f->workflow = copier.identities.workflows.at(f->workflow); }
+        if (auto* c = std::get_if<CameraStateSignal>(&rule.source)) { c->camera = copier.identities.resources.at(c->camera); }
+    }
+    for (auto& d : result.send_definitions) {
+        d.id = copier.identities.send_definitions.at(d.id);
+        d.device = copier.identities.resources.at(d.device);
+    }
+    for (auto& rule : result.communication_events) {
+        rule.id = copier.identities.communication_events.at(rule.id);
+        rule.device = copier.identities.resources.at(rule.device);
+        for (auto& target : rule.targets) { target.workflow = copier.identities.workflows.at(target.workflow); }
+    }
     if (result.graph) {
         const auto& ids = copier.identities.workflows;
         for (auto& entry : result.graph->entries) { entry = ids.at(entry); }

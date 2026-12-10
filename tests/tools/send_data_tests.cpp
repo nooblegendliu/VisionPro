@@ -5,12 +5,19 @@
 
 #include <visionpro/core/shared_data.hpp>
 #include <visionpro/infrastructure/file_resources.hpp>
+#include <visionpro/infrastructure/device_migration.hpp>
+#include <visionpro/infrastructure/plc_address.hpp>
+#include <visionpro/infrastructure/solution_devices.hpp>
+#include <visionpro/infrastructure/solution_file.hpp>
+#include <visionpro/infrastructure/subgraph_package.hpp>
+#include <visionpro/workflow/copy.hpp>
 #include <visionpro/workflow/workflow_session.hpp>
 
 #include <algorithm>
 #include <array>
 #include <future>
 #include <iostream>
+#include <source_location>
 
 namespace {
 using namespace visionpro::core;
@@ -56,8 +63,8 @@ struct Fixture {
     const ToolRegistry catalog = take(ToolRegistry::create(registrations));
     const std::unique_ptr<WorkflowSession> session = take(WorkflowSession::create(catalog));
     ConfigSnapshot snapshot;
-    explicit Fixture(const Solution& model)
-        : snapshot(take(session->activate(model, take(FileResourceProvider::create(model, {}))))) {}
+    explicit Fixture(const Solution& model, std::shared_ptr<SolutionDevices> devices={})
+        : snapshot(take(session->activate(model, take(FileResourceProvider::create(model, {}, {}, {}, std::move(devices)))))) {}
 
     RunHandle run(const Workflow& flow, std::vector<RunInput> inputs = {}) const
     {
@@ -107,10 +114,13 @@ void counts(const NodeResult& call, std::int64_t sent, std::int64_t skipped)
         std::chrono::duration<double, std::milli>(*call.data().elapsed).count(), "Send elapsed time differs from the invocation.");
 }
 
-Diagnostic failure(const RunHandle& run, NodeId node, std::optional<ErrorCode> code = {})
+Diagnostic failure(const RunHandle& run, NodeId node, std::optional<ErrorCode> code = {},
+    const std::source_location caller=std::source_location::current())
 {
     const auto progress = take(run.inspect());
-    check(progress.status == ExecutionStatus::Failed && !progress.diagnostics.empty(), "Expected a failed send workflow.");
+    if(progress.status!=ExecutionStatus::Failed || progress.diagnostics.empty())
+        throw std::runtime_error("Expected a failed send workflow at line "+std::to_string(caller.line())+"; status "+
+            std::to_string(static_cast<int>(progress.status))+(progress.diagnostics.empty()?"":": "+progress.diagnostics.front().message));
     auto found = std::ranges::find_if(progress.diagnostics, [&](const Diagnostic& item) { return !code || item.code == *code; });
     if (found == progress.diagnostics.end()) { throw std::runtime_error("Unexpected send failure: " + progress.diagnostics.front().message); }
     const auto call = std::ranges::find(progress.nodes, node, &RunNodeProgress::node);
@@ -164,15 +174,16 @@ void raw_network()
     hex.interface.inputs = {{input_id, "Hex", DataType::string()}};
     hex.nodes.front().bindings.back().sources = {ScopedInputReference{hex.id, {}, input_id, {}}};
     use_device(hex.nodes.front(), device);
-    const auto hex_id = hex.nodes.front().id;
 
-    auto session = std::make_unique<Fixture>(Solution{fresh<SolutionId>(), "TCP", 1, 1, {raw, hex}, {device}});
-    const auto hex_run = [&](std::string_view value) { return session->run(hex, {{input_id, string(value)}}); };
-    failure(hex_run("ABC"), hex_id);
-    const auto empty = success(hex_run(" \t"), hex_id);
-    counts(empty, 0, 0);
-    check(*receipt_field(empty, "bytes_sent").optional_value()->as_int64() == 0, "Empty payload must report zero network bytes.");
+    Solution model{fresh<SolutionId>(), "TCP", 1, 1, {raw, hex}, {device}};
+    DeviceMigrationReport report;
+    migrate_device_sends(model,report);
+    check(report.applied.size()==1 && report.conflicts.size()==1 &&
+        !std::get<ToolConfiguration>(model.workflows[1].nodes.front().configuration).send_definition,
+        "Hex conversion was silently replaced by plain text.");
     no_waiting_client(listener);
+    model.workflows.pop_back();
+    auto session=std::make_unique<Fixture>(model);
 
     const auto sent = success(session->run(raw), raw_id);
     counts(sent, 1, 0);
@@ -184,13 +195,6 @@ void raw_network()
     receive(peer, actual);
     check(actual == bytes(body), "Formatted text arrived with a header, escaping or altered characters.");
 
-    const auto encoded = success(hex_run("4F\t4B 0d\r\n0A"), hex_id);
-    counts(encoded, 1, 0);
-    actual.resize(4);
-    receive(peer, actual);
-    check(actual == bytes("OK\r\n") && actual == *receipt_field(encoded, "payload").optional_value()->as_binary(),
-        "Hex decoding changed the bytes delivered on the wire.");
-    failure(hex_run("0x4F"), hex_id);
     session.reset();
     char trailing;
     check(recv(peer.value, &trailing, 1, 0) == 0, "Extra bytes reached the peer after invalid hex.");
@@ -218,6 +222,181 @@ void text_processing()
     row.end = sd::SliceEnd::Marker;
     row.marker = "!";
     check(prepare(string("甲😀乙!尾")) == bytes("😀乙"), "Substring split Unicode or retained the end marker.");
+}
+
+void named_copy_and_packages(const std::filesystem::path& directory, const Solution& saved, const ToolRegistry& registry,
+    const SolutionDocument& document, Listener& tcp, Listener& plc)
+{
+    const auto& definition = saved.send_definitions[0];
+    auto flow = saved.workflows[1];
+    flow.nodes.front().bindings.front().sources = {ConfigValue::integer(1)};
+    const std::array selection{flow.nodes.front().id};
+    const auto copied = take(clone_subgraph(flow, selection, ExternalReferencePolicy::Preserve));
+    check(std::get<ToolConfiguration>(copied.nodes.front().configuration).send_definition == definition.id &&
+        copied.report.preserved_references.size() == 1 && copied.report.preserved_references.front().owner == selection.front() &&
+        std::get<SendDefinitionId>(copied.report.preserved_references.front().reference) == definition.id,
+        "An in-solution copy must retain and report its solution-owned send definition.");
+    const auto rejected = clone_subgraph(flow, selection, ExternalReferencePolicy::Reject);
+    const auto* refused = std::get_if<Diagnostic>(&rejected);
+    check(refused && refused->code == ErrorCode::ExternalReference && refused->location.node == selection.front() &&
+        refused->message.find(definition.id.to_string()) != std::string::npos,
+        "A strict copy silently accepted an external send definition.");
+    const auto whole = take(clone_solution(saved, ExternalReferencePolicy::Reject));
+    const auto new_id = whole.identities.send_definitions.at(definition.id);
+    check(new_id != definition.id && whole.report.preserved_references.empty() &&
+        whole.solution.send_definitions[0].device == whole.identities.resources.at(definition.device) &&
+        whole.solution.send_definitions[1].address == saved.send_definitions[1].address &&
+        std::get<ToolConfiguration>(whole.solution.workflows[0].nodes[0].configuration).send_definition == new_id &&
+        std::get<ToolConfiguration>(whole.solution.workflows[1].nodes[0].configuration).send_definition == new_id,
+        "A copied solution must remap owned definitions and continue sharing them between nodes.");
+
+    const auto bundle = directory/"flow";
+    take(export_subgraph_package(bundle, saved, flow.id, {}, registry, &document));
+    Solution host{fresh<SolutionId>(), "Host", 1, 1, {}, {saved.resources[0]}};
+    auto other = definition;
+    other.id = fresh<SendDefinitionId>();
+    host.send_definitions = {other};
+    const auto expect_missing = [&](const Solution& draft) {
+        const auto result = import_subgraph_package(bundle, draft, {}, {}, registry);
+        const auto* d = std::get_if<Diagnostic>(&result);
+        check(d && d->code == ErrorCode::MissingCapability && d->location.resource == definition.device,
+            "Import accepted or failed to locate a missing or incompatible external send dependency.");
+    };
+    expect_missing(host); // Identical name, device and format, different stable identity.
+    host.send_definitions = {definition};
+    auto changed = host; changed.send_definitions.front().pattern = "Other {part:int}"; expect_missing(changed);
+    changed = host; changed.resources.clear(); expect_missing(changed);
+    host.send_definitions.front().name = "Local display name";
+    const auto imported = take(import_subgraph_package(bundle, host, {}, {}, registry));
+    const auto& imported_flow = imported.solution.workflows.front();
+    check(imported.workflow == imported_flow.id && imported.workflow != flow.id && imported.solution.resources.size() == 1 &&
+        imported.solution.send_definitions.size() == 1 && imported.solution.send_definitions[0].name == "Local display name" &&
+        std::get<ToolConfiguration>(imported_flow.nodes[0].configuration).send_definition == definition.id,
+        "Import replaced host-owned configuration or changed the node's send definition.");
+    const auto plc_bundle = directory/"plc";
+    take(export_subgraph_package(plc_bundle, saved, saved.workflows[2].id, {}, registry, &document));
+    auto plc_host = host; plc_host.resources = {saved.resources[1]}; plc_host.send_definitions = {saved.send_definitions[1]};
+    const auto plc_copy = take(import_subgraph_package(plc_bundle, plc_host, {}, {}, registry));
+    check(plc_copy.solution.send_definitions[0].address == saved.send_definitions[1].address,
+        "The PLC address identity changed during package import.");
+    plc_host.send_definitions[0].address = fresh<PlcAddressId>();
+    const auto rejected_address = import_subgraph_package(plc_bundle, plc_host, {}, {}, registry);
+    check(std::holds_alternative<Diagnostic>(rejected_address) && std::get<Diagnostic>(rejected_address).code == ErrorCode::MissingCapability,
+        "Package import accepted a different FC06 address for the same named definition.");
+    no_waiting_client(tcp); no_waiting_client(plc);
+    Fixture runtime(imported.solution, std::make_shared<SolutionDevices>());
+    const auto call = runtime.run(imported_flow, {{key<InputId>("part"), DataValue::integer(88)}});
+    (void)success(call, imported_flow.nodes[0].id);
+    auto peer = tcp.accept_client(); Bytes record(7); receive(peer, record);
+    check(record == bytes("OK,88\r\n"), "The imported node did not send the expected bytes using the host definition.");
+    take(runtime.session->close());
+    char extra; check(recv(peer.value, &extra, 1, 0) == 0, "The imported node sent extra bytes.");
+}
+
+void shared_named_send_snapshots()
+{
+    Listener tcp,plc;
+    auto target=tcp.resource("visionpro.tcp"),control=plc.resource("visionpro.modbus.tcp");
+    const auto write_id=fresh<PlcAddressId>();
+    std::get<DeviceResource>(control.location).configuration=take(communication_config("127.0.0.1",ntohs(plc.address.sin_port),7,CommunicationSettings{},
+        std::vector<PlcAddressItem>{{write_id,"确认",PlcFunction::WriteSingle,420}}));
+    const auto shared=fresh<SendDefinitionId>(), reg=fresh<SendDefinitionId>();
+    const auto part=key<InputId>("part");
+    const auto named=[&](std::string_view name,SendDefinitionId definition){
+        auto f=simple(name,Node{fresh<NodeId>(),"按定义发送",ToolConfiguration{key<ToolTypeId>(sd::tool_id),1,{},definition}});
+        f.interface.inputs={{part,"工件号",DataType::integer(),true}};
+        f.nodes[0].bindings={{part,{ScopedInputReference{f.id,{},part,{}}},BindingCardinality::SingleSource,ConversionKind::WrapOptional}};
+        return f;
+    };
+    auto a=named("line.a",shared),b=named("line.b",shared),write=named("line.ack",reg);
+    auto direct=simple("direct",sender(sd::default_configuration(),{text("RAW\r\n")}));
+    use_device(direct.nodes.front(),target);
+    // A real FC06 exchange before A's named node lets the peer pause an already admitted run.
+    auto wait=sd::default_configuration();wait.device_mode=sd::DeviceMode::ModbusSingleRegister;
+    wait.rows.front().type=DataType::integer();wait.register_address=9;wait.timeout_ms=5000;
+    auto gate=sender(wait,{ConfigValue::integer(1)});use_device(gate,control);
+    a.entries={gate.id};a.control_links={{fresh<ControlLinkId>(),gate.id,{},a.nodes.front().id}};a.nodes.push_back(gate);
+    Solution sol{fresh<SolutionId>(),"命名发送",1,1,{a,b,write,direct},{target,control}};
+    sol.send_definitions={{shared,"结果",target.id,R"(OK,{part:int}\r\n)"},{reg,"确认",control.id,"{part:int}",write_id}};
+    DeviceMigrationReport migration;
+    migrate_plc_devices(sol,migration);migrate_device_sends(sol,migration);
+    check(migration.conflicts.empty() && sol.send_definitions.size()==4,"Direct device senders were not migrated.");
+    struct Package {
+        std::filesystem::path path;
+        ~Package() {
+            std::error_code ec;
+            for (auto name : {"flow", "plc"}) {
+                std::filesystem::remove(path/name/subgraph_manifest_name, ec); std::filesystem::remove(path/name, ec);
+            }
+            std::filesystem::remove(path/"solution.json",ec);std::filesystem::remove(path,ec);
+        }
+    } package{std::filesystem::temp_directory_path()/("visionpro-named-send-"+sol.id.to_string())};
+    check(std::filesystem::create_directory(package.path),"Cannot create isolated named-send fixture.");
+    take(write_new_solution(package.path,sol));
+    const auto definitions=take(ToolRegistry::create(std::array{sd::registration(),fmt::registration(),branch::registration()}));
+    const auto doc=take(load_solution(package.path,definitions));
+    check(doc.can_save() && doc.diagnostics().empty(),"Reopening the named-send configuration needs repair.");
+    auto& saved=doc.solution();
+    check(saved.send_definitions.size()==4 && saved.send_definitions[0].id==shared && saved.send_definitions[0].device==target.id &&
+        saved.send_definitions[0].pattern==sol.send_definitions[0].pattern && saved.send_definitions[1].address==write_id &&
+        std::get<ToolConfiguration>(saved.workflows[0].nodes[0].configuration).send_definition==shared &&
+        std::get<ToolConfiguration>(saved.workflows[1].nodes[0].configuration).send_definition==shared &&
+        saved.workflows[0].nodes[0].bindings.size()==1 && std::get<InputId>(saved.workflows[0].nodes[0].bindings[0].target)==part &&
+        std::get<ToolConfiguration>(saved.workflows[3].nodes[0].configuration).send_definition,
+        "Saving lost a migrated definition or its input binding.");
+    named_copy_and_packages(package.path, saved, definitions, doc, tcp, plc);
+    auto devices=std::make_shared<SolutionDevices>();
+    auto suite=std::make_unique<Fixture>(saved,devices);
+    const auto read_text=[&](const Socket& peer,std::string_view wanted){
+        Bytes actual(wanted.size());receive(peer,actual);
+        check(actual==bytes(wanted),"Wire bytes differ from the chosen send definition or its terminator appeared twice.");
+    };
+    const auto launch=[&](const Workflow& f,int value) {
+        auto req=take(RunRequest::create(suite->snapshot,WorkflowTarget{f.id},{{part,DataValue::integer(value)}},
+            {TriggerKind::Manual,key<SchemaId>("named.send.test")}));
+        auto result=suite->session->submit(req);
+        if (const auto* bad=std::get_if<RunRejected>(&result)) {throw std::runtime_error(bad->diagnostic.message);}
+        return std::get<RunHandle>(std::move(result));
+    };
+    const auto complete=[&](const RunHandle& h,NodeId n){
+        check(take(h.wait(RunWaitTarget::Quiescence,std::chrono::steady_clock::now()+5s)).outcome==RunWaitOutcome::Satisfied,
+            "Named sender did not complete.");
+        (void)success(h,n);
+    };
+    const auto next_fc06=[&](const Socket& peer,unsigned address,unsigned value){
+        std::array<std::uint8_t,12> req{};receive(peer,req);
+        check(req[2]==0 && req[3]==0 && req[4]==0 && req[5]==6 && req[6]==7 && req[7]==6 &&
+            (unsigned(req[8])*256+req[9])==address && (unsigned(req[10])*256+req[11])==value,
+            "FC06 register, value, unit or length did not match the named configuration.");
+        return req;
+    };
+    const auto acknowledge=[](const Socket& peer,const std::array<std::uint8_t,12>& req) {
+        check(::send(peer.value,reinterpret_cast<const char*>(req.data()),static_cast<int>(req.size()),0)==12,"No FC06 confirmation.");
+    };
+    auto first=launch(b,101);auto peer=tcp.accept_client();read_text(peer,"OK,101\r\n");complete(first,b.nodes[0].id);
+    auto prior=launch(a,102);auto plc_peer=plc.accept_client();auto waiting=next_fc06(plc_peer,9,1);
+    const auto old_capture=suite->snapshot.identity();
+    sol.send_definitions.front().pattern=R"(NEW,{part:int}\r\n)";++sol.revision;
+    suite->snapshot=take(suite->session->publish(suite->snapshot,sol,take(FileResourceProvider::create(sol,{}, {}, {}, devices))));
+    auto next=launch(b,103);read_text(peer,"NEW,103\r\n");complete(next,b.nodes[0].id);
+    acknowledge(plc_peer,waiting);read_text(peer,"OK,102\r\n");complete(prior,a.nodes[0].id);
+    check(prior.identity().snapshot==old_capture && next.identity().snapshot!=old_capture,"Send runs did not retain distinct configuration snapshots.");
+    auto current=launch(a,104);acknowledge(plc_peer,next_fc06(plc_peer,9,1));read_text(peer,"NEW,104\r\n");complete(current,a.nodes[0].id);
+    auto fc=launch(write,65534);acknowledge(plc_peer,next_fc06(plc_peer,420,65534));complete(fc,write.nodes[0].id);
+    counts(success(suite->run(direct),direct.nodes[0].id),1,0);read_text(peer,"RAW\r\n");
+    const auto gauge_id=fresh<SendDefinitionId>();
+    auto gauge=named("gauge",gauge_id);
+    gauge.interface.inputs.clear();
+    gauge.nodes.front().bindings={{part,{take(ConfigValue::real(12.375))},BindingCardinality::SingleSource,ConversionKind::WrapOptional}};
+    sol.send_definitions.push_back({gauge_id,"按精度发送",target.id,"MEAS,{part:fixed2}"});
+    sol.workflows.push_back(gauge);
+    ++sol.revision;
+    suite->snapshot=take(suite->session->publish(suite->snapshot,sol,take(FileResourceProvider::create(sol,{}, {}, {}, devices))));
+    counts(success(suite->run(gauge),gauge.nodes[0].id),1,0);read_text(peer,"MEAS,12.38");
+    // Closing the shared connection exposes a trailing CRLF or unintended second send.
+    take(suite->session->close());
+    char trailing;check(recv(peer.value,&trailing,1,0)==0 && recv(plc_peer.value,&trailing,1,0)==0,"Extra bytes after named/legacy sends.");
+    no_waiting_client(tcp);no_waiting_client(plc);
 }
 
 void shared_writes()
@@ -304,10 +483,65 @@ void shared_writes()
     check(after[0].revision == 2 && after[1].revision == 2 && after[2].revision == 1, "Ignored None wrote the skipped variable.");
 }
 
+void migrated_register()
+{
+    Listener listener;
+    auto device = listener.resource("visionpro.modbus.tcp");
+    auto settings = sd::default_configuration();
+    settings.device_mode = sd::DeviceMode::ModbusSingleRegister;
+    settings.register_address = 21;
+    settings.rows.front().type = DataType::integer();
+    auto send = simple("plc.selected", sender(settings, {ConfigValue::integer(76)}));
+    auto tcp = simple("tcp.unbound", sender(sd::default_configuration(), {text("packet")}));
+    Solution unbound{fresh<SolutionId>(), "Unbound", 1, 1, {send, tcp}};
+    DeviceMigrationReport missing_device;
+    migrate_plc_devices(unbound, missing_device);
+    check(missing_device.applied.empty() && missing_device.conflicts.size() == 1 && !missing_device.conflicts.front().device &&
+        missing_device.conflicts.front().source.find(send.nodes.front().id.to_string()) != std::string::npos,
+        "The report failed to distinguish an unbound PLC sender from raw TCP.");
+    use_device(send.nodes.front(), device);
+    Solution model{fresh<SolutionId>(), "Migrated PLC", 1, 1, {send}, {device}};
+    DeviceMigrationReport report;
+    migrate_plc_devices(model, report);
+    check(report.applied.size() == 1 && report.conflicts.empty(), "The formal send node was not migrated.");
+    const auto selected = take(plc_node_address(model.workflows.front().nodes.front()));
+    auto endpoint = take(communication_endpoint(model.resources.front()));
+    check(selected && endpoint.settings && endpoint.addresses && endpoint.addresses->size() == 1 &&
+        endpoint.addresses->front().id == *selected && endpoint.addresses->front().address == 21 &&
+        endpoint.addresses->front().function == PlcFunction::WriteSingle && !endpoint.addresses->front().response_timeout_ms,
+        "Migration changed the connection or deadline policy, or selected the wrong register.");
+    DeviceMigrationReport repeat;
+    migrate_plc_devices(model, repeat);
+    check(repeat.applied.empty() && repeat.conflicts.empty(), "Running migration again must preserve IDs.");
+    migrate_device_sends(model,repeat);
+    check(repeat.conflicts.empty() && model.send_definitions.size()==1,"Could not bind the migrated register.");
+    auto& config = std::get<DeviceResource>(model.resources.front().location).configuration;
+    endpoint.addresses->front().address = 423;
+    config = take(communication_config(endpoint.host, endpoint.port, endpoint.unit, endpoint.settings, endpoint.addresses));
+    {
+        Fixture fixture(model);
+        auto updated = std::async(std::launch::async, [&] { return fixture.run(model.workflows.front()); });
+        const auto peer = listener.accept_client();
+        std::array<std::uint8_t, 12> bytes;
+        receive(peer, bytes);
+        check(bytes[6] == 255 && bytes[7] == 6 && bytes[8] == 1 && bytes[9] == 167 && bytes[10] == 0 && bytes[11] == 76,
+            "The migrated sender fell back to its legacy numeric address.");
+        check(::send(peer.value, reinterpret_cast<const char*>(bytes.data()), static_cast<int>(bytes.size()), 0) == 12, "FC06 echo failed.");
+        const auto call = success(updated.get(), send.nodes.front().id);
+        const auto& items = *receipt_field(call, "items").elements();
+        check(items.size() == 1 && items.front().field(key<FieldId>("summary"))->as_string()->find("423") != std::string::npos,
+            "FC06 receipt omitted the actual address.");
+    }
+    endpoint.addresses->clear();
+    config = take(communication_config(endpoint.host, endpoint.port, endpoint.unit, endpoint.settings, endpoint.addresses));
+    check(std::holds_alternative<Diagnostic>(validate_send_addresses(model)),"Missing write address was accepted.");
+    no_waiting_client(listener);
+}
+
 void register_and_failures()
 {
     Listener listener, refused(false);
-    auto plc = listener.resource("visionpro.modbus.tcp");
+    auto plc = listener.resource("visionpro.modbus.tcp",CommunicationSettings{true,false});
     auto settings = sd::default_configuration();
     settings.device_mode = sd::DeviceMode::ModbusSingleRegister;
     settings.rows.front().type = DataType::integer();
@@ -318,16 +552,19 @@ void register_and_failures()
     write.nodes.front().bindings.back().sources = {ScopedInputReference{write.id, {}, port, {}}};
     use_device(write.nodes.front(), plc);
     const auto id = write.nodes.front().id;
-    auto tcp = refused.resource("visionpro.tcp");
+    auto tcp = refused.resource("visionpro.tcp",CommunicationSettings{true,false});
     auto refused_settings = sd::default_configuration();
     refused_settings.timeout_ms = 4000;
     auto refused_flow = simple("send.refused", sender(refused_settings, {text("try")}));
     use_device(refused_flow.nodes.front(), tcp);
-    Fixture fixture({fresh<SolutionId>(), "Protocol", 1, 1, {write, refused_flow}, {plc, tcp}});
+    Solution model{fresh<SolutionId>(), "Protocol", 1, 1, {write, refused_flow}, {plc, tcp}};
+    DeviceMigrationReport migration;
+    migrate_plc_devices(model,migration);migrate_device_sends(model,migration);
+    check(migration.conflicts.empty(),"PLC/TCP output could not be migrated.");
+    auto devices=std::make_shared<SolutionDevices>();
+    Fixture fixture(model,devices);
     const auto run = [&](std::int64_t value) { return fixture.run(write, {{port, DataValue::integer(value)}}); };
     failure(run(65536), id);
-    no_waiting_client(listener);
-
     auto accepted = std::async(std::launch::async, [&] { return run(65535); });
     {
         const auto peer = listener.accept_client();
@@ -349,8 +586,14 @@ void register_and_failures()
     const auto unconfirmed = failure(accepted.get(), id, ErrorCode::ExternalEffectUnknown);
     check(unconfirmed.external.has_value(), "An unknown Modbus write lost its cause.");
     no_waiting_client(listener);
-    const auto rejection = failure(fixture.run(refused_flow), refused_flow.nodes.front().id);
-    check(rejection.external && rejection.external->raw_code == WSAECONNREFUSED, "The send hid the actual Winsock refusal.");
+    (void)failure(fixture.run(refused_flow), refused_flow.nodes.front().id,ErrorCode::InputUnavailable);
+    const auto refused_device=devices->status(tcp);
+    // The managed connection attempt has its own one-second deadline. Windows can report
+    // the loopback refusal before it expires or leave the connect pending for that entire second.
+    check(refused_device.phase==DevicePhase::Offline && refused_device.error &&
+        (refused_device.error->code==ErrorCode::SourceTimedOut ||
+         (refused_device.error->external && refused_device.error->external->raw_code==WSAECONNREFUSED)),
+        "The scheme's offline endpoint lost the reason its own connection attempt failed.");
 }
 
 Workflow branched(bool ignore, VariableId a, VariableId b)
@@ -425,8 +668,10 @@ int main()
         struct Cleanup { ~Cleanup() { WSACleanup(); } } cleanup;
         text_processing();
         raw_network();
+        shared_named_send_snapshots();
         shared_writes();
         register_and_failures();
+        migrated_register();
         binding_failures();
         std::cout << "K1-K3 send preparation, loopback bytes, typed targets and failure semantics passed.\n";
     } catch (const std::exception& e) {

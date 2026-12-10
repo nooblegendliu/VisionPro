@@ -261,11 +261,11 @@ public:
     EngineRun(const RunRequest& request, WorkflowRunId id, detail::ControlSchedule schedule,
         const std::shared_ptr<SchedulerEvents>& events, const std::shared_ptr<detail::ObservationHub>& observers,
         RunAdmission admission, std::shared_ptr<detail::SolutionWake> solution_wake,
-        LocalInitialValues locals, const std::shared_ptr<SharedDataService>& shared)
+        LocalInitialValues locals, const std::shared_ptr<SharedDataService>& shared,std::shared_ptr<WorkflowActivitySink> activity)
         : RunControl(request, id, admission), wakeup_(std::make_shared<RunWakeup>(events)), observers_(observers),
           solution_wake_(std::move(solution_wake)), schedule_(std::move(schedule)),
           remaining_(schedule_.nodes().size()), eligible_(remaining_), results_(identity().snapshot.session),
-          local_initial_(std::move(locals)), shared_(shared)
+          local_initial_(std::move(locals)), shared_(shared), activity_(std::move(activity))
     {
         progress_.nodes.reserve(remaining_);
         progress_.call_order.reserve(remaining_);
@@ -330,6 +330,10 @@ public:
     // client reads; publication takes the same lock as lookup and cancellation.
     const ResultStore& results_for_binding() const noexcept { return results_; }
     const std::shared_ptr<RunWakeup>& wakeup() const noexcept { return wakeup_; }
+    bool cancelled_before_start() const {
+        const std::lock_guard lock(mutex_);
+        return cancel_requested_ || stopping_;
+    }
     std::span<const NodeId> nodes() const noexcept { return schedule_.nodes(); }
 
     bool state_order_finished(std::span<const NodeId> anchors) const
@@ -648,6 +652,8 @@ public:
             return CallDecision::Stop;
         }
         if (state) { state->settle(status == ExecutionStatus::Succeeded); }
+        if(activity_ && status==ExecutionStatus::Succeeded && result.data().judgement!=Judgement::NotEvaluated)
+            activity_->node_judgement(result.data().identity.run,result.data().identity.invocation.node,result.data().judgement);
         for (auto& diagnostic : diagnostics) { progress_.diagnostics.push_back(std::move(diagnostic)); }
         eligible_[index].reset();
         progress.status = status;
@@ -947,6 +953,7 @@ private:
         });
     }
 
+    std::shared_ptr<WorkflowActivitySink> activity_;
     mutable std::mutex mutex_;
     std::condition_variable changed_;
     const std::shared_ptr<RunWakeup> wakeup_;
@@ -1613,11 +1620,14 @@ struct WorkflowEngine::SolutionCapture {
 struct WorkflowEngine::PreparedSubmission {
     PreparedSubmission(const ExecutionPlan& configured, WorkflowId target,
         std::shared_ptr<InvocationResourceProvider> provider)
-        : plan(configured), workflow(target), resources(std::move(provider)), schedule(plan) {}
+        : plan(configured), workflow(target), resources(std::move(provider)),
+          activity(resources && std::holds_alternative<WorkflowTarget>(plan.request().target()) ? resources->activity_sink() : nullptr),
+          schedule(plan) {}
 
     const ExecutionPlan plan;
     const WorkflowId workflow;
     const std::shared_ptr<InvocationResourceProvider> resources;
+    const std::shared_ptr<WorkflowActivitySink> activity;
     detail::ControlSchedule schedule;
     std::shared_ptr<SharedServices> previous_services, candidate_services, run_services;
     LocalInitialValues locals;
@@ -1670,7 +1680,7 @@ struct WorkflowEngine::Impl {
 
     Preparation prepare(const RunRequest& request,
         std::optional<std::shared_ptr<InvocationResourceProvider>> supplied = std::nullopt,
-        const std::shared_ptr<SolutionCapture>& pinned = {})
+        const std::shared_ptr<SolutionCapture>& pinned = {}, bool camera_candidate = false)
     {
         try {
             if (request.snapshot().identity().session != session) {
@@ -1681,7 +1691,10 @@ struct WorkflowEngine::Impl {
             std::shared_ptr<SharedServices> previous;
             {
                 const std::lock_guard lock(events->mutex);
-                if (auto refusal = check_slot<Preparation>(request, workflow, static_cast<bool>(pinned))) { return std::move(*refusal); }
+                // Route candidates can change from busy to idle during preflight. Decide together at commit.
+                if (!camera_candidate) {
+                    if (auto refusal = check_slot<Preparation>(request, workflow, static_cast<bool>(pinned))) { return std::move(*refusal); }
+                }
                 provider = supplied ? std::move(*supplied) : default_resources;
                 previous = pinned ? pinned->services : services;
             }
@@ -1727,7 +1740,34 @@ struct WorkflowEngine::Impl {
         }
     }
 
-    RunSubmission admit(PreparedSubmission& prepared)
+    RunSubmission admit(PreparedSubmission& prepared, bool await_publication)
+    {
+        const std::lock_guard lock(events->mutex);
+        return admit_locked(prepared, await_publication);
+    }
+
+    RunSubmission admit_first_idle(const std::vector<std::shared_ptr<PreparedSubmission>>& candidates,
+        std::span<const std::uint8_t> armed)
+    {
+        const std::lock_guard lock(events->mutex);
+        std::optional<RunBusy> busy;
+        for (std::size_t i = 0; i < candidates.size(); ++i) {
+            if (!armed[i]) { continue; }
+            auto& candidate = *candidates[i];
+            // A physical frame must not queue behind either a running or a retiring instance.
+            if (!slots.contains(candidate.workflow)) { return admit_locked(candidate, false); }
+            if (!busy) {
+                const auto held = std::ranges::find_if(admitted, [&](const auto& e) {
+                    return e.run->identity().workflow == candidate.workflow;
+                });
+                if (held != admitted.end()) { busy.emplace(held->run->identity()); }
+            }
+        }
+        if (busy) { return *busy; }
+        return RunRejected{error(ErrorCode::SourceCancelled, "No camera route candidate remains armed.", candidates.front()->plan.request())};
+    }
+
+    RunSubmission admit_locked(PreparedSubmission& prepared, bool await_publication)
     {
         const auto& request = prepared.plan.request();
         const auto workflow = prepared.workflow;
@@ -1735,7 +1775,6 @@ struct WorkflowEngine::Impl {
             if (request.snapshot().identity().session != session) {
                 return RunRejected{error(ErrorCode::ResultIdentityMismatch, "The prepared run belongs to another session.", request)};
             }
-            const std::lock_guard lock(events->mutex);
             if (std::exchange(prepared.consumed, true)) {
                 return RunRejected{error(ErrorCode::InvalidRunRequest, "The prepared run has already been consumed.", request)};
             }
@@ -1761,13 +1800,16 @@ struct WorkflowEngine::Impl {
             const auto admission = ahead < free ? RunAdmission::Immediate : RunAdmission::Queued;
             auto run = std::make_shared<EngineRun>(request, std::get<WorkflowRunId>(next),
                 std::move(prepared.schedule), events, observers, admission, prepared.pinned ? prepared.pinned->wake : nullptr,
-                std::move(prepared.locals), prepared.run_services->data);
+                std::move(prepared.locals), prepared.run_services->data,prepared.activity);
             auto handle = RunHandle::from_accepted(run);
             if (auto* failure = std::get_if<Diagnostic>(&handle)) { return RunRejected{std::move(*failure)}; }
             auto accepted = std::get<RunHandle>(std::move(handle));
 
             WorkList staged;
             staged.push_back({run, std::make_unique<Work>(prepared.plan, run, prepared.resources, prepared.run_services)});
+            staged.back().whole_workflow = std::holds_alternative<WorkflowTarget>(request.target());
+            staged.back().await_publication = await_publication;
+            staged.back().activity = prepared.activity;
             // Synchronous tool calls may block. Keep one worker per occupied
             // slot, plus a worker able to retire cancelled FIFO entries.
             const auto promoted = std::min(free, ahead + 1);
@@ -1795,7 +1837,9 @@ struct WorkflowEngine::Impl {
             admitted.splice(admitted.end(), staged);
             slot->second.policy = policy;
             ++slot->second.waiting;
+            const bool was_busy = slot->second.whole_in_flight != 0;
             promote(workflow, slot->second);
+            report_activity(workflow, slot->second, was_busy);
             last_admitted = run->identity().run;
             if (!prepared.pinned) { services = prepared.candidate_services; }
             events->changed.notify_all();
@@ -1910,6 +1954,10 @@ private:
         bool executing{};
         std::map<NodeId, OrderedState> ordered;
         std::set<std::uint64_t> waiting_for_state;
+        bool whole_workflow{};
+        bool counted_activity{};
+        bool await_publication{};
+        std::shared_ptr<WorkflowActivitySink> activity{};
     };
     using WorkList = std::list<Entry>;
 
@@ -1975,7 +2023,14 @@ private:
         std::size_t in_flight{};
         std::size_t waiting{};
         std::size_t cleaning{}; // Cancelled FIFO entries still releasing their prepared work.
+        std::size_t whole_in_flight{};
+        std::shared_ptr<WorkflowActivitySink> activity{};
     };
+    void report_activity(WorkflowId workflow, const WorkflowSlots& flow, bool was_busy) const noexcept
+    {
+        const bool busy = flow.whole_in_flight != 0;
+        if (busy != was_busy && flow.activity) { flow.activity->workflow_state(session, workflow, busy); }
+    }
     static std::size_t free_slots(const WorkflowSlots& slots, const WorkflowAdmission& policy)
     { return policy.max_in_flight - std::min<std::size_t>(policy.max_in_flight, slots.in_flight); }
 
@@ -1988,13 +2043,38 @@ private:
             if (!flow.waiting || !free_slots(flow, flow.policy)) { break; }
             if (entry.has_slot || entry.executing || entry.run->identity().workflow != workflow) { continue; }
             entry.has_slot = true;
-            entry.run->wakeup()->schedule();
+            if (!entry.await_publication) { start_entry(entry, flow); }
             --flow.waiting;
             ++flow.in_flight;
             ++total_in_flight;
         }
     }
+    static void start_entry(Entry& entry, WorkflowSlots& flow)
+    {
+        if (entry.whole_workflow && !entry.run->cancelled_before_start()) {
+            entry.counted_activity = true;
+            ++flow.whole_in_flight;
+            if (entry.activity) { flow.activity = entry.activity; }
+        }
+        entry.run->wakeup()->schedule();
+    }
+public:
+    void begin_published_run(const RunIdentity& id)
+    {
+        const std::lock_guard lock(events->mutex);
+        auto entry = std::ranges::find_if(admitted, [&](const Entry& e) { return e.run->identity() == id; });
+        if (entry == admitted.end() || !entry->await_publication) { return; }
+        entry->await_publication = false;
+        if (entry->has_slot) {
+            auto& flow = slots.at(id.workflow);
+            const bool was_busy = flow.whole_in_flight != 0;
+            start_entry(*entry, flow);
+            report_activity(id.workflow, flow, was_busy);
+        }
+        events->changed.notify_all();
+    }
 
+private:
     static ExecutionCapabilities profile(const InvocationResourceProvider* provider)
     {
         ExecutionCapabilities supported;
@@ -2053,7 +2133,7 @@ private:
             if (stopping && admitted.empty()) { return std::nullopt; }
             std::optional<std::chrono::steady_clock::time_point> deadline;
             for (auto entry = admitted.begin(); entry != admitted.end(); ++entry) {
-                if (entry->executing) { continue; }
+                if (entry->executing || entry->await_publication) { continue; }
                 const auto timer = entry->work->timer;
                 if (entry->run->wakeup()->ready() || (timer && *timer <= now)) {
                     // A cancelled waiter has no runtime slot, but destruction
@@ -2093,7 +2173,11 @@ private:
             }
             const auto workflow = run->identity().workflow;
             auto slot = slots.find(workflow);
-            if (entry->has_slot) { --slot->second.in_flight; --total_in_flight; }
+            const bool was_busy = slot->second.whole_in_flight != 0;
+            if (entry->has_slot) {
+                --slot->second.in_flight; --total_in_flight;
+                if (entry->counted_activity) { --slot->second.whole_in_flight; }
+            }
             else {
                 --slot->second.waiting;
                 --slot->second.cleaning;
@@ -2101,6 +2185,7 @@ private:
             }
             admitted.erase(entry);
             promote(workflow, slot->second);
+            report_activity(workflow, slot->second, was_busy);
             if (!slot->second.in_flight && !slot->second.waiting) { slots.erase(slot); }
             run->mark_quiescent();
             events->changed.notify_all();
@@ -2208,13 +2293,19 @@ WorkflowEngine::Preparation WorkflowEngine::prepare(const RunRequest& request,
     return impl_->prepare(request, std::move(provider), pinned);
 }
 
-RunSubmission WorkflowEngine::admit(std::shared_ptr<PreparedSubmission> prepared)
+RunSubmission WorkflowEngine::admit(std::shared_ptr<PreparedSubmission> prepared, bool await_publication)
 {
     if (!prepared) {
         return RunRejected{Diagnostic{ErrorCode::InvalidRunRequest, Severity::Error, {}, "The prepared run is missing."}};
     }
-    return impl_->admit(*prepared);
+    return impl_->admit(*prepared, await_publication);
 }
+WorkflowEngine::Preparation WorkflowEngine::prepare_camera(const RunRequest& request, std::shared_ptr<InvocationResourceProvider> provider)
+{ return impl_->prepare(request, std::move(provider), {}, true); }
+RunSubmission WorkflowEngine::admit_first_idle(const std::vector<std::shared_ptr<PreparedSubmission>>& candidates,
+    std::span<const std::uint8_t> armed)
+{ return impl_->admit_first_idle(candidates, armed); }
+void WorkflowEngine::begin_published_run(const RunIdentity& id) { impl_->begin_published_run(id); }
 
 core::Result<std::monostate> WorkflowEngine::reset_node_state(const NodeTarget& target)
 {

@@ -1,3 +1,4 @@
+#include <visionpro/workflow/named_send.hpp>
 #include <visionpro/workflow/snapshot.hpp>
 #include <visionpro/workflow/threshold_migration.hpp>
 #include <visionpro/workflow/image_output_migration.hpp>
@@ -42,6 +43,8 @@ core::Result<ConfigSnapshot> ConfigSnapshot::capture(const Solution& solution,
         auto converted = migrate_thresholds(storage.solution);
         if (auto* failure = std::get_if<core::Diagnostic>(&converted)) { return std::move(*failure); }
     }
+    auto sends = project_named_sends(storage.solution);
+    if (auto* e = std::get_if<core::Diagnostic>(&sends)) return *e;
     auto projected = project_image_rois(storage.solution);
     if (auto* failure = std::get_if<core::Diagnostic>(&projected)) { return std::move(*failure); }
     for (const auto& flow : storage.solution.workflows) {

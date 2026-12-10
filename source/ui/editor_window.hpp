@@ -13,6 +13,8 @@
 #include <memory>
 #include <optional>
 
+namespace visionpro::infrastructure { struct CommunicationSolutionSwitch; }
+
 class QAction;
 class QCloseEvent;
 class QDialog;
@@ -33,6 +35,7 @@ class QToolButton;
 
 namespace visionpro::ui {
 
+enum class ResourceView { All, Cameras, Communication };
 class ControlGraphModel;
 class ControlScene;
 class EditorInspector;
@@ -55,6 +58,7 @@ public:
     const workflow::Solution& draft() const noexcept;
     bool file_busy() const noexcept { return busy_; }
     void open_document(const std::filesystem::path& directory);
+    void open_triggered_document(const infrastructure::CommunicationSolutionSwitch& request);
     void save_document();
     void transfer_document(const std::filesystem::path& directory, infrastructure::SolutionTransfer operation);
     void export_subgraph(const std::filesystem::path& directory, std::optional<core::NodeId> group = {});
@@ -84,7 +88,7 @@ private:
     void add_workspace_tool(const QString& type, QPointF position);
     void choose_control_connection();
     void show_properties();
-    void show_solution_resources(bool cameras_only = false);
+    void show_solution_resources(ResourceView view = ResourceView::All, std::optional<core::ResourceId> selected = {});
     void map_source_variable(core::WorkflowId flow, core::NodeId node, core::OutputId port, QString field_name);
     void set_overview_visible(bool visible);
     void refresh_overview();
@@ -212,6 +216,7 @@ private:
     QAction* flush_archive_{};
     QAction* resources_{};
     QAction* cameras_{};
+    QAction* communication_{};
     QAction* resource_root_{};
     QAction* preview_image_{};
     QAction* preview_resource_{};

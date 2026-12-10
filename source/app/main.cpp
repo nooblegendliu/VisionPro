@@ -1,5 +1,5 @@
 #include "run_summary.hpp"
-#include "tool_catalog.hpp"
+#include "production_tool_catalog.hpp"
 #include "trigger_command.hpp"
 
 #include <visionpro/core/id_factory.hpp>
@@ -7,6 +7,7 @@
 #include <visionpro/core/schema_id_factory.hpp>
 #include <visionpro/infrastructure/solution_file.hpp>
 #include <visionpro/infrastructure/image_archive.hpp>
+#include <visionpro/infrastructure/communication_automation.hpp>
 #include <visionpro/infrastructure/mvs_camera.hpp>
 
 #include <windows.h>
@@ -17,6 +18,7 @@
 #include <iostream>
 #include <set>
 #include <stdexcept>
+#include <thread>
 
 namespace visionpro::app {
 namespace {
@@ -26,7 +28,7 @@ using namespace workflow;
 using nlohmann::json;
 namespace fs = std::filesystem;
 
-enum class Command { Run, RunSolution, Save, Trigger, Replay };
+enum class Command { Run, RunSolution, Save, Trigger, Replay, Listen };
 struct InputArgument { InputId id; std::string text; };
 struct ManualRun {
     WorkflowId workflow;
@@ -43,6 +45,7 @@ struct Arguments {
     TriggerSequence sequence{};
     fs::path replay_sequence{};
     std::vector<ManualRun> entry_inputs{};
+    std::optional<std::chrono::milliseconds> listen_duration{};
 };
 
 class UsageError final : public std::runtime_error {
@@ -59,15 +62,14 @@ constexpr auto usage =
     "visionpro_cli replay --solution <solution.json> --sequence <runs.json> [--root <id>=<directory>]...\n"
     "Replay runs in order in one session. The sequence is a JSON array of {\"workflow\":\"uuid\",\"inputs\":{\"id\":\"value\"}}.\n"
     "visionpro_cli save --solution <solution.json> [--root <id>=<directory>]...\n"
+    "visionpro_cli listen --solution <solution.json> --duration-ms <positive integer> [--root <id>=<directory>]...\n"
     "visionpro_cli trigger --solution <solution.json> --workflow <uuid> [--frame <int64>]... [--stop drain|cancel] [--root <id>=<directory>]...\n"
     "For a continuous entry, use --advance-ms <uint32> repeatedly to advance its controlled clock. Default stop mode is drain.\n"
     "For a camera entry, use --camera-frames <1..10000> to acquire and submit real frames from the configured device.\n"
     "Use --group to debug one composite Group in isolation. Inputs follow the selected public interface.\n"
-    "Built-in tools include simulation, list selection, integer range judgement, calculation, logic and formatting.\n"
-    "Shared tools read and write global values, send and receive queued records, and join workpiece measurements.\n"
-    "The unified image input is visionpro.image.source.\n"
+    "Built-in tools provide image input, condition detection, integer branching, formatting and data sending.\n"
 #ifdef VISIONPRO_WITH_OPENCV
-    "Image processing tools include visionpro.image.threshold, visionpro.image.blob and visionpro.image.output.\n"
+    "OpenCV tools include visionpro.image.threshold, visionpro.locate.blob_analysis and visionpro.image.output.\n"
 #endif
     "Explicit inputs support Bool, Int64, Float64, String, Binary (hex), and Image.\n"
     "For Image, pass a JSON object with width, height, stride, format (Mono8/RGB24/BGR8), coordinates and hex pixels.\n";
@@ -115,6 +117,7 @@ Arguments parse_arguments(std::span<wchar_t*> args)
     if (command == L"save") { parsed.command = Command::Save; }
     else if (command == L"trigger") { parsed.command = Command::Trigger; }
     else if (command == L"replay") { parsed.command = Command::Replay; }
+    else if (command == L"listen") { parsed.command = Command::Listen; }
     else if (command == L"run-solution") { parsed.command = Command::RunSolution; }
     else if (command != L"run") { throw UsageError("Unknown command. See --help."); }
     for (std::size_t index = 1; index < args.size(); index += 2) {
@@ -134,6 +137,10 @@ Arguments parse_arguments(std::span<wchar_t*> args)
                 throw UsageError("Each named root requires one directory.");
             }
             parsed.roots.push_back({id, fs::absolute(fs::path(path))});
+        } else if (parsed.command == Command::Listen && option == L"--duration-ms") {
+            const auto ms=number<std::uint32_t>(utf8(value));
+            if (!ms || parsed.listen_duration) { throw UsageError("Specify --duration-ms once with a positive number."); }
+            parsed.listen_duration=std::chrono::milliseconds{ms};
         } else if (parsed.command == Command::Replay && option == L"--sequence") {
             if (!parsed.replay_sequence.empty() || value.empty()) { throw UsageError("Specify one replay sequence file."); }
             parsed.replay_sequence = fs::absolute(fs::path(value));
@@ -183,6 +190,7 @@ Arguments parse_arguments(std::span<wchar_t*> args)
         }
     }
     if (parsed.manifest.empty()) { throw UsageError("Specify --solution <solution.json>."); }
+    if (parsed.command==Command::Listen && !parsed.listen_duration) { throw UsageError("Specify --duration-ms for communication listening."); }
     if (parsed.command == Command::Replay && parsed.replay_sequence.empty()) { throw UsageError("Specify --sequence <runs.json>."); }
     if ((parsed.command == Command::Run || parsed.command == Command::Trigger) && !parsed.workflow) {
         throw UsageError("Specify --workflow <uuid>.");
@@ -392,6 +400,61 @@ int run(const Arguments& args, const SolutionDocument& document, const ToolRegis
     return status;
 }
 
+int listen(const Arguments& args, SolutionDocument active, const ToolRegistry& registry)
+{
+    auto created=WorkflowSession::create(registry);
+    if(const auto* issue=std::get_if<Diagnostic>(&created))return report_failure("session",*issue);
+    std::shared_ptr<WorkflowSession> session=std::get<std::unique_ptr<WorkflowSession>>(std::move(created));
+    auto devices=std::make_shared<SolutionDevices>();
+    auto installed=activate_solution(*session,active,devices);
+    if(const auto* issue=std::get_if<Diagnostic>(&installed))return report_failure("load",*issue);
+    auto armed=CommunicationAutomation::start(session,devices,std::get<ConfigSnapshot>(installed));
+    if(const auto* issue=std::get_if<Diagnostic>(&armed))return report_failure("listen",*issue);
+    auto listener=std::get<std::shared_ptr<CommunicationAutomation>>(std::move(armed));
+    json switches=json::array();
+    std::uint64_t received{},matches{},runs{},replies{};
+    const auto finish_listener=[&]{
+        if(!listener)return;
+        listener->request_stop();
+        const auto stats=listener->status();
+        received+=stats.received;matches+=stats.matches;runs+=stats.accepted;replies+=stats.replies;
+        listener.reset();
+    };
+    const auto deadline=std::chrono::steady_clock::now()+*args.listen_duration;
+    while(listener && std::chrono::steady_clock::now()<deadline) {
+        auto request=listener->take_solution_switch();
+        if(!request){std::this_thread::sleep_for(std::chrono::milliseconds{10});continue;}
+        auto candidate=load_communication_switch(active.directory(),fs::u8path(request->path),registry,args.roots);
+        if(!request->current())continue;
+        json result{{"path",request->path},{"installed",false}};
+        if(auto* error=std::get_if<Diagnostic>(&candidate)) {
+            result["error"]=error->message;
+        } else {
+            auto next_devices=std::make_shared<SolutionDevices>();
+            auto& doc=std::get<SolutionDocument>(candidate);
+            auto next=activate_solution(*session,doc,next_devices);
+            if(auto* error=std::get_if<Diagnostic>(&next))result["error"]=error->message;
+            else {
+                finish_listener();
+                if(auto flushed=active.flush_image_archive();auto* error=std::get_if<Diagnostic>(&flushed))return report_failure("image_archive",*error);
+                active=std::move(doc);devices=std::move(next_devices);result["installed"]=true;
+                if(std::ranges::any_of(active.solution().communication_events,&CommunicationEventRule::enabled)){
+                    auto next_listener=CommunicationAutomation::start(session,devices,std::get<ConfigSnapshot>(next));
+                    if(auto* error=std::get_if<Diagnostic>(&next_listener))return report_failure("listen",*error);
+                    listener=std::get<std::shared_ptr<CommunicationAutomation>>(std::move(next_listener));
+                }
+            }
+        }
+        switches.push_back(std::move(result));
+    }
+    finish_listener();
+    if(auto closed=session->close();auto* error=std::get_if<Diagnostic>(&closed))return report_failure("close",*error);
+    if(auto flush=active.flush_image_archive();auto* issue=std::get_if<Diagnostic>(&flush))return report_failure("image_archive",*issue);
+    std::cout<<json{{"solution",active.solution().id.to_string()},{"received",received},{"matches",matches},
+        {"accepted",runs},{"replies",replies},{"switches",std::move(switches)}}.dump(2)<<'\n';
+    return finish_output();
+}
+
 int run_solution(const Arguments& args, const SolutionDocument& document, const ToolRegistry& registry)
 {
     const auto& solution = document.solution();
@@ -474,18 +537,23 @@ int execute(std::span<wchar_t*> args)
             return finish_output();
         }
         const auto options = parse_arguments(args);
-        auto registered = make_tool_registry();
+        auto registered = make_production_tool_registry();
         if (const auto* failure = std::get_if<Diagnostic>(&registered)) { return report_failure("registry", *failure); }
         const auto& registry = std::get<ToolRegistry>(registered);
         auto loaded = load_solution(options.manifest.parent_path(), registry, options.roots);
         if (const auto* failure = std::get_if<Diagnostic>(&loaded)) { return report_failure("load", *failure); }
         const auto& document = std::get<SolutionDocument>(loaded);
+        if(document.offline_device_draft() && options.command!=Command::Save) {
+            for(const auto& d:document.diagnostics()) if(d.severity==Severity::Error) return report_failure("device_migration",d);
+            return report_failure("device_migration",{ErrorCode::InvalidResource,Severity::Error,{},"请先确认迁移并保存新版方案。"});
+        }
         const auto finish_run = [&](int status) {
             const auto flushed = document.flush_image_archive();
             if (const auto* failure = std::get_if<Diagnostic>(&flushed)) { return report_failure("image_archive", *failure); }
             return status;
         };
         if (options.command == Command::RunSolution) { return finish_run(run_solution(options, document, registry)); }
+        if (options.command == Command::Listen) { return listen(options,document,registry); }
         if (options.command == Command::Trigger) {
             auto result = replay_triggers(document, registry, *options.workflow, options.sequence);
             if (const auto* failure = std::get_if<Diagnostic>(&result)) { return report_failure("trigger", *failure); }

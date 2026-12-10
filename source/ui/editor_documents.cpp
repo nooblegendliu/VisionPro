@@ -2,6 +2,7 @@
 #include "editor_inspector.hpp"
 #include "run_image.hpp"
 #include "workspace_results.hpp"
+#include "run_controller.hpp"
 
 #include "control_scene.hpp"
 #include "image_panel.hpp"
@@ -220,8 +221,31 @@ void EditorWindow::open_document(const fs::path& directory)
         [this](SolutionDocument source) { accept_opened(std::move(source)); });
 }
 
+void EditorWindow::open_triggered_document(const infrastructure::CommunicationSolutionSwitch& request)
+{
+    if (busy_ || close_when_idle_ || close_confirmed_ || !request.current()) { return; }
+    const auto target = file_path(QString::fromStdString(request.path));
+    start_file_task(tr("正在读取通信触发指定的方案…"),
+        [target, base=directory_.value_or(fs::path{}), registry = registry_, roots = roots_] {
+            return load_communication_switch(base,target,registry,roots);
+        },
+        [this, current = request.current](SolutionDocument source) {
+            if (!current() || close_when_idle_ || close_confirmed_) { return; }
+            confirm_replacement([this, current, source = std::move(source)]() mutable {
+                if (current() && !close_confirmed_) { accept_opened(std::move(source)); }
+            });
+        });
+}
+
 void EditorWindow::accept_opened(SolutionDocument source)
 {
+    if(source.offline_device_draft() && (source_ || run_controller_->has_session_work())) {
+        auto* editor=new EditorWindow(source.solution(),registry_);
+        editor->setAttribute(Qt::WA_DeleteOnClose);
+        editor->accept_opened(std::move(source));
+        editor->show();
+        return;
+    }
     auto notices = file_issues(source);
     replace_canvas(source.solution(), source.can_save());
     directory_ = source.directory();
@@ -230,6 +254,9 @@ void EditorWindow::accept_opened(SolutionDocument source)
     file_notices_ = std::move(notices);
     render_diagnostics();
     show_status(QStringLiteral("Opened %1.").arg(path_text(*directory_)));
+    if (!source_->offline_device_draft() && !close_when_idle_ && !close_confirmed_) {
+        run_controller_->document_installed(*source_,workspace_image_selection_->edit_generation);
+    }
 }
 
 void EditorWindow::save_document() { begin_save(); }
@@ -249,7 +276,7 @@ void EditorWindow::begin_save(Continuation after)
             auto current = std::get<SolutionDocument>(std::move(confirmed));
             // A retry after a successful commit may only need the exact
             // baseline refresh. It need not publish another revision.
-            if (!dirty) { return CommittedDocument{std::move(current)}; }
+            if (!dirty && !current.offline_device_draft()) { return CommittedDocument{std::move(current)}; }
             auto saved = save_solution(current, candidate);
             if (auto* issue = std::get_if<Diagnostic>(&saved)) { return std::move(*issue); }
             auto result = std::get<SolutionSaveResult>(std::move(saved));
@@ -360,6 +387,7 @@ void EditorWindow::begin_transfer(const fs::path& directory, SolutionTransfer op
 
 void EditorWindow::accept_committed(CommittedDocument committed, bool replace, const Continuation& after)
 {
+    const bool first_install=replace || !source_ || source_->offline_device_draft();
     if (replace) { replace_canvas(committed.saved); }
     model_->set_saved_revision(committed.saved.revision);
     scene_->undoStack().setClean();
@@ -368,6 +396,9 @@ void EditorWindow::accept_committed(CommittedDocument committed, bool replace, c
     pending_baseline_ = source_ ? std::nullopt : std::optional<Solution>{std::move(committed.saved)};
     file_notices_ = std::move(committed.notices);
     render_diagnostics();
+    if(first_install && source_ && !close_when_idle_ && !close_confirmed_) {
+        run_controller_->document_installed(*source_,workspace_image_selection_->edit_generation);
+    }
     show_status(QStringLiteral("Saved %1.").arg(path_text(*directory_)));
     if (after) { after(); }
 }
@@ -598,11 +629,6 @@ void EditorWindow::preview_selected_roi()
         report_error(QStringLiteral("The selected ROI has no configured region available for preview."));
         return;
     }
-    const bool reference = tool->type.text() == "visionpro.measure.color_mean";
-    if (reference && region->coordinate_frame != images_->frame()->coordinate_frame()) {
-        show_status(QStringLiteral("Open an image in the ROI reference frame, or choose Show Image on the measurement result to see the located ROI."));
-        return;
-    }
     std::optional<DataValue> inherited_output;
     if (const auto* inherited = std::get_if<InheritedRegion>(&region->source); inherited && showing_run_image_
         && inspector_->roi_input(node->id) == images_->frame()) {
@@ -614,7 +640,7 @@ void EditorWindow::preview_selected_roi()
             region = *region, directory = directory_, roots = roots_, inherited_output] {
             return app::preview_roi(image, solution, flow, node, target, region, directory, roots, inherited_output);
         },
-        [this, id = *id, selected, reference, source_frame = *images_->frame(),
+        [this, id = *id, selected, source_frame = *images_->frame(),
             consumer = workspace_image_selection_->consumer](app::RoiPreview preview) {
             if (model_->workflow_id() != id || scene_->selected_nodes() != selected
                 || workspace_image_selection_->consumer != consumer || images_->frame() != source_frame) { return; }
@@ -626,7 +652,7 @@ void EditorWindow::preview_selected_roi()
             showing_run_image_ = false;
             workspace_image_selection_->mode = WorkspaceImageSelection::Mode::DraftPreview;
             images_->set_manual_view(true);
-            images_->set_provenance(reference ? QStringLiteral("Reference ROI · before template placement") : QStringLiteral("Draft ROI preview"));
+            images_->set_provenance(QStringLiteral("Draft ROI preview"));
             images_dock_->show();
             images_dock_->raise();
             auto summary = QStringLiteral("ROI contains %1 pixels.").arg(preview.member_count);

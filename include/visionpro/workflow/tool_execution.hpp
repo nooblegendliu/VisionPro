@@ -24,9 +24,22 @@ struct InvocationFailure {
 using InvocationPreparation = std::variant<PreparedInvocation, PendingInvocation,
     UnavailableInvocation, InvocationFailure, WaitingForAccess>;
 
+// Called at physical slot transitions under the scheduler lock. Implementations
+// may enqueue a notification, but must not do I/O or call back into the engine.
+class WorkflowActivitySink {
+public:
+    virtual ~WorkflowActivitySink() = default;
+    virtual void node_judgement(const RunIdentity&,core::NodeId,Judgement) noexcept {}
+    virtual void workflow_state(core::SolutionSessionId session, core::WorkflowId workflow, bool busy) noexcept = 0;
+};
+
 class InvocationResourceProvider {
 public:
     virtual ~InvocationResourceProvider() = default;
+    // Called for a committed session publication, never for an unaccepted draft.
+    virtual void activate_devices(const ConfigSnapshot&) {}
+    virtual void release_devices(core::SolutionSessionId) {}
+    [[nodiscard]] virtual std::shared_ptr<WorkflowActivitySink> activity_sink() const noexcept { return {}; }
     // Concurrent runs may share a provider. Exclusive slots are arbitrated by
     // resource identity before acquire; accesses to other resources may overlap.
     // Resource kinds available to the execution planner.

@@ -1,4 +1,4 @@
-#include "tool_catalog.hpp"
+#include "production_tool_catalog.hpp"
 #include "../tools/image_fixtures.hpp"
 
 #include <visionpro/core/id_factory.hpp>
@@ -104,7 +104,7 @@ void migrate_default_image_source_name(const ToolRegistry& registry)
     custom.name = "工位 A 的图像元";
     flow.nodes.push_back(custom);
     const auto other_id = fresh<NodeId>();
-    flow.nodes.push_back({other_id, "图像元", ToolConfiguration{key<ToolTypeId>("visionpro.calc.int64"),1}, {}, {}});
+    flow.nodes.push_back({other_id, "图像元", ToolConfiguration{key<ToolTypeId>("visionpro.logic.format"),1}, {}, {}});
     take(write_new_solution(scratch.path, model));
     const auto loaded = take(load_solution(scratch.path, registry));
     const auto& migrated = loaded.solution().workflows.front();
@@ -340,7 +340,7 @@ void directory_events(const ToolRegistry& registry)
 int main()
 {
     try {
-        const auto registry = take(visionpro::app::make_tool_registry());
+        const auto registry = take(visionpro::app::make_production_tool_registry());
         migrate_default_image_source_name(registry);
         switch_source_with_bound_consumer(registry);
         sdk_delivery(registry);

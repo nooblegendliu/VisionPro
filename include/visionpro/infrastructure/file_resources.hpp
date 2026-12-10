@@ -12,6 +12,7 @@
 namespace visionpro::infrastructure {
 
 class ImageArchivePool;
+class SolutionDevices;
 
 struct NamedResourceRoot {
     core::SchemaId id;
@@ -59,7 +60,13 @@ public:
     // absolute and named-root resources without a solution directory.
     [[nodiscard]] static core::Result<std::shared_ptr<FileResourceProvider>> create(
         const workflow::Solution& solution, const std::optional<std::filesystem::path>& solution_directory,
-        std::span<const NamedResourceRoot> roots = {}, std::shared_ptr<ImageArchivePool> archives = {});
+        std::span<const NamedResourceRoot> roots = {}, std::shared_ptr<ImageArchivePool> archives = {},
+        std::shared_ptr<SolutionDevices> devices = {}, bool editing_draft = false);
+    [[nodiscard]] std::shared_ptr<FileResourceProvider> with_devices(std::shared_ptr<SolutionDevices> devices, std::stop_token lifetime = {}) const;
+    [[nodiscard]] std::shared_ptr<workflow::WorkflowActivitySink> activity_sink() const noexcept override;
+    [[nodiscard]] std::shared_ptr<SolutionDevices> device_manager() const { return devices_; }
+    void activate_devices(const workflow::ConfigSnapshot& snapshot) override;
+    void release_devices(core::SolutionSessionId session) override;
     // Read one catalog file with the same path, revision and content checks as execution.
     [[nodiscard]] static core::Result<std::shared_ptr<const FileResourceLease>> read_resource(
         const workflow::Solution& solution, const core::ResourceReference& reference,
@@ -77,8 +84,10 @@ public:
         const core::ToolExecutionConfiguration& configuration, const core::ToolResourceBinding& binding) override;
 private:
     struct Storage;
-    explicit FileResourceProvider(std::shared_ptr<const Storage> storage);
+    FileResourceProvider(std::shared_ptr<const Storage> storage, std::shared_ptr<SolutionDevices> devices, std::stop_token lifetime = {});
+    std::stop_token lifetime_;
     std::shared_ptr<const Storage> storage_;
+    std::shared_ptr<SolutionDevices> devices_;
 };
 
 [[nodiscard]] core::Result<std::shared_ptr<const std::vector<std::byte>>> read_file_bytes(

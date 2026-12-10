@@ -37,8 +37,8 @@ foreach ($index in 0, 1, 2) {
 
 | 样例 | SHA-256 |
 |---|---|
-| [五路检测](../samples/s6-inspection/solution.json) | `c655700950048432824397e3f8a1d2a9ee1deb750c96a2f615403c4ef8d5ecaf` |
-| [A→B](../samples/f3-solution-graph/solution.json) | `0896ae7178b738cf4e680886bc19bf6a1c77b22f880bca1c918add8dca73a326` |
+| [五路检测](https://github.com/nooblegendliu/VisionPro/blob/d3d1ab2153f59d96343a15327b01f2d4dc7d6f89/samples/s6-inspection/solution.json) | `c655700950048432824397e3f8a1d2a9ee1deb750c96a2f615403c4ef8d5ecaf` |
+| [A→B](https://github.com/nooblegendliu/VisionPro/blob/d3d1ab2153f59d96343a15327b01f2d4dc7d6f89/samples/f3-solution-graph/solution.json) | `0896ae7178b738cf4e680886bc19bf6a1c77b22f880bca1c918add8dca73a326` |
 
 ## T01–T14 自动化覆盖
 
@@ -61,4 +61,4 @@ foreach ($index in 0, 1, 2) {
 | T13 方案关系和子运行追溯 | `overview_links_only_its_own_children` 在两次整方案运行中间插入独立 A，从总览进入第二次 B，排除独立 A，再回看第一次 B 的 `fifth=6` 及所属报告已不可用提示。 |
 | T14 配置对象和撤销 | `properties_dialog_reuses_selection_and_clears_on_replacement` 开着判断模块配置时点选测量模块，核对配置窗口仍指向判断模块，编辑并撤销，调试提交的目标仍是原模块；双击另一模块后配置对象才切换。 |
 
-断言所在的测试文件为[工作台](../tests/ui/workspace_tests.cpp)、[编辑器运行](../tests/ui/editor_run_tests.cpp)、[运行生命周期](../tests/ui/run_lifecycle_tests.cpp)、[图像预览](../tests/ui/visual_tests.cpp)和[样例行为对照](../tests/ui/acceptance_parity_tests.cpp)。
+断言所在的测试文件为[工作台](../tests/ui/workspace_tests.cpp)、[编辑器运行](../tests/ui/editor_run_tests.cpp)、[运行生命周期](../tests/ui/run_lifecycle_tests.cpp)、[图像预览](../tests/ui/visual_tests.cpp)和[样例行为对照](https://github.com/nooblegendliu/VisionPro/blob/d3d1ab2153f59d96343a15327b01f2d4dc7d6f89/tests/ui/acceptance_parity_tests.cpp)。

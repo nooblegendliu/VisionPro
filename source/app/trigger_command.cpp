@@ -1,6 +1,7 @@
 #include "trigger_command.hpp"
 #include "run_summary.hpp"
 #include <visionpro/infrastructure/camera_trigger.hpp>
+#include <visionpro/infrastructure/solution_devices.hpp>
 
 namespace visionpro::app {
 namespace {
@@ -16,7 +17,7 @@ Diagnostic invalid(WorkflowId workflow, std::string message)
     return {ErrorCode::InvalidRunRequest, Severity::Error, std::move(location), std::move(message)};
 }
 
-Result<json> event_report(const TriggerReceipt& event, TriggerStopMode stop, std::vector<Diagnostic>& failures)
+Result<json> event_report(const TriggerReceipt& event, TriggerStopMode stop, std::vector<Diagnostic>& failures, bool routed)
 {
     json result{{"mode", trigger_kind_name(event.trigger.kind)},
         {"source", event.trigger.source.text()}, {"frame_input", event.frame_input.text()},
@@ -39,11 +40,14 @@ Result<json> event_report(const TriggerReceipt& event, TriggerStopMode stop, std
         failures.push_back(rejected->diagnostic);
     } else if (const auto* busy = std::get_if<RunBusy>(&event.submission)) {
         result["admission"] = "busy";
+        if (routed) { result["disposition"] = "all_busy_not_inspected"; }
         result["active_run"] = std::to_string(busy->active.run.value());
-        failures.push_back(invalid(busy->active.workflow, "The workflow is busy at frame " + std::to_string(event.frame)
-            + " (active run " + std::to_string(busy->active.run.value()) + ")."));
+        failures.push_back(invalid(busy->active.workflow, routed
+            ? "All armed camera workflows are busy. Frame " + std::to_string(event.frame) + " was not inspected."
+            : "The workflow is busy at frame " + std::to_string(event.frame) + " (active run " + std::to_string(busy->active.run.value()) + ")."));
     } else {
         const auto& handle = std::get<RunHandle>(event.submission);
+        if (routed) { result["workflow"] = handle.identity().workflow.to_string(); }
         result["admission"] = handle.admission() == RunAdmission::Immediate ? "immediate" : "queued";
         auto inspected = handle.inspect();
         if (const auto* failure = std::get_if<Diagnostic>(&inspected)) { return *failure; }
@@ -90,22 +94,32 @@ core::Result<TriggerReplay> replay_triggers(const infrastructure::SolutionDocume
     auto created = WorkflowSession::create(registry);
     if (const auto* failure = std::get_if<Diagnostic>(&created)) { return *failure; }
     std::shared_ptr<WorkflowSession> session = std::get<std::unique_ptr<WorkflowSession>>(std::move(created));
-    auto activated = infrastructure::activate_solution(*session, document);
+    auto devices = std::make_shared<infrastructure::SolutionDevices>();
+    auto activated = infrastructure::activate_solution(*session, document, devices);
     if (const auto* failure = std::get_if<Diagnostic>(&activated)) { return *failure; }
     Clock::time_point now{};
     const auto& snapshot = std::get<ConfigSnapshot>(activated);
-    auto started = local ? TriggerControl::start_local(session, snapshot.identity(), workflow, 100, now)
-        : TriggerControl::start(session, workflow, now);
-    if (const auto* failure = std::get_if<Diagnostic>(&started)) { return *failure; }
-    const auto& control = std::get<std::shared_ptr<TriggerControl>>(started);
+    const auto route = std::ranges::find_if(document.solution().camera_trigger_routes, [&](const auto& r) {
+        return sequence.camera_frames && std::ranges::find(r.workflows, workflow) != r.workflows.end();
+    });
+    const bool routed = route != document.solution().camera_trigger_routes.end();
+    std::shared_ptr<TriggerControl> control;
+    std::shared_ptr<infrastructure::CameraTriggerStream> stream;
+    if (!routed) {
+        auto started = local ? TriggerControl::start_local(session, snapshot.identity(), workflow, 100, now)
+                             : TriggerControl::start(session, workflow, now);
+        if (const auto* failure = std::get_if<Diagnostic>(&started)) { return *failure; }
+        control = std::get<std::shared_ptr<TriggerControl>>(std::move(started));
+    }
     std::vector<TriggerReceipt> events;
     std::vector<Diagnostic> failures;
     std::optional<infrastructure::CameraStreamStatistics> camera_stats;
     bool camera_closed = false;
     if (sequence.camera_frames) {
-        auto device = infrastructure::CameraTriggerStream::open(document.solution(), workflow, control);
+        auto device = routed ? infrastructure::CameraTriggerStream::open_route(document.solution(), route->camera, session, devices)
+                             : infrastructure::CameraTriggerStream::open(document.solution(), workflow, control, devices);
         if (const auto* failure = std::get_if<Diagnostic>(&device)) { return *failure; }
-        const auto& stream = std::get<std::shared_ptr<infrastructure::CameraTriggerStream>>(device);
+        stream = std::get<std::shared_ptr<infrastructure::CameraTriggerStream>>(std::move(device));
         for (std::uint32_t n = 0; n < *sequence.camera_frames; ++n) {
             auto event = stream->next();
             if (auto* failure = std::get_if<Diagnostic>(&event)) { failures.push_back(std::move(*failure)); break; }
@@ -133,14 +147,14 @@ core::Result<TriggerReplay> replay_triggers(const infrastructure::SolutionDocume
         }
     }
     const auto mode = sequence.stop.value_or(TriggerStopMode::Drain);
-    auto stopped = control->stop(mode, Clock::time_point::max());
+    auto stopped = routed ? stream->stop_candidates(mode, Clock::time_point::max()) : control->stop(mode, Clock::time_point::max());
     if (const auto* failure = std::get_if<Diagnostic>(&stopped)) { return *failure; }
     if (std::get<RunWaitOutcome>(stopped) != RunWaitOutcome::Satisfied) {
         return invalid(workflow, "Trigger stop did not reach quiescence.");
     }
     json reports = json::array();
     for (const auto& event : events) {
-        auto report = event_report(event, mode, failures);
+        auto report = event_report(event, mode, failures, routed);
         if (const auto* failure = std::get_if<Diagnostic>(&report)) { return *failure; }
         reports.push_back(std::get<json>(std::move(report)));
     }
@@ -152,6 +166,22 @@ core::Result<TriggerReplay> replay_triggers(const infrastructure::SolutionDocume
         report["camera"] = {{"received", camera_stats->received}, {"accepted", camera_stats->accepted},
             {"rejected", camera_stats->rejected}, {"duplicates", camera_stats->duplicates}, {"missing", camera_stats->missing},
             {"closed", camera_closed}};
+        if (camera_stats->buffer_capacity) {
+            auto& buffer=report["camera"]["buffer"];
+            buffer={{"capacity",camera_stats->buffer_capacity},{"peak",camera_stats->buffer_peak},{"dropped",camera_stats->capacity_hits}};
+            buffer["reached_capacity"]=camera_stats->reached_capacity;
+            if (camera_stats->last_full_frame) buffer["last_full_frame"]=*camera_stats->last_full_frame;
+            if (camera_stats->last_capacity_frame) buffer["last_dropped_frame"]=*camera_stats->last_capacity_frame;
+        }
+        if (camera_stats->batch_target>1) {
+            auto& spans=report["camera"]["batch_uninspected_frame_ranges"]=json::array();
+            for (const auto& missed:camera_stats->skipped_batches) spans.push_back({missed.first,missed.last});
+        }
+        if (routed) {
+            report["camera"]["all_busy_not_inspected"] = camera_stats->all_busy;
+            report["camera"]["candidate_order"] = json::array();
+            for (const auto id : route->workflows) { report["camera"]["candidate_order"].push_back(id.to_string()); }
+        }
     }
     return TriggerReplay{std::move(report), std::move(failures)};
 }

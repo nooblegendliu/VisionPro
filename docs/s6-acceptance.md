@@ -1,16 +1,18 @@
 # S6.12 软件综合验收与设备交接
 
+本页保留 S6.12 交付时的执行命令。当时的方案、原始资源与生成脚本保存在[退役前基线](https://github.com/nooblegendliu/VisionPro/tree/d3d1ab2153f59d96343a15327b01f2d4dc7d6f89/samples)，当前通信样例的运行步骤见[设备发送与接收](../samples/s6-communication/README.md)。
+
 2026-11-19，S6.12 软件综合验收通过。Windows x64 Release 全量回归在 Qt、OpenCV、MVS 开启配置中通过 175/175 项，关闭三者的无界面配置通过 131/131 项。Qt 使用 offscreen，网络用例连接本机临时端口。两套负载测量单独运行。现场相机、PLC 及两者联动均标为待验证。
 
 ## GUI 与独立 CLI 对照
 
-固定输入均使用版本 1 方案。Qt Widgets 通过 offscreen 平台打开方案、编辑实际业务参数、保存并重载。独立 CLI 从磁盘加载同一份修订。每次比较都核对调用次数、命名出口、诊断、输出以及本轮实际的绑定来源。进程分别生成会话和消息身份，在各自报告内验证其引用关系再作对照。[桌面验收用例](../tests/ui/acceptance_parity_tests.cpp)
+固定输入均使用版本 1 方案。Qt Widgets 通过 offscreen 平台打开方案、编辑实际业务参数、保存并重载。独立 CLI 从磁盘加载同一份修订。每次比较都核对调用次数、命名出口、诊断、输出以及本轮实际的绑定来源。进程分别生成会话和消息身份，在各自报告内验证其引用关系再作对照。[桌面验收用例](https://github.com/nooblegendliu/VisionPro/blob/d3d1ab2153f59d96343a15327b01f2d4dc7d6f89/tests/ui/acceptance_parity_tests.cpp)
 
 | 方案及固定输入 | GUI 编辑 | 两个入口的预期与核对项 |
 |---|---|---|
-| [Group 内的 Blob 循环](../samples/s6-group/solution.json)，双区域 PNG | 将 Group 内部的阈值从公开输入的默认 128 改为常量 255 | 原方案执行 10 次节点调用，两个迭代分别导出质心 (2, 1.5)、(8, 6) px，面积合计 15。修改后执行 8 次，零次迭代，点集为空、面积为 0。两种情况下 Group 均执行一次并从 `measured` 出口返回。逐项对照完整摘要，保留 Group、迭代、作用域、调用和尝试间的引用。 |
-| [两个工位的宽高汇合](../samples/s6-cross-workflow/solution.json)，[五步输入](../samples/s6-cross-workflow/runs.json) | 宽度校正量从 0 改为 +1 | 输入顺序为 A 宽 10、B 高 2、B 宽 20、A 高 1、再交付 A 高 1。每种修订的五轮调用数均为 2、2、4、4、2，出口依次为 waiting、waiting、ready、ready、ignored。原方案依次收到 B=(20,2)、A=(10,1)，修改后收到 B=(21,2)、A=(11,1)。两次入队、两次实际读取，重复输入没有第三条消息。[固定预期](../samples/s6-cross-workflow/expected.json) |
-| [五路测量接本机 TCP](../samples/s6-acceptance/prepare_inspection.py)，固定工件与模板 BMP | 将第五路 B 均值的判定上限从 40 改为 50 | 实测平移 (+3,+2) px，B 均值依次为 10、20、30、40、50。工件 101 走 NG，修改后工件 102 走 OK。每轮执行 20 次节点调用，队列保留工件键与五个实测值。独立 TCP 对端按连接核对实际收到的单帧 UTF-8 载荷，分别为“工件=101 NG”和“工件=102 OK”。 |
+| [Group 内的 Blob 循环](https://github.com/nooblegendliu/VisionPro/blob/d3d1ab2153f59d96343a15327b01f2d4dc7d6f89/samples/s6-group/solution.json)，双区域 PNG | 将 Group 内部的阈值从公开输入的默认 128 改为常量 255 | 原方案执行 10 次节点调用，两个迭代分别导出质心 (2, 1.5)、(8, 6) px，面积合计 15。修改后执行 8 次，零次迭代，点集为空、面积为 0。两种情况下 Group 均执行一次并从 `measured` 出口返回。逐项对照完整摘要，保留 Group、迭代、作用域、调用和尝试间的引用。 |
+| [两个工位的宽高汇合](https://github.com/nooblegendliu/VisionPro/blob/d3d1ab2153f59d96343a15327b01f2d4dc7d6f89/samples/s6-cross-workflow/solution.json)，[五步输入](https://github.com/nooblegendliu/VisionPro/blob/d3d1ab2153f59d96343a15327b01f2d4dc7d6f89/samples/s6-cross-workflow/runs.json) | 宽度校正量从 0 改为 +1 | 输入顺序为 A 宽 10、B 高 2、B 宽 20、A 高 1、再交付 A 高 1。每种修订的五轮调用数均为 2、2、4、4、2，出口依次为 waiting、waiting、ready、ready、ignored。原方案依次收到 B=(20,2)、A=(10,1)，修改后收到 B=(21,2)、A=(11,1)。两次入队、两次实际读取，重复输入没有第三条消息。[固定预期](https://github.com/nooblegendliu/VisionPro/blob/d3d1ab2153f59d96343a15327b01f2d4dc7d6f89/samples/s6-cross-workflow/expected.json) |
+| [五路测量接本机 TCP](https://github.com/nooblegendliu/VisionPro/blob/d3d1ab2153f59d96343a15327b01f2d4dc7d6f89/samples/s6-acceptance/prepare_inspection.py)，固定工件与模板 BMP | 将第五路 B 均值的判定上限从 40 改为 50 | 实测平移 (+3,+2) px，B 均值依次为 10、20、30、40、50。工件 101 走 NG，修改后工件 102 走 OK。每轮执行 20 次节点调用，队列保留工件键与五个实测值。独立 TCP 对端按连接核对实际收到的单帧 UTF-8 载荷，分别为“工件=101 NG”和“工件=102 OK”。 |
 
 前两套方案对应 A03、A04、A08、A15、A18、A24、A30，五路检测与发送对应 A09、A11、A17、A21、A31。分配置回归同时覆盖 S5 三条原始流程在原样、业务修改和布局重载后的九组 GUI/CLI 对照，以及窗口关闭、运行取消和历史图像寿命。[S5 验收基线](s5-acceptance.md)
 
@@ -18,7 +20,7 @@
 
 ## 桌面负载复测
 
-沿用 S5 的 100 节点、300 条控制线、1920×1080 Mono8 PNG、1440×900 offscreen 窗口。18 轮逐轮核对全部控制线以及面积 230,400 像素的单个 Blob。计时和内存使用同一套 S5 夹具和门限，采样期间未并行构建或跑回归。[夹具](../tests/ui/acceptance_load.cpp) · [原始采样](acceptance/s6-12/desktop-load.json)
+沿用 S5 的 100 节点、300 条控制线、1920×1080 Mono8 PNG、1440×900 offscreen 窗口。18 轮逐轮核对全部控制线以及面积 230,400 像素的单个 Blob。计时和内存使用同一套 S5 夹具和门限，采样期间未并行构建或跑回归。[夹具](https://github.com/nooblegendliu/VisionPro/blob/d3d1ab2153f59d96343a15327b01f2d4dc7d6f89/tests/ui/acceptance_load.cpp) · [原始采样](acceptance/s6-12/desktop-load.json)
 
 | 项目 | 样本数 | 本次 p95（ms） | S5 门限（ms） |
 |---|---:|---:|---:|
@@ -33,7 +35,7 @@
 
 ## 并发、溢出与释放
 
-无界面 Release 进程使用生产 `WorkflowEngine`、实际队列节点与结果历史。20 批各提交 7 个带唯一工件键的生产请求。每批用门闩等到两个调用同时进入节点，再放行发送。每条载荷为 64 KiB，每批结束由另一个流程按 FIFO 一次读回五条。逐条核对工件键、消息 ID、来源轮次、序号和完整载荷。[夹具](../tests/workflow/acceptance_concurrent_load.cpp) · [原始采样](acceptance/s6-12/concurrent-load.json)
+无界面 Release 进程使用生产 `WorkflowEngine`、实际队列节点与结果历史。20 批各提交 7 个带唯一工件键的生产请求。每批用门闩等到两个调用同时进入节点，再放行发送。每条载荷为 64 KiB，每批结束由另一个流程按 FIFO 一次读回五条。逐条核对工件键、消息 ID、来源轮次、序号和完整载荷。[夹具](https://github.com/nooblegendliu/VisionPro/blob/d3d1ab2153f59d96343a15327b01f2d4dc7d6f89/tests/workflow/acceptance_concurrent_load.cpp) · [原始采样](acceptance/s6-12/concurrent-load.json)
 
 | 检查项 | 实测 |
 |---|---|

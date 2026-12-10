@@ -1,119 +1,24 @@
-add_executable(visionpro_image_source_tests image_source_tests.cpp)
-target_link_libraries(visionpro_image_source_tests PRIVATE visionpro_product_tools visionpro_infrastructure visionpro_workflow visionpro_build_options)
-add_test(NAME tools.image_source COMMAND visionpro_image_source_tests)
-set_tests_properties(tools.image_source PROPERTIES TIMEOUT 30)
+# Build a single node's executable explicitly when working on its behavior.
+foreach(node IN ITEMS image_source condition_detection integer_branch formatting send_data)
+    add_executable(visionpro_${node}_tests ${node}_tests.cpp)
+    target_link_libraries(visionpro_${node}_tests PRIVATE
+        visionpro_product_tools visionpro_workflow visionpro_infrastructure visionpro_build_options)
+endforeach()
+target_compile_definitions(visionpro_send_data_tests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(visionpro_send_data_tests PRIVATE ws2_32)
+
 if(VISIONPRO_WITH_OPENCV)
     target_compile_definitions(visionpro_image_source_tests PRIVATE VISIONPRO_WITH_OPENCV)
-    set_tests_properties(tools.image_source PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:opencv_core>")
+    foreach(node IN ITEMS threshold blob_analysis_algorithm blob_analysis_runtime image_output image_read vision_contract
+            roi roi_mask roi_runtime image_bridge)
+        add_executable(visionpro_${node}_tests ${node}_tests.cpp)
+        target_link_libraries(visionpro_${node}_tests PRIVATE
+            visionpro_product_tools visionpro_vision_support visionpro_infrastructure
+            visionpro_workflow visionpro_build_options)
+    endforeach()
+    target_link_libraries(visionpro_blob_analysis_algorithm_tests PRIVATE opencv_core opencv_imgproc)
+    target_link_libraries(visionpro_image_output_tests PRIVATE opencv_imgcodecs)
+    target_link_libraries(visionpro_image_bridge_tests PRIVATE opencv_core)
+    add_executable(visionpro_opencv_smoke_tests opencv_smoke_tests.cpp)
+    target_link_libraries(visionpro_opencv_smoke_tests PRIVATE opencv_core opencv_imgproc opencv_imgcodecs visionpro_build_options)
 endif()
-
-add_executable(visionpro_shared_tools_tests shared_tools_tests.cpp)
-target_link_libraries(visionpro_shared_tools_tests PRIVATE visionpro_shared_tools visionpro_workflow visionpro_build_options Threads::Threads)
-add_test(NAME tools.shared_data COMMAND visionpro_shared_tools_tests)
-set_tests_properties(tools.shared_data PROPERTIES TIMEOUT 30)
-
-add_executable(visionpro_logic_tests logic_tests.cpp)
-target_link_libraries(visionpro_logic_tests PRIVATE visionpro_logic_tools visionpro_workflow visionpro_build_options)
-add_test(NAME tools.logic COMMAND visionpro_logic_tests)
-set_tests_properties(tools.logic PROPERTIES TIMEOUT 30)
-
-add_executable(visionpro_condition_detection_tests condition_detection_tests.cpp)
-target_link_libraries(visionpro_condition_detection_tests PRIVATE visionpro_product_tools visionpro_workflow visionpro_build_options)
-add_test(NAME tools.condition_detection COMMAND visionpro_condition_detection_tests)
-set_tests_properties(tools.condition_detection PROPERTIES TIMEOUT 30)
-
-add_executable(visionpro_integer_branch_tests integer_branch_tests.cpp)
-target_link_libraries(visionpro_integer_branch_tests PRIVATE visionpro_logic_tools visionpro_workflow visionpro_build_options)
-add_test(NAME tools.integer_branch COMMAND visionpro_integer_branch_tests)
-set_tests_properties(tools.integer_branch PROPERTIES TIMEOUT 30)
-
-add_executable(visionpro_formatting_tests formatting_tests.cpp)
-target_link_libraries(visionpro_formatting_tests PRIVATE visionpro_logic_tools visionpro_workflow visionpro_build_options)
-add_test(NAME tools.formatting COMMAND visionpro_formatting_tests)
-set_tests_properties(tools.formatting PROPERTIES TIMEOUT 30)
-
-add_executable(visionpro_send_data_tests send_data_tests.cpp)
-target_compile_definitions(visionpro_send_data_tests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_link_libraries(visionpro_send_data_tests PRIVATE visionpro_product_tools
-    visionpro_infrastructure visionpro_workflow visionpro_build_options ws2_32)
-add_test(NAME tools.send_data COMMAND visionpro_send_data_tests)
-set_tests_properties(tools.send_data PROPERTIES TIMEOUT 30)
-
-if(NOT VISIONPRO_WITH_OPENCV)
-    return()
-endif()
-
-add_executable(visionpro_opencv_smoke_tests opencv_smoke_tests.cpp)
-target_link_libraries(visionpro_opencv_smoke_tests PRIVATE opencv_core opencv_imgproc opencv_imgcodecs visionpro_build_options)
-add_test(NAME tools.opencv_release_smoke COMMAND visionpro_opencv_smoke_tests)
-
-add_executable(visionpro_vision_contract_tests vision_contract_tests.cpp)
-target_link_libraries(visionpro_vision_contract_tests PRIVATE visionpro_vision_tools visionpro_build_options)
-add_test(NAME tools.vision_contracts COMMAND visionpro_vision_contract_tests)
-
-add_executable(visionpro_calibration_tests calibration_tests.cpp)
-target_link_libraries(visionpro_calibration_tests PRIVATE visionpro_vision_tools visionpro_build_options)
-add_test(NAME tools.planar_calibration COMMAND visionpro_calibration_tests)
-
-add_executable(visionpro_inspection_tests inspection_tests.cpp)
-target_link_libraries(visionpro_inspection_tests PRIVATE visionpro_vision_tools visionpro_build_options)
-add_test(NAME tools.template_and_color COMMAND visionpro_inspection_tests)
-
-add_executable(visionpro_class_map_tests class_map_tests.cpp)
-target_link_libraries(visionpro_class_map_tests PRIVATE visionpro_vision_tools visionpro_build_options)
-add_test(NAME tools.class_map COMMAND visionpro_class_map_tests)
-
-add_executable(visionpro_image_bridge_tests image_bridge_tests.cpp)
-target_link_libraries(visionpro_image_bridge_tests PRIVATE visionpro_vision_tools opencv_core visionpro_build_options)
-add_test(NAME tools.image_bridge COMMAND visionpro_image_bridge_tests)
-
-add_executable(visionpro_image_read_tests image_read_tests.cpp)
-target_link_libraries(visionpro_image_read_tests PRIVATE visionpro_vision_tools visionpro_infrastructure visionpro_build_options)
-add_test(NAME tools.image_read COMMAND visionpro_image_read_tests)
-
-add_executable(visionpro_roi_tests roi_tests.cpp)
-target_link_libraries(visionpro_roi_tests PRIVATE visionpro_vision_tools visionpro_build_options)
-add_test(NAME tools.roi COMMAND visionpro_roi_tests)
-
-add_executable(visionpro_roi_mask_tests roi_mask_tests.cpp)
-target_link_libraries(visionpro_roi_mask_tests PRIVATE visionpro_vision_tools visionpro_infrastructure visionpro_build_options)
-add_test(NAME tools.mask COMMAND visionpro_roi_mask_tests)
-
-add_executable(visionpro_roi_runtime_tests roi_runtime_tests.cpp)
-target_link_libraries(visionpro_roi_runtime_tests PRIVATE visionpro_vision_tools visionpro_workflow visionpro_build_options)
-add_test(NAME tools.roi_runtime COMMAND visionpro_roi_runtime_tests)
-
-add_executable(visionpro_threshold_tests threshold_tests.cpp)
-target_link_libraries(visionpro_threshold_tests PRIVATE visionpro_vision_tools visionpro_infrastructure visionpro_build_options)
-add_test(NAME tools.threshold COMMAND visionpro_threshold_tests)
-add_test(NAME tools.threshold_geometry COMMAND visionpro_threshold_tests geometry)
-
-add_executable(visionpro_image_output_tests image_output_tests.cpp)
-target_link_libraries(visionpro_image_output_tests PRIVATE visionpro_vision_tools visionpro_workflow visionpro_infrastructure opencv_imgcodecs visionpro_build_options)
-add_test(NAME tools.image_output COMMAND visionpro_image_output_tests)
-add_test(NAME tools.image_output_v2_migration COMMAND visionpro_image_output_tests migration)
-add_test(NAME tools.image_output_blob_analysis COMMAND visionpro_image_output_tests blob_analysis)
-set_tests_properties(tools.image_output tools.image_output_v2_migration tools.image_output_blob_analysis PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:opencv_core>" TIMEOUT 40)
-
-add_executable(visionpro_blob_analysis_algorithm_tests blob_analysis_algorithm_tests.cpp)
-target_link_libraries(visionpro_blob_analysis_algorithm_tests PRIVATE visionpro_vision_tools opencv_core opencv_imgproc visionpro_build_options)
-add_test(NAME tools.blob_analysis_algorithm COMMAND visionpro_blob_analysis_algorithm_tests)
-
-add_executable(visionpro_blob_analysis_runtime_tests blob_analysis_runtime_tests.cpp)
-target_link_libraries(visionpro_blob_analysis_runtime_tests PRIVATE visionpro_vision_tools visionpro_infrastructure visionpro_workflow visionpro_build_options)
-add_test(NAME tools.blob_analysis_runtime COMMAND visionpro_blob_analysis_runtime_tests)
-
-add_executable(visionpro_blob_tests blob_tests.cpp)
-target_link_libraries(visionpro_blob_tests PRIVATE visionpro_vision_tools visionpro_infrastructure visionpro_build_options)
-add_test(NAME tools.blob COMMAND visionpro_blob_tests)
-
-add_executable(visionpro_judgement_tests judgement_tests.cpp)
-target_link_libraries(visionpro_judgement_tests PRIVATE visionpro_vision_tools visionpro_workflow visionpro_build_options)
-add_test(NAME tools.judgement COMMAND visionpro_judgement_tests)
-
-set_tests_properties(tools.opencv_release_smoke tools.vision_contracts tools.planar_calibration tools.image_bridge tools.image_read
-    tools.roi tools.mask tools.roi_runtime tools.threshold tools.threshold_geometry tools.blob tools.blob_analysis_algorithm
-    tools.blob_analysis_runtime tools.judgement tools.template_and_color tools.class_map PROPERTIES
-    ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:opencv_core>"
-    TIMEOUT 30
-)

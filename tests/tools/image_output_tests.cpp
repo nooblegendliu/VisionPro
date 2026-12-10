@@ -1,5 +1,5 @@
 #include "vision/image_output.hpp"
-#include "vision/vision_tools.hpp"
+#include "vision/blob_analysis_registration.hpp"
 #include "vision/blob_component_contract.hpp"
 #include <algorithm>
 #include <fstream>
@@ -114,7 +114,10 @@ class MarkFactory final : public ToolInstanceFactory
 };
 ToolRegistry test_registry()
 {
-    auto tools = visionpro::tools::vision::registrations();
+    using namespace visionpro::tools::vision;
+    std::vector<ToolRegistration> tools{
+        image_output_registration(image_output_descriptor()),
+        blob_analysis_registration(blob_analysis_descriptor())};
     auto schema = key<SchemaId>("test.mark_source");
     ToolDescriptor marks{
         key<ToolTypeId>("test.mark_source"),

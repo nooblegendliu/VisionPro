@@ -168,7 +168,7 @@ void ImageComparison::render(int side)
     };
     const auto result = record(*slot);
     if (!result) { clear(origin + tr(" · 此图像源无本轮结果")); return; }
-    auto shown = image->present_result(*result,slot->channel.port,nullptr,nullptr);
+    auto shown = image->present_result(*result,slot->channel.port,nullptr);
     if (const auto* error = std::get_if<Diagnostic>(&shown)) { clear(origin + " · " + QString::fromStdString(error->message)); return; }
     QStringList details{origin,slot->text,tr("调用 %1").arg(slot->call->invocation.value())};
     for (const auto& selected : selection.graphics) {

@@ -1,0 +1,231 @@
+#include "image_source.hpp"
+#include <visionpro/core/id_factory.hpp>
+#include <visionpro/core/schema_id_factory.hpp>
+#include <visionpro/infrastructure/camera_trigger.hpp>
+#include <visionpro/infrastructure/solution_devices.hpp>
+#include <visionpro/infrastructure/solution_file.hpp>
+#include <visionpro/workflow/copy.hpp>
+#include <algorithm>
+#include <condition_variable>
+#include <future>
+#include <iostream>
+#include <set>
+
+namespace {
+using namespace visionpro::core;
+using namespace visionpro::workflow;
+using namespace visionpro::infrastructure;
+using namespace std::chrono_literals;
+using Clock = std::chrono::steady_clock;
+void check(bool value,const char* message) { if (!value) { throw std::runtime_error(message); } }
+template<class T> T take(Result<T> result) {
+    if (const auto* d=std::get_if<Diagnostic>(&result)) { throw std::runtime_error(d->message); }
+    return std::get<T>(std::move(result));
+}
+template<class T> T key(std::string_view s) { return take(SchemaIdFactory::parse<T>(s)); }
+
+// A terminal consumer holds selected frames after the production Delivered image source.
+struct Gate {
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::set<std::uint64_t> blocked{101,102};
+    std::vector<std::uint64_t> seen;
+    void release(std::uint64_t n) { std::lock_guard lock(mutex); blocked.erase(n); changed.notify_all(); }
+};
+class Consumer final : public ToolInstance {
+public:
+    Consumer(const ToolExecutionConfiguration& config,std::shared_ptr<Gate> gate) : ToolInstance(config),gate_(std::move(gate)) {}
+private:
+    Result<InvocationStart> begin(std::shared_ptr<const InvocationContext> ctx,InvocationCompletion) override {
+        const auto& call=ctx->data();
+        const auto& data=call.inputs.front().value;
+        const auto* frame=data.as_image();
+        if (!frame || !frame->frame || !frame->acquisition || !frame->acquisition->device_frame_number) {
+            return Diagnostic{ErrorCode::InvalidImage,Severity::Error,{},"Missing simulated camera frame."};
+        }
+        const auto raw=*frame->acquisition->device_frame_number;
+        std::unique_lock lock(gate_->mutex);
+        gate_->seen.push_back(raw);
+        if (!gate_->changed.wait_for(lock,5s,[&] { return !gate_->blocked.contains(raw); })) {
+            return Diagnostic{ErrorCode::SourceTimedOut,Severity::Error,{},"Fixture failed to release its selected frame."};
+        }
+        return InvocationStart{ToolCompletion{call.identity,ToolCompletionStatus::Succeeded,ToolJudgement::NotEvaluated,
+            {{key<OutputId>("image"),data},{key<OutputId>("frame_number"),DataValue::integer(static_cast<std::int64_t>(frame->frame->sequence))}}, {}}};
+    }
+    std::shared_ptr<Gate> gate_;
+};
+struct Factory final : ToolInstanceFactory {
+    std::shared_ptr<Gate> gate=std::make_shared<Gate>();
+    Result<std::shared_ptr<ToolInstance>> create(const ToolExecutionConfiguration& config) override {
+        return std::shared_ptr<ToolInstance>(std::make_shared<Consumer>(config,gate));
+    }
+};
+void finished(const RunHandle& handle) {
+    const auto r=take(handle.wait(RunWaitTarget::Quiescence,Clock::now()+3s));
+    check(r.outcome==RunWaitOutcome::Satisfied && r.progress.status==ExecutionStatus::Succeeded,"Expected a successful physical exit.");
+}
+RunHandle received(const TriggerReceipt& r,const Workflow& expected,ResourceId camera,std::uint64_t raw) {
+    const auto* run=std::get_if<RunHandle>(&r.submission);
+    check(run && run->identity().workflow==expected.id && run->admission()==RunAdmission::Immediate,
+        "Frame was queued or assigned to the wrong candidate.");
+    const auto& entry=*expected.trigger;
+    const auto& image=*run->request().input(entry.camera->image_input)->value.as_image();
+    check(r.trigger.source==entry.source && r.frame_input==entry.frame_input && run->request().correlation()==r.correlation &&
+        image.frame && image.frame->source==camera && image.frame->sequence==static_cast<std::uint64_t>(r.frame) &&
+        image.acquisition && image.acquisition->device_frame_number==raw && r.camera && r.camera->device_frame_number==raw &&
+        *run->request().input(entry.frame_input)->value.as_int64()==r.frame && image.image.coordinate_frame()==entry.camera->coordinate_frame,
+        "Candidate did not receive the original pulse identity, sequence, coordinates or correlation.");
+    const auto bytes=image.image.copy_pixels();
+    const auto pixel=std::byte{static_cast<unsigned char>(r.frame%2 ? 7 : 31)};
+    check(bytes.size()==4 && std::ranges::all_of(bytes,[&](auto b){return b==pixel;}),"The candidate received different SIM-001 pixels.");
+    return *run;
+}
+void exercise() {
+    auto factory=std::make_shared<Factory>();
+    const auto consumer_type=key<ToolTypeId>("test.route.consumer");
+    const auto schema=key<SchemaId>("test.route.consumer");
+    const ValueSemantics pixels{MeasurementUnit::Pixel,{}};
+    InputDescriptor input{key<InputId>("image"), "Image", DataType::image(),true,{},{},{},pixels};
+    input.binding.allowed_sources={BindingSourceKind::RunOutput};
+    ToolDescriptor consumer{consumer_type, "Test frame consumer", 1, {schema,1}, {}, {input},
+        {{key<OutputId>("image"),"Image",DataType::image(),pixels},
+         {key<OutputId>("frame_number"),"Frame number",DataType::integer()}}};
+    consumer.image_formats={{PixelDepth::UInt8,ChannelOrder::Mono},{PixelDepth::UInt8,ChannelOrder::BGR}};
+    std::vector<ToolRegistration> entries{visionpro::tools::image_source_registration(), {consumer,{schema,1,1},factory}};
+    const auto registry=take(ToolRegistry::create(entries));
+    auto s=take(load_solution(VISIONPRO_CAMERA_DIRECTORY,registry)).solution();
+    const auto resource=s.resources.front();
+    auto b=take(clone_solution(s,ExternalReferencePolicy::Reject)).solution.workflows.back();
+    b.name="B"; b.trigger->source=key<SchemaId>("camera.backup"); b.trigger->camera->device=resource.id;
+    auto a=s.workflows.back(); a.name="A";
+    for(auto* flow:{&a,&b}){
+        const auto source=flow->nodes.back().id;
+        const auto observer=take(IdFactory::generate<NodeId>());
+        flow->nodes.push_back({observer,"模拟工件处理",ToolConfiguration{consumer_type,1},
+            {{key<InputId>("image"),{OutputReference{flow->id,source,key<OutputId>("image"),{}}}}}});
+        flow->control_links.push_back({take(IdFactory::generate<ControlLinkId>()),source,{},observer});
+    }
+    s.workflows={b,a}; // The declaration order is deliberately opposite the operator's route.
+    s.layouts.clear();
+    s.camera_trigger_routes={{resource.id,{a.id,b.id}}};
+    const auto devices=std::make_shared<SolutionDevices>();
+    const auto files=take(FileResourceProvider::create(s,{}, {},{},devices));
+    std::shared_ptr<WorkflowSession> session=take(WorkflowSession::create(registry,files));
+    auto sim=simulated_camera(); sim->set_periodic_hardware_pulses(false);
+    struct Restore { ~Restore(){ simulated_camera()->set_connected(true); simulated_camera()->set_periodic_hardware_pulses(true); } } restore;
+    const auto baseline=sim->connection_counts();
+    take(session->activate(s));
+    auto stream=take(CameraTriggerStream::open_route(s,resource.id,session,devices));
+    check(stream->armed_candidates()==std::vector{a.id,b.id} && sim->connection_counts().opens==baseline.opens+1,
+        "Ordered candidates did not share one physical camera.");
+    check(std::holds_alternative<Diagnostic>(devices->camera(resource)) &&
+        std::holds_alternative<Diagnostic>(CameraTriggerStream::open_route(s,resource.id,session,devices)),"Another owner stole the active stream.");
+    check(std::holds_alternative<Diagnostic>(CameraTriggerStream::open(s,a.id,take(TriggerControl::start(session,a.id)),devices)),
+        "Single-workflow arming bypassed the explicit shared route.");
+    auto waiting=[&] {
+        auto wait=std::async(std::launch::async,[stream]{return stream->next();});
+        check(sim->wait_until_armed(Clock::now()+2s),"Shared stream failed to arm SIM-001.");
+        return wait;
+    };
+    auto pulse=[&](std::uint64_t raw) { auto wait=waiting(); sim->pulse(raw); return take(wait.get()); };
+    const auto first=pulse(101); const auto arun=received(first,a,resource.id,101);
+    const auto second=pulse(102); const auto brun=received(second,b,resource.id,102);
+    const auto lost=pulse(103);
+    check(std::holds_alternative<RunBusy>(lost.submission) && lost.camera && lost.camera->device_frame_number==103 &&
+        stream->statistics().all_busy==1,"A frame delivered while all candidates were busy was cached or hidden.");
+    factory->gate->release(101); finished(arun);
+    const auto back=pulse(104); finished(received(back,a,resource.id,104));
+    const auto duplicate=pulse(104);
+    check(std::holds_alternative<RunRejected>(duplicate.submission) && stream->statistics().duplicates==1,
+        "A duplicate device frame was dispatched.");
+    factory->gate->release(102); finished(brun);
+    take(stream->disarm_candidate(a.id));
+    check(stream->armed_candidates()==std::vector{b.id},"Disarming A disarmed B.");
+    finished(received(pulse(105),b,resource.id,105));
+    check(stream->statistics().received==6 && stream->statistics().accepted==4 && stream->statistics().rejected==2,
+        "Per-frame routing counts disagree with the physical pulses.");
+    auto blocked=waiting(); take(stream->disarm_candidate(b.id));
+    check(std::holds_alternative<Diagnostic>(blocked.get()) && stream->armed_candidates().empty(),"Disarming the last candidate did not wake the reader.");
+    take(stream->close()); take(stream->stop_candidates(TriggerStopMode::Drain,Clock::now()+2s));
+    check(sim->connection_counts().closes==baseline.closes,"Disarming closed a session-owned camera.");
+    stream=take(CameraTriggerStream::open_route(s,resource.id,session,devices));
+    auto interrupted=waiting(); sim->set_connected(false);
+    check(std::holds_alternative<Diagnostic>(interrupted.get()) && stream->armed_candidates().empty(),"Link loss did not seal every candidate.");
+    take(stream->close());
+    sim->set_connected(true); sim->pulse(106);
+    take(devices->connect(resource));
+    check(std::holds_alternative<Diagnostic>(stream->next()),"An old route resumed after reconnect.");
+    stream=take(CameraTriggerStream::open_route(s,resource.id,session,devices));
+    const auto restored=pulse(101); finished(received(restored,a,resource.id,101));
+    check(restored.correlation!=first.correlation && stream->statistics().received==1,"New stream reused the old frame identity or replayed a pulse.");
+    take(stream->close());
+    { std::lock_guard lock(factory->gate->mutex); auto actual=factory->gate->seen; std::ranges::sort(actual);
+      check(actual==std::vector<std::uint64_t>{101,101,102,104,105},"Busy, duplicate or disconnected frames reached the consumer."); }
+    // One camera, one slow workflow: one batch running, one waiting, overflow traced.
+    s.camera_trigger_routes.clear(); s.workflows={a};
+CameraBaseSettings base; base.setup.batch_size=5; base.setup.batch_wait=200ms;
+    base.setup.profile.buffer_capacity=9; // Four pending active frames and five in the waiting batch.
+    auto& cfg=std::get<DeviceResource>(s.resources.front().location);
+    cfg.configuration=take(camera_device_config("SIM-001",0,CameraAcquisitionSettings{CameraMode::Hardware,1s},CameraConnectionSettings{},base));
+    auto publish=[&] {
+        auto provider=take(FileResourceProvider::create(s,{},{},{},devices));
+        take(session->publish(*session->inspect().active,s,provider));
+    };
+    publish();
+    auto single=[&] {return take(CameraTriggerStream::open(s,a.id,take(TriggerControl::start(session,a.id)),devices));};
+    stream=single();
+    auto next_async=[&]{return std::async(std::launch::async,[stream]{return stream->next();});};
+    auto send=[&](std::uint64_t n) {
+        check(sim->wait_until_armed(Clock::now()+2s),"Batch reader did not arm.");
+        sim->pulse(n);
+        check(sim->wait_until_armed(Clock::now()+2s),"Batch reader did not acquire the pulse.");
+    };
+    { std::lock_guard lock(factory->gate->mutex); factory->gate->blocked.insert(201); }
+    auto first_batch=next_async();
+    send(201); send(202); send(203);
+    check(first_batch.wait_for(0ms)==std::future_status::timeout,"Dispatched before reaching count or timeout.");
+    send(204); send(205);
+    auto first_run=received(take(first_batch.get()),a,resource.id,201);
+    auto second_batch_frame=next_async();
+    for (auto n=206;n<=212;++n) send(n);
+    check(second_batch_frame.wait_for(0ms)==std::future_status::timeout &&
+        stream->statistics().rejected==2 && stream->statistics().skipped_batches.size()==1 &&
+        stream->statistics().capacity_hits==2 && stream->statistics().last_capacity_frame==212 &&
+        stream->statistics().buffer_peak==9 && stream->statistics().reached_capacity==1 &&
+        stream->statistics().last_full_frame==210,
+        "Sequential admission or one-waiting-batch capacity was violated.");
+    factory->gate->release(201); finished(first_run);
+    finished(received(take(second_batch_frame.get()),a,resource.id,202));
+    for (auto n=203;n<=210;++n) finished(received(take(stream->next()),a,resource.id,n));
+    auto partial=next_async();
+    send(213); send(214); send(215);
+    finished(received(take(partial.get()),a,resource.id,213));
+    finished(received(take(stream->next()),a,resource.id,214));
+    finished(received(take(stream->next()),a,resource.id,215));
+    auto interrupted_batch=next_async();
+    send(216); sim->set_connected(false);
+    check(std::holds_alternative<Diagnostic>(interrupted_batch.get()),"Disconnected partial batch was delivered.");
+    take(stream->close());
+    check(stream->statistics().accepted==13 && stream->statistics().rejected==3,"Did not trace discarded partial batch.");
+    sim->set_connected(true); take(devices->connect(s.resources.front()));
+
+    // Re-arm the shared route. Within a batch each new frame can only enter one free workflow.
+    s.workflows={b,a}; s.camera_trigger_routes={{resource.id,{a.id,b.id}}}; publish();
+    stream=take(CameraTriggerStream::open_route(s,resource.id,session,devices));
+    { std::lock_guard lock(factory->gate->mutex); factory->gate->blocked.insert(401); factory->gate->blocked.insert(402); }
+    auto routed=next_async();
+    for (auto n=401;n<=405;++n) send(n);
+    auto r1=received(take(routed.get()),a,resource.id,401);
+    auto r2=received(take(stream->next()),b,resource.id,402);
+    for (auto n=403;n<=405;++n) {
+        auto skipped=take(stream->next());
+        check(std::holds_alternative<RunBusy>(skipped.submission) && skipped.camera->device_frame_number==n,"All-busy batch frame was reassigned.");
+    }
+    factory->gate->release(401); factory->gate->release(402); finished(r1); finished(r2);
+    take(stream->close());
+    take(session->close());
+}
+}
+int main() {
+    try { exercise(); } catch(const std::exception& e) { std::cerr<<e.what()<<'\n'; return 1; } return 0;
+}

@@ -19,7 +19,7 @@
 
 ## 实现起点与参考依据
 
-S6.1、S6.2 在既有节点模型上接入了循环和普通 Group 的子作用域。普通 Group 通过公开端口接收输入，导出组内数据和命名控制出口。S6.1 的取项工具保留独立的列表和下标输入。S6.3 还允许在目标声明支持时，将列表下标绑定到本轮的整型来源。S6.5 支持不同流程并行推进，每个流程可单独配置在途上限和等待容量。旧方案默认单轮在途，支持手动与调试触发。会话能发布快照、保留结果，应用通过同一静态注册表装配 CLI 和桌面。沿用这些入口扩展模型、校验、执行和检查器。[节点模型](../include/visionpro/workflow/model.hpp) · [选择器](../include/visionpro/workflow/binding.hpp) · [执行校验](../source/workflow/validation.cpp) · [执行计划](../source/workflow/execution_plan.cpp) · [执行器](../include/visionpro/workflow/workflow_engine.hpp) · [工具装配](../source/app/tool_catalog.cpp)
+S6.1、S6.2 在既有节点模型上接入了循环和普通 Group 的子作用域。普通 Group 通过公开端口接收输入，导出组内数据和命名控制出口。S6.1 的取项工具保留独立的列表和下标输入。S6.3 还允许在目标声明支持时，将列表下标绑定到本轮的整型来源。S6.5 支持不同流程并行推进，每个流程可单独配置在途上限和等待容量。旧方案默认单轮在途，支持手动与调试触发。会话能发布快照、保留结果，应用通过同一静态注册表装配 CLI 和桌面。沿用这些入口扩展模型、校验、执行和检查器。[节点模型](../include/visionpro/workflow/model.hpp) · [选择器](../include/visionpro/workflow/binding.hpp) · [执行校验](../source/workflow/validation.cpp) · [执行计划](../source/workflow/execution_plan.cpp) · [执行器](../include/visionpro/workflow/workflow_engine.hpp) · [工具装配](../source/app/production_tool_catalog.cpp)
 
 海康《VisionMaster 算法平台用户手册 V3.0.2》的印刷页可直接对照场景。图 5-118 和 §5.11.11（124–125 页）给出按匹配个数循环、设置毫秒间隔和逐轮汇集点的用法；§3.4（20–24 页）展示多流程经队列或全局变量交换结果再通过 TCP 输出；§5.11.6–7（115–117 页）区分格式化和变量计算的越界行为。§4.3（26–27 页）、§5.6（79–84 页）和第 6 章分别给出采集触发、标定和通信的用户操作。[用户手册](Manual/VisionMaster算法平台用户手册V3.0.2.pdf)
 
@@ -27,15 +27,15 @@ SDK 指南的 `IVmProcedure.Run`、`Runing`、`StopRun` 描述流程控制；`IM
 
 ## S6.1 结构化循环与点集
 
-**已完成。** 双 Blob 方案复用 S4 固定图像，以 `visionpro.list.blob_at` 动态取项，由循环的 `Collect` 导出点集。桌面另存、重载和独立 CLI 均得到同序的两个质心。将阈值调至 255 后导出空点集，首轮完成后取消则没有公开点集。无 OpenCV 配置另以 `visionpro.list.int64_at` 验证嵌套循环、提前退出和越界失败。[可运行方案](../samples/s6-loop/solution.json) · [复现与验收记录](development.md#101-s61-循环与点集)
+**已完成。** 双 Blob 方案复用 S4 固定图像，以 `visionpro.list.blob_at` 动态取项，由循环的 `Collect` 导出点集。桌面另存、重载和独立 CLI 均得到同序的两个质心。将阈值调至 255 后导出空点集，首轮完成后取消则没有公开点集。无 OpenCV 配置另以 `visionpro.list.int64_at` 验证嵌套循环、提前退出和越界失败。[可运行方案](https://github.com/nooblegendliu/VisionPro/blob/d3d1ab2153f59d96343a15327b01f2d4dc7d6f89/samples/s6-loop/solution.json) · [复现与验收记录](development.md#101-s61-循环与点集)
 
 - **框架**　从节点配置、作用域校验和清单读写开始，增加循环区域、循环变量和显式导出。起止值在每次进入时解析一次，步长与可取消的毫秒间隔独立配置。每次迭代产生子作用域和新的逻辑调用；扩展调度、结果查询、CLI 摘要和运行面板，让同一节点的多次结果都可追溯。画布可放入循环体并配置边界。[循环契约](data-model.md#53-结构化循环与作用域c06) · [结果仓库](../source/workflow/result_store.cpp)
 - **节点**　新增循环区域、按索引取项、点集汇集。复用读图、阈值和 Blob；将 Blob 的 `components` 和当前循环变量分别绑定到取项节点的列表和索引输入，从取出的记录读取 `centroid`。点集按迭代顺序通过 `Collect` 导出。
-- **验收**　先在无 GUI 执行器遍历整数列表，再用固定双区域图执行 `[0, Blob.count)`。迭代 0、1 应各调用一次，按序得到质心 `[(2,1.5),(8,6)]`；面积的 First、Last、Collect、Reduce(sum,0) 分别为 `6`、`9`、`[6,9]`、`15`。桌面保存重载后由 CLI 复核。空输入应有带类型的空集合、可选首末项无值、归约为初值；必需首末项缺失、步长零、计数溢出和非法回边有诊断。用嵌套循环、显式提前退出、中途失败和间隔中取消核对调用次数、可见范围及导出有效性。（A04、A06、A14）[固定输入与预期值](../samples/s4/inputs.json)
+- **验收**　先在无 GUI 执行器遍历整数列表，再用固定双区域图执行 `[0, Blob.count)`。迭代 0、1 应各调用一次，按序得到质心 `[(2,1.5),(8,6)]`；面积的 First、Last、Collect、Reduce(sum,0) 分别为 `6`、`9`、`[6,9]`、`15`。桌面保存重载后由 CLI 复核。空输入应有带类型的空集合、可选首末项无值、归约为初值；必需首末项缺失、步长零、计数溢出和非法回边有诊断。用嵌套循环、显式提前退出、中途失败和间隔中取消核对调用次数、可见范围及导出有效性。（A04、A06、A14）[固定输入与预期值](../tests/fixtures/historical-samples/s4/inputs.json)
 
 ## S6.2 Group 执行、调试与复用
 
-双 Blob 的读图、阈值、测量和循环已封装在普通 Group 内，组外节点通过公开的总面积和 `measured` 出口继续执行。验收样例使用 `visionpro.sim.call_count` 记录各实例的调用次数。[可运行方案](../samples/s6-group/solution.json) · [复现与验收](development.md#102-s62-group-调用与跨方案复用)
+双 Blob 的读图、阈值、测量和循环已封装在普通 Group 内，组外节点通过公开的总面积和 `measured` 出口继续执行。验收样例使用 `visionpro.sim.call_count` 记录各实例的调用次数。[可运行方案](https://github.com/nooblegendliu/VisionPro/blob/d3d1ab2153f59d96343a15327b01f2d4dc7d6f89/samples/s6-group/solution.json) · [复现与验收](development.md#102-s62-group-调用与跨方案复用)
 
 - **框架**　复用 S6.1 的子作用域，按现有 Group 公开数据端口、控制入口和出口生成子计划，支持嵌套、启用集合及独立宿主。扩展现有复制、资源重映射和文件事务，支持流程与 Group 的导入导出。包保存公开 Schema、版本、内部关系、资源和所需宿主服务清单。[复制与重映射](../source/workflow/copy.cpp) · [子图导入导出契约](data-model.md#103-流程group-导入导出)
 - **节点**　扩展现有 Group。桌面提供运行所选 Group、导出及作为新实例导入；内部工具沿用原有注册项。
@@ -43,7 +43,7 @@ SDK 指南的 `IVmProcedure.Run`、`Runing`、`StopRun` 描述流程控制；`IM
 
 ## S6.3 计算、逻辑与格式化
 
-2026-11-19 已完成。固定方案覆盖动态下标与实际来源追溯、格式化局部容错和五路判断的两个出口。桌面回归另验累加器的连续运行、改名和定点重置。[可运行样例](../samples/s6-calculation/solution.json) · [验收记录](development.md#103-s63-计算与逻辑)
+2026-11-19 已完成。固定方案覆盖动态下标与实际来源追溯、格式化局部容错和五路判断的两个出口。桌面回归另验累加器的连续运行、改名和定点重置。[可运行样例](../tests/fixtures/historical-samples/s6-calculation/solution.json) · [验收记录](development.md#103-s63-计算与逻辑)
 
 - **框架**　沿用类型化绑定、状态代次和工具注册机制。对声明支持的绑定，从固定下标扩展到引用整型来源的下标选择器，将下标和列表的来源都纳入静态依赖校验、复制重映射、往返与运行追溯。检查器可编辑多源顺序、索引、格式和局部容错。变量计算的初值、每轮重置或会话累计配置随方案保存。[绑定与可用性](data-model.md#51-可用性等待与错误c04) · [状态服务](../source/workflow/node_state_service.hpp)
 - **节点**　实现变量计算/累加、布尔逻辑与、条件出口、格式化；按索引取项复用 S6.1，整数范围判断复用 S4。技术失败和业务 NG 分别呈现。
@@ -51,7 +51,7 @@ SDK 指南的 `IVmProcedure.Run`、`Runing`、`StopRun` 描述流程控制；`IM
 
 ## S6.4 共享值、显式收发与工件汇合
 
-2026-11-19 已完成。固定方案使用两条真实队列重放宽高交错输入，另一个流程对照显式全局读取与本轮冻结的绑定值。桌面另存、重开后，独立 CLI 复现相同的记录、顺序和全局版本。[可运行样例](../samples/s6-shared/solution.json) · [验收记录](development.md#104-s64-共享值与工件汇合)
+2026-11-19 已完成。固定方案使用两条真实队列重放宽高交错输入，另一个流程对照显式全局读取与本轮冻结的绑定值。桌面另存、重开后，独立 CLI 复现相同的记录、顺序和全局版本。[可运行样例](https://github.com/nooblegendliu/VisionPro/blob/d3d1ab2153f59d96343a15327b01f2d4dc7d6f89/samples/s6-shared/solution.json) · [验收记录](development.md#104-s64-共享值与工件汇合)
 
 - **框架**　在方案会话内为已有变量和队列定义接入服务。全局值记录版本、写入者和读快照；队列按声明管理 FIFO、空满、批量、消费者及等待取消。多来源按批次范围、工件关联标识和必需来源集暂存，齐备后发布完整记录；对重复、缺项、迟到及暂存容量给出可观测处理。预览沿用只读路径。[现有定义](../include/visionpro/core/state.hpp) · [共享数据契约](data-model.md#12-数据队列)
 - **节点**　全局值读/写、队列发送/接收、按工件汇合。将共享目标、消息 Schema、关联键和来源集作为显式配置。
@@ -59,7 +59,7 @@ SDK 指南的 `IVmProcedure.Run`、`Runing`、`StopRun` 描述流程控制；`IM
 
 ## S6.5 多流程并行与重入
 
-2026-11-19 已完成。同步调用阻塞期间，无关流程可以完成。独占资源、串行状态代次和各流程的在途槽位均验证了实际释放时机。已重放 S6.4 的工件乱序用例，并验证新样例桌面另存后由独立 CLI 重现。[可运行样例](../samples/s6-concurrency/solution.json) · [验收记录](development.md#105-s65-多流程并行与有界重入)
+2026-11-19 已完成。同步调用阻塞期间，无关流程可以完成。独占资源、串行状态代次和各流程的在途槽位均验证了实际释放时机。已重放 S6.4 的工件乱序用例，并验证新样例桌面另存后由独立 CLI 重现。[可运行样例](../tests/fixtures/historical-samples/s6-concurrency/solution.json) · [验收记录](development.md#105-s65-多流程并行与有界重入)
 
 - **框架**　拆开按流程准入与实际执行，允许不同流程独立推进。为同流程配置在途上限、等待容量和满载响应；只在争用同一状态域或设备资源时仲裁。排队请求固定输入、配置、资源声明与提供方，文件字节仍按 SnapshotLocked 或 PerInvocation 的读取时机取得。已启动的轮次在实际清理后释放槽位；旧方案保留每流程单轮、重复请求返回 Busy 的行为。[执行器](../source/workflow/workflow_engine.cpp) · [会话发布](../source/workflow/workflow_session.cpp)
 - **节点**　复用累加、收发和已有视觉节点；并发上限、队列策略由流程配置。测试使用可控制进入与退出的工具。
@@ -67,7 +67,7 @@ SDK 指南的 `IVmProcedure.Run`、`Runing`、`StopRun` 描述流程控制；`IM
 
 ## S6.6 连续运行与外部触发
 
-2026-11-19 已完成。连续时钟与外部帧共用工作流入口和 S6.5 准入策略。桌面另存后由独立 CLI 复现三轮结果，受控测试覆盖满载、排空、取消、等待超时与旧订阅迟到。真实相机信号按 S6.10 计划接入。[可运行样例](../samples/s6-trigger/solution.json) · [验收记录](development.md#106-s66-连续运行与外部触发)
+2026-11-19 已完成。连续时钟与外部帧共用工作流入口和 S6.5 准入策略。桌面另存后由独立 CLI 复现三轮结果，受控测试覆盖满载、排空、取消、等待超时与旧订阅迟到。真实相机信号按 S6.10 计划接入。[可运行样例](https://github.com/nooblegendliu/VisionPro/blob/d3d1ab2153f59d96343a15327b01f2d4dc7d6f89/samples/s6-trigger/solution.json) · [验收记录](development.md#106-s66-连续运行与外部触发)
 
 - **框架**　在应用服务接入连续启动、停止、事件到单轮请求的映射；记录触发源、关联标识、输入与受理结果。定义停止后对已受理轮次的排空和取消模式。GUI 与无 GUI 宿主共用控制接口。[运行请求](../include/visionpro/workflow/run.hpp) · [触发与并发约定](data-model.md#54-多流程触发与并发c06)
 - **节点**　触发源配置在流程入口；复用输入、计数和输出节点。先接可控事件源，S6.10 再接真实相机信号。
@@ -75,7 +75,7 @@ SDK 指南的 `IVmProcedure.Run`、`Runing`、`StopRun` 描述流程控制；`IM
 
 ## S6.7 超时、错误出口和安全重试
 
-2026-11-19 已完成。故障注入验证了超时后的资源归还、重试时的输入隔离、迟到回调及模拟端点的同键去重。桌面保存并重开错误出口后，独立 CLI 复现两次失败及恢复值 42。[可运行样例](../samples/s6-recovery/solution.json) · [验收记录](development.md#107-s67-超时错误出口和安全重试)
+2026-11-19 已完成。故障注入验证了超时后的资源归还、重试时的输入隔离、迟到回调及模拟端点的同键去重。桌面保存并重开错误出口后，独立 CLI 复现两次失败及恢复值 42。[可运行样例](https://github.com/nooblegendliu/VisionPro/blob/d3d1ab2153f59d96343a15327b01f2d4dc7d6f89/samples/s6-recovery/solution.json) · [验收记录](development.md#107-s67-超时错误出口和安全重试)
 
 - **框架**　在一次逻辑调用内记录多次 Attempt 和一个最终结果。重试保持输入快照；取消、超时、旧尝试回调和最终提交共用仲裁点。声明纯计算、状态写入、队列消费及设备操作的重试能力。外部效果未知时保留诊断及操作标识；有协议去重能力的操作，幂等键跨尝试保持稳定。[结果提交契约](data-model.md#83-结果提交取消与副作用)
 - **节点**　给节点增加超时、重试上限和显式错误出口配置；复用条件出口、诊断展示与后继节点。用可注入故障的适配器制造丢响应和重复完成。
@@ -83,7 +83,7 @@ SDK 指南的 `IVmProcedure.Run`、`Runing`、`StopRun` 描述流程控制；`IM
 
 ## S6.8 ROI 与标定测量
 
-2026-11-19 已完成。四种形状的阈值、Blob 和桌面掩膜通过手列像素对照；相似、仿射、投影使用独立点验算。桌面将固定方案的参考像素点从 (5,5) 改为 (3,6)，另存并重载后与独立 CLI 同样测得 6 mm，标定资源为同一修订。[固定方案](../samples/s6-calibration/solution.json) · [复现与验收](development.md#108-s68-roi-与标定测量)
+2026-11-19 已完成。四种形状的阈值、Blob 和桌面掩膜通过手列像素对照；相似、仿射、投影使用独立点验算。桌面将固定方案的参考像素点从 (5,5) 改为 (3,6)，另存并重载后与独立 CLI 同样测得 6 mm，标定资源为同一修订。[固定方案](https://github.com/nooblegendliu/VisionPro/blob/d3d1ab2153f59d96343a15327b01f2d4dc7d6f89/samples/s6-calibration/solution.json) · [复现与验收](development.md#108-s68-roi-与标定测量)
 
 - **框架**　在已有几何类型上扩展 ROI 求值、工具能力声明、画布编辑和实际成员预览。接入带版本的标定资源，声明变换模型、源/目标坐标、单位、有效域和误差；复用现有变换与文件资源接口。[几何类型](../include/visionpro/core/geometry.hpp) · [ROI 基础实现](../source/tools/vision/roi.cpp)
 - **节点**　N 点平面标定、坐标转换、两点距离测量。阈值、Blob 的 ROI 输入增加圆、环、扇环和多边形；相似、仿射、投影按各自的点对数和退化条件验收。
@@ -91,9 +91,9 @@ SDK 指南的 `IVmProcedure.Run`、`Runing`、`StopRun` 描述流程控制；`IM
 
 ## S6.9 定位、五路实测与类别图
 
-2026-11-19 已完成。桌面另存重开后与独立 CLI 均测得平移 (+3,+2) px、五路 B 均值 10 至 50，逻辑与为 false，NG 分支发送一次。混合色块实测为 40.5，调高闭区间上限后走 OK 分支。两端逐像素核对类别 ID、数量及调色前后的判断；缺少类别 2 时诊断为 `MissingField`。[固定方案](../samples/s6-inspection/solution.json) · [验收记录](development.md#109-s69-工件定位五路测量与类别图)
+2026-11-19 已完成。桌面另存重开后与独立 CLI 均测得平移 (+3,+2) px、五路 B 均值 10 至 50，逻辑与为 false，NG 分支发送一次。混合色块实测为 40.5，调高闭区间上限后走 OK 分支。两端逐像素核对类别 ID、数量及调色前后的判断；缺少类别 2 时诊断为 `MissingField`。[固定方案](https://github.com/nooblegendliu/VisionPro/blob/d3d1ab2153f59d96343a15327b01f2d4dc7d6f89/samples/s6-inspection/solution.json) · [验收记录](development.md#109-s69-工件定位五路测量与类别图)
 
-- **框架**　继续用 OpenCV 静态工具注册。定位结果带坐标系，五个测量区域继承同一次定位。定义类别像素与类别表的类型和校验；GUI 调色配置单独保存。手册图 3-2 提供多路拓扑，本计划用下述有限范围验证真实工具组合。[已有视觉工具](../source/tools/vision/vision_tools.cpp) · [五路流程设计](architecture.md)
+- **框架**　继续用 OpenCV 静态工具注册。定位结果带坐标系，五个测量区域继承同一次定位。定义类别像素与类别表的类型和校验；GUI 调色配置单独保存。手册图 3-2 提供多路拓扑，本计划用下述有限范围验证真实工具组合。[已有视觉工具](https://github.com/nooblegendliu/VisionPro/blob/d3d1ab2153f59d96343a15327b01f2d4dc7d6f89/source/tools/vision/vision_tools.cpp) · [五路流程设计](architecture.md)
 - **节点**　首批选用平移模板定位、ROI 颜色测量（BGR 各通道 Float64 均值）、浮点范围判断、类别图生成（确定性规则）。复用条件、逻辑与、格式化及队列发送。旋转/尺度匹配等算法可按应用继续增加。
 - **验收**　用唯一且非恒定的模板平移 (+3,+2)，在无噪声夹具上应返回该整数像素偏移。跟随定位放置五个纯色 ROI，B 通道依次为 10、20、30、40、50，G/R 各固定为不同值以检出通道颠倒；对 B 判断闭区间 [10,40]，预期四个 OK、一个 NG，逻辑与为 false，只交付一次。另用等量的 40、41 像素，均值 40.5 应判 NG。用 2×2 标签光栅 `[[0,1],[2,1]]` 核对数量 1、2、1；缺类别 2 报错，更换调色板后像素值、统计与判断均相同。（A09、A11、A21、A33）
 

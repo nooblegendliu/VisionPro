@@ -36,6 +36,7 @@ public:
         const core::ToolRegistry& registry);
 
     const workflow::Solution& draft() const noexcept { return draft_; }
+    const core::ToolRegistry& tool_registry() const noexcept { return registry_; }
     std::optional<core::WorkflowId> workflow_id() const noexcept { return workflow_id_; }
     QtNodes::NodeId canvas_id(const core::NodeId& id) const;
     std::optional<core::NodeId> domain_node(QtNodes::NodeId id) const;

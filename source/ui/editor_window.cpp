@@ -1,4 +1,5 @@
 #include "editor_window.hpp"
+#include "empty_solution.hpp"
 #include "image_archive_dialogs.hpp"
 
 #include "control_scene.hpp"
@@ -9,6 +10,7 @@
 #include "module_history_panel.hpp"
 #include "workspace_results.hpp"
 #include "run_controller.hpp"
+#include <QApplication>
 #include "run_image.hpp"
 #include "run_panel.hpp"
 #include "workspace_appearance.hpp"
@@ -248,7 +250,8 @@ void EditorWindow::create_actions()
     resource_copy_ = action(file, tr("复制资源到方案…"), "copyResource", [this] { choose_resource_copy(); });
     resource_root_ = action(file, tr("设置资源根目录…"), "setResourceRoot", [this] { choose_resource_root(); });
     resources_ = action(file, tr("方案资源…"), "solutionResources", [this] { show_solution_resources(); });
-    cameras_ = action(file, tr("全局相机管理…"), "globalCameraManagement", [this] { show_solution_resources(true); });
+    cameras_ = action(file, tr("全局相机管理…"), "globalCameraManagement", [this] { show_solution_resources(ResourceView::Cameras); });
+    communication_ = action(file, tr("通信管理…"), "communicationManagement", [this] { show_solution_resources(ResourceView::Communication); });
     file.addSeparator();
     action(file, tr("退出"), "exitEditor", [this] { close(); }, QKeySequence::Quit);
 
@@ -324,18 +327,6 @@ void EditorWindow::create_actions()
     flush_archive_ = action(utilities, tr("完成存图队列写入"), "flushImageArchive", [this] { run_controller_->flush_archive(); });
     action(utilities, tr("存图大数据解压…"), "imagePackageTool", [this] { open_image_packages(this); });
     auto& view = *menuBar()->addMenu(tr("视图(&V)"));
-    auto* developer_tools = view.addAction(tr("开发工具目录"));
-    developer_tools->setObjectName(QStringLiteral("showDeveloperTools"));
-    developer_tools->setCheckable(true);
-    connect(developer_tools, &QAction::toggled, tools_, &WorkspaceToolbox::set_developer_tools);
-    connect(tools_, &WorkspaceToolbox::developerToolsChanged, developer_tools, &QAction::setChecked);
-    if (layout_settings_) {
-        const auto key = QStringLiteral("workspace/catalogView");
-        developer_tools->setChecked(layout_settings_->value(key).toString() == QStringLiteral("developer"));
-        connect(developer_tools, &QAction::toggled, this, [this, key](bool enabled) {
-            layout_settings_->setValue(key, enabled ? QStringLiteral("developer") : QStringLiteral("standard"));
-        });
-    }
     show_history_ = view.addAction(tr("显示结果面板"));
     show_history_->setObjectName(QStringLiteral("showResultPanel"));
     show_history_->setCheckable(true);
@@ -389,6 +380,7 @@ void EditorWindow::create_actions()
     add_action(save_, WorkspaceIcon::Save, tr("保存"));
     add_action(resources_, WorkspaceIcon::Properties, tr("方案资源"));
     add_action(cameras_, WorkspaceIcon::Camera, tr("相机管理"));
+    add_action(communication_, WorkspaceIcon::Link, tr("通信管理"));
     toolbar->addSeparator();
     add_action(undo_, WorkspaceIcon::Undo, tr("撤销"));
     add_action(redo_, WorkspaceIcon::Redo, tr("重做"));
@@ -702,6 +694,9 @@ void EditorWindow::create_docks()
     });
     connect(diagnostics_, &QListWidget::currentItemChanged, this, [this] { if (scene_) { refresh_actions(); } });
     create_run_dock();
+    run_controller_->set_switch_availability([this]{ return !busy_ && !close_when_idle_ && !close_confirmed_ && !QApplication::activeModalWidget(); });
+    connect(run_controller_, &RunController::communication_switch_requested,
+        this, &EditorWindow::open_triggered_document);
     connect(run_controller_, &RunController::changed, this, [this, last = std::optional<std::uint64_t>{}, waiting = false]() mutable {
         const auto& report = run_controller_->solution_report();
         const auto sequence = report ? std::optional{report->sequence} : std::nullopt;
@@ -725,14 +720,19 @@ void EditorWindow::replace_canvas(Solution replacement, bool editable)
     });
     auto inspector = std::make_unique<EditorInspector>(*model, *scene, registry_, nullptr,
         [this](const QString& path, std::function<void(std::string)> apply) { hash_resource_file(path, std::move(apply)); },
-        [this] { if (!busy_ && writable()) { show_solution_resources(true); } },
+        [this](std::optional<ResourceId> id) { if (!busy_) { show_solution_resources(ResourceView::Cameras, id); } },
+        [this](std::optional<ResourceId> id) { if (!busy_) { show_solution_resources(ResourceView::Communication, id); } },
         [this] { if (!busy_ && writable()) { show_solution_resources(); } });
     for (auto* registered : view->actions()) {
         if (registered != view->clearSelectionAction()) { view->removeAction(registered); }
     }
     view->setObjectName(QStringLiteral("workflowCanvas"));
-    if (auto* dialog = findChild<QDialog*>(QStringLiteral("solutionResourcesDialog"))) { dialog->close(); }
-    if (auto* dialog = findChild<QDialog*>(QStringLiteral("cameraManagementDialog"))) { dialog->close(); }
+    // The replacement is ready. Cancel unsent work for the old document before
+    // exposing any widgets or definitions from the new one.
+    run_controller_->cancel_installed_document();
+    for (auto name : {QStringLiteral("solutionResourcesDialog"), QStringLiteral("cameraManagementDialog"), QStringLiteral("communicationManagementDialog")}) {
+        for (auto* dialog : findChildren<QDialog*>(name)) { dialog->close(); }
+    }
     properties_dialog_->hide();
     // Reset the selection and retire pending thumbnails before replacing its model.
     image_source_strip_->set_selection(nullptr, nullptr, {}, {}, {}, false);
@@ -1094,7 +1094,7 @@ void EditorWindow::refresh_actions()
     });
     new_->setEnabled(available);
     open_->setEnabled(available);
-    save_->setEnabled(editable && (!directory_ || !history.isClean() || !source_));
+    save_->setEnabled(editable && (!directory_ || !history.isClean() || !source_ || source_->offline_device_draft()));
     save_as_->setEnabled(editable);
     independent_copy_->setEnabled(editable);
     export_workflow_->setEnabled(editable && active);
@@ -1106,6 +1106,7 @@ void EditorWindow::refresh_actions()
     resource_root_->setEnabled(available);
     resources_->setEnabled(available);
     cameras_->setEnabled(available);
+    communication_->setEnabled(available);
     const bool can_submit = editable && flow && run_controller_->can_submit(*flow);
     run_workflow_->setEnabled(can_submit);
     run_workflow_->setToolTip(can_submit ? tr("单次运行当前流程（F5）") : tr("需要可运行的当前流程和可用的运行会话"));
@@ -1138,6 +1139,11 @@ void EditorWindow::refresh_actions()
     const auto detail_run = run_panel_->selected_run();
     run_panel_->set_cancel_enabled(!close_confirmed_ && run_dock_->isVisible() && detail_run && run_controller_->can_cancel(*detail_run));
     arm_trigger_->setEnabled(editable && flow && run_controller_->can_arm_trigger(*flow));
+    const auto route_order=flow ? RunController::camera_route_order(draft(),flow->id) : QString{};
+    const auto arm_label=route_order.isEmpty() ? tr("启动当前流程触发源") : tr("按顺序布防相机路由 · %1").arg(route_order);
+    arm_trigger_->setText(arm_label);
+    arm_trigger_->setToolTip(arm_label);
+    workspace_trigger_->setToolTip(arm_label);
     workspace_trigger_->setEnabled(editable && flow && (!flow->trigger || arm_trigger_->isEnabled()));
     run_panel_->set_camera_status(flow ? run_controller_->camera_status(flow->id) : QString{});
     send_frame_->setEnabled(available && flow && run_controller_->can_send_frame(flow->id));
@@ -1224,18 +1230,12 @@ void EditorWindow::make_new_document()
 {
     const auto name = ask_name(this, tr("新建方案"), tr("未命名方案"));
     if (!name) { return; }
-    const auto solution = IdFactory::generate<SolutionId>();
-    const auto flow = IdFactory::generate<WorkflowId>();
-    for (const auto* failure : {std::get_if<Diagnostic>(&solution), std::get_if<Diagnostic>(&flow)}) {
-        if (failure) { report_error(QString::fromStdString(failure->message)); return; }
+    auto solution = make_empty_solution(*name);
+    if (const auto* failure = std::get_if<Diagnostic>(&solution)) {
+        report_error(QString::fromStdString(failure->message));
+        return;
     }
-    const auto schema = std::get<SchemaId>(SchemaIdFactory::parse<SchemaId>("visionpro.editor.workflow"));
-    const auto pixels = std::get<CoordinateSystemId>(SchemaIdFactory::parse<CoordinateSystemId>("visionpro.image.pixels"));
-    Workflow initial{std::get<WorkflowId>(flow), tr("流程").toStdString(), {schema, 1, {}, {}, {}}, {}, {}, {}, {}, {}, true, {}};
-    replace_canvas({std::get<SolutionId>(solution), *name, infrastructure::solution_format_version, 1,
-        {std::move(initial)}, {}, {}, {}, {
-            {pixels, CoordinateKind::Image, MeasurementUnit::Pixel, {0, 0}, {1, 0}, {0, -1}, Handedness::LeftHanded}
-        }, {}});
+    replace_canvas(std::get<Solution>(std::move(solution)));
     directory_.reset();
     source_.reset();
     pending_baseline_.reset();

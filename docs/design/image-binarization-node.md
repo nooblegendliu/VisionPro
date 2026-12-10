@@ -46,7 +46,7 @@
 ## 4. 在现有节点上实施
 
 1. **冻结 v1 基线并设计迁移。** 保留 `visionpro.image.threshold` 及工具箱入口，当前工具配置版本为 v3。v1 的 `Binary` 是 `p > t`，`BinaryInverse` 是 `p ≤ t`，ROI 外恒黑。迁移为仅对旧配置开放的单阈值计算分支，原样保留常量或逐轮订阅的 `threshold`、方向、节点 ID、ROI、资源及三个既有端口。旧节点可继续编辑原阈值，新建节点只显示手册五种方式。整方案加载、保存重开、流程和 Group 包导入共用转换，重复转换结果一致。新旧配置版本、枚举版本和工厂声明一并校验。[当前阈值执行器](../../source/tools/vision/threshold.cpp) · [方案加载](../../source/infrastructure/solution_file.cpp) · [子图包导入](../../source/infrastructure/subgraph_package.cpp)
-2. **完成无 GUI 执行。** 在视觉工具模块扩展描述符和工厂，先解析当前方式、输入与有效 ROI，再计算第 2 节对应结果，并按 ROI 外策略合成整幅输出。局部滤波的邻域与 Otsu 的统计域显式传递，避免将输出掩膜的覆盖范围误作统计范围。复用 `evaluate_roi`、图像桥接及项目错误处理。输入只读，输出具有独立或不可变共享的缓冲区。校验核尺寸、有限数值及除零条件，非法值报告到对应参数。预览和正式运行共用算法。[视觉工具注册](../../source/tools/vision/vision_tools.cpp) · [ROI 求值](../../source/tools/vision/roi.cpp)
+2. **完成无 GUI 执行。** 在视觉工具模块扩展描述符和工厂，先解析当前方式、输入与有效 ROI，再计算第 2 节对应结果，并按 ROI 外策略合成整幅输出。局部滤波的邻域与 Otsu 的统计域显式传递，避免将输出掩膜的覆盖范围误作统计范围。复用 `evaluate_roi`、图像桥接及项目错误处理。输入只读，输出具有独立或不可变共享的缓冲区。校验核尺寸、有限数值及除零条件，非法值报告到对应参数。预览和正式运行共用算法。[视觉工具注册](../../source/tools/vision/threshold_model.cpp) · [ROI 求值](../../source/tools/vision/roi.cpp)
 3. **交付结果与桌面入口。** 接入第 3 节列出的图像、字节、标量和几何输出，验证结果绑定及失败轮次。更新属性页、编辑预览和运行结果中对阈值 v1 的专用判断，使新建节点、旧方案节点、历史图和缩略图都可查看、编辑和复跑。[编辑预览](../../source/app/visual_preview.cpp) · [运行结果图](../../source/ui/run_image.cpp) · [工作台图像面板](../../source/ui/image_panel.cpp)
 4. **对照验收。** 用第 5 节样例保存输入、配置、原厂导出的结果图／掩膜／结果字段，在 CLI 和桌面执行同一份方案。比较未渲染像素、订阅值和模块状态。界面样式另行检查。可先实现原页已明确的部分，逐像素兼容性以同版软件样本为依据。
 
@@ -64,7 +64,7 @@
 
 **原厂核对顺序。** 用指定版本创建空白节点，记录五种方式的初值、输入上下限、步长、订阅入口及基本参数／结果显示实际开放项。硬阈值原理段的「或」与参数段的区间描述冲突，正反区间先按参数段设计，端点用上表逐点采样。用非对称脉冲和有分数均值的窗口确定偶数核锚点、图像边缘扩展、背景取整和标准差口径。在 ROI 外及屏蔽区内分别放置极亮块，测局部统计和 Otsu 是否受它们影响。再核对彩色输入、空 ROI、多个屏蔽区的编码及不适用几何字段的返回方式。每项保留原始输入、参数和未叠加的结果，不能从效果截图反推数值默认值。[节点原页](https://pinfo.hikrobotics.com/hkws/unzip/20260602153721_99404_doc/GUID-DBCA7DED-F21F-44EB-BA0A-1D61CB7CDE45.html)
 
-**已验证的基线。** 2026-11-27 使用本地 `out/build/s67-gui` 的 Release 构建，运行 `tools.threshold`、`tools.roi`、`tools.mask`、`tools.roi_runtime` 和 `app.vision_roundtrip`，5 项通过。这是改动前的基线。v2 的项目验收见下节，海康同版客户端的逐像素核对项仍单列。[阈值测试](../../tests/tools/threshold_tests.cpp) · [S4 固定方案](../../samples/s4/solution.json)
+**已验证的基线。** 2026-11-27 使用本地 `out/build/s67-gui` 的 Release 构建，运行 `tools.threshold`、`tools.roi`、`tools.mask`、`tools.roi_runtime` 和 `app.vision_roundtrip`，5 项通过。这是改动前的基线。v2 的项目验收见下节，海康同版客户端的逐像素核对项仍单列。[阈值测试](../../tests/tools/threshold_tests.cpp) · [S4 固定方案](../../tests/fixtures/historical-samples/s4/solution.json)
 
 ## 6. 当前实现与存图验证
 

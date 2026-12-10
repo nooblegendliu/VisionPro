@@ -48,7 +48,6 @@ private:
     };
     struct RunSummary {
         bool complete{};
-        bool range_judge{};
         bool integer_branch{};
         QString flow_name;
         QString node_name;
@@ -74,7 +73,6 @@ private:
     std::optional<core::WorkflowId> workflow_;
     std::optional<core::NodeId> node_;
     QString node_name_;
-    bool range_judge_{};
     bool image_source_{};
     std::vector<workflow::RunHandle> retained_;
     std::optional<workflow::RunHandle> pinned_run_;

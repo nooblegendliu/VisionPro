@@ -3,6 +3,7 @@ if(NOT WIN32)
 endif()
 
 add_library(visionpro_core STATIC
+    send_pattern.cpp
     id.cpp
     id_factory.cpp
     diagnostic.cpp
@@ -10,7 +11,6 @@ add_library(visionpro_core STATIC
     runtime_id.cpp
     text.cpp
     value.cpp
-    class_map.cpp
     tool_descriptor.cpp
     tool_execution.cpp
     tool_registry.cpp

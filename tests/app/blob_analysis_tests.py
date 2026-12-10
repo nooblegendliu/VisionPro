@@ -104,17 +104,21 @@ def exercise(cli, sample, folder):
     set_fields(archive, subscribe(flow["id"], node["id"], "binary_image", "image"))
     assert "binary_image" in json.dumps(run(flow, False))
 
-    selected = subscribe(flow["id"], node["id"], "items", "value")
-    selected["sources"][0]["value"]["selector"] = [{"kind": "element", "index": "0"},
+    # A downstream Blob node judges each centroid against the first result's X coordinate.
+    probe = archive
+    probe.update(configuration=copy.deepcopy(node["configuration"]), resources=[], bindings=copy.deepcopy(baseline))
+    selection = subscribe(flow["id"], node["id"], "items", "judge_centroid_x_min")
+    selection["target"]["kind"] = "parameter"
+    selection["sources"][0]["value"]["selector"] = [{"kind": "element", "index": "0"},
         {"kind": "field", "field": "centroid"}, {"kind": "field", "field": "x"}]
-    archive.update(configuration={"kind": "tool", "type": "visionpro.judge.float_range", "config_version": 1},
-                   resources=[], bindings=[selected, real("minimum", 27.5), real("maximum", 27.5)])
-    assert outputs(run(flow), archive)["passed"] is True
-    archive["configuration"]["type"] = "visionpro.judge.integer_range"
-    set_fields(archive, constant("minimum", 27), constant("maximum", 28))
+    set_fields(probe, constant("judge_centroid_x_enabled", True), selection, real("judge_centroid_x_max", 27.5))
+    assert outputs(run(flow), probe)["item_statuses"] == ["1", "0", "0"]
+
+    # The same Float64 selector cannot supply an Int64 parameter using an exact conversion.
+    selection["target"]["id"] = "max_results"
     rejected = run(flow, False)
-    diagnostic = rejected["diagnostics"][0]
-    assert diagnostic["code"] == "UnsupportedConversion" and diagnostic["location"]["input"] == "value", rejected
+    assert any(d["code"] == "UnsupportedConversion" and d["location"].get("parameter") == "max_results"
+               for d in rejected["diagnostics"]), rejected
 
 
 if __name__ == "__main__":

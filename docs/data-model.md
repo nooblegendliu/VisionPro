@@ -832,7 +832,7 @@ S6.5 在 `Workflow.admission` 保存每流程的在途上限、等待容量和�
 
 执行器允许不同工作线程分别推进不同运行，每次只由一个线程推进同一轮的调度。按运行身份取消时，排队轮次跳过全部调用，已启动轮次在实际清理完成后释放槽位。每次调用在绑定就绪后统一申请需要的资源及串行状态域。设备槽默认独占，其他资源槽可声明 `exclusive`。针对同一资源 ID，独占访问与共享或独占访问互斥，共享访问之间可并行。逐轮状态按运行隔离，会话串行状态按节点与代次协调，跨配置的在途运行可继续使用原代次。[验收场景](development.md#105-s65-多流程并行与有界重入)
 
-S6.6 在 v1 清单的流程入口增加可选 `trigger`。省略时继续使用手动运行和调试。配置触发的流程也可手动运行。整条流程包携带入口配置，Group 包由宿主流程触发。[触发样例](../samples/s6-trigger/solution.json)
+S6.6 在 v1 清单的流程入口增加可选 `trigger`。省略时继续使用手动运行和调试。配置触发的流程也可手动运行。整条流程包携带入口配置，Group 包由宿主流程触发。[触发样例](https://github.com/nooblegendliu/VisionPro/blob/d3d1ab2153f59d96343a15327b01f2d4dc7d6f89/samples/s6-trigger/solution.json)
 
 ```json
 { "trigger": { "mode": "continuous", "source": "s66.controlled.clock", "frame_input": "frame", "interval_ms": 100 } }
@@ -1104,11 +1104,21 @@ OpenCV 桥接支持 UInt8 Mono/BGR，复制有效行时处理裁剪与行填充�
 `Native8` 保留 Mono8 或 BGR8，`Gray8` 将 BGR8 转为 Mono8。先按原深度解码，再检查支持的格式，EXIF 方向字段不参与变换。
 文件输出的 `frame` 和 `captured_at` 为空，资源身份由调用追溯提供。解码失败返回 `InvalidImage`，不支持的深度或通道返回 `UnsupportedPixelFormat`。
 
+通信接收规则可以在 TCP 来源的 `parser` 保存 `version=1`、字段分隔符和按序排列的字段列。文本列支持 UTF-8，整数列使用十进制 Int64。目标保存规则内字段 ID 与流程公开输入 ID 的映射。重命名字段不会改绑，未配置解析器的规则仍交付原始二进制或 PLC 单值。
+
+方案的可选 `send_definitions` 列表保存稳定 ID、名称、目标设备、格式和可选 FC06 地址项。节点通过 `send_definition` 选择定义，实际值仍通过本轮输入绑定。TCP 格式可含 `{part:int}`、`{result:text}` 和显式的 CR、LF 转义。FC06 只使用一个整数参数。缺少该列表或节点引用的旧方案沿用原发送方式。重新发布只影响新的运行快照。
+
 ### 6.3 S6.10 相机帧与触发输入
 
-设备资源由稳定资源 ID 引用。`visionpro.camera.device` v1 保存非空序列号，v2 增加分时频闪通道数，v3 同时保存主动采集模式和取帧超时（1–60000 ms）。新版桌面添加的设备默认在全局相机管理中统一配置这些参数。关联同一 v3 设备的图像源主动取帧时读取资源快照；v1、v2 设备继续使用各节点原有参数。关闭设备的统一设置会恢复节点参数。曝光和增益仍可按节点订阅。相机帧启动流程时执行已布防的流程触发配置。
+节点通过稳定的资源 ID 引用方案相机。旧 `visionpro.camera.device` v1–v3 只记录序列号、频闪或采集设置，打开后须确认启用和自动重连策略才能发布。v4 起保存 `enabled`、`auto_reconnect`、`reconnect_timeout_ms` 和 `use_device_acquisition`。桌面安装已确认的方案后，管理器连接已启用设备。试拍、主动取图和布防共用该连接。流程只保存本次工件的输入以及允许的曝光、增益覆盖。在线状态、已布防流程和首次连接等待进度只存在于会话中。
+
+相机定义 v5 增加设备基础曝光、增益和硬触发输入线。曝光以微秒保存。两项控制分别可沿用设备当前设置、使用固定值、一次自动或连续自动。触发线未指定时 MVS 保留旧有的 Line0。节点临时覆盖不写回设备定义。试拍、预览画面、当前连接和能力查询结果只存在于运行期。
 
 发布图像的 `FrameId` 由资源 ID 和发布序号组成。模块结果的「帧号」使用相机提供的帧号，设备缺少该统计时显示「设备未提供」。原始设备帧号、时钟 tick、频率（Hz）和发布序号可在运行详情中查看。原始无符号计数保留可选十进制字符串端口以支持已有订阅。图像持有独立的只读像素。主机到达时间、设备时钟读数和可选的设备耗时分别记录。
+
+等价迁移的触发入口保存 `settings_source=device`，布防时从已发布的相机定义读取模式和取帧超时。遇到互相矛盾的设置时，迁移草稿列出来源和值，由使用人处理后再发布。
+
+同一台相机硬触发多个流程时，`camera_trigger_routes` 保存相机 ID 和按优先级排列的流程 ID。每帧交给第一个空闲且已布防的流程。缺少顺序、引用失效或同一流程被重复列入时，需要在草稿中处理。单入口可以直接布防。管理页按已发布的流程 ID 定位、撤防，已受理工件可以完成，其他流程继续使用原连接。独立复制方案时重映射设备和流程 ID，保留顺序。流标识、最近帧及统计只存在于运行期。
 
 流程可在已有外部触发配置中保存 `camera`、设备引用、Image 输入、像素坐标系、模式和超时。入口一次提交 Int64 发布帧号和对应 Image。`visionpro.camera.frame` 向下游转交同一帧。每次布防取得新的订阅身份，用该身份与发布序号组成关联键。断连、超时或取消结束等待，失败事件不会发布上一帧。相机连接、订阅和计数均只存在于运行期。[固定方案](../samples/s6-camera/solution.json)
 
@@ -1213,15 +1223,15 @@ Blob 包围框与质心来自选中调用的类型化字段。桌面查看按本
 
 `visionpro.calibration.fit` 从锁定的 Calibration 文件读取像素到毫米的点对和源有效域。文件格式版本与资源修订独立。相似、仿射、投影模型分别至少需要 2、3、4 对点；拟合误差是各观测点二维重投影距离的均方根，单位为 mm。两个点对无法确定镜像手性，相似拟合此时取保向解。三个以上点对可以辨别镜像时选残差较小的解。
 
-`visionpro.geometry.map_point` 检查像素点的来源坐标系、单位和域，输出目标坐标系的毫米点。`visionpro.measure.distance` 接受同一毫米坐标系的两点，输出欧氏距离；重合点距离为零。[版本 1 标定文件示例](../samples/s6-calibration/resources/affine.json)
+`visionpro.geometry.map_point` 检查像素点的来源坐标系、单位和域，输出目标坐标系的毫米点。`visionpro.measure.distance` 接受同一毫米坐标系的两点，输出欧氏距离；重合点距离为零。[版本 1 标定文件示例](https://github.com/nooblegendliu/VisionPro/blob/d3d1ab2153f59d96343a15327b01f2d4dc7d6f89/samples/s6-calibration/resources/affine.json)
 
-### 7.6 工件定位、颜色测量与类别图
+### 7.6 退役实验节点的工件定位、颜色测量与类别图
 
 `visionpro.locate.template_translation` 读取固定修订的 Template 文件，在同格式的 Mono8 或 BGR8 现场图中查找唯一的归一化相关峰值。`reference_origin` 是模板左上角在工件坐标系中的像素点。命中时，`position` 给出该角在现场图中的位置，`transform` 给出工件到现场图的像素平移。低于 `minimum_score` 或最佳位置不唯一时，节点成功执行，判定 NG，走 `unmatched` 出口，位置和变换均为 `NotProduced`。恒定模板产生 `InvalidImage`。
 
 `visionpro.measure.color_mean` 将本轮定位结果绑定到 `placement`，在现场图中对变换后的 ROI 成员求 B、G、R 三个 Float64 均值，并发布目标坐标下的 `effective_roi` 和 `roi_mask`。空成员产生 `EmptyRegion`。五路共用一次调用的变换，分别通过 `visionpro.judge.float_range` 按闭区间判定。Float64 列表格式化保留小数；文本队列以 `visionpro.shared.text` v1 的 `text: String` 字段保存内容。
 
-`visionpro.image.class_map` 从 Mono8 灰度图按升序阈值分段，达到阈值即进入下一类。结果为 `visionpro.image.class_map.result` v1，包含保留坐标和帧来源的只读标签光栅 `pixels` 与类别表 `classes`。表项含唯一 UInt8 范围内的 `id`、非空 `name` 和 Int64 `count`。Record 构造时核对每个像素的 ID 和每项的实际数量，允许声明计数为零的类别。桌面为每个节点保存稀疏 RGB 配置 `layouts[].nodes[].class_palette`，省略时使用默认色。运行端只读取标签和类别表。[领域接口](../include/visionpro/core/class_map.hpp)
+旧类别图节点 `visionpro.image.class_map` 曾按阈值分段输出标签光栅和类别表。该节点及其专用校验、着色和 CLI 摘要已随实验目录退役。方案编解码器继续读写布局字段 `layouts[].nodes[].class_palette`，使旧方案保存后仍保有原配色。[方案编解码器](../source/infrastructure/solution_codec.cpp)
 
 ## 8. 运行与结果（C02、C08）
 
@@ -1543,13 +1553,25 @@ core 的路径检查为词法校验。S3.7 的 infrastructure 负责文件系统
 
 ### 10.1.2 S6.11 通信端点、帧和寄存器
 
-`DeviceResource` 的适配器可为 `visionpro.tcp` 或 `visionpro.modbus.tcp`，配置采用 `visionpro.communication.endpoint` v1。记录按顺序包含 `host: String`（点分十进制 IPv4）、`port: Int64`（1–65535）、`unit: Int64`（0–255，仅进入 Modbus 报文）。节点绑定 `endpoint` 槽并配置 `timeout_ms`（1–60000 ms，默认 1000）。套接字、事务号、未完成的帧均为运行期状态。
+`DeviceResource` 的适配器可为 `visionpro.tcp` 或 `visionpro.modbus.tcp`，配置采用 `visionpro.communication.endpoint`。v1 记录按顺序包含 `host: String`（点分十进制 IPv4）、`port: Int64`（1–65535）、`unit: Int64`（0–255，仅进入 Modbus 报文）。v2 在其后增加布尔字段 `enabled` 和 `auto_reconnect`。正式激活时按设置建连。旧 v1 载入离线草稿，须明确启用及重连设置。含硬件设备的目标清单保存 `device_format_version: 2`。节点绑定 `endpoint` 槽并配置 `timeout_ms`（1–60000 ms，默认 1000）。套接字、事务号、未完成的帧均为运行期状态。
 
-`visionpro.tcp.send` 接受 Binary 输入 `payload`，`bytes_sent` 记录交给本地 TCP 栈的有效载荷字节数。`visionpro.tcp.receive` 每次返回一帧的 Binary。线上帧由 4 字节大端无符号长度和 0–65536 字节的载荷组成。`visionpro.text.encode_utf8` 将已格式化的 String 按完整 UTF-8 字节编码，接收和发送的二进制可以含零字节。方案中 Binary 使用十六进制字符串，CLI 摘要提供 `size` 和 `hex`。
+`visionpro.communication.endpoint` v3 可为 Modbus TCP 保存地址表。每项有设备内稳定的 UUID、名称、功能码、零基寄存器地址和可选的独立应答时限。站号继承自所选设备，单值节点支持一个 16 位整数，块读写的类型与宽度取自地址项。旧文件中的 `managed` 用于迁移诊断。PLC 读写及正式发送节点以设备资源 ID 和 `plc_address_id` 引用地址项。已绑定的项缺失或功能不符时，本次操作失败，不回退到默认寄存器。不同快照可在同一连接上使用各自的地址表。旧节点的操作总时限仍按原义计算。
 
-`visionpro.plc.read` 和 `visionpro.plc.write` 用零基 `address` 访问一个 UInt16 保持寄存器，地址与值在模型中以 0–65535 的 Int64 表达。FC03 获取值；FC06 仅在收到匹配事务、单元、功能、地址和值的响应后发布 `confirmed=true`。外部效果未知的诊断包括逻辑操作键；已收到的协议异常保留原始异常码。读操作可按配置重试，写、发送与消费式接收均单次执行。[相应功能码规范 §6.3、§6.6](https://www.modbus.org/docs/Modbus_Application_Protocol_V1_1b3.pdf)
+显式设置轮询周期或 TCP 接收结束符时才需要端点 v4。Modbus 的 `poll_interval_ms` 是设备级可选周期（1–60000 ms），地址项 v2 保存 `poll` 和 `suppress_duplicates`。仅 FC03 读项可轮询，仅轮询项可去重。地址表未定义与显式空表可区分。TCP 的 `receive_delimiter` 为可选 Binary，显式设置时长度为 1–256 字节。两种协议不能混用对方的选项。地址与周期修改可复用连接，修改接收结束符则切换连接并清空旧数据。读值、读取及更新计数、诊断和收包缓存均不随方案保存。
+
+`visionpro.tcp.send` 接受 Binary 输入 `payload`，`bytes_sent` 记录交给本地 TCP 栈的有效载荷字节数。它直接写出指定载荷，最大 65536 字节。正式发送节点仍发送其配置产生的原始字节。`visionpro.tcp.receive` 每次返回一帧 Binary，端点按本次读取交付字节，或按配置的结束符交付完整正文。`visionpro.text.encode_utf8` 将已格式化的 String 按完整 UTF-8 字节编码，接收和发送的二进制可以含零字节。方案中 Binary 使用十六进制字符串，CLI 摘要提供 `size` 和 `hex`。
+
+`visionpro.plc.read` 和 `visionpro.plc.write` 用 `plc_address_id` 引用方案地址表中的单个 16 位整数项，寄存器编号从 0 开始。FC03 获取值；FC06 仅在收到匹配事务、单元、功能、地址和值的响应后发布 `confirmed=true`。外部效果未知的诊断包括逻辑操作键；已收到的协议异常保留原始异常码。读操作可按配置重试，写、发送与消费式接收均单次执行。[相应功能码规范 §6.3、§6.6](https://www.modbus.org/docs/Modbus_Application_Protocol_V1_1b3.pdf)
 
 ### 10.2 格式与加载
+
+设备编辑使用相机配置 v6 保存可选的宽高、像素格式、目标帧率、触发延迟、条件触发张数及最长等待、机内用户集加载意图。旧设置继续按原版本读取。单流程的条件触发批次按帧顺序提交，配置了多流程分派的相机对每张图按既有优先顺序选择接手流程。帧、待交付批次、取流计数和机内用户集的实际内容属于运行设备。
+
+通信端点 v5 增加按本次读取交付 TCP 字节和 FC03 连续寄存器数量。旧端点依赖隐式长度头时须由操作者选择对端支持的接收方式。FC03 块以同一应答的数据区整体去重，标量读写节点仍要求数量为 1。接收事件可以将 PLC 数据区中的字节切片或分隔文本中的列映射为本次流程输入。小数和范围比较沿用 Float64，整数范围保持 Int64 精度。匹配后的 TCP 回复取本条事件的字段。命名发送中的 `{size:fixed2}` 将数值格式化为两位小数。独立通信配置包扩展名为 `.vpcomm`，写入版本 2，只保存配置和对外部定义的引用。[操作、兼容和验收](plans/device-management-field-gaps.md)
+
+方案可选的 `communication_events` 数组保存接收规则。每条规则有稳定 ID、来源设备 ID、启用开关、匹配条件、目标流程及其可选公开输入，还可指定一种同设备回复。TCP 精确匹配的空正文与未指定过滤条件含义不同。PLC 的来源引用 FC03 轮询项，回复引用 FC06 写项。TCP 回复保存为十六进制表示的原始字节。空规则列表不写入文件。仅观察事件保留来源和解析规则，允许流程和回复均为空。监听状态、缓存的事件、回复记录和读取次数均不持久化。
+
+可选数组 `communication_signals` 单独保存主动发送规则。每条有稳定 ID、名称、启用开关、目标通信设备和一种来源（安装文件成功、指定流程忙或闲、指定相机连上或掉线、周期心跳）。流程和相机均以稳定 ID 引用，另存外部报文使用的数字编号。TCP 输出保存正文及该种通知允许的分隔符、结束符；Modbus TCP 输出引用同一设备的 FC06 写地址，保存 UInt16 值。只有心跳能保存第二组交替数据。缺少此数组等同于零条规则，空列表不写入。复制方案会更新对象引用，保留外部编号和线上数据。连接、待发通知、心跳当前组别、计时和统计均不保存。
 
 首个存储后端采用目录加 JSON 清单，配置编码与内存布局分开；
 托管资源位于方案目录的资源子目录，清单只引用已完整写入的不可变版本。

@@ -4,7 +4,7 @@
 
 设计基线为 [S6.12 验收](s6-acceptance.md)，对照用户提供的《VisionMaster 算法开发平台用户手册 4.4.3 Lite》（2026-05-15）。下文使用印刷页，PDF 阅读器页码加 14。文中的调度、版本和并发规则属于 VisionPro 的设计。
 
-2026-11-23 首轮交付覆盖 F1–F3。v2 磁盘样例可通过 `run-solution` 提交一次，报告含公开输出、具体子运行、跨流程交付和控制边的关闭原因。第 2 节记录实施前的差距，F4、F5 及完整方案画布属于后续范围。[可运行样例](../samples/f3-solution-graph/solution.json) · [命令与输入](development.md#1-当前阶段)
+2026-11-23 首轮交付覆盖 F1–F3。v2 磁盘样例可通过 `run-solution` 提交一次，报告含公开输出、具体子运行、跨流程交付和控制边的关闭原因。第 2 节记录实施前的差距，F4、F5 及完整方案画布属于后续范围。[可运行样例](https://github.com/nooblegendliu/VisionPro/blob/d3d1ab2153f59d96343a15327b01f2d4dc7d6f89/samples/f3-solution-graph/solution.json) · [命令与输入](development.md#1-当前阶段)
 
 本次 Windows x64 Release 验收通过。无界面配置通过 133/133 项，Qt Widgets 与 OpenCV 配置通过 176/176 项。桌面回归使用 Qt 离屏平台，两种配置均关闭 MVS。整方案的运行、取消及报告查看已接入“运行”菜单。专项回归为 `app.cli_solution_graph`、`workflow.solution_rounds`、`workflow.state_session_publication`、`infrastructure.solution_roundtrip` 和 `visionpro_editor_run_tests`。
 
@@ -12,7 +12,7 @@
 
 **在同一个方案里连起两条已有流程，将 A 的公开输出 `area` 映射到 B 的公开输入 `fifth`。** 用户只启动一次方案。引擎执行 A，提交它本轮的公开结果，再按映射构造 B 的输入。CLI 和桌面都能回答“B 为什么执行、用的是哪个 A 的结果、哪个后继被跳过”。
 
-仓库的[计算与条件分流样例](../samples/s6-calculation/solution.json)已具备两端。A 的默认列表是 `[6,9]`，B 的第五路判断范围是闭区间 `[0,8]`，其输入默认值为 9。在当前 Release CLI 中分别运行 A 和 B，已经得到以下单流程基准。实施时从样例选择前两条流程，设 A 为方案入口，B 只经 A 启动。
+仓库的[计算与条件分流样例](../tests/fixtures/historical-samples/s6-calculation/solution.json)已具备两端。A 的默认列表是 `[6,9]`，B 的第五路判断范围是闭区间 `[0,8]`，其输入默认值为 9。在当前 Release CLI 中分别运行 A 和 B，已经得到以下单流程基准。实施时从样例选择前两条流程，设 A 为方案入口，B 只经 A 启动。
 
 | A 的输入 | 已核实的单流程行为 | 新框架的验收断言 |
 |---|---|---|
@@ -70,7 +70,7 @@
 
 建议首版为局部变量明示“按流程轮次／Group 调用隔离”的寿命，两个在途工件并排验收。海康重入时的局部值寿命列为对照项。跨轮共享由显式配置决定。热发布时，把所有者和寿命加入兼容性检查，改名可沿用兼容单元，变量移到另一个 Group 时新旧运行各用各自的状态代次。常规保存只保存定义和初值，若提供“保存变量”，由显式操作选定运行值写入配置。[共享模型](../include/visionpro/core/shared_data.hpp) · [热发布与隔离测试](../tests/workflow/workflow_state_tests.cpp)
 
-**给后续节点的接入契约。** 静态工具描述符声明输入输出、可订阅参数、状态、资源和副作用，调用实例取得本次快照。最终结果按端口表达有效值、有效空集合或未产出，同时发布技术状态、业务判定、诊断和选中的控制出口。框架据此决定可否试算、重试和推进后继。结果面板先按类型和来源提供通用展示，专用渲染器单独注册。扩充工具目录时即可复用这套契约。[工具描述符](../include/visionpro/core/tool_descriptor.hpp) · [工具调用](../include/visionpro/core/tool_execution.hpp) · [现有注册](../source/app/tool_catalog.cpp)
+**给后续节点的接入契约。** 静态工具描述符声明输入输出、可订阅参数、状态、资源和副作用，调用实例取得本次快照。最终结果按端口表达有效值、有效空集合或未产出，同时发布技术状态、业务判定、诊断和选中的控制出口。框架据此决定可否试算、重试和推进后继。结果面板先按类型和来源提供通用展示，专用渲染器单独注册。扩充工具目录时即可复用这套契约。[工具描述符](../include/visionpro/core/tool_descriptor.hpp) · [工具调用](../include/visionpro/core/tool_execution.hpp) · [现有注册](../source/app/production_tool_catalog.cpp)
 
 ## 5. 触发与多流程分派
 

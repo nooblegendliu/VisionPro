@@ -7,13 +7,28 @@ add_library(visionpro_infrastructure STATIC
     solution_image_source.cpp
     solution_images.cpp
     file_resources.cpp
+    solution_devices.cpp
+    camera_migration.cpp
+    device_migration.cpp
+    plc_migration.cpp
+    plc_value.cpp
+    vendor_plc.cpp
     image_archive.cpp
     image_package.cpp
     image_ftp.cpp
     image_directory_trigger.cpp
     camera.cpp
+    camera_profile_codec.cpp
     communication.cpp
+    communication_package.cpp
+    simulated_controller.cpp
+    communication_automation.cpp
+    communication_output.cpp
+    communication_event_validation.cpp
+    communication_signal_validation.cpp
+    communication_signal_codec.cpp
     camera_trigger.cpp
+    camera_trigger_route.cpp
     solution_file.cpp
     solution_storage.cpp
     solution_save.cpp
@@ -42,5 +57,5 @@ if(VISIONPRO_WITH_MVS)
     find_library(VISIONPRO_MVS_LIBRARY NAMES MvCameraControl HINTS ENV MVCAM_COMMON_RUNENV PATH_SUFFIXES Libraries/win64 REQUIRED)
     target_compile_definitions(visionpro_infrastructure PRIVATE VISIONPRO_WITH_MVS=1)
     target_include_directories(visionpro_infrastructure SYSTEM PRIVATE "${VISIONPRO_MVS_INCLUDE_DIR}")
-    target_link_libraries(visionpro_infrastructure PRIVATE "${VISIONPRO_MVS_LIBRARY}")
+    target_link_libraries(visionpro_infrastructure PRIVATE "${VISIONPRO_MVS_LIBRARY}" xmllite shlwapi ole32)
 endif()

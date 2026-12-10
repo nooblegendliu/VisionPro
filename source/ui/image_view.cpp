@@ -274,16 +274,11 @@ ImageView::ImageView(QWidget* parent)
     caption_item_->setZValue(4);
 }
 
-core::Result<std::monostate> ImageView::set_image(const core::ImageHandle& image, const QList<QRgb>& palette, bool same_source)
+core::Result<std::monostate> ImageView::set_image(const core::ImageHandle& image, bool same_source)
 {
-    if (!palette.empty() && (image.format() != mono8 || palette.size() != 256)) {
-        return error(ErrorCode::InvalidImage, "Class display requires Mono8 labels and a 256-color palette.");
-    }
-    auto displayed = palette.empty() ? to_display_image(image) : copy_rows(image, QImage::Format_Indexed8);
+    auto displayed = to_display_image(image);
     if (const auto* invalid = std::get_if<Diagnostic>(&displayed)) { return *invalid; }
-    auto pixels = std::get<QImage>(std::move(displayed));
-    if (!palette.empty()) { pixels.setColorTable(palette); }
-    auto pixmap = palette.empty() ? QPixmap::fromImage(std::move(pixels)) : QPixmap::fromImage(pixels);
+    auto pixmap = QPixmap::fromImage(std::get<QImage>(std::move(displayed)));
     if (pixmap.isNull()) {
         return error(ErrorCode::InvalidImage, "Qt could not create the display pixmap.");
     }
@@ -294,7 +289,6 @@ core::Result<std::monostate> ImageView::set_image(const core::ImageHandle& image
     editable_rectangle_.reset();
     rectangle_gesture_.reset();
     image_ = image;
-    labels_ = palette.empty() ? QImage{} : std::move(pixels);
     image_item_->setPixmap(pixmap);
     upstream_blobs_->setRect(image_bounds());
     own_blobs_->setRect(image_bounds());
@@ -309,16 +303,6 @@ core::Result<std::monostate> ImageView::set_image(const core::ImageHandle& image
         keyboard_sample_ = false;
     }
     describe_pixel(sampled_pixel_ ? read_pixel(*sampled_pixel_) : std::nullopt);
-    return std::monostate{};
-}
-
-core::Result<std::monostate> ImageView::recolor_labels(const QList<QRgb>& palette)
-{
-    if (labels_.isNull() || palette.size() != 256) { return error(ErrorCode::InvalidImage, "No class raster is displayed."); }
-    labels_.setColorTable(palette);
-    const auto pixmap = QPixmap::fromImage(labels_);
-    if (pixmap.isNull()) { return error(ErrorCode::InvalidImage, "Qt could not recolor the class raster."); }
-    image_item_->setPixmap(pixmap);
     return std::monostate{};
 }
 
@@ -568,7 +552,6 @@ void ImageView::clear_image(bool retain_view)
     image_.reset();
     sampled_pixel_.reset();
     keyboard_sample_ = false;
-    labels_ = {};
     image_item_->setPixmap({});
     clear_overlays();
     finish_gesture();
@@ -964,7 +947,7 @@ void ImageView::describe_pixel(const std::optional<ImagePixel>& pixel)
     }
     const auto& value = pixel->samples;
     description += pixel->order == ChannelOrder::Mono
-        ? (labels_.isNull() ? tr(" · 灰度 %1") : tr(" · 类别 ID %1")).arg(static_cast<int>(value[0]))
+        ? tr(" · 灰度 %1").arg(static_cast<int>(value[0]))
         : pixel->order == ChannelOrder::RGB
         ? tr(" · R %1, G %2, B %3").arg(static_cast<int>(value[0])).arg(static_cast<int>(value[1])).arg(static_cast<int>(value[2]))
         : tr(" · B %1, G %2, R %3").arg(static_cast<int>(value[0])).arg(static_cast<int>(value[1])).arg(static_cast<int>(value[2]));

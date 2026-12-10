@@ -1,6 +1,7 @@
 #include "run_controller.hpp"
 #include "background_result.hpp"
 #include <visionpro/core/schema_id_factory.hpp>
+#include <visionpro/infrastructure/device_migration.hpp>
 
 #ifdef VISIONPRO_WITH_OPENCV
 #include "visual_preview.hpp"
@@ -91,9 +92,9 @@ Admission prepare_run(WorkflowSession& session, const Solution& draft, const Run
         if (auto* observer = std::get_if<RunObservation>(&subscribed)) { observation.emplace(std::move(*observer)); }
     }
     if (document.source) {
-        return {publish_solution_run(session, *base, *document.source, draft, arguments, document.archives), std::move(observation)};
+        return {publish_solution_run(session, *base, *document.source, draft, arguments, document.archives, document.devices), std::move(observation)};
     }
-    auto provider = FileResourceProvider::create(draft, document.directory, document.roots, document.archives);
+    auto provider = FileResourceProvider::create(draft, document.directory, document.roots, document.archives, document.devices);
     if (auto* failure = std::get_if<Diagnostic>(&provider)) {
         return {RunRejected{std::move(*failure)}, std::move(observation)};
     }
@@ -118,8 +119,8 @@ Result<SolutionRunReport> execute_solution(WorkflowSession& session, const Solut
         }
         inputs.push_back({workflow, std::move(entered.values)});
     }
-    auto provider = document.source ? FileResourceProvider::create(draft, document.source->directory(), document.source->resource_roots(), document.archives)
-                                    : FileResourceProvider::create(draft, document.directory, document.roots, document.archives);
+    auto provider = document.source ? FileResourceProvider::create(draft, document.source->directory(), document.source->resource_roots(), document.archives, document.devices)
+                                    : FileResourceProvider::create(draft, document.directory, document.roots, document.archives, document.devices);
     if (auto* failure = std::get_if<Diagnostic>(&provider)) { return std::move(*failure); }
     const auto base = session.inspect().active;
     const RunTrigger trigger{TriggerKind::Manual, std::get<SchemaId>(SchemaIdFactory::parse<SchemaId>("visionpro.editor.solution"))};
@@ -142,6 +143,23 @@ RunController::RunController(ToolRegistry registry, QObject* parent)
     setObjectName(QStringLiteral("runController"));
     refresh_.setInterval(50);
     connect(&refresh_, &QTimer::timeout, this, &RunController::refresh_progress);
+    connect(&communication_refresh_, &QTimer::timeout, this, [this] {
+        if (!communication_events_) { return; }
+        auto state = communication_events_->status();
+        for (auto& run : communication_events_->take_runs()) { record_submission(run, RunOrigin::Trigger); }
+        if (!state.listening) { stop_communication_events(); return; }
+        if (!switch_available_ || switch_available_()) {
+            if (auto change = communication_events_->take_solution_switch()) {
+                emit communication_switch_requested(*change);
+                return;
+            }
+        }
+        auto text = tr("监听中 · 收到 %1 · 匹配 %2 · 流程受理 %3 · 已回复 %4")
+            .arg(state.received).arg(state.matches).arg(state.accepted).arg(state.replies);
+        if (state.last_error) { text += tr(" · 最近诊断：%1").arg(QString::fromStdString(state.last_error->message)); }
+        if (state.omitted_history) { text += tr(" · 省略的历史记录 %1").arg(state.omitted_history); }
+        if (communication_status_ != text) { communication_status_ = std::move(text); emit changed(); }
+    });
 }
 
 bool RunController::workflow_active(WorkflowId workflow) const noexcept
@@ -196,9 +214,14 @@ bool RunController::ensure_session()
         }
         // Normal closing drains the session explicitly. Direct destruction of
         // a window also releases the session away from the GUI thread.
+        if (!install_lifetime_) { install_lifetime_.emplace(); }
+        devices_ = std::make_shared<SolutionDevices>(install_lifetime_->get_token());
         session_ = std::shared_ptr<WorkflowSession>(std::get<std::unique_ptr<WorkflowSession>>(std::move(created)).release(),
-            [](WorkflowSession* session) {
-                QThreadPool::globalInstance()->start([owner = std::unique_ptr<WorkflowSession>(session)] {});
+            [devices = devices_](WorkflowSession* session) {
+                QThreadPool::globalInstance()->start([owner = std::unique_ptr<WorkflowSession>(session), devices] {
+                    (void)owner->close();
+                    devices->close();
+                });
             });
         archives_ = std::shared_ptr<ImageArchivePool>(new ImageArchivePool, [](ImageArchivePool* pool) {
             QThreadPool::globalInstance()->start([owner = std::unique_ptr<ImageArchivePool>(pool)] {});
@@ -207,10 +230,35 @@ bool RunController::ensure_session()
     return true;
 }
 
+std::shared_ptr<SolutionDevices> RunController::device_manager()
+{
+    return !retiring_ && ensure_session() ? devices_ : nullptr;
+}
+
 void RunController::start(Solution draft, RunDocument document, RunArguments arguments, std::vector<RunImageInput> images)
 {
     if (preparing_ || retiring_ || !ensure_session()) { return; }
+    if (arguments.debug_state && arguments.debug_state != DebugStatePolicy::Active) {
+        if (!camera_routes_compatible(draft)) {
+            emit operation_failed(issue(ErrorCode::InvalidState,"请先撤防，再调试会变更当前相机路由的草稿。"));
+            return;
+        }
+        for (const auto& [id, source] : triggers_) {
+            if (!source.camera || source.stopping) { continue; }
+            const auto* flow = find_workflow(draft, id);
+            if (flow && flow->enabled && flow->trigger && flow->trigger->camera) {
+                const auto device = std::ranges::find(draft.resources, flow->trigger->camera->device, &ResourceDefinition::id);
+                if (device != draft.resources.end() && source.control->matches_camera(id, *flow->trigger, *device)) { continue; }
+            }
+            auto failure = issue(ErrorCode::InvalidState, "Debugging this draft would replace an armed camera. Stop its trigger before applying that change.");
+            failure.location.solution = draft.id;
+            failure.location.workflow = id;
+            emit operation_failed(failure);
+            return;
+        }
+    }
     document.archives = archives_;
+    document.devices = devices_;
     auto outcome = std::make_shared<std::optional<Admission>>();
     const auto subscribe_capacity = observing_ && !observation_ ? observation_capacity_ : 0;
     const auto generation = observation_generation_;
@@ -254,6 +302,7 @@ void RunController::start_solution(Solution draft, RunDocument document, std::ve
 {
     if (!can_start() || !ensure_session()) { return; }
     document.archives = archives_;
+    document.devices = devices_;
     solution_report_.reset();
     solution_stop_.emplace();
     auto outcome = std::make_shared<std::optional<Result<SolutionRunReport>>>();
@@ -345,8 +394,12 @@ bool RunController::can_reset_state(const NodeTarget& target) const
     const auto active = session_->inspect().active;
     const auto* flow = active ? find_workflow(active->solution(), target.workflow) : nullptr;
     const auto* node = flow ? find_node(*flow, target.node) : nullptr;
-    const auto* configuration = node ? std::get_if<ToolConfiguration>(&node->configuration) : nullptr;
-    const auto* tool = configuration ? active->find_tool(configuration->type) : nullptr;
+    return node && supports_explicit_reset(*node,registry_);
+}
+bool supports_explicit_reset(const Node& node,const ToolRegistry& registry)
+{
+    const auto* configuration = std::get_if<ToolConfiguration>(&node.configuration);
+    const auto* tool = configuration ? registry.find_descriptor(configuration->type) : nullptr;
     if (!tool || !tool->state) { return false; }
     const auto resettable = [](StateScope scope, StateResetPolicy reset) {
         return scope == StateScope::SolutionSession && reset == StateResetPolicy::DomainStartAndExplicit;
@@ -354,9 +407,9 @@ bool RunController::can_reset_state(const NodeTarget& target) const
     const auto& policy = tool->state_parameters.policy;
     if (!policy) { return resettable(tool->state->scope, tool->state->reset); }
     const auto parameter = std::ranges::find(tool->parameters, policy->id, &ParameterDescriptor::id);
-    const auto binding = std::ranges::find(node->bindings, BindingTarget{policy->id}, &Binding::target);
+    const auto binding = std::ranges::find(node.bindings, BindingTarget{policy->id}, &Binding::target);
     const ConfigValue* value = nullptr;
-    if (binding == node->bindings.end()) {
+    if (binding == node.bindings.end()) {
         if (parameter != tool->parameters.end() && parameter->default_value) { value = &*parameter->default_value; }
     } else if (binding->sources.size() == 1) { value = std::get_if<ConfigValue>(&binding->sources.front()); }
     if (!value || !value->as_enum()) { return false; }
@@ -383,8 +436,47 @@ void RunController::flush_archive()
     });
 }
 
+void RunController::document_installed(const SolutionDocument& document, std::uint64_t edit_generation)
+{
+    if (!document.can_save() || document.offline_device_draft()) return;
+    const auto& solution=document.solution();
+    if (!has_solution_devices(solution) &&
+        std::ranges::none_of(solution.communication_signals,&CommunicationSignalRule::enabled)) return;
+    pending_install_.emplace(document,edit_generation);
+    if (!retiring_) { activate_installed_document(); }
+}
+
+void RunController::activate_installed_document()
+{
+    if (!pending_install_ || retiring_) { return; }
+    auto [document, generation] = std::move(*pending_install_);
+    pending_install_.reset();
+    if (!ensure_session()) { return; }
+    preparing_ = true;
+    const auto token = install_lifetime_->get_token();
+    emit changed();
+    on_worker(this, [session=session_, devices=devices_, document=std::move(document),token] {
+        return activate_solution(*session,document,devices,token);
+    }, [this,generation,token](Result<ConfigSnapshot> outcome) {
+        preparing_ = false;
+        if (!token.stop_requested() && !retiring_) {
+            if (const auto* failure = std::get_if<Diagnostic>(&outcome)) { emit operation_failed(*failure); }
+            else { emit snapshot_published(std::get<ConfigSnapshot>(outcome).identity(),generation); }
+        }
+        if (retiring_) { close_session(); }
+        emit changed();
+    });
+}
+
+void RunController::cancel_installed_document()
+{
+    pending_install_.reset();
+    if (install_lifetime_) { install_lifetime_->request_stop(); install_lifetime_.reset(); }
+}
+
 void RunController::reset_document()
 {
+    cancel_installed_document();
     if (retiring_) { return; }
     if (solution_stop_) { solution_stop_->request_stop(); }
     solution_report_.reset();
@@ -410,13 +502,16 @@ void RunController::close_session()
     }
     std::vector<std::shared_ptr<TriggerControl>> retired;
     std::vector<std::shared_ptr<CameraTriggerStream>> cameras;
+    for (const auto& [id,route] : camera_routes_) { cameras.push_back(route->stream); }
+    camera_routes_.clear();
     for (auto& entry : triggers_) {
         retired.push_back(std::move(entry.second.control));
         if (entry.second.camera) { cameras.push_back(std::move(entry.second.camera)); }
     }
     triggers_.clear(); // Timers are GUI-thread objects.
     auto failure = std::make_shared<std::optional<Diagnostic>>();
-    auto* worker = QThread::create([session = std::exchange(session_, {}), archives = std::exchange(archives_, {}), retired = std::move(retired),
+    auto* worker = QThread::create([session = std::exchange(session_, {}), devices = std::exchange(devices_, {}),
+            archives = std::exchange(archives_, {}), retired = std::move(retired),
             cameras = std::move(cameras), failure] {
         for (const auto& camera : cameras) {
             auto released = camera->close();
@@ -430,6 +525,7 @@ void RunController::close_session()
             auto stopped = source->stop(TriggerStopMode::Drain, std::chrono::steady_clock::time_point::max());
             if (auto* diagnostic = std::get_if<Diagnostic>(&stopped)) { *failure = std::move(*diagnostic); }
         }
+        devices->close();
         if (archives) {
             auto flushed = archives->flush();
             if (auto* error = std::get_if<Diagnostic>(&flushed)) { *failure = std::move(*error); }
@@ -438,6 +534,7 @@ void RunController::close_session()
     connect(worker, &QThread::finished, this, [this, failure] {
         retiring_ = false;
         if (*failure) { emit operation_failed(**failure); }
+        activate_installed_document();
         emit changed();
     });
     connect(worker, &QThread::finished, worker, &QObject::deleteLater);

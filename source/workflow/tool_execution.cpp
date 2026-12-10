@@ -214,7 +214,7 @@ core::Result<core::ToolExecutionConfiguration> detail::project_tool_configuratio
     const auto* tool = snapshot.find_tool(configured);
     if (!tool) { return error(core::ErrorCode::UnknownTool, "Tool execution metadata is absent from the snapshot.", snapshot, workflow, node); }
     core::ToolExecutionConfigurationData data{snapshot.identity().session, snapshot.identity().snapshot,
-        workflow, node, *tool, {}, {}, tool_config->shared_targets};
+        workflow, node, *tool, {}, {}, tool_config->shared_targets, tool_config->send_definition};
     for (const auto& parameter : tool->parameters) {
         if (parameter.binding.time != core::BindingTime::SnapshotBuild) { continue; }
         auto value = fixed_parameter(parameter, configured);

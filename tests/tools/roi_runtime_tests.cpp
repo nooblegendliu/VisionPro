@@ -1,5 +1,5 @@
 #include "vision/roi.hpp"
-#include "vision/vision_tools.hpp"
+#include "vision/threshold.hpp"
 
 #include <visionpro/core/id_factory.hpp>
 #include <visionpro/core/runtime_id_factory.hpp>
@@ -86,17 +86,15 @@ InputDescriptor public_image(std::string_view name)
 
 ToolRegistry fixture_registry()
 {
-    const auto descriptors = vision::tool_descriptors();
-    const auto threshold = std::ranges::find(descriptors, key<ToolTypeId>("visionpro.image.threshold"), &ToolDescriptor::id);
-    check(threshold != descriptors.end(), "The vision catalog publishes the threshold contract.");
-    const auto roi = std::ranges::find(threshold->parameters, key<ParameterId>("roi"), &ParameterDescriptor::id);
-    check(roi != threshold->parameters.end(), "The vision contract declares a Region2D parameter.");
+    const auto threshold = vision::threshold_descriptor();
+    const auto roi = std::ranges::find(threshold.parameters, key<ParameterId>("roi"), &ParameterDescriptor::id);
+    check(roi != threshold.parameters.end(), "The threshold contract declares a Region2D parameter.");
     const auto schema = key<SchemaId>("s43.evaluate.schema");
     ToolDescriptor tool{key<ToolTypeId>("s43.evaluate"), "Evaluate ROI", 1, {schema, 1}, {*roi}, {public_image("image")},
         {{key<OutputId>("effective_roi"), "Effective ROI", DataType::region2d(), {pixels, camera()}},
             {key<OutputId>("roi_mask"), "ROI mask", DataType::raster_mask(), {pixels, camera()}}}};
-    tool.region_capabilities = threshold->region_capabilities;
-    tool.image_formats = threshold->image_formats;
+    tool.region_capabilities = threshold.region_capabilities;
+    tool.image_formats = threshold.image_formats;
     const std::array registrations{ToolRegistration{std::move(tool), {schema, 1, 1, {}}, std::make_shared<EvaluationFactory>()}};
     return take(ToolRegistry::create(registrations));
 }

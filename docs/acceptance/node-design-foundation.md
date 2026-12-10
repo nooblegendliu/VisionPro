@@ -4,7 +4,7 @@
 
 ## 注册与迁移清单
 
-下表取自应用装配及工具箱的中文名称映射。每个已注册类型在两种视图中均按原 ID 从方案加载，并通过完整注册表校验和运行。“新建目录”列描述从工具箱新增节点的资格。正式类型对应当前三个产品节点，Demo 对应模拟注册项，其余可运行能力按实验节点管理。MVS 开关影响图像源的设备后端。[装配与分类](../../source/app/tool_catalog.cpp) · [显示名称](../../source/ui/toolbox_catalog.cpp) · [真实注册表检查](../../tests/app/tool_catalog_tests.cpp)
+下表取自应用装配及工具箱的中文名称映射。每个已注册类型在两种视图中均按原 ID 从方案加载，并通过完整注册表校验和运行。“新建目录”列描述从工具箱新增节点的资格。正式类型对应当前三个产品节点，Demo 对应模拟注册项，其余可运行能力按实验节点管理。MVS 开关影响图像源的设备后端。[装配与分类](https://github.com/nooblegendliu/VisionPro/blob/d3d1ab2153f59d96343a15327b01f2d4dc7d6f89/source/app/tool_catalog.cpp) · [显示名称](../../source/ui/toolbox_catalog.cpp) · [真实注册表检查](https://github.com/nooblegendliu/VisionPro/blob/d3d1ab2153f59d96343a15327b01f2d4dc7d6f89/tests/app/tool_catalog_tests.cpp)
 
 | 工具 ID | 展示名 | 注册条件 | 成熟度 | 新建目录 |
 | --- | --- | --- | --- | --- |

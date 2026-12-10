@@ -372,7 +372,7 @@ void ImageViewTests::keyboard_pixel_inspection_and_compatible_frames()
     const auto viewport_center = view.viewport()->rect().center();
     const auto center = view.mapToScene(viewport_center);
     const std::vector<std::byte> changed(60 * 45, std::byte{72});
-    take(view.set_image(take(image.copy_with_pixels({60, 45, 60, mono8}, changed)), {}, true));
+    take(view.set_image(take(image.copy_with_pixels({60, 45, 60, mono8}, changed)), true));
     QCOMPARE(view.transform(), zoom);
     QCOMPARE(view.mapToScene(viewport_center), center);
     QVERIFY(pixels.last().front().toString().contains(QStringLiteral("灰度 72")));
@@ -380,14 +380,14 @@ void ImageViewTests::keyboard_pixel_inspection_and_compatible_frames()
     view.clear_image(true);
     QVERIFY(!view.pixel_at(viewport_center));
     QVERIFY(pixels.last().front().toString().isEmpty());
-    take(view.set_image(image, {}, true));
+    take(view.set_image(image, true));
     QCOMPARE(view.transform(), zoom);
     QCOMPARE(view.mapToScene(viewport_center), center);
-    take(view.set_image(cropped_mono({6, 7, 60, 45}), {}, true));
+    take(view.set_image(cropped_mono({6, 7, 60, 45}), true));
     QCOMPARE(view.transform(), fitted);
     QVERIFY(pixels.last().front().toString().isEmpty());
     view.zoom_by(3);
-    take(view.set_image(cropped_mono({6, 7, 30, 20}), {}, true));
+    take(view.set_image(cropped_mono({6, 7, 30, 20}), true));
     const auto resized = view.transform();
     view.fit_image();
     QCOMPARE(view.transform(), resized);
@@ -395,7 +395,7 @@ void ImageViewTests::keyboard_pixel_inspection_and_compatible_frames()
     view.zoom_by(2);
     const auto different_frame = take(core::ImageHandle::copy({30, 20, 30, mono8},
         std::span(changed).first(30 * 20), frame("other")));
-    take(view.set_image(different_frame, {}, true));
+    take(view.set_image(different_frame, true));
     QCOMPARE(view.transform(), resized);
 }
 

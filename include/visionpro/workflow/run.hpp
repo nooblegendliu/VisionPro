@@ -21,13 +21,18 @@ struct NodeTarget {
     bool operator==(const NodeTarget&) const = default;
 };
 using RunTarget = std::variant<WorkflowTarget, NodeTarget>;
-enum class TriggerKind { Manual, Continuous, External, Debug, Sdk, ImageDirectory, ImageSequence };
+enum class TriggerKind { Manual, Continuous, External, Debug, Sdk, ImageDirectory, ImageSequence, Communication };
 [[nodiscard]] std::string_view trigger_kind_name(TriggerKind kind) noexcept;
 struct DirectoryChange {
     core::NodeId node;
     std::vector<std::string> changed_files;
 };
-struct RunTrigger { TriggerKind kind; core::SchemaId source; std::vector<DirectoryChange> directories{}; };
+struct RunTrigger {
+    TriggerKind kind;
+    core::SchemaId source;
+    std::vector<DirectoryChange> directories{};
+    std::optional<core::CommunicationEventId> communication_event{};
+};
 enum class DebugStatePolicy { Isolated, Active, IsolatedSession };
 struct RunInput { core::InputId id; core::DataValue value; };
 struct WorkflowRunInputs { core::WorkflowId workflow; std::vector<RunInput> inputs; };

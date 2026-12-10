@@ -1,4 +1,13 @@
+#include <visionpro/infrastructure/device_migration.hpp>
+#include <algorithm>
+#include <visionpro/infrastructure/plc_address.hpp>
 #include "solution_codec.hpp"
+#include "communication_signal_codec.hpp"
+#include <visionpro/infrastructure/communication_signal_validation.hpp>
+#include <visionpro/infrastructure/camera_trigger_route.hpp>
+#include <visionpro/core/text.hpp>
+#include <visionpro/core/send_pattern.hpp>
+#include <visionpro/infrastructure/communication_event_validation.hpp>
 #include "solution_image_source.hpp"
 #include <visionpro/infrastructure/solution_file.hpp>
 #include <visionpro/workflow/threshold_migration.hpp>
@@ -427,6 +436,7 @@ Json encode_configuration(const std::variant<ToolConfiguration, GroupConfigurati
 {
     if (const auto* tool = std::get_if<ToolConfiguration>(&configuration)) {
         Json result{{"kind", "tool"}, {"type", write_id(tool->type)}, {"config_version", tool->config_version}};
+        if (tool->send_definition) result["send_definition"] = write_id(*tool->send_definition);
         if (!tool->shared_targets.empty()) {
             result["shared_targets"] = write_array(tool->shared_targets, [](const SharedTargetId& target) {
                 return Json{{"kind", std::holds_alternative<VariableId>(target) ? "variable" : "queue"},
@@ -449,8 +459,9 @@ std::variant<ToolConfiguration, GroupConfiguration> decode_configuration(const R
 {
     const auto kind = reader.field("kind");
     if (kind.text() == "tool") {
-        reader.object({"kind", "type", "config_version", "shared_targets"});
+        reader.object({"kind", "type", "config_version", "shared_targets", "send_definition"});
         ToolConfiguration tool{read_id<ToolTypeId>(reader.field("type")), reader.field("config_version").u32()};
+        if (reader.contains("send_definition")) tool.send_definition = read_id<SendDefinitionId>(reader.field("send_definition"));
         if (reader.contains("shared_targets")) {
             tool.shared_targets = read_array<SharedTargetId>(reader.field("shared_targets"), [](const Reader& item) -> SharedTargetId {
                 item.object({"kind", "id"});
@@ -605,8 +616,11 @@ Json encode_workflow(const Workflow& flow)
         result["trigger"] = {{"mode", write_enum(trigger.mode)}, {"source", write_id(trigger.source)},
             {"frame_input", write_id(trigger.frame_input)}, {"interval_ms", trigger.interval_ms}};
         if (const auto& camera = trigger.camera) {
-            result["trigger"]["camera"] = {{"device", write_id(camera->device)}, {"image_input", write_id(camera->image_input)},
-                {"coordinate_frame", write_id(camera->coordinate_frame)}, {"mode", write_enum(camera->mode)}, {"timeout_ms", camera->timeout_ms}};
+            auto& binding = result["trigger"]["camera"];
+            binding = {{"device", write_id(camera->device)}, {"image_input", write_id(camera->image_input)},
+                {"coordinate_frame", write_id(camera->coordinate_frame)}};
+            if (camera->settings_from_device) { binding["settings_source"] = "device"; }
+            else { binding["mode"] = write_enum(camera->mode); binding["timeout_ms"] = camera->timeout_ms; }
         }
     }
     return result;
@@ -630,9 +644,14 @@ Workflow decode_workflow(const Reader& reader)
             read_id<InputId>(config.field("frame_input")), config.field("interval_ms").u32()};
         if (config.contains("camera")) {
             const auto camera = config.field("camera");
-            camera.object({"device", "image_input", "coordinate_frame", "mode", "timeout_ms"});
+            camera.object({"device", "image_input", "coordinate_frame", "mode", "timeout_ms", "settings_source"});
+            const bool shared = camera.contains("settings_source");
+            if (shared && (camera.field("settings_source").text() != "device" || camera.contains("mode") || camera.contains("timeout_ms"))) {
+                camera.fail(ErrorCode::UnsupportedSolutionContent, "Camera entry must use either its own acquisition settings or the device settings.");
+            }
             trigger->camera = CameraTriggerBinding{read_id<ResourceId>(camera.field("device")), read_id<InputId>(camera.field("image_input")),
-                read_id<CoordinateSystemId>(camera.field("coordinate_frame")), read_enum<CameraMode>(camera.field("mode")), camera.field("timeout_ms").u32()};
+                read_id<CoordinateSystemId>(camera.field("coordinate_frame")), shared ? CameraMode::Single : read_enum<CameraMode>(camera.field("mode")),
+                shared ? 1000u : camera.field("timeout_ms").u32(), shared};
         }
     }
     return {read_id<WorkflowId>(reader.field("id")), std::string{reader.field("name").text()}, decode_interface(reader.field("interface")),
@@ -882,6 +901,233 @@ SolutionGraph decode_graph(const Reader& reader)
 
 } // namespace
 
+static constexpr std::array<std::string_view,5> comparison_names{"equal","not_equal","rising","falling","changed_to"};
+static constexpr std::array<std::string_view,3> input_formats{"text","bytes","hex_text"};
+static constexpr std::array<std::string_view,3> string_matches{"exact","contains","any"};
+
+template<class Enum, std::size_t N>
+static Enum event_enum(const Reader& r,const std::array<std::string_view,N>& names)
+{
+    const auto it=std::ranges::find(names,r.text());
+    if(it==names.end()) r.fail(ErrorCode::UnsupportedSolutionContent,"无法识别的通信选项。");
+    return static_cast<Enum>(it-names.begin());
+}
+static Json encode_match_options(const EventMatchOptions& options)
+{
+    Json out{{"format",input_formats.at(static_cast<unsigned>(options.format))},{"any",options.match_any}};
+    if(options.length) out["length"]=*options.length;
+    return out;
+}
+static EventMatchOptions decode_match_options(const Reader& r)
+{
+    r.object({"format","any","length"});
+    return {event_enum<EventInputFormat>(r.field("format"),input_formats),
+        r.contains("length")?std::optional{r.field("length").u32()}:std::nullopt,r.field("any").boolean()};
+}
+static Json encode_event_column(const EventColumn& col)
+{
+    Json out{{"id",write_id(col.id)},{"name",col.name},{"type",col.type==EventColumnType::Text?"text":col.type==EventColumnType::Int64?"int64":col.type==EventColumnType::Bytes?"bytes":"float64"}};
+    if(col.comparison!=EventComparison::Equal) out["compare"]=comparison_names.at(static_cast<unsigned>(col.comparison));
+    if (col.slice) {
+        const auto& s=*col.slice;
+        out["slice"]={{"offset",s.offset},{"size",s.size}};
+        if(col.type!=EventColumnType::Bytes) {
+            out["slice"]["swap_bytes"]=s.swap_bytes;
+            out["slice"]["reverse_words"]=s.reverse_words;
+        }
+    }
+    if (col.condition) {
+        std::visit([&](const auto& c){
+            using T=std::decay_t<decltype(c)>;
+            if constexpr (std::is_same_v<T,std::string>) out["condition"]={{"equals",c}};
+            else out["condition"]={{"min",c.min},{"max",c.max}};
+        },*col.condition);
+    }
+    return out;
+}
+
+static EventColumn decode_event_column(const Reader& r,std::vector<std::string>& normalized)
+{
+    r.object({"id","name","type","condition","slice","compare"});
+    const auto t=r.field("type");
+    const auto type=t.text();
+    if (type!="text" && type!="int64" && type!="float64" && type!="bytes") t.fail(ErrorCode::UnsupportedSolutionContent,"不支持的字段类型。");
+    EventColumn col{read_id<FieldId>(r.field("id")),std::string(r.field("name").text()),
+        type=="text"?EventColumnType::Text:type=="int64"?EventColumnType::Int64:type=="bytes"?EventColumnType::Bytes:EventColumnType::Float64};
+    if(r.contains("compare")) col.comparison=event_enum<EventComparison>(r.field("compare"),comparison_names);
+    if (r.contains("slice")) {
+        const auto s=r.field("slice"); s.object({"offset","size","swap_bytes","reverse_words"});
+        const bool swap=s.contains("swap_bytes") && s.field("swap_bytes").boolean();
+        const bool reverse=s.contains("reverse_words") && s.field("reverse_words").boolean();
+        if(col.type==EventColumnType::Bytes && (swap || reverse))
+            normalized.push_back(col.name);
+        col.slice=PlcByteSlice{s.field("offset").u32(),s.field("size").u32(),
+            col.type!=EventColumnType::Bytes && swap, col.type!=EventColumnType::Bytes && reverse};
+    }
+    if (r.contains("condition")) {
+        const auto c=r.field("condition");
+        if (col.type==EventColumnType::Text || col.type==EventColumnType::Bytes) { c.object({"equals"}); col.condition=std::string(c.field("equals").text()); }
+        else {
+            c.object({"min","max"});
+            if (col.type==EventColumnType::Int64) col.condition=EventIntegerBounds{c.field("min").event_integer_bound(),c.field("max").event_integer_bound()};
+            else col.condition=EventRealBounds{c.field("min").number(),c.field("max").number()};
+        }
+    }
+    return col;
+}
+
+Json encode_communication_event(const CommunicationEventRule& rule)
+{
+    Json source;
+    if (const auto* tcp = std::get_if<TcpFrameEvent>(&rule.source)) {
+        source = {{"kind", "tcp_frame"}};
+        if (tcp->uploaded) source["uploaded"]=string_matches.at(static_cast<unsigned>(*tcp->uploaded));
+        if (tcp->equals) { source["equals"] = encode_hex(*tcp->equals); }
+        if (tcp->parser) {
+            const bool extended=std::ranges::any_of(tcp->parser->columns,[](const auto& c){
+                return c.type==EventColumnType::Float64 || c.condition.has_value();
+            });
+            const bool binary=tcp->parser->options!=EventMatchOptions{} || std::ranges::any_of(tcp->parser->columns,[](const auto& c){
+                return c.type==EventColumnType::Bytes || c.slice || c.comparison!=EventComparison::Equal;
+            });
+            source["parser"]={{"version",binary?3:extended?2:1},{"delimiter",tcp->parser->delimiter},{"columns",write_array(tcp->parser->columns,encode_event_column)}};
+            if(tcp->parser->options!=EventMatchOptions{}) source["parser"]["options"]=encode_match_options(tcp->parser->options);
+        }
+    } else {
+        const auto& plc = std::get<PlcPollEvent>(rule.source);
+        source = {{"kind", "plc_poll"}, {"address", write_id(plc.address)}};
+        if (plc.equals) { source["equals"] = *plc.equals; }
+        if(plc.options!=EventMatchOptions{EventInputFormat::Bytes}) source["options"]=encode_match_options(plc.options);
+        if (!plc.columns.empty()) source["columns"]=write_array(plc.columns,encode_event_column);
+    }
+    Json out{{"id", write_id(rule.id)}, {"name", rule.name}, {"enabled", rule.enabled},
+        {"device", write_id(rule.device)}, {"source", std::move(source)}, {"targets", write_array(rule.targets, [](const CommunicationEventTarget& target) {
+            Json data{{"workflow", write_id(target.workflow)}};
+            if(target.reset_state) data["reset_state"]=true;
+            if(target.node) data["node"]=write_id(*target.node);
+            if (target.input) { data["input"] = write_id(*target.input); }
+            if (!target.fields.empty()) { data["fields"]=write_array(target.fields,[](const EventFieldMapping& m) {
+                return Json{{"field",write_id(m.field)},{"input",write_id(m.input)}};
+            }); }
+            return data;
+        })}};
+    if(rule.all_workflows) out["all_workflows"]=true;
+    if(rule.switch_solution) out["switch_solution"]=*rule.switch_solution;
+    if (rule.reply) {
+        if (const auto* tcp = std::get_if<TcpEventReply>(&*rule.reply)) {
+            if (tcp->pattern) out["reply"]={{"kind","tcp_fields"},{"pattern",*tcp->pattern}};
+            else out["reply"]={{"kind","tcp_raw"},{"bytes",encode_hex(tcp->bytes)}};
+        }
+        else {
+            const auto& plc = std::get<PlcEventReply>(*rule.reply);
+            out["reply"] = {{"kind", "plc_write_single"}, {"address", write_id(plc.address)}, {"value", plc.value}};
+            if(plc.typed_value) out["reply"]["typed_value"]=*plc.typed_value;
+        }
+    }
+    return out;
+}
+
+CommunicationEventRule decode_communication_event(const Reader& r)
+{
+    std::vector<std::string> normalized;
+    const auto read_column=[&](const Reader& row){return decode_event_column(row,normalized);};
+    r.object({"id", "name", "enabled", "device", "source", "targets", "reply","all_workflows","switch_solution"});
+    const auto bytes = [](const Reader& input) {
+        const auto hex = input.text();
+        if (hex.size() > 2 * communication_event_max_bytes) { input.fail(ErrorCode::SizeOverflow, "通信事件正文超过 64 KiB。"); }
+        auto data = decode_hex(hex);
+        if (!data) { input.fail(ErrorCode::InvalidValue, "通信事件的二进制正文需要偶数个十六进制字符。"); }
+        return std::move(*data);
+    };
+    const auto u16 = [](const Reader& input) {
+        const auto value = input.u32();
+        if (value > 65535) { input.fail(ErrorCode::ConstraintViolation, "PLC 单寄存器数值必须为 0～65535。"); }
+        return static_cast<std::uint16_t>(value);
+    };
+    const auto s = r.field("source"), kind = s.field("kind");
+    std::variant<TcpFrameEvent, PlcPollEvent> source;
+    if (kind.text() == "tcp_frame") {
+        s.object({"kind", "equals", "parser","uploaded"});
+        TcpFrameEvent frame{s.contains("equals") ? std::optional{bytes(s.field("equals"))} : std::nullopt};
+        if(s.contains("uploaded")) frame.uploaded=event_enum<TcpFrameEvent::StringMatch>(s.field("uploaded"),string_matches);
+        if (s.contains("parser")) {
+            const auto parser=s.field("parser"); parser.object({"version","delimiter","columns","options"});
+            const auto version=parser.field("version").u32();
+            if (version<1 || version>3) parser.fail(ErrorCode::UnsupportedSolutionContent,"不支持的通信字段解析版本。");
+            frame.parser=DelimitedEventText{std::string(parser.field("delimiter").text()),read_array<EventColumn>(parser.field("columns"),read_column)};
+            if(parser.contains("options")) frame.parser->options=decode_match_options(parser.field("options"));
+        }
+        source=std::move(frame);
+    } else if (kind.text() == "plc_poll") {
+        s.object({"kind", "address", "equals","columns","options"});
+        source = PlcPollEvent{read_id<PlcAddressId>(s.field("address")), s.contains("equals") ? std::optional{u16(s.field("equals"))} : std::nullopt,
+            s.contains("columns")?read_array<EventColumn>(s.field("columns"),read_column):std::vector<EventColumn>{}};
+        if(s.contains("options")) std::get<PlcPollEvent>(source).options=decode_match_options(s.field("options"));
+    } else { kind.fail(ErrorCode::UnsupportedSolutionContent, "无法识别的通信事件来源。"); }
+    CommunicationEventRule rule{read_id<CommunicationEventId>(r.field("id")), std::string(r.field("name").text()), r.field("enabled").boolean(),
+        read_id<ResourceId>(r.field("device")), std::move(source), read_array<CommunicationEventTarget>(r.field("targets"), [](const Reader& target) {
+            target.object({"workflow", "input", "fields","node","reset_state"});
+            return CommunicationEventTarget{read_id<WorkflowId>(target.field("workflow")),
+                target.contains("input") ? std::optional{read_id<InputId>(target.field("input"))} : std::nullopt,
+                target.contains("fields") ? read_array<EventFieldMapping>(target.field("fields"),[](const Reader& m) {
+                    m.object({"field","input"}); return EventFieldMapping{read_id<FieldId>(m.field("field")),read_id<InputId>(m.field("input"))};
+                }) : std::vector<EventFieldMapping>{},target.contains("node")?std::optional{read_id<NodeId>(target.field("node"))}:std::nullopt,target.contains("reset_state") && target.field("reset_state").boolean()};
+        })};
+    if(r.contains("all_workflows")) rule.all_workflows=r.field("all_workflows").boolean();
+    if(r.contains("switch_solution")) rule.switch_solution=std::string(r.field("switch_solution").text());
+    if (r.contains("reply")) {
+        const auto reply = r.field("reply"), type = reply.field("kind");
+        if (type.text() == "tcp_raw") { reply.object({"kind", "bytes"}); rule.reply = TcpEventReply{bytes(reply.field("bytes"))}; }
+        else if (type.text() == "tcp_fields") {
+            reply.object({"kind","pattern"}); rule.reply=TcpEventReply{{},std::string(reply.field("pattern").text())};
+        }
+        else if (type.text() == "plc_write_single") {
+            reply.object({"kind", "address", "value","typed_value"}); rule.reply = PlcEventReply{read_id<PlcAddressId>(reply.field("address")), u16(reply.field("value")),reply.contains("typed_value")?std::optional{std::string(reply.field("typed_value").text())}:std::nullopt};
+        } else { type.fail(ErrorCode::UnsupportedSolutionContent, "无法识别的通信事件回复方式。"); }
+    }
+    if(!normalized.empty()) {
+        std::string detail="事件「"+rule.name+"」已清除 byte 字段旧换序，按收到的原始顺序交付";
+        for(const auto& name:normalized) detail+="「"+name+"」";
+        if(rule.reply) detail+="；该事件带有接收后回复";
+        if(rule.all_workflows) detail+="；触发所有启用流程";
+        for(const auto& target:rule.targets) detail+="；触发流程 "+target.workflow.to_string();
+        r.migration_note(std::move(detail));
+    }
+    return rule;
+}
+
+Json encode_send_definition(const SendDefinition& d)
+{
+    Json row{{"id",write_id(d.id)},{"name",d.name},{"device",write_id(d.device)},{"pattern",d.pattern},
+        {"output_mode",d.address?"plc":d.direct_separator?"direct":"assembled"}};
+    if (d.address) row["address"] = write_id(*d.address);
+    if (d.direct_separator) row["direct_separator"]=*d.direct_separator;
+    row["timeout_ms"]=d.timeout_ms;
+    return row;
+}
+
+SendDefinition decode_send_definition(const Reader& r)
+{
+    r.object({"id","name","device","pattern","address","output_mode","direct_separator","timeout_ms"});
+    SendDefinition definition{read_id<SendDefinitionId>(r.field("id")),std::string(r.field("name").text()),
+        read_id<ResourceId>(r.field("device")),std::string(r.field("pattern").text()),
+        r.contains("address") ? std::optional{read_id<PlcAddressId>(r.field("address"))} : std::nullopt,
+        r.contains("direct_separator") ? std::optional{std::string(r.field("direct_separator").text())} : std::nullopt};
+    if(r.contains("output_mode")) {
+        const auto mode=r.field("output_mode");
+        if(mode.text()!=(definition.address?"plc":definition.direct_separator?"direct":"assembled"))
+            mode.fail(ErrorCode::InvalidValue,"发送模式与地址或分隔符定义不一致。");
+    } else if(!definition.address && !definition.direct_separator) {
+        const auto parsed=parse_send_pattern(definition.pattern,false);
+        const auto* pattern=std::get_if<SendPattern>(&parsed);
+        if(pattern && pattern->parts.size()==pattern->fields.size() && !pattern->fields.empty() &&
+            std::ranges::all_of(pattern->parts,[](const auto& p){return std::holds_alternative<std::size_t>(p);}))
+            definition.direct_separator="";
+    }
+    if(r.contains("timeout_ms")) definition.timeout_ms=r.field("timeout_ms").u32();
+    return definition;
+}
+
 Json encode_solution(const workflow::Solution& solution)
 {
     Json result{{"format", solution_format}, {"format_version", solution.format_version},
@@ -889,7 +1135,34 @@ Json encode_solution(const workflow::Solution& solution)
         {"workflows", write_array(solution.workflows, encode_workflow)}, {"resources", write_array(solution.resources, encode_resource)},
         {"variables", write_array(solution.variables, encode_variable)}, {"queues", write_array(solution.queues, encode_queue)},
         {"coordinates", write_array(solution.coordinates, encode_coordinate)}, {"layouts", write_array(solution.layouts, encode_layout)}};
+    if (has_solution_devices(solution)) {
+        if(auto valid=validate_device_design(solution); auto* issue=std::get_if<Diagnostic>(&valid)) throw CodecError{*issue};
+        result["device_format_version"]=2;
+    }
     if (solution.graph) { result["graph"] = encode_graph(*solution.graph); }
+    if (!solution.camera_trigger_routes.empty()) {
+        result["camera_trigger_routes"] = write_array(solution.camera_trigger_routes, [&](const CameraTriggerRoute& route) {
+            auto checked = validate_camera_trigger_route(solution, route);
+            if (auto* d = std::get_if<Diagnostic>(&checked)) { throw CodecError{std::move(*d)}; }
+            return Json{{"camera", write_id(route.camera)}, {"workflows", write_array(route.workflows, write_id<WorkflowId>)}};
+        });
+    }
+    if (!solution.communication_signals.empty()) {
+        for (const auto& rule : solution.communication_signals) {
+            auto valid = validate_communication_signal(solution, rule);
+            if (auto* d = std::get_if<Diagnostic>(&valid)) { throw CodecError{std::move(*d)}; }
+        }
+        result["communication_signals"] = write_array(solution.communication_signals, encode_communication_signal);
+    }
+    if (auto valid=validate_send_addresses(solution); auto* e=std::get_if<Diagnostic>(&valid)) throw CodecError{std::move(*e)};
+    if (!solution.send_definitions.empty()) result["send_definitions"] = write_array(solution.send_definitions, encode_send_definition);
+    if (!solution.communication_events.empty()) {
+        for (const auto& rule : solution.communication_events) {
+            auto valid = validate_communication_event(solution, rule);
+            if (auto* d = std::get_if<Diagnostic>(&valid)) { throw CodecError{std::move(*d)}; }
+        }
+        result["communication_events"] = write_array(solution.communication_events, encode_communication_event);
+    }
     if (solution.image_archive) {
         result["image_archive"] = {{"directory", encode_path(solution.image_archive->directory)},
             {"images_per_file", solution.image_archive->images_per_file}};
@@ -899,7 +1172,9 @@ Json encode_solution(const workflow::Solution& solution)
 
 workflow::Solution decode_solution(const Reader& reader)
 {
-    reader.object({"format", "format_version", "id", "name", "revision", "workflows", "resources", "variables", "queues", "coordinates", "layouts", "graph", "image_archive"});
+    reader.object({"format", "format_version", "device_format_version", "id", "name", "revision", "workflows", "resources", "variables", "queues", "coordinates", "layouts", "graph", "image_archive", "communication_events", "communication_signals", "camera_trigger_routes", "send_definitions"});
+    if(reader.contains("device_format_version") && reader.field("device_format_version").u32()!=2)
+        reader.field("device_format_version").fail(ErrorCode::UnsupportedSolutionFormat,"未知设备配置版本。");
     const auto format = reader.field("format");
     if (format.text() != solution_format) {
         format.fail(core::ErrorCode::UnsupportedSolutionFormat, "Unknown solution manifest format.");
@@ -927,6 +1202,19 @@ workflow::Solution decode_solution(const Reader& reader)
         const auto archive = reader.field("image_archive");
         archive.object({"directory", "images_per_file"});
         solution.image_archive = ImageArchivePolicy{decode_path(archive.field("directory")), archive.field("images_per_file").u32()};
+    }
+    if (reader.contains("send_definitions")) solution.send_definitions = read_array<SendDefinition>(reader.field("send_definitions"), decode_send_definition);
+    if (reader.contains("communication_events")) {
+        solution.communication_events = read_array<CommunicationEventRule>(reader.field("communication_events"), decode_communication_event);
+    }
+    if (reader.contains("camera_trigger_routes")) {
+        solution.camera_trigger_routes = read_array<CameraTriggerRoute>(reader.field("camera_trigger_routes"), [](const Reader& row) {
+            row.object({"camera", "workflows"});
+            return CameraTriggerRoute{read_id<ResourceId>(row.field("camera")), read_array<WorkflowId>(row.field("workflows"), read_id<WorkflowId>)};
+        });
+    }
+    if (reader.contains("communication_signals")) {
+        solution.communication_signals = read_array<CommunicationSignalRule>(reader.field("communication_signals"), decode_communication_signal);
     }
     return solution;
 }

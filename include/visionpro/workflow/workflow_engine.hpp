@@ -58,7 +58,11 @@ private:
     // the slot, without calling back into the provider.
     [[nodiscard]] Preparation prepare(const RunRequest& request,
         std::shared_ptr<InvocationResourceProvider> provider, std::shared_ptr<SolutionCapture> pinned = {});
-    [[nodiscard]] RunSubmission admit(std::shared_ptr<PreparedSubmission> prepared);
+    [[nodiscard]] RunSubmission admit(std::shared_ptr<PreparedSubmission> prepared, bool await_publication = false);
+    [[nodiscard]] Preparation prepare_camera(const RunRequest& request, std::shared_ptr<InvocationResourceProvider> provider);
+    [[nodiscard]] RunSubmission admit_first_idle(const std::vector<std::shared_ptr<PreparedSubmission>>& prepared,
+        std::span<const std::uint8_t> armed);
+    void begin_published_run(const RunIdentity& run);
 
     struct Impl;
     explicit WorkflowEngine(std::unique_ptr<Impl> impl);

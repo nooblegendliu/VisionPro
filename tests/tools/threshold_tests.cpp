@@ -1,5 +1,5 @@
 #include "image_fixtures.hpp"
-#include "vision/vision_tools.hpp"
+#include "vision/threshold.hpp"
 
 #include <visionpro/core/id_factory.hpp>
 #include <visionpro/core/runtime_id_factory.hpp>
@@ -62,7 +62,8 @@ RegionDefinition region(const CoordinateSystemId& frame, RegionShape shape, char
 { return {id<RegionId>(suffix), frame, pixels, RegionPrimitive{frame, pixels, std::move(shape)}, {}}; }
 
 struct Fixture {
-    const ToolRegistry registry = take(ToolRegistry::create(visionpro::tools::vision::registrations()));
+    const ToolRegistry registry = take(ToolRegistry::create(std::array{
+        visionpro::tools::vision::threshold_registration(visionpro::tools::vision::threshold_descriptor())}));
     const ToolTypeId type = key<ToolTypeId>("visionpro.image.threshold");
 
     Binding choice(std::string_view name, std::string_view selected) const

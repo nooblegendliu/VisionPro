@@ -1,10 +1,12 @@
 # 第四阶段验收与交接
 
+本文记录 S4 的交付版本。使用当时的节点目录可复现下文命令，原样例现在位于 [S4 历史夹具](../tests/fixtures/historical-samples/s4)。
+
 2026-11-15 完成 S4.7 本轮验收。Windows x64 Release 沿用 OpenCV `4.14.0-pre`，适用回归 ON **97/97**、OFF **81/81**。固定方案在独立 CLI 进程中经保存从修订 1 升至 2，三条流程的结果、控制边和来源均通过对照。
 
 ## 固定方案与输入
 
-方案格式、视觉工具配置及 Blob Record Schema 均为版本 1。PNG 为 12×10 UInt8 Mono，共 86 字节。BMP 为 9×9 UInt8 BGR，共 306 字节。两者均为方案目录相对的 `PerInvocation` 外部图像，样例以 Gray8 读取。输入清单记录资源 UUID、精确像素规则、工作流 UUID、关键节点及固定期望。[样例方案](../samples/s4/solution.json) [输入清单](../samples/s4/inputs.json)
+方案格式、视觉工具配置及 Blob Record Schema 均为版本 1。PNG 为 12×10 UInt8 Mono，共 86 字节。BMP 为 9×9 UInt8 BGR，共 306 字节。两者均为方案目录相对的 `PerInvocation` 外部图像，样例以 Gray8 读取。输入清单记录资源 UUID、精确像素规则、工作流 UUID、关键节点及固定期望。[样例方案](../tests/fixtures/historical-samples/s4/solution.json) [输入清单](../tests/fixtures/historical-samples/s4/inputs.json)
 
 | 工作流 | UUID | 两轮实测 |
 |---|---|---|

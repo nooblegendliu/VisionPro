@@ -1,55 +1,47 @@
-#include "canvas_example.hpp"
+#include "node_ui_tests.hpp"
+#include "empty_solution.hpp"
 #include "control_scene.hpp"
 #include "editor_window.hpp"
 #include "workspace_toolbox.hpp"
 
-#include <simulation.hpp>
-
 #include <QtNodes/GraphicsView>
-#include <QtNodes/internal/NodeGraphicsObject.hpp>
 #include <QAction>
 #include <QAbstractButton>
 #include <QApplication>
-#include <QComboBox>
-#include <QDialogButtonBox>
-#include <QFile>
 #include <QInputDialog>
-#include <QJsonDocument>
-#include <QJsonObject>
-#include <QLabel>
 #include <QLineEdit>
-#include <QListWidget>
-#include <QProcess>
-#include <QPushButton>
-#include <QScopeGuard>
-#include <QTemporaryDir>
 #include <QTest>
 #include <QToolButton>
 #include <QMimeData>
 #include <QTimer>
-#include <QUndoStack>
 
-#include <algorithm>
 #include <stdexcept>
+#include "production_tool_catalog.hpp"
 
+#include "canvas_fixture.hpp"
+#include <simulation.hpp>
+#include <QtNodes/internal/NodeGraphicsObject.hpp>
+#include <QComboBox>
+#include <QDialogButtonBox>
+#include <QFile>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QLabel>
+#include <QListWidget>
+#include <QPushButton>
+#include <QScopeGuard>
+#include <QUndoStack>
+#include <algorithm>
+#include <QProcess>
 namespace visionpro::ui {
 namespace {
 using namespace core;
-using namespace infrastructure;
 using namespace workflow;
-namespace fs = std::filesystem;
 
 template<class T> T take(Result<T> result)
 {
     if (const auto* failure = std::get_if<Diagnostic>(&result)) { throw std::runtime_error(failure->message); }
     return std::get<T>(std::move(result));
-}
-
-ToolRegistry registry()
-{
-    auto registrations = tools::simulation_registrations();
-    for (auto& tool : registrations) { tool.descriptor.catalog.maturity = ToolMaturity::Demo; }
-    return take(ToolRegistry::create(registrations));
 }
 
 ControlScene& scene(EditorWindow& window)
@@ -58,10 +50,18 @@ ControlScene& scene(EditorWindow& window)
     return *qobject_cast<ControlScene*>(view->scene());
 }
 
-ControlGraphModel& model(EditorWindow& window) { return static_cast<ControlGraphModel&>(scene(window).graphModel()); }
-
 QAction& action(EditorWindow& window, const char* object_name)
 { return *window.findChild<QAction*>(QString::fromLatin1(object_name)); }
+
+using namespace infrastructure;
+namespace fs = std::filesystem;
+
+ToolRegistry canvas_registry()
+{
+    return take(ToolRegistry::create(tools::simulation_registrations()));
+}
+
+ControlGraphModel& model(EditorWindow& window) { return static_cast<ControlGraphModel&>(scene(window).graphModel()); }
 
 QString path_text(const fs::path& path) { return QString::fromStdWString(path.native()); }
 
@@ -80,29 +80,13 @@ void write_manifest(const fs::path& directory, const QByteArray& bytes)
         throw std::runtime_error("Could not write the test manifest.");
     }
 }
+} // namespace
 
-class EditorTests final : public QObject {
-    Q_OBJECT
-
-private Q_SLOTS:
-    void toolbox_search_add_and_compact_view();
-    void keyboard_connects_steps_and_undoes();
-    void drag_icon_onto_canvas();
-    void canvas_remembers_workflow_and_group_views();
-    void saves_explicitly_arranged_positions();
-    void canvas_zoom_controls_stay_visible_when_scrolling();
-    void new_document_creates_empty_workflow();
-    void workflow_and_clipboard_share_history();
-    void locates_cross_scope_link();
-    void file_operations_use_the_editor_draft();
-    void imports_reusable_subgraphs_as_undoable_edits();
-    void saved_canvas_runs_in_cli_process();
-};
-
-void EditorTests::canvas_zoom_controls_stay_visible_when_scrolling()
+void NodeUiTests::canvas_zoom_controls_stay_visible_when_scrolling()
 {
-    const auto initial = canvas_example();
-    EditorWindow window(initial, registry());
+    const auto initial = take(make_empty_solution("Editor test"));
+    const auto registry = take(app::make_production_tool_registry());
+    EditorWindow window(initial, registry);
     window.show();
     QVERIFY(QTest::qWaitForWindowExposed(&window));
     auto* canvas = window.findChild<QtNodes::GraphicsView*>(QStringLiteral("workflowCanvas"));
@@ -116,15 +100,13 @@ void EditorTests::canvas_zoom_controls_stay_visible_when_scrolling()
         QCOMPARE(viewport.bottomRight() - controls.bottomRight(), QPoint(8, 8));
         QCOMPARE(window.childAt(zoom_in->mapTo(&window, zoom_in->rect().center())), zoom_in);
     };
-    const auto& entries = initial.workflows.front().entries;
-    const auto* entry = scene(window).nodeGraphicsObject(model(window).canvas_id(entries.front()));
     for (const QSize size : {QSize(1280, 720), QSize(1440, 800)}) {
         window.resize(size);
         QApplication::processEvents();
         verify_corner();
         canvas->centerOn(1100, 800);
         verify_corner();
-        canvas->ensureVisible(entry);
+        canvas->centerOn(0, 0);
         verify_corner();
         const qreal before = canvas->getScale();
         QTest::mouseClick(zoom_in, Qt::LeftButton);
@@ -133,62 +115,11 @@ void EditorTests::canvas_zoom_controls_stay_visible_when_scrolling()
     }
 }
 
-void EditorTests::canvas_remembers_workflow_and_group_views()
+void NodeUiTests::toolbox_search_add_and_compact_view()
 {
-    const auto initial = canvas_example();
-    const auto& original = initial.workflows.front();
-    const auto group = original.containment.front().parent;
-    EditorWindow window(initial, registry());
-    window.show();
-    QVERIFY(QTest::qWaitForWindowExposed(&window));
-    auto* canvas = window.findChild<QtNodes::GraphicsView*>(QStringLiteral("workflowCanvas"));
-    auto* fit = window.findChild<QToolButton*>(QStringLiteral("canvasFitAll"));
-    auto* actual = window.findChild<QToolButton*>(QStringLiteral("canvasActualSize"));
-    auto* plus = window.findChild<QToolButton*>(QStringLiteral("canvasZoomIn"));
-    auto* percent = window.findChild<QLabel*>(QStringLiteral("canvasZoomPercent"));
-    QVERIFY(canvas && fit && actual && plus && percent);
-    const auto center = [&] { return canvas->mapToScene(canvas->viewport()->rect().center()); };
-    QCOMPARE(canvas->getScale(), 1.0);
-    const auto* first = scene(window).nodeGraphicsObject(model(window).canvas_id(original.entries.front()));
-    QVERIFY(canvas->mapToScene(canvas->viewport()->rect()).boundingRect().contains(first->sceneBoundingRect()));
-    fit->click();
-    const qreal overview = canvas->getScale();
-    QVERIFY(overview < 1.0);
-    QVERIFY(canvas->mapToScene(canvas->viewport()->rect()).boundingRect().contains(scene(window).itemsBoundingRect()));
-    QCOMPARE(percent->text(), QStringLiteral("%1%").arg(qRound(100 * overview)));
-    actual->click();
-    plus->click();
-    QCOMPARE(percent->text(), QStringLiteral("120%"));
-    canvas->centerOn(750, 120);
-    const QPointF root_center = center();
-
-    QVERIFY(scene(window).open_group(model(window).canvas_id(group)));
-    QCOMPARE(canvas->getScale(), 1.0);
-    canvas->scaleDown();
-    const qreal group_zoom = canvas->getScale();
-    QCOMPARE(percent->text(), QStringLiteral("%1%").arg(qRound(100 * group_zoom)));
-    canvas->centerOn(125, 250);
-    const QPointF group_center = center();
-    QVERIFY(scene(window).parent_scope());
-    QCOMPARE(percent->text(), QStringLiteral("120%"));
-    QVERIFY(QLineF(root_center, center()).length() <= 2.0);
-    QVERIFY(scene(window).add_workflow("Second workflow"));
-    QCOMPARE(canvas->getScale(), 1.0);
-    QVERIFY(scene(window).select_workflow(original.id));
-    QCOMPARE(percent->text(), QStringLiteral("120%"));
-    QVERIFY(QLineF(root_center, center()).length() <= 2.0);
-    QVERIFY(scene(window).open_group(model(window).canvas_id(group)));
-    QCOMPARE(canvas->getScale(), group_zoom);
-    QVERIFY(QLineF(group_center, center()).length() <= 2.0);
-    window.hide();
-    window.show();
-    QCOMPARE(canvas->getScale(), group_zoom);
-}
-
-void EditorTests::toolbox_search_add_and_compact_view()
-{
-    const auto initial = canvas_example();
-    EditorWindow window(initial, registry());
+    const auto initial = take(make_empty_solution("Editor test"));
+    const auto registry = take(app::make_production_tool_registry());
+    EditorWindow window(initial, registry);
     window.show();
     QVERIFY(QTest::qWaitForWindowExposed(&window));
     auto* search = window.findChild<QLineEdit*>(QStringLiteral("toolSearch"));
@@ -197,7 +128,7 @@ void EditorTests::toolbox_search_add_and_compact_view()
     auto* drawer = window.findChild<QWidget*>(QStringLiteral("toolDrawer"));
     QVERIFY(search && toolbox && toggle && drawer);
     QVERIFY(drawer->isHidden() && toolbox->isVisible());
-    search->setText(QStringLiteral("visionpro.sim.add"));
+    search->setText(QStringLiteral("visionpro.logic.format"));
     const auto buttons = toolbox->findChildren<QAbstractButton*>();
     const auto visible = [&buttons] {
         QList<QAbstractButton*> matches;
@@ -206,8 +137,6 @@ void EditorTests::toolbox_search_add_and_compact_view()
         }
         return matches;
     };
-    QVERIFY(visible().isEmpty());
-    action(window, "showDeveloperTools").setChecked(true);
     QCOMPARE(visible().size(), 1);
     auto* adder = visible().front();
     QCOMPARE(adder->property("toolType").toString(), search->text());
@@ -224,21 +153,10 @@ void EditorTests::toolbox_search_add_and_compact_view()
     const auto count = initial.workflows.front().nodes.size();
     QTest::mouseClick(adder, Qt::LeftButton);
     QCOMPARE(toolbox->selected_type(), search->text());
-    auto* catalog_view = window.findChild<QComboBox*>(QStringLiteral("toolCatalogView"));
-    QVERIFY(catalog_view);
-    catalog_view->setCurrentText(QStringLiteral("标准"));
-    QVERIFY(!action(window, "showDeveloperTools").isChecked() && visible().isEmpty());
-    QVERIFY(toolbox->selected_type().isEmpty() && !action(window, "addTool").isEnabled());
-    payload.setData(format, search->text().toUtf8());
-    QVERIFY(!toolbox->accepts_drag(adder, &payload));
-    action(window, "addTool").trigger();
-    QCOMPARE(window.draft().workflows.front().nodes.size(), count);
-    catalog_view->setCurrentText(QStringLiteral("开发"));
-    QVERIFY(action(window, "showDeveloperTools").isChecked() && toolbox->selected_type().isEmpty());
     QTest::mouseDClick(adder, Qt::LeftButton);
     QTRY_COMPARE(window.draft().workflows.front().nodes.size(), count + 1);
     QCOMPARE(std::get<ToolConfiguration>(window.draft().workflows.front().nodes.back().configuration).type.text(),
-        std::string_view("visionpro.sim.add"));
+        std::string_view("visionpro.logic.format"));
     action(window, "undoDraft").trigger();
     QCOMPARE(window.draft().workflows.front().nodes.size(), count);
     search->setText(QStringLiteral("no-tool-matches-this"));
@@ -270,17 +188,50 @@ void EditorTests::toolbox_search_add_and_compact_view()
     QVERIFY(drawer->isHidden() && toggle->isVisible());
 }
 
-void EditorTests::keyboard_connects_steps_and_undoes()
+void NodeUiTests::new_document_creates_empty_workflow()
 {
-    auto initial = canvas_example();
+    const auto initial = take(make_empty_solution("Editor test"));
+    const auto registry = take(app::make_production_tool_registry());
+    EditorWindow window(initial, registry);
+    window.show();
+    QTimer enter_name;
+    bool entered = false;
+    connect(&enter_name, &QTimer::timeout, &window, [&] {
+        if (auto* dialog = qobject_cast<QInputDialog*>(QApplication::activeModalWidget())) {
+            entered = true;
+            dialog->setTextValue(QStringLiteral("New workflow document"));
+            dialog->accept();
+        }
+    });
+    QTimer finish;
+    finish.setSingleShot(true);
+    connect(&finish, &QTimer::timeout, &window, [] {
+        if (auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget())) { dialog->reject(); }
+    });
+    enter_name.start(10);
+    finish.start(4000);
+    action(window, "newSolution").trigger();
+    enter_name.stop();
+    QVERIFY(entered);
+    QVERIFY(window.draft().id != initial.id);
+    QCOMPARE(QString::fromStdString(window.draft().name), QStringLiteral("New workflow document"));
+    QCOMPARE(window.draft().workflows.size(), std::size_t{1});
+    QVERIFY(window.draft().workflows.front().nodes.empty());
+    QVERIFY(scene(window).add_tool(registry.descriptors().front().id, QPointF(20, 20)));
+    QCOMPARE(window.draft().workflows.front().nodes.size(), std::size_t{1});
+    QVERIFY(window.isWindowModified());
+}
+
+void NodeUiTests::keyboard_connects_steps_and_undoes()
+{
+    auto initial = canvas_fixture();
     auto& flow = initial.workflows.front();
     flow.nodes.clear();
     flow.control_links.clear();
     flow.containment.clear();
     flow.entries.clear();
     initial.layouts.clear();
-    EditorWindow window(std::move(initial), registry());
-    action(window, "showDeveloperTools").setChecked(true);
+    EditorWindow window(std::move(initial), canvas_registry());
     window.show();
     window.activateWindow();
     QVERIFY(QTest::qWaitForWindowActive(&window));
@@ -385,13 +336,12 @@ void EditorTests::keyboard_connects_steps_and_undoes()
     QVERIFY(links().empty());
 }
 
-void EditorTests::drag_icon_onto_canvas()
+void NodeUiTests::drag_icon_onto_canvas()
 {
-    const auto original = canvas_example();
-    EditorWindow window(original, registry());
-    action(window, "showDeveloperTools").setChecked(true);
+    const auto original = take(make_empty_solution("Drag"));
+    EditorWindow window(original, take(app::make_production_tool_registry()));
     window.show();
-    const auto tool_id = QStringLiteral("visionpro.sim.add");
+    const auto tool_id = QStringLiteral("visionpro.logic.format");
     auto* search = window.findChild<QLineEdit*>(QStringLiteral("toolSearch"));
     auto* toolbox = window.findChild<WorkspaceToolbox*>();
     auto* canvas = dynamic_cast<WorkflowCanvas*>(window.findChild<QtNodes::GraphicsView*>(QStringLiteral("workflowCanvas")));
@@ -405,7 +355,7 @@ void EditorTests::drag_icon_onto_canvas()
     const auto expected_position = canvas->mapToScene(target);
     QMimeData data;
     const auto format = QStringLiteral("application/x-visionpro-tool-type");
-    data.setData(format, QByteArray("visionpro.sim.select"));
+    data.setData(format, QByteArray("visionpro.logic.branch"));
     QVERIFY(!canvas->drop_tool(*tile, &data, target));
     QCOMPARE(window.draft().workflows.front().nodes.size(), original.workflows.front().nodes.size());
     const QPoint global_target = canvas->viewport()->mapToGlobal(target);
@@ -422,17 +372,69 @@ void EditorTests::drag_icon_onto_canvas()
     QApplication::sendEvent(*tile, &release);
     QCOMPARE(window.draft().workflows.front().nodes.size(), original.workflows.front().nodes.size() + 1);
     const auto& node = window.draft().workflows.front().nodes.back();
-    QCOMPARE(std::get<ToolConfiguration>(node.configuration).type.text(), std::string_view("visionpro.sim.add"));
+    QCOMPARE(std::get<ToolConfiguration>(node.configuration).type.text(), std::string_view("visionpro.logic.format"));
     const auto& placement = window.draft().layouts.front().nodes.back();
     QCOMPARE(placement.node, node.id);
     QCOMPARE(QPointF(placement.x, placement.y), expected_position);
 }
 
-void EditorTests::saves_explicitly_arranged_positions()
+void NodeUiTests::canvas_remembers_workflow_and_group_views()
+{
+    const auto initial = canvas_fixture();
+    const auto& original = initial.workflows.front();
+    const auto group = original.containment.front().parent;
+    EditorWindow window(initial, canvas_registry());
+    window.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&window));
+    auto* canvas = window.findChild<QtNodes::GraphicsView*>(QStringLiteral("workflowCanvas"));
+    auto* fit = window.findChild<QToolButton*>(QStringLiteral("canvasFitAll"));
+    auto* actual = window.findChild<QToolButton*>(QStringLiteral("canvasActualSize"));
+    auto* plus = window.findChild<QToolButton*>(QStringLiteral("canvasZoomIn"));
+    auto* percent = window.findChild<QLabel*>(QStringLiteral("canvasZoomPercent"));
+    QVERIFY(canvas && fit && actual && plus && percent);
+    const auto center = [&] { return canvas->mapToScene(canvas->viewport()->rect().center()); };
+    QCOMPARE(canvas->getScale(), 1.0);
+    const auto* first = scene(window).nodeGraphicsObject(model(window).canvas_id(original.entries.front()));
+    QVERIFY(canvas->mapToScene(canvas->viewport()->rect()).boundingRect().contains(first->sceneBoundingRect()));
+    fit->click();
+    const qreal overview = canvas->getScale();
+    QVERIFY(overview < 1.0);
+    QVERIFY(canvas->mapToScene(canvas->viewport()->rect()).boundingRect().contains(scene(window).itemsBoundingRect()));
+    QCOMPARE(percent->text(), QStringLiteral("%1%").arg(qRound(100 * overview)));
+    actual->click();
+    plus->click();
+    QCOMPARE(percent->text(), QStringLiteral("120%"));
+    canvas->centerOn(750, 120);
+    const QPointF root_center = center();
+
+    QVERIFY(scene(window).open_group(model(window).canvas_id(group)));
+    QCOMPARE(canvas->getScale(), 1.0);
+    canvas->scaleDown();
+    const qreal group_zoom = canvas->getScale();
+    QCOMPARE(percent->text(), QStringLiteral("%1%").arg(qRound(100 * group_zoom)));
+    canvas->centerOn(125, 250);
+    const QPointF group_center = center();
+    QVERIFY(scene(window).parent_scope());
+    QCOMPARE(percent->text(), QStringLiteral("120%"));
+    QVERIFY(QLineF(root_center, center()).length() <= 2.0);
+    QVERIFY(scene(window).add_workflow("Second workflow"));
+    QCOMPARE(canvas->getScale(), 1.0);
+    QVERIFY(scene(window).select_workflow(original.id));
+    QCOMPARE(percent->text(), QStringLiteral("120%"));
+    QVERIFY(QLineF(root_center, center()).length() <= 2.0);
+    QVERIFY(scene(window).open_group(model(window).canvas_id(group)));
+    QCOMPARE(canvas->getScale(), group_zoom);
+    QVERIFY(QLineF(group_center, center()).length() <= 2.0);
+    window.hide();
+    window.show();
+    QCOMPARE(canvas->getScale(), group_zoom);
+}
+
+void NodeUiTests::saves_explicitly_arranged_positions()
 {
     QTemporaryDir scratch;
-    const auto catalog = registry();
-    EditorWindow window(canvas_example(), catalog);
+    const auto catalog = canvas_registry();
+    EditorWindow window(canvas_fixture(), catalog);
     action(window, "arrangeScope").trigger();
     QCOMPARE(scene(window).undoStack().count(), 1);
     const auto expected = window.draft().layouts;
@@ -451,15 +453,15 @@ void EditorTests::saves_explicitly_arranged_positions()
     QVERIFY(scene(reopened).undoStack().isClean());
 }
 
-void EditorTests::imports_reusable_subgraphs_as_undoable_edits()
+void NodeUiTests::imports_reusable_subgraphs_as_undoable_edits()
 {
     QTemporaryDir scratch;
     QVERIFY(scratch.isValid());
     const fs::path root(scratch.path().toStdWString());
-    const auto initial = canvas_example();
+    const auto initial = canvas_fixture();
     const auto& flow = initial.workflows.front();
     const auto original_group = flow.containment.front().parent;
-    const auto catalog = registry();
+    const auto catalog = canvas_registry();
     EditorWindow window(initial, catalog);
     window.show();
     const auto host = root / "host";
@@ -511,46 +513,13 @@ void EditorTests::imports_reusable_subgraphs_as_undoable_edits()
     QVERIFY(find_node(saved.solution().workflows.front(), first) && find_node(saved.solution().workflows.front(), second));
 }
 
-void EditorTests::new_document_creates_empty_workflow()
+void NodeUiTests::workflow_and_clipboard_share_history()
 {
-    const auto initial = canvas_example();
-    EditorWindow window(initial, registry());
-    window.show();
-    QTimer enter_name;
-    bool entered = false;
-    connect(&enter_name, &QTimer::timeout, &window, [&] {
-        if (auto* dialog = qobject_cast<QInputDialog*>(QApplication::activeModalWidget())) {
-            entered = true;
-            dialog->setTextValue(QStringLiteral("New workflow document"));
-            dialog->accept();
-        }
-    });
-    QTimer finish;
-    finish.setSingleShot(true);
-    connect(&finish, &QTimer::timeout, &window, [] {
-        if (auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget())) { dialog->reject(); }
-    });
-    enter_name.start(10);
-    finish.start(4000);
-    action(window, "newSolution").trigger();
-    enter_name.stop();
-    QVERIFY(entered);
-    QVERIFY(window.draft().id != initial.id);
-    QCOMPARE(QString::fromStdString(window.draft().name), QStringLiteral("New workflow document"));
-    QCOMPARE(window.draft().workflows.size(), std::size_t{1});
-    QVERIFY(window.draft().workflows.front().nodes.empty());
-    QVERIFY(scene(window).add_tool(registry().descriptors().front().id, QPointF(20, 20)));
-    QCOMPARE(window.draft().workflows.front().nodes.size(), std::size_t{1});
-    QVERIFY(window.isWindowModified());
-}
-
-void EditorTests::workflow_and_clipboard_share_history()
-{
-    const auto initial = canvas_example();
+    const auto initial = canvas_fixture();
     const auto& original = initial.workflows.front();
     const auto route = original.nodes[0].id;
     const auto left = original.nodes[1].id;
-    EditorWindow window(initial, registry());
+    EditorWindow window(initial, canvas_registry());
     window.show();
     QVERIFY(QTest::qWaitForWindowExposed(&window));
 
@@ -575,7 +544,7 @@ void EditorTests::workflow_and_clipboard_share_history()
     QCOMPARE(window.draft().workflows.size(), std::size_t{2});
     const auto new_flow = window.draft().workflows.back().id;
     QVERIFY(model(window).workflow_id() == new_flow);
-    QVERIFY(scene(window).add_tool(registry().descriptors().front().id, QPointF(30, 40)));
+    QVERIFY(scene(window).add_tool(canvas_registry().descriptors().front().id, QPointF(30, 40)));
     QCOMPARE(window.draft().workflows.back().nodes.size(), std::size_t{1});
     QVERIFY(scene(window).select_workflow(original.id));
     action(window, "undoDraft").trigger();
@@ -589,13 +558,13 @@ void EditorTests::workflow_and_clipboard_share_history()
     QVERIFY(find_node(window.draft().workflows.front(), copied_edge.target));
 }
 
-void EditorTests::locates_cross_scope_link()
+void NodeUiTests::locates_cross_scope_link()
 {
-    const auto initial = canvas_example();
+    const auto initial = canvas_fixture();
     const auto& original = initial.workflows.front();
     const auto moved_node = original.nodes[1].id;
     const auto group = original.nodes[5].id;
-    EditorWindow window(initial, registry());
+    EditorWindow window(initial, canvas_registry());
     window.show();
     QVERIFY(scene(window).edit_draft(QStringLiteral("Move node into Group"), [&](Solution& candidate) -> Result<std::monostate> {
         candidate.workflows.front().containment.push_back({group, moved_node});
@@ -621,7 +590,7 @@ void EditorTests::locates_cross_scope_link()
     QCOMPARE(window.draft().workflows.front().control_links.size(), original.control_links.size());
 }
 
-void EditorTests::file_operations_use_the_editor_draft()
+void NodeUiTests::file_operations_use_the_editor_draft()
 {
     QTemporaryDir scratch;
     QVERIFY(scratch.isValid());
@@ -629,9 +598,9 @@ void EditorTests::file_operations_use_the_editor_draft()
     const auto first = root / L"first";
     const auto other = root / L"other";
     const auto independent = root / L"independent";
-    const auto initial = canvas_example();
+    const auto initial = canvas_fixture();
     const auto flow_id = initial.workflows.front().id;
-    auto catalog = registry();
+    auto catalog = canvas_registry();
     EditorWindow window(initial, catalog);
     window.show();
 
@@ -691,21 +660,18 @@ void EditorTests::file_operations_use_the_editor_draft()
     QCOMPARE(read_manifest(future), serialized);
 }
 
-void EditorTests::saved_canvas_runs_in_cli_process()
+void NodeUiTests::saved_canvas_runs_in_cli_process()
 {
     QTemporaryDir scratch;
     QVERIFY(scratch.isValid());
     const fs::path directory(scratch.path().toStdWString());
-    auto configured = canvas_example();
-    auto& workflow = configured.workflows.front();
-    const auto id = workflow.id;
-    workflow.nodes.erase(workflow.nodes.begin() + 5, workflow.nodes.end());
-    workflow.control_links.erase(workflow.control_links.begin() + 6, workflow.control_links.end());
-    workflow.containment.clear();
-    auto& placements = configured.layouts.front().nodes;
-    placements.erase(placements.begin() + 5, placements.end());
-    EditorWindow window(std::move(configured), registry());
+    const auto registry = take(app::make_production_tool_registry());
+    const auto document = take(load_solution(fs::path(VISIONPRO_SAMPLES_DIRECTORY) / "blob-analysis", registry));
+    const auto id = document.solution().workflows.front().id;
+    EditorWindow window(document.solution(), registry);
     window.show();
+    window.open_document(fs::path(VISIONPRO_SAMPLES_DIRECTORY) / "blob-analysis");
+    QTRY_VERIFY(!window.file_busy());
     window.transfer_document(directory, SolutionTransfer::SaveAs);
     QTRY_VERIFY(!window.file_busy());
     QVERIFY(fs::exists(directory / solution_manifest_name));
@@ -719,8 +685,6 @@ void EditorTests::saved_canvas_runs_in_cli_process()
     QCOMPARE(QJsonDocument::fromJson(report).object().value(QStringLiteral("status")).toString(), QStringLiteral("Succeeded"));
 }
 
-} // namespace
 } // namespace visionpro::ui
 
-QTEST_MAIN(visionpro::ui::EditorTests)
-#include "editor_tests.moc"
+QTEST_MAIN(visionpro::ui::NodeUiTests)

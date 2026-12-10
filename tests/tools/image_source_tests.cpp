@@ -398,6 +398,7 @@ void camera() {
             take(camera_device_config("SIM-001", 2, CameraAcquisitionSettings{CameraMode::Software, 1200ms}))}});
     f.node.resources.push_back({key<SchemaId>("camera"),{device,ResourceKind::Device,{}}});
     f.set("control_exposure", ConfigValue::boolean(true)); f.set("exposure_us", take(ConfigValue::real(2000)));
+    const auto before = simulated_camera()->connection_counts();
     auto session = f.activate();
     const auto capture = f.run(*session);
     // A legacy per-node hardware trigger would time out without a pulse.
@@ -466,6 +467,12 @@ void camera() {
     check(*output(recovered,"acquire_failures").as_int64() == 1
         && *output(recovered,"sn").as_int64() == *output(capture,"sn").as_int64() + 1,
         "The next physical frame reports the intervening failure without consuming an image SN");
+    const auto after = simulated_camera()->connection_counts();
+    check(after.opens == before.opens + 1 && after.closes == before.closes,
+        "Delivered frames and recovery from a single timeout must not open or close the active source's camera");
+    session.reset();
+    check(simulated_camera()->connection_counts().closes == before.closes + 1,
+        "The active source's session must close its physical camera exactly once on exit");
 }
 #ifdef VISIONPRO_WITH_OPENCV
 struct Files {

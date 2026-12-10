@@ -151,7 +151,7 @@ SDK 指宿主程序提供图像，是独立于 MVS 相机驱动的第三种来�
 3. **工具发现与预览。** 工具箱、搜索、菜单、CLI 帮助和新保存的方案统一指向新工具。将现有按旧 ID 分支的设计态图像预览、相机编辑、单节点输入提示改为按来源能力工作。统一节点始终注册；未启用 OpenCV 或 MVS 时按实际后端报告能力，保持现有可用的模拟相机与触发帧路径。
 4. **保存。** 配置保存类型、来源参数、结构化绑定、资源引用、初值和运行策略。方案存图使用既有托管资源事务，先写不可变资源再换方案清单；失败可继续打开原方案。窗口布局走用户设置。CLI 实现同一来源规则，可无需桌面窗口执行与查看结果。
 
-节点成熟度和旧采集类型的迁移边界见[目录验收](../acceptance/node-design-foundation.md)。相关现有实现见[工具注册](../../source/app/tool_catalog.cpp)、[读图描述符](../../source/tools/vision/vision_tools.cpp)、[相机工具](../../source/tools/camera_tools.cpp)、[帧触发](../../source/infrastructure/camera_trigger.cpp)、[资源模型](../../include/visionpro/core/resource.hpp)、[方案加载](../../source/infrastructure/solution_file.cpp)及[子图导入](../../source/infrastructure/subgraph_package.cpp)。
+节点成熟度和旧采集类型的迁移边界见[目录验收](../acceptance/node-design-foundation.md)。相关现有实现见[工具注册](../../source/app/production_tool_catalog.cpp)、[读图描述符](../../source/tools/image_source_model.cpp)、[相机工具](../../source/tools/image_source.cpp)、[帧触发](../../source/infrastructure/camera_trigger.cpp)、[资源模型](../../include/visionpro/core/resource.hpp)、[方案加载](../../source/infrastructure/solution_file.cpp)及[子图导入](../../source/infrastructure/subgraph_package.cpp)。
 
 ## 7. 验收用例
 

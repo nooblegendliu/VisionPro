@@ -3,7 +3,6 @@
 #include <visionpro/core/schema_id_factory.hpp>
 #include <visionpro/infrastructure/file_resources.hpp>
 #include <visionpro/workflow/trigger_control.hpp>
-#include "logic_tools.hpp"
 
 #include <algorithm>
 #include <array>
@@ -148,7 +147,7 @@ ToolDescriptor descriptor(std::string_view name)
 ToolRegistry catalog(const std::shared_ptr<Gates>& gates)
 {
     const auto factory = std::make_shared<Factory>(gates);
-    auto registrations = visionpro::tools::logic_registrations();
+    std::vector<ToolRegistration> registrations;
     const auto add = [&](ToolDescriptor desc) {
         registrations.push_back({desc, {desc.schema.id, 1, 1, {}}, factory});
     };
@@ -404,14 +403,7 @@ void reentrant_state()
     Fixture f;
     auto local = flow("per_run"), shared = flow("session"), other = flow("sync");
     local.admission = shared.admission = {2, 0, AdmissionOverflow::Reject};
-    auto accumulator = flow("sync");
-    const auto& builtin = *f.registry.find_descriptor(key<ToolTypeId>("visionpro.calc.int64_accumulate"));
-    const auto& mode = *std::ranges::find(builtin.parameters, key<ParameterId>("mode"), &ParameterDescriptor::id);
-    auto& node = accumulator.nodes.front();
-    node.configuration = ToolConfiguration{builtin.id, builtin.config_version};
-    node.bindings = {{key<InputId>("value"), {ScopedInputReference{accumulator.id, {}, key<InputId>("delta"), {}}}},
-        {mode.id, {take(ConfigValue::enumeration(mode.type, key<EnumMemberId>("Session")))}}};
-    const auto snapshot = take(f.session->activate(solution({local, shared, other, accumulator})));
+    const auto snapshot = take(f.session->activate(solution({local, shared, other})));
     f.gates->hold(1);
     f.gates->hold(2);
     const auto first = accepted(f.submit(snapshot, local.id, 1, 10));
@@ -438,9 +430,6 @@ void reentrant_state()
     check(number(output(accepted(f.submit(snapshot, other.id, 5)))) == 6 && !f.gates->entered(4), "Only contenders for the shared state cell may wait.");
     f.gates->release(3);
     check(number(output(increment)) == 1 && number(output(again)) == 2, "Serializing read-modify-write across reentry must preserve both increments.");
-    check(number(output(accepted(f.submit(snapshot, accumulator.id, 6)))) == 1
-        && number(output(accepted(f.submit(snapshot, accumulator.id, 7)))) == 2,
-        "The production session accumulator must preserve its accepted value between serial runs.");
 }
 
 struct Scratch {

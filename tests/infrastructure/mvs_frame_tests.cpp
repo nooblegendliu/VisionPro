@@ -70,6 +70,28 @@ void frame_copy()
         "A declared frame length requires a valid pixel buffer.");
 }
 
+void bayer_color_patch()
+{
+    const auto source=take(IdFactory::generate<ResourceId>());
+    const auto coordinates=take(SchemaIdFactory::parse<CoordinateSystemId>("camera"));
+    CameraCaptureRequest request{source,coordinates,CameraMode::Continuous,std::chrono::milliseconds{50}};
+    // The conversion API requires a handle, not an opened physical device.
+    check(MV_CC_Initialize()==MV_OK,"MVS initialize failed.");
+    struct RuntimeCleanup { ~RuntimeCleanup(){ MV_CC_Finalize(); } } runtime;
+    MV_CC_DEVICE_INFO info{};info.nTLayerType=MV_GIGE_DEVICE;info.SpecialInfo.stGigEInfo.nCurrentIp=0x7f000001;
+    void* h{};check(MV_CC_CreateHandle(&h,&info)==MV_OK,"Offline pixel converter handle unavailable.");
+    struct HandleCleanup {void* h;~HandleCleanup(){MV_CC_DestroyHandle(h);}} cleanup{h};
+    std::vector<unsigned char> raw(32*32);
+    for(unsigned y=0;y<32;++y)for(unsigned x=0;x<32;++x)raw[y*32+x]=!(x%2) && !(y%2)?180:x%2 && y%2?20:80;
+    MV_FRAME_OUT frame{};frame.pBufAddr=raw.data();frame.stFrameInfo.nWidth=frame.stFrameInfo.nHeight=32;
+    frame.stFrameInfo.nFrameLen=static_cast<unsigned>(raw.size());frame.stFrameInfo.enPixelType=PixelType_Gvsp_BayerRG8;
+    for(auto q:{BayerQuality::Quick,BayerQuality::Balance,BayerQuality::Optimal,BayerQuality::OptimalPlus}){
+        auto cap=take(mvs_detail::convert_frame(h,q,request,frame,{}));auto pixels=cap.image.image.copy_pixels();const auto i=(16*32+16)*3;
+        check(cap.image.image.width()==32 && cap.image.image.height()==32 && cap.image.image.format().order==ChannelOrder::BGR &&
+            std::abs(int(pixels[i])-20)<=2 && std::abs(int(pixels[i+1])-80)<=2 && std::abs(int(pixels[i+2])-180)<=2,
+            "Bayer colour patch differs from the BGR channels.");
+    }
+}
 void vendor_diagnostics()
 {
     const auto known = mvs_detail::sdk_error(ErrorCode::SourceTimedOut, "MV_CC_GetImageBuffer", static_cast<int>(MV_E_NODATA));
@@ -83,6 +105,6 @@ void vendor_diagnostics()
 }
 int main()
 {
-    try { frame_copy(); vendor_diagnostics(); }
+    try { frame_copy(); bayer_color_patch(); vendor_diagnostics(); }
     catch (const std::exception& failure) { std::cerr << failure.what() << '\n'; return 1; }
 }

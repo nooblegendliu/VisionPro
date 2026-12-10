@@ -121,6 +121,26 @@ Result<DataValue> tcp_payload(const DataValue& value, bool hex)
 
 core::Result<PreparedSend> prepare_send(const Configuration& settings, std::span<const FixedToolInput> inputs)
 {
+    if (settings.named_pattern) {
+        const auto& pattern = *settings.named_pattern;
+        PreparedSend result;
+        const auto lookup = [&](const InputId& id) -> const DataValue* {
+            auto it = std::ranges::find(inputs,id,&FixedToolInput::id);
+            return it == inputs.end() ? nullptr : it->value.optional_value();
+        };
+        if (settings.device_mode == DeviceMode::ModbusSingleRegister) {
+            const auto* value = lookup(pattern.fields.front().id);
+            if (!value || value->type()!=pattern.fields.front().type) return error(ErrorCode::InputUnavailable,"PLC 发送参数缺失或类型不符。");
+
+            result.message=*value;
+        } else {
+            auto rendered = render_send_pattern(pattern,lookup);
+            if (auto* issue = std::get_if<Diagnostic>(&rendered)) return *issue;
+            const auto& bytes = std::get<std::string>(rendered);
+            result.message = DataValue::binary(std::vector<std::uint8_t>(bytes.begin(),bytes.end()));
+        }
+        return result;
+    }
     if (auto checked = validate_configuration(settings); auto* issue = std::get_if<Diagnostic>(&checked)) { return *issue; }
     PreparedSend prepared;
     std::map<InputId, const DataValue*> resolved;

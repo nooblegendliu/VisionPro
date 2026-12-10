@@ -61,7 +61,7 @@ def exercise(cli, root):
         assert len({r["run"] for r in reports}) == 3
         check(first, 1, "pass")
         check(second, 0, "review")
-        assert outputs(first, ok)["passed"] is True
+        assert outputs(first, ok)["result_text"] == "OK"
         archived = outputs(second, review)
         image = Path(archived["rendered_path"]) / archived["rendered_name"]
         assert image.parent.samefile(root / "results/review") and image.read_bytes().startswith(b"\x89PNG")
@@ -77,23 +77,26 @@ def exercise(cli, root):
         flags, appearance, dimension, total = model["workflows"][1]["nodes"]
         reports = command("replay", "--solution", manifest, "--sequence", root / "bit-runs.json")["runs"]
         expected = [
-            (0, [], "", [None, None, None]),
-            (1, ["appearance"], "外观复核", [1, None, 1]),
-            (4, ["dimension"], "尺寸复核", [None, 1, 2]),
-            (5, ["appearance", "dimension"], "外观复核、尺寸复核", [2, 2, 3]),
+            (0, [], "", None),
+            (1, ["appearance"], "外观复核", "A=外观复核"),
+            (4, ["dimension"], "尺寸复核", "B=尺寸复核"),
+            (5, ["appearance", "dimension"], "外观复核、尺寸复核", "A=外观复核;B=尺寸复核"),
         ]
         assert len(reports) == len(expected)
-        for report, (number, selected, text, counts) in zip(reports, expected):
+        for report, (number, selected, text, merged_text) in zip(reports, expected):
             assert record(report, flags)["selected_outputs"] == selected
             data = outputs(report, flags)
             assert (int(data["transfer_flag"]), data["branch_route"]) == (number, text)
-            for n, count in zip((appearance, dimension, total), counts):
-                if count is None:
-                    assert record(report, n)["status"] == "Skipped" and not outputs(report, n)
+            for route, node in (("appearance", appearance), ("dimension", dimension)):
+                if route in selected:
+                    assert record(report, node)["status"] == "Succeeded" and report["call_order"].count(node["id"]) == 1
                 else:
-                    assert report["call_order"].count(n["id"]) == 1 and int(outputs(report, n)["value"]) == count
+                    assert record(report, node)["status"] == "Skipped" and not outputs(report, node)
             if selected:
-                assert report["call_order"][-1] == total["id"]
+                assert report["call_order"].count(total["id"]) == 1 and report["call_order"][-1] == total["id"]
+                assert outputs(report, total)["text"] == merged_text
+            else:
+                assert record(report, total)["status"] == "Skipped" and not outputs(report, total)
 
     replay()
     replay_bits()
@@ -107,20 +110,16 @@ def exercise(cli, root):
     replay()
     replay_bits()
 
-    # Two selected outlets feed the same counter. The join consumes the actual output of each postprocessor.
+    # Both active outlets can reach the same formatting node. It and the merge run once.
     shared = {"id": identifier(), "source": flags["id"], "output": "appearance", "target": dimension["id"]}
     bit_flow["control_links"].append(shared)
-    counter_config, counter_bindings = total["configuration"], total["bindings"]
-    total["configuration"] = {"kind": "tool", "type": "visionpro.calc.int64", "config_version": 1}
-    total["bindings"] = [subscribe(bit_flow["id"], appearance["id"], "value", "left"),
-                         subscribe(bit_flow["id"], dimension["id"], "value", "right")]
     write()
     merged = command("run", "--solution", manifest, "--workflow", bit_flow["id"], "--input", "flags=5")
-    assert merged["call_order"].count(dimension["id"]) == 1 and int(outputs(merged, dimension)["value"]) == 1
+    assert merged["call_order"].count(dimension["id"]) == 1 and outputs(merged, dimension)["text"] == "尺寸复核"
     assert merged["call_order"].count(total["id"]) == 1 and merged["call_order"][-1] == total["id"]
-    assert int(outputs(merged, total)["value"]) == 2 and all(e["status"] == "Arrived" for e in merged["control_links"])
+    assert outputs(merged, total)["text"] == "A=外观复核;B=尺寸复核"
+    assert all(e["status"] == "Arrived" for e in merged["control_links"])
     bit_flow["control_links"].remove(shared)
-    total["configuration"], total["bindings"] = counter_config, counter_bindings
 
     branch_input = next(b for b in branch["bindings"] if b["target"]["id"] == "value")
     override = constant("value", 2)
@@ -135,7 +134,7 @@ def exercise(cli, root):
     field(routes[0], "value")["value"], field(routes[1], "value")["value"] = "0", "2"
     both = run()
     check(both, 5, "pass", "review")
-    assert outputs(both, ok)["passed"] is True
+    assert outputs(both, ok)["result_text"] == "OK"
     image = outputs(both, review)
     assert (Path(image["rendered_path"]) / image["rendered_name"]).is_file()
     field(routes[1], "value")["value"] = "64"
@@ -198,11 +197,12 @@ def exercise(cli, root):
     assert [r["call_order"].count(join["id"]) for r in reports] == [1, 1, 0]
 
     # If the join explicitly needs a value from the unselected side, it must diagnose the missing producer.
-    join["configuration"]["type"] = "visionpro.logic.condition"
-    join["bindings"] = [subscribe(flow["id"], ok["id"], "passed", "condition")]
+    join["configuration"] = copy.deepcopy(branch["configuration"])
+    join["bindings"] = copy.deepcopy(branch["bindings"])
+    set_fields(join, subscribe(flow["id"], ok["id"], "result_int", "value"))
     write()
     passed, absent = command("replay", "--solution", manifest, "--sequence", sequence, error="InputUnavailable")["runs"]
-    assert record(passed, join)["selected_outputs"] == ["true"]
+    assert record(passed, join)["selected_outputs"] == ["pass"]
     assert record(absent, join)["status"] == "Failed" and not record(absent, join)["selected_outputs"]
     flow["nodes"].remove(join)
     for link in incoming:

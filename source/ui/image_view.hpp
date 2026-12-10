@@ -45,9 +45,7 @@ public:
     enum class DrawingMode { Off, Rectangle, Vertex };
     explicit ImageView(QWidget* parent = nullptr);
 
-    [[nodiscard]] core::Result<std::monostate> set_image(const core::ImageHandle& image,
-        const QList<QRgb>& palette = {}, bool same_source = false);
-    [[nodiscard]] core::Result<std::monostate> recolor_labels(const QList<QRgb>& palette);
+    [[nodiscard]] core::Result<std::monostate> set_image(const core::ImageHandle& image, bool same_source = false);
     [[nodiscard]] core::Result<std::monostate> set_overlays(
         const std::optional<core::RegionDefinition>& effective_region,
         const std::optional<core::RasterMask>& member_mask,
@@ -125,7 +123,6 @@ private:
         bool operator==(const ViewGeometry&) const = default;
     };
     std::optional<ViewGeometry> geometry_;
-    QImage labels_;
     QGraphicsPixmapItem* image_item_;
     QGraphicsPixmapItem* mask_item_;
     std::vector<QGraphicsPixmapItem*> extra_masks_;

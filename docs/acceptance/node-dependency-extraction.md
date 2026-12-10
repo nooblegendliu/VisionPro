@@ -12,7 +12,7 @@
 | 混合视觉注册中的二值化描述符 | [threshold_model.cpp](../../source/tools/vision/threshold_model.cpp)，`visionpro_product_tools` | 两个目录调用同一描述符和工厂，保持 v3 和 Legacy 模式。输出图像仍为 v2。 |
 | 混合逻辑、采集、通信与视觉库中的正式实现 | [正式工具目标](../../source/tools/CMakeLists.txt) 及 [正式装配入口](../../source/app/production_tool_catalog.cpp) | 正式装配只收正式工厂。旧聚合继续复用正式函数，原应用目录仍保留实验与 Demo 节点。 |
 
-基线按 OpenCV 开关分别记录每个 `(ToolTypeId, maturity)`。改后的[目录对照测试](../../tests/app/tool_catalog_tests.cpp)逐项核对正式、实验和 Demo 集合，并交叉校验正式描述符、Schema 支持及代表性配置的实例创建。
+基线按 OpenCV 开关分别记录每个 `(ToolTypeId, maturity)`。改后的[目录对照测试](https://github.com/nooblegendliu/VisionPro/blob/d3d1ab2153f59d96343a15327b01f2d4dc7d6f89/tests/app/tool_catalog_tests.cpp)逐项核对正式、实验和 Demo 集合，并交叉校验正式描述符、Schema 支持及代表性配置的实例创建。
 
 | OpenCV | 正式 | 实验 | Demo | 完整目录 |
 |---|---:|---:|---:|---:|

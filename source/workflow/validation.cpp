@@ -1,3 +1,4 @@
+#include <visionpro/workflow/named_send.hpp>
 #include <visionpro/workflow/validation.hpp>
 #include <visionpro/workflow/threshold_migration.hpp>
 #include <visionpro/workflow/image_output_migration.hpp>
@@ -226,7 +227,11 @@ const ToolDescriptor* Validator::descriptor(const Node& node) const
     if (!it->second->specialize) { return it->second; }
     auto selected = specialized_.find(node.id);
     if (selected == specialized_.end()) {
-        selected = specialized_.emplace(node.id, specialize_tool(*it->second, node)).first;
+        if (tool->send_definition) {
+            auto projected=node;
+            (void)project_named_send(projected,solution_);
+            selected=specialized_.emplace(node.id,specialize_tool(*it->second,projected)).first;
+        } else selected = specialized_.emplace(node.id, specialize_tool(*it->second, node)).first;
     }
     return &selected->second;
 }
@@ -396,6 +401,18 @@ Result<std::vector<Diagnostic>> Validator::diagnose()
     if (auto shape = validate_global_invariants(solution_); const auto* failure = std::get_if<Diagnostic>(&shape)) { return *failure; }
     if (auto setup = initialize(); const auto* failure = std::get_if<Diagnostic>(&setup)) { return *failure; }
     std::vector<Diagnostic> diagnostics;
+    for (const auto& route : solution_.camera_trigger_routes) {
+        const auto shape = validate_camera_trigger_route_shape(solution_, route);
+        if (const auto* failure = std::get_if<Diagnostic>(&shape)) { diagnostics.push_back(*failure); }
+    }
+    for (const auto& rule : solution_.communication_signals) {
+        const auto shape = validate_communication_signal_shape(solution_, rule);
+        if (const auto* failure = std::get_if<Diagnostic>(&shape)) { diagnostics.push_back(*failure); }
+    }
+    for (const auto& rule : solution_.communication_events) {
+        const auto shape = validate_communication_event_shape(solution_, rule);
+        if (const auto* failure = std::get_if<Diagnostic>(&shape)) { diagnostics.push_back(*failure); }
+    }
     if (auto graph = validate_solution_graph(solution_); const auto* failure = std::get_if<Diagnostic>(&graph)) {
         diagnostics.push_back(*failure);
     }
@@ -1237,7 +1254,8 @@ auto validate_current_model(const Solution& solution, std::span<const core::Tool
     const bool threshold = supports_current_threshold(tools);
     const bool image_output = supports_current_image_output(tools);
     const auto needs_projection = [&](const Workflow& flow) { return std::ranges::any_of(flow.nodes, [&](const Node& node) {
-        return (threshold && is_legacy_threshold(node)) || uses_image_roi(node) ||
+        const auto* t = std::get_if<ToolConfiguration>(&node.configuration);
+        return (t && t->send_definition) || (threshold && is_legacy_threshold(node)) || uses_image_roi(node) ||
                (image_output && needs_image_output_migration(node));
     }); };
     if (!std::ranges::any_of(solution.workflows, needs_projection)) {
@@ -1252,6 +1270,8 @@ auto validate_current_model(const Solution& solution, std::span<const core::Tool
         auto converted = migrate_thresholds(candidate);
         if (auto* failure = std::get_if<core::Diagnostic>(&converted)) { return std::move(*failure); }
     }
+    auto sends = project_named_sends(candidate);
+    if (auto* e = std::get_if<core::Diagnostic>(&sends)) return *e;
     auto projected = project_image_rois(candidate);
     if (auto* failure = std::get_if<core::Diagnostic>(&projected)) { return std::move(*failure); }
     return validate(candidate);

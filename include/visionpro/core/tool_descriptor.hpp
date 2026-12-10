@@ -159,11 +159,6 @@ struct ToolMessageFilter {
     ParameterId expected;
     bool operator==(const ToolMessageFilter&) const = default;
 };
-enum class ToolMaturity { Production, Experimental, Legacy, Demo };
-enum class ToolCatalogView { Standard, Developer };
-struct ToolCatalogMetadata {
-    ToolMaturity maturity{ToolMaturity::Experimental};
-};
 struct ToolDescriptor {
     ToolTypeId id;
     std::string display_name;
@@ -190,8 +185,6 @@ struct ToolDescriptor {
     // An optional integer output exposes module completion to bindings on an error route.
     std::optional<OutputId> module_status_output{};
     bool uses_display_item_styles{};
-    // Product discovery metadata. It does not participate in the execution contract.
-    ToolCatalogMetadata catalog{};
     // Every successful control link or export from this tool must name a declared outlet.
     bool named_success_only{};
     // Ordered one-to-one contracts for heterogeneous shared targets.
@@ -201,11 +194,6 @@ struct ToolDescriptor {
     [[nodiscard]] const SharedTargetRequirement& shared_requirement(std::size_t index) const
     { return shared_target ? *shared_target : shared_target_specs.at(index); }
 };
-
-[[nodiscard]] constexpr bool is_tool_discoverable(ToolMaturity maturity, ToolCatalogView view) noexcept
-{
-    return view == ToolCatalogView::Developer || maturity == ToolMaturity::Production;
-}
 
 struct SchemaSupport {
     SchemaId id;

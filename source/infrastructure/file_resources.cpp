@@ -1,8 +1,14 @@
+#include <visionpro/infrastructure/device_migration.hpp>
+#include <visionpro/infrastructure/plc_address.hpp>
 #include "windows_path.hpp"
 #include <visionpro/infrastructure/file_resources.hpp>
 #include <visionpro/infrastructure/image_archive.hpp>
 #include <visionpro/infrastructure/camera.hpp>
 #include <visionpro/infrastructure/communication.hpp>
+#include <visionpro/infrastructure/communication_event_validation.hpp>
+#include <visionpro/infrastructure/communication_signal_validation.hpp>
+#include <visionpro/infrastructure/camera_trigger_route.hpp>
+#include <visionpro/infrastructure/solution_devices.hpp>
 #include <visionpro/workflow/execution_plan.hpp>
 
 #include "managed_cleanup.hpp"
@@ -502,7 +508,7 @@ Check probe(const ResourceDefinition& resource, const ResourcePaths& paths)
 struct Entry {
     ResourceDefinition definition;
     std::optional<Result<FileContents>> locked;
-    std::optional<Result<std::shared_ptr<CommunicationLease>>> communication{};
+    std::optional<Result<CommunicationEndpoint>> communication{};
 };
 
 using ResourceEntries = std::map<ResourceId, Entry>;
@@ -816,6 +822,8 @@ struct FileResourceProvider::Storage {
     std::vector<Diagnostic> diagnostics;
     std::shared_ptr<ImageArchive> archive;
     std::optional<ImageArchivePolicy> archive_policy;
+    std::vector<ResourceDefinition> device_definitions{};
+    std::vector<workflow::CommunicationSignalRule> signals{};
 };
 
 struct FileResourceLease::FilePin {
@@ -838,7 +846,24 @@ FileResourceLease::FileResourceLease(core::ResourceReference reference, fs::path
     }
 }
 
-FileResourceProvider::FileResourceProvider(std::shared_ptr<const Storage> storage) : storage_(std::move(storage)) {}
+FileResourceProvider::FileResourceProvider(std::shared_ptr<const Storage> storage, std::shared_ptr<SolutionDevices> devices, std::stop_token lifetime)
+    : lifetime_(lifetime), storage_(std::move(storage)), devices_(devices ? std::move(devices) : std::make_shared<SolutionDevices>()) {}
+
+std::shared_ptr<FileResourceProvider> FileResourceProvider::with_devices(std::shared_ptr<SolutionDevices> devices, std::stop_token lifetime) const
+{ return std::shared_ptr<FileResourceProvider>(new FileResourceProvider(storage_, std::move(devices), lifetime)); }
+
+std::shared_ptr<workflow::WorkflowActivitySink> FileResourceProvider::activity_sink() const noexcept
+{ return devices_->activity_sink(); }
+
+void FileResourceProvider::activate_devices(const workflow::ConfigSnapshot& snapshot)
+{
+    if (snapshot.solution().id == storage_->solution) {
+        devices_->activate(snapshot.identity(), snapshot.solution().resources, snapshot.solution().communication_signals,
+            lifetime_, storage_->paths.directory);
+    }
+}
+
+void FileResourceProvider::release_devices(SolutionSessionId session) { devices_->release(session); }
 
 Result<std::shared_ptr<const std::vector<std::byte>>> read_file_bytes(const fs::path& absolute_file, std::optional<std::string_view> digest)
 {
@@ -930,18 +955,23 @@ void configure_image_maintenance(const Solution& solution, const ResourcePaths& 
 
 Result<std::shared_ptr<FileResourceProvider>> FileResourceProvider::create(const Solution& solution,
     const std::optional<fs::path>& solution_directory, std::span<const NamedResourceRoot> roots,
-    std::shared_ptr<ImageArchivePool> archives)
+    std::shared_ptr<ImageArchivePool> archives, std::shared_ptr<SolutionDevices> devices,bool editing_draft)
 {
     const auto fail = [&](Diagnostic diagnostic) -> Result<std::shared_ptr<FileResourceProvider>> {
         diagnostic.location.solution = solution.id;
         return diagnostic;
     };
     try {
+        if(!editing_draft) {
+            auto valid=validate_device_design(solution);
+            if(auto* issue=std::get_if<Diagnostic>(&valid)) return fail(*issue);
+        }
         if (auto checked = validate_resource_catalog(solution.resources);
             const auto* invalid = std::get_if<Diagnostic>(&checked)) { return fail(*invalid); }
         auto paths = resource_paths(solution_directory, roots);
         if (auto* invalid = std::get_if<Diagnostic>(&paths)) { return fail(std::move(*invalid)); }
         auto storage = std::make_shared<Storage>(Storage{solution.id, std::get<ResourcePaths>(std::move(paths)), {}, {}, {}, solution.image_archive});
+        storage->signals = solution.communication_signals;
         std::optional<ArchivePackagePolicy> policy;
         if (solution.image_archive) {
             auto dir = absolute_path(solution.image_archive->directory, storage->paths, false);
@@ -955,12 +985,40 @@ Result<std::shared_ptr<FileResourceProvider>> FileResourceProvider::create(const
             failure.location.resource = resource;
             storage->diagnostics.push_back(std::move(failure));
         };
+        if (auto valid=validate_send_addresses(solution); auto* e=std::get_if<Diagnostic>(&valid)) {
+            if(!editing_draft) return fail(*e);
+            e->location.solution=solution.id;
+            storage->diagnostics.push_back(*e);
+        }
+        for (const auto& rule : solution.communication_events) {
+            const auto valid = validate_communication_event(solution, rule);
+            // The workflow validation already reports structural errors. Only add adapter-specific errors here.
+            if (const auto* d = std::get_if<Diagnostic>(&valid);
+                d && std::holds_alternative<std::monostate>(validate_communication_event_shape(solution, rule))) {
+                report(*d, rule.device);
+            }
+        }
+        for (const auto& rule : solution.communication_signals) {
+            const auto valid = validate_communication_signal(solution, rule);
+            if (const auto* d = std::get_if<Diagnostic>(&valid);
+                d && std::holds_alternative<std::monostate>(validate_communication_signal_shape(solution, rule))) {
+                report(*d, rule.device);
+            }
+        }
+        for (const auto& route : solution.camera_trigger_routes) {
+            const auto valid = validate_camera_trigger_route(solution, route);
+            if (const auto* d = std::get_if<Diagnostic>(&valid);
+                d && std::holds_alternative<std::monostate>(validate_camera_trigger_route_shape(solution, route))) {
+                report(*d, route.camera);
+            }
+        }
         for (const auto& resource : solution.resources) {
             auto& entry = storage->entries.emplace(resource.id, Entry{resource, {}}).first->second;
             if (resource.kind == ResourceKind::OutputPath && solution.image_archive) { continue; }
             const auto* device = std::get_if<DeviceResource>(&resource.location);
+            if (device) { storage->device_definitions.push_back(resource); }
             if (device && is_communication_adapter(device->adapter)) {
-                entry.communication = open_communication(resource);
+                entry.communication = communication_endpoint(resource);
                 if (const auto* failure = std::get_if<Diagnostic>(&*entry.communication)) { report(*failure, resource.id); }
                 continue;
             }
@@ -971,7 +1029,7 @@ Result<std::shared_ptr<FileResourceProvider>> FileResourceProvider::create(const
             } else if (auto checked = probe(resource, storage->paths);
                 const auto* invalid = std::get_if<Diagnostic>(&checked)) { report(*invalid, resource.id); }
         }
-        return std::shared_ptr<FileResourceProvider>(new FileResourceProvider(std::move(storage)));
+        return std::shared_ptr<FileResourceProvider>(new FileResourceProvider(std::move(storage), std::move(devices)));
     } catch (const fs::filesystem_error&) {
         return fail(error(ErrorCode::InvalidPath, "Could not interpret a filesystem path in the resource catalog."));
     } catch (...) {
@@ -1103,11 +1161,17 @@ Result<std::shared_ptr<const ResourceLease>> FileResourceProvider::acquire(
                 binding.resource, std::move(files), sequence->initial_index, std::move(digests)));
         }
         if (binding.resource.kind == ResourceKind::Device) {
+            const SnapshotIdentity identity{configuration.data().session, configuration.data().snapshot};
+            // A successfully admitted worker can start before the publishing host returns.
+            // Older pinned runs may borrow unchanged devices but cannot reactivate retired definitions.
+            devices_->activate(identity, storage_->device_definitions, storage_->signals, lifetime_);
             if (entry.communication) {
                 if (const auto* failure = std::get_if<Diagnostic>(&*entry.communication)) { return fail(*failure); }
-                return std::shared_ptr<const ResourceLease>(std::get<std::shared_ptr<CommunicationLease>>(*entry.communication));
+                auto lease = devices_->communication(entry.definition, identity);
+                if (auto* failure = std::get_if<Diagnostic>(&lease)) { return fail(*failure); }
+                return std::shared_ptr<const ResourceLease>(std::get<std::shared_ptr<const CommunicationLease>>(std::move(lease)));
             }
-            auto camera = open_camera(entry.definition);
+            auto camera = devices_->camera(entry.definition, identity);
             if (auto* failure = std::get_if<Diagnostic>(&camera)) { return fail(std::move(*failure)); }
             return std::shared_ptr<const ResourceLease>(std::get<std::shared_ptr<CameraLease>>(std::move(camera)));
         }

@@ -1,4 +1,6 @@
-#include "vision/vision_tools.hpp"
+#include "vision/threshold.hpp"
+#include "vision/blob_analysis_registration.hpp"
+#include <visionpro/workflow/threshold_migration.hpp>
 
 #include <visionpro/core/id_factory.hpp>
 #include <visionpro/core/runtime_id_factory.hpp>
@@ -147,13 +149,10 @@ private:
 
 ToolRegistry real_registry(const std::shared_ptr<ThresholdGate>& gate)
 {
-    auto registrations = visionpro::tools::vision::registrations();
-    const auto threshold = std::ranges::find_if(registrations, [](const auto& tool) {
-        return tool.descriptor.id == threshold_type();
-    });
-    check(threshold != registrations.end(), "The production threshold is registered.");
-    threshold->factory = std::make_shared<GatedThresholdFactory>(threshold->factory, gate);
-    return take(ToolRegistry::create(registrations));
+    using namespace visionpro::tools::vision;
+    auto threshold = threshold_registration(threshold_descriptor());
+    threshold.factory = std::make_shared<GatedThresholdFactory>(threshold.factory, gate);
+    return take(ToolRegistry::create(std::array{std::move(threshold), blob_analysis_registration(blob_analysis_descriptor())}));
 }
 
 Node threshold_node(const ToolRegistry& registry, RegionShape shape, std::int64_t cutoff)
@@ -163,8 +162,9 @@ Node threshold_node(const ToolRegistry& registry, RegionShape shape, std::int64_
     const auto mode_type = std::ranges::find(parameters, mode, &ParameterDescriptor::id)->type;
     const RegionDefinition roi{id<RegionId>(), frame(), pixels, RegionPrimitive{frame(), pixels, std::move(shape)}, {}};
     const auto input = key<InputId>("image");
-    return {id<NodeId>(), "Threshold", ToolConfiguration{threshold_type(), 1},
-        {{input, {ScopedInputReference{id<WorkflowId>(), {}, input, {}}}},
+    return {id<NodeId>(), "Threshold", ToolConfiguration{threshold_type(), threshold_config_version},
+        {{key<ParameterId>("method"), {take(ConfigValue::enumeration(threshold_method_type(), key<EnumMemberId>("Legacy")))}},
+            {input, {ScopedInputReference{id<WorkflowId>(), {}, input, {}}}},
             {key<ParameterId>("roi"), {take(ConfigValue::region2d(roi))}},
             {key<ParameterId>("threshold"), {ConfigValue::integer(cutoff)}},
             {mode, {take(ConfigValue::enumeration(mode_type, key<EnumMemberId>("Binary")))}}}, {}};
@@ -174,9 +174,12 @@ Solution solution_for(const ToolRegistry& registry)
 {
     const auto first = id<NodeId>();
     const auto second = id<NodeId>('2');
-    const Node blob{second, "Blob", ToolConfiguration{key<ToolTypeId>("visionpro.image.blob"), 1},
-        {{key<InputId>("binary"), {OutputReference{id<WorkflowId>(), first, key<OutputId>("binary"), {}}}},
-            {key<ParameterId>("connectivity"), {ConfigValue::integer(4)}}}, {}};
+    const auto type = key<ToolTypeId>("visionpro.locate.blob_analysis");
+    const auto& parameters = registry.find_descriptor(type)->parameters;
+    const auto method = std::ranges::find(parameters, key<ParameterId>("threshold_method"), &ParameterDescriptor::id);
+    const Node blob{second, "Blob", ToolConfiguration{type, 1},
+        {{key<InputId>("image"), {OutputReference{id<WorkflowId>(), first, key<OutputId>("binary"), {}}}},
+            {method->id, {take(ConfigValue::enumeration(method->type,key<EnumMemberId>("None")))}}}, {}};
     InputDescriptor input{key<InputId>("image"), "Image", DataType::image()};
     input.binding.allowed_sources = {BindingSourceKind::PublicInput};
     const Workflow workflow{id<WorkflowId>(), "Threshold and Blob", {key<SchemaId>("s46.lifecycle"), 1, {input}, {}, {}},
@@ -314,12 +317,12 @@ void independent_snapshots_and_retention()
     check(retirement && retirement->code == ErrorCode::ResultRetired, "The one-run history retires the original index entry.");
 
     const NodeTarget blob{id<WorkflowId>(), id<NodeId>('2')};
-    const auto measured = accepted(*fixture.engine, request(edited, blob, "binary", binary(replacement)));
+    const auto measured = accepted(*fixture.engine, request(edited, blob, "image", binary(replacement)));
     const auto measured_progress = quiescent(measured, ExecutionStatus::Succeeded);
-    expect_independent(measured, measured_progress, blob.node, "binary");
+    expect_independent(measured, measured_progress, blob.node, "image");
     const auto blob_result = result_of(measured, measured_progress.nodes.front());
     check(output(blob_result, "count") == DataValue::integer(1)
-        && output(blob_result, "total_area_pixels") == DataValue::integer(2), "Blob measures the injected binary frame.");
+        && *output(blob_result, "total_area").as_float64() == 2, "Blob measures the injected binary frame.");
     expect_pixels(source.image, original);
 
     fixture.engine.reset();

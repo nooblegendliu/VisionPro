@@ -1378,33 +1378,6 @@
             }
           ],
           "resources": []
-        },
-        {
-          "id": "35e50802-7b18-42a5-9b48-000000000305",
-          "enabled": true,
-          "join": "all_activated",
-          "name": "UTF-8 编码",
-          "configuration": {"kind": "tool", "type": "visionpro.text.encode_utf8", "config_version": 1},
-          "bindings": [
-            {
-              "target": {"kind": "input", "id": "text"},
-              "sources": [
-                {
-                  "kind": "run_output",
-                  "value": {
-                    "workflow": "8b440f4a-8171-4909-ad77-000000000300",
-                    "node": "8b440f4a-8171-4909-ad77-000000000304",
-                    "output": {"kind": "port", "id": "text"},
-                    "selector": []
-                  }
-                }
-              ],
-              "cardinality": "single_source",
-              "conversion": "exact",
-              "accepted_absence": []
-            }
-          ],
-          "resources": []
         }
       ],
       "control_links": [
@@ -1431,12 +1404,6 @@
           "source": "8b440f4a-8171-4909-ad77-000000000303",
           "output": null,
           "target": "8b440f4a-8171-4909-ad77-000000000304"
-        },
-        {
-          "id": "35e50802-7b18-42a5-9b48-000000000314",
-          "source": "8b440f4a-8171-4909-ad77-000000000304",
-          "output": null,
-          "target": "35e50802-7b18-42a5-9b48-000000000305"
         }
       ],
       "containment": [],
@@ -1461,8 +1428,7 @@
         {"node": "8b440f4a-8171-4909-ad77-000000000301", "x": 0, "y": 0},
         {"node": "8b440f4a-8171-4909-ad77-000000000302", "x": -165, "y": 135},
         {"node": "8b440f4a-8171-4909-ad77-000000000303", "x": 165, "y": 135},
-        {"node": "8b440f4a-8171-4909-ad77-000000000304", "x": 0, "y": 270},
-        {"node": "35e50802-7b18-42a5-9b48-000000000305", "x": 0, "y": 480}
+        {"node": "8b440f4a-8171-4909-ad77-000000000304", "x": 0, "y": 270}
       ]
     }
   ],

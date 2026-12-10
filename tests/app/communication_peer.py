@@ -22,7 +22,7 @@ def receive_exact(connection, count):
 
 
 def frame(data):
-    return struct.pack(">I", len(data)) + data
+    return data + b"\r\n"
 
 
 class Peer(socketserver.ThreadingTCPServer):
@@ -71,12 +71,23 @@ class Handler(socketserver.BaseRequestHandler):
         if self.server.take_fault("resume-frame"):
             self.request.sendall(frame(b"fresh"))
         while True:
-            length, = struct.unpack(">I", receive_exact(self.request, 4))
-            if length > 65536:
-                return
-            payload = receive_exact(self.request, length)
             if self.server.record_tcp:
-                self.transcript.append(payload.hex())
+                received = self.request.recv(65536)
+                if not received:
+                    return
+                self.transcript.append(received.hex())
+                continue
+            # The sample sends one of three fixed-width commands as raw bytes.
+            lead = receive_exact(self.request, 1)
+            if lead == b"A":
+                size = 3
+            elif lead == b"\0":
+                size = 2
+            elif lead == "工".encode()[0:1]:
+                size = len("工件=41".encode())
+            else:
+                return
+            payload = lead + receive_exact(self.request, size - 1)
             with self.server.lock:
                 self.server.messages.append(payload)
                 self.server.lock.notify_all()
@@ -86,17 +97,17 @@ class Handler(socketserver.BaseRequestHandler):
                 self.request.sendall(frame(b"stale")[:-2])
                 return
             if self.server.take_fault("oversize"):
-                self.request.sendall(struct.pack(">I", 65537))
+                self.request.sendall(frame(b"X" * 65537))
                 return
             if payload.startswith("工件=".encode("utf-8")):
                 continue
-            # Split a header, split a payload, then combine the tail and the next frame in one send.
+            # Split the delimiter, then deliver its tail and the second message in a single write.
             first = frame(payload)
             self.request.sendall(first[:2])
             time.sleep(0.02)
-            self.request.sendall(first[2:5])
+            self.request.sendall(first[2:-1])
             time.sleep(0.02)
-            self.request.sendall(first[5:] + frame(b"NEXT"))
+            self.request.sendall(first[-1:] + frame(b"NEXT"))
 
     def modbus(self):
         while True:
