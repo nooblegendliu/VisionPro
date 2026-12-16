@@ -71,7 +71,7 @@ void BlobGraphics::draw(QPainter& painter, QRectF visible, const QColor& highlig
     painter.save();
     painter.setBrush(Qt::NoBrush);
     auto font = painter.font();
-    font.setPixelSize(display.region.font_size);
+    font.setPixelSize(display.labels.font_size);
     painter.setFont(font);
     const auto scale = painter.transform().m11();
     const double radius = 4.0 / scale;
@@ -89,8 +89,8 @@ void BlobGraphics::draw(QPainter& painter, QRectF visible, const QColor& highlig
         return std::array{pen(s.color), pen(s.ok_color), pen(s.ng_color)};
     };
     const auto bounds = pens(display.bounds), boxes = pens(display.rotated_box), contours = pens(display.contours);
-    const auto centers = pens(display.centroid), labels = pens(display.labels);
-    const auto label_template = QString::fromStdString(display.label_template);
+    const auto centers = pens(display.centroid), labels = pens(display.labels.layer);
+    const auto label_template = QString::fromStdString(display.labels.caption);
     for (std::size_t i = 0; i < shapes_.size(); ++i) {
         const auto& shape = shapes_[i];
         if (!visible.intersects(shape.bounds)) { continue; }
@@ -107,7 +107,7 @@ void BlobGraphics::draw(QPainter& painter, QRectF visible, const QColor& highlig
             painter.drawLine(shape.centroid - QPointF(radius, 0), shape.centroid + QPointF(radius, 0));
             painter.drawLine(shape.centroid - QPointF(0, radius), shape.centroid + QPointF(0, radius));
         }
-        if (display.labels.visible) {
+        if (display.labels.layer.visible) {
             painter.setPen(labels[status]);
             QString label = label_template;
             label.replace("{ordinal}", QString::number(i)).replace("{area}", QString::number(shape.area));

@@ -20,9 +20,7 @@ public:
     std::vector<core::NodeId> selected_nodes() const;
 
     bool edit_draft(const QString& label, const DraftEdit& edit);
-    bool edit_threshold_display(core::WorkflowId flow, core::NodeId node, const std::function<void(workflow::ThresholdDisplay&)>& change);
-    bool edit_blob_display(core::WorkflowId flow, core::NodeId node, const std::function<void(workflow::BlobDisplay&)>& change);
-    bool edit_condition_display(core::WorkflowId flow, core::NodeId node, const std::function<void(workflow::ConditionDisplay&)>& change);
+    bool edit_module_display(core::WorkflowId flow, core::NodeId node, const std::function<void(workflow::ModuleDisplayConfig&)>& change);
     bool edit_upstream_display(core::WorkflowId flow, core::NodeId node, const std::function<void(workflow::UpstreamDisplay&)>& change);
     void set_editing_enabled(bool enabled);
     bool show_available_ports(const QtNodes::NodeGraphicsObject& node) const;
@@ -69,9 +67,6 @@ protected:
     void mouseReleaseEvent(QGraphicsSceneMouseEvent* event) override;
 
 private:
-    template<class Display>
-    bool edit_display(const QString& label, core::WorkflowId flow, core::NodeId node,
-        std::optional<Display> workflow::NodePlacement::* member, const std::function<void(Display&)>& change);
     struct Clipboard {
         workflow::Workflow source;
         std::optional<core::NodeId> scope;

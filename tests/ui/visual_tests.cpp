@@ -1,6 +1,7 @@
 #include "node_ui_tests.hpp"
 #include "control_scene.hpp"
 #include "module_history_panel.hpp"
+#include "module_display.hpp"
 #include "workspace_results.hpp"
 #include <QTableView>
 #include <QCheckBox>
@@ -84,6 +85,16 @@ NodeResult run_result(const RunHandle& run, const RunProgress& progress, const N
     return take(run.lookup(*call->invocation)).value();
 }
 
+ModuleDisplayConfig hidden_blob_layers()
+{
+    ModuleDisplayConfig display;
+    for (const auto* item : {&module_display::bounds, &module_display::centroid, &module_display::contours,
+                             &module_display::mask, &module_display::detection}) {
+        module_display::edit_layer(display, *item).visible = false;
+    }
+    return display;
+}
+
 } // namespace
 
 void NodeUiTests::blob_analysis_result_history_and_display()
@@ -93,22 +104,23 @@ void NodeUiTests::blob_analysis_result_history_and_display()
     Workflow flow{workflow_id, "Blob", {key<SchemaId>("test.ui.blob"), 1, {{input, "Image", DataType::image()}}},
         {{blob_id, "Blob分析", ToolConfiguration{key<ToolTypeId>("visionpro.locate.blob_analysis"), 1},
             {{input, {ScopedInputReference{workflow_id, {}, input, {}}}}}}}, {}, {}, {blob_id}};
-    Solution solution{take(IdFactory::generate<SolutionId>()), "Blob", solution_format_version, 1, {flow}, {}, {}, {}, {{frame_id, CoordinateKind::Image, MeasurementUnit::Pixel, {0, 0}, {1, 0}, {0, 1}, Handedness::RightHanded}}};
-    BlobDisplay style;
-    style.region.caption = "{count}  blobs";
-    style.rotated_box.visible = true;
-    style.bounds.style.color = "#FF2233";
-    style.region.text_x_source = IndexOutputReference{workflow_id, blob_id, key<OutputId>("count"), {}};
-    solution.layouts.push_back({workflow_id, {{blob_id, 4, 8, {}, {}, style}}});
+    Solution solution{take(IdFactory::generate<SolutionId>()), "Blob", solution_format_version, 1, {flow}, {}, {}, {}, {{frame_id, CoordinateKind::Image, MeasurementUnit::Pixel, {0, 0}, {1, 0}, {0, -1}, Handedness::LeftHanded}}};
+    ModuleDisplayConfig style;
+    auto& overview = module_display::edit_text(style, module_display::blob_text);
+    overview.caption = "{count}  blobs";
+    overview.text_x_source = IndexOutputReference{workflow_id, blob_id, key<OutputId>("count"), {}};
+    module_display::edit_layer(style, module_display::rotated_box).visible = true;
+    module_display::edit_layer(style, module_display::bounds).style.color = "#FF2233";
+    solution.layouts.push_back({workflow_id, {{blob_id, 4, 8, {}, style}}});
     QTemporaryDir package;
     QVERIFY(package.isValid());
     const fs::path directory{package.path().toStdU16String()};
     take(write_new_solution(directory, solution));
     const auto loaded = take(load_solution(directory, registry));
-    QCOMPARE(*find_placement(loaded.solution(), workflow_id, blob_id)->blob_display, style);
+    QCOMPARE(find_placement(loaded.solution(), workflow_id, blob_id)->display, style);
     const auto copied = take(clone_solution(loaded.solution(), ExternalReferencePolicy::Reject));
     const auto& copy = copied.solution.layouts.front().nodes.front();
-    QCOMPARE(copy.blob_display->region.text_x_source->node, copy.node);
+    QCOMPARE(copy.display.texts.at(0).text_x_source->node, copy.node);
     QVERIFY(copy.node != blob_id);
     auto grouped = solution;
     auto& nested = grouped.workflows.front();
@@ -124,8 +136,8 @@ void NodeUiTests::blob_analysis_result_history_and_display()
     const auto imported_child = std::ranges::find(imported_flow.containment, *imported.group, &Containment::parent);
     QVERIFY(imported_child != imported_flow.containment.end());
     const auto* imported_style = find_placement(imported.solution, workflow_id, imported_child->child);
-    QVERIFY(imported_style && imported_style->blob_display);
-    QCOMPARE(imported_style->blob_display->region.text_x_source->node, imported_child->child);
+    QVERIFY(imported_style && imported_style->display.texts.size() == 1);
+    QCOMPARE(imported_style->display.texts.at(0).text_x_source->node, imported_child->child);
     const auto session = take(WorkflowSession::create(registry));
     const auto snapshot = take(session->activate(loaded.solution()));
     QDockWidget upper, lower;
@@ -233,12 +245,9 @@ void NodeUiTests::upstream_display_uses_selected_invocation()
         MeasurementUnit::Pixel, 0, {}, {ElementSelection{0}, FieldSelection{key<FieldId>("rotated_box")}},
         RegionInterpretation::RotatedBox};
     const IndexOutputReference verdict{flow.id, condition.id, key<OutputId>("result_text"), {}};
-    BlobDisplay local;
-    local.bounds.visible = local.centroid.visible = local.contours.visible = false;
-    local.region.mask.visible = local.region.detection.visible = false;
-    local.region.caption_source = verdict;
-    NodePlacement placement{consumer.id, 0, 0, {}, {}, local};
-    placement.upstream_display = UpstreamDisplay{{items, key<SchemaId>("blob_boxes"), true, DisplayItemStyle{{}, {}, 100, 2, "#FF00FF"}},
+    NodePlacement placement{consumer.id, 0, 0, {}, hidden_blob_layers()};
+    module_display::edit_text(placement.display, module_display::blob_text).caption_source = verdict;
+    placement.display.upstream = UpstreamDisplay{{items, key<SchemaId>("blob_boxes"), true, DisplayItemStyle{{}, {}, 100, 2, "#FF00FF"}},
         {items, key<SchemaId>("blob_centroids"), true, DisplayItemStyle{{}, {}, 100, 2, "#00FFFF"}},
         {verdict, key<SchemaId>("text")}};
     solution.layouts.push_back({flow.id, {placement}});
@@ -288,12 +297,12 @@ void NodeUiTests::upstream_display_uses_selected_invocation()
         const auto shown = displayed(run);
         QVERIFY(captions().contains(text) && captions().contains(QStringLiteral("结果：") + text));
         auto switched = solution;
-        for (auto& layer : *switched.layouts.front().nodes.front().upstream_display) { layer.visible = false; }
+        for (auto& layer : switched.layouts.front().nodes.front().display.upstream) { layer.visible = false; }
         displayed(run, &switched);
         QCOMPARE(captions(), QStringList{text});
         if (!empty) {
             first = shown;
-            auto& rows = *switched.layouts.front().nodes.front().upstream_display;
+            auto& rows = switched.layouts.front().nodes.front().display.upstream;
             const auto plain = displayed(run, &switched);
             rows[0].visible = true;
             const auto boxes = displayed(run, &switched);
@@ -326,7 +335,7 @@ void NodeUiTests::browses_ten_thousand_blob_results()
         {{blob_id, "Blob分析", ToolConfiguration{key<ToolTypeId>("visionpro.locate.blob_analysis"), 1},
             {{input, {ScopedInputReference{workflow_id, {}, input, {}}}}, {key<ParameterId>("max_results"), {ConfigValue::integer(10000)}}}}},
         {}, {}, {blob_id}};
-    Solution solution{take(IdFactory::generate<SolutionId>()), "批量结果", solution_format_version, 1, {flow}, {}, {}, {}, {{frame_id, CoordinateKind::Image, MeasurementUnit::Pixel, {0, 0}, {1, 0}, {0, 1}, Handedness::RightHanded}}};
+    Solution solution{take(IdFactory::generate<SolutionId>()), "批量结果", solution_format_version, 1, {flow}, {}, {}, {}, {{frame_id, CoordinateKind::Image, MeasurementUnit::Pixel, {0, 0}, {1, 0}, {0, -1}, Handedness::LeftHanded}}};
     auto session = take(WorkflowSession::create(registry));
     const auto snapshot = take(session->activate(solution));
     std::vector<std::byte> pixels(200 * 200, std::byte{255});
@@ -357,10 +366,7 @@ void NodeUiTests::browses_ten_thousand_blob_results()
     table->sortByColumn(0, Qt::DescendingOrder);
     QCOMPARE(table->model()->index(0, 0).data().toInt(), 9999);
     QCOMPARE(table->model()->index(9999, 0).data().toInt(), 0);
-    BlobDisplay hidden;
-    hidden.bounds.visible = hidden.centroid.visible = hidden.contours.visible = false;
-    hidden.region.mask.visible = hidden.region.detection.visible = false;
-    solution.layouts.push_back({workflow_id, {{blob_id, 0, 0, {}, {}, hidden}}});
+    solution.layouts.push_back({workflow_id, {{blob_id, 0, 0, {}, hidden_blob_layers()}}});
     take(image->refresh_display(solution));
     const auto plain = view->viewport()->grab().toImage();
     table->selectRow(0);
@@ -425,27 +431,30 @@ void NodeUiTests::displays_binarized_image_and_roi_mask_separately()
             auto& positions = styled.layouts.front().nodes;
             const auto placement = std::ranges::find(positions, node->id, &NodePlacement::node);
             QVERIFY(placement != positions.end());
-            auto& display = placement->threshold_display.emplace();
-            display.detection.style.ok_color = "#31ab62";
-            display.detection.style.thickness = 4;
-            display.detection.style.opacity = 53;
-            display.mask.visible = false;
-            display.caption = "Part A";
-            display.font_size = 18;
-            display.text_x = 3;
-            display.text_y = 2;
+            auto& display = placement->display;
+            auto& detection = module_display::edit_layer(display, module_display::detection);
+            detection.style.ok_color = "#31ab62";
+            detection.style.thickness = 4;
+            detection.style.opacity = 53;
+            auto& mask_layer = module_display::edit_layer(display, module_display::mask);
+            mask_layer.visible = false;
+            auto& text_layer = module_display::edit_text(display, module_display::region_text);
+            text_layer.caption = "Part A";
+            text_layer.font_size = 18;
+            text_layer.text_x = 3;
+            text_layer.text_y = 2;
             const auto hidden_thumb = take(workspace_thumbnail(*run, *entry, styled));
             const auto background = qGray(saved.pixel(0, 0));
             QCOMPARE(hidden_thumb.pixel(0, 0), qRgb(background, background, background));
-            display.mask.visible = true;
-            display.mask.style.ok_color = "#c80064";
-            display.mask.style.opacity = 100;
+            mask_layer.visible = true;
+            mask_layer.style.ok_color = "#c80064";
+            mask_layer.style.opacity = 100;
             QCOMPARE(take(workspace_thumbnail(*run, *entry, styled)).pixel(0, 0), qRgb(200, 0, 100));
-            display.mask.style.opacity = 50;
+            mask_layer.style.opacity = 50;
             const auto tinted = take(workspace_thumbnail(*run, *entry, styled)).pixel(0, 0);
             QVERIFY(std::abs(qRed(tinted) - (200 + background) / 2) <= 1);
             QVERIFY(std::abs(qBlue(tinted) - (100 + background) / 2) <= 1);
-            display.mask.visible = false;
+            mask_layer.visible = false;
             const auto save = save_solution(document, styled);
             const auto* save_error = std::get_if<Diagnostic>(&save);
             QVERIFY2(!save_error, save_error ? save_error->message.c_str() : "");
@@ -453,7 +462,7 @@ void NodeUiTests::displays_binarized_image_and_roi_mask_separately()
             const auto* load_error = std::get_if<Diagnostic>(&reload);
             QVERIFY2(!load_error, load_error ? load_error->message.c_str() : "");
             const auto reloaded = std::get<SolutionDocument>(reload);
-            QVERIFY(find_placement(reloaded.solution(), flow.id, node->id)->threshold_display == display);
+            QVERIFY(find_placement(reloaded.solution(), flow.id, node->id)->display == display);
             take(panel.refresh_display(reloaded.solution()));
             bool saw_outline = false, saw_caption = false, hid_mask = false;
             for (auto* item : panel.findChild<ImageView*>()->scene()->items()) {
@@ -470,20 +479,20 @@ void NodeUiTests::displays_binarized_image_and_roi_mask_separately()
             QVERIFY(saw_outline && saw_caption && hid_mask);
             const auto source = std::ranges::find_if(flow.nodes, [](const Node& n) { return is_image_source(&n); });
             QVERIFY(source != flow.nodes.end());
-            display.text_x_source = IndexOutputReference{flow.id, node->id, key<OutputId>("detection_box"),
+            text_layer.text_x_source = IndexOutputReference{flow.id, node->id, key<OutputId>("detection_box"),
                 {FieldSelection{key<FieldId>("center")}, FieldSelection{key<FieldId>("x")}}};
-            display.text_y_source = IndexOutputReference{flow.id, source->id, key<OutputId>("image_height"), {}};
+            text_layer.text_y_source = IndexOutputReference{flow.id, source->id, key<OutputId>("image_height"), {}};
             styled.revision = reloaded.solution().revision;
             take(save_solution(reloaded, styled));
             const auto with_sources = take(load_solution(directory, registry));
-            QVERIFY(find_placement(with_sources.solution(), flow.id, node->id)->threshold_display == display);
+            QVERIFY(find_placement(with_sources.solution(), flow.id, node->id)->display == display);
             const auto copy = take(clone_solution(with_sources.solution(), ExternalReferencePolicy::Reject));
             const auto copied_flow = copy.identities.workflows.at(flow.id);
             const auto copied_node = copy.identities.nodes.at(node->id);
-            const auto& copied = *find_placement(copy.solution, copied_flow, copied_node)->threshold_display;
+            const auto& copied = find_placement(copy.solution, copied_flow, copied_node)->display.texts.at(0);
             QVERIFY(copied.text_x_source->workflow == copied_flow && copied.text_x_source->node == copied_node);
             QVERIFY(copied.text_y_source->node == copy.identities.nodes.at(source->id));
-            QVERIFY(copied.text_x_source->selector == display.text_x_source->selector);
+            QVERIFY(copied.text_x_source->selector == text_layer.text_x_source->selector);
             const auto caption = [&]() -> QGraphicsSimpleTextItem* {
                 for (auto* item : panel.findChild<ImageView*>()->scene()->items()) {
                     if (auto* text = dynamic_cast<QGraphicsSimpleTextItem*>(item)) { return text; }

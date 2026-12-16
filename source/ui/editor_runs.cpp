@@ -1,5 +1,6 @@
 #include "editor_window.hpp"
 #include "editor_inspector.hpp"
+#include "module_preview.hpp"
 
 #include "control_scene.hpp"
 #include "image_panel.hpp"
@@ -8,6 +9,7 @@
 #include "module_history_panel.hpp"
 #include "workspace_results.hpp"
 #include "run_controller.hpp"
+#include "send_data.hpp"
 #include "send_data_editor.hpp"
 #include "run_image.hpp"
 #include "run_panel.hpp"
@@ -16,6 +18,7 @@
 #include <visionpro/core/schema_id_factory.hpp>
 #include <visionpro/core/correlation_join.hpp>
 #include <visionpro/core/shared_data.hpp>
+#include <visionpro/workflow/named_send.hpp>
 
 #include <QAction>
 #include <QComboBox>
@@ -37,6 +40,7 @@
 #include <QVBoxLayout>
 
 #include <algorithm>
+#include <chrono>
 #include <exception>
 
 namespace visionpro::ui {
@@ -104,6 +108,31 @@ SchemaId trigger_id(bool independent)
 {
     return std::get<SchemaId>(SchemaIdFactory::parse<SchemaId>(
         independent ? "visionpro.editor.debug" : "visionpro.editor.run"));
+}
+
+QString module_status(const std::optional<RunHandle>& run, const std::optional<NodeResult>& result,
+    bool historical, bool previous)
+{
+    if (!run) { return QObject::tr("暂无本模块的运行记录"); }
+    const auto& id = run->identity();
+    const auto kind = std::holds_alternative<NodeTarget>(run->request().target())
+        ? (run->request().debug_state() == DebugStatePolicy::Active ? QObject::tr("模块执行") : QObject::tr("模块调试"))
+        : QObject::tr("流程运行");
+    auto status = QObject::tr("%1 · 第 %2 轮 · 配置快照 %3").arg(kind).arg(id.run.value()).arg(id.snapshot.snapshot.value());
+    if (historical) { status.prepend(QObject::tr("历史 · ")); }
+    if (result) {
+        const auto& data = result->data();
+        status += QObject::tr(" · 调用 %1 · %2").arg(data.identity.invocation.invocation.value()).arg(execution_status_text(data.status));
+        if (data.elapsed) { status += QObject::tr(" · %1 ms").arg(std::chrono::duration<double, std::milli>(*data.elapsed).count(), 0, 'f', 1); }
+        if (data.judgement != Judgement::NotEvaluated) { status += data.judgement == Judgement::OK ? QObject::tr(" · OK") : QObject::tr(" · NG"); }
+    } else {
+        const auto inspected = run->inspect();
+        const auto* progress = std::get_if<RunProgress>(&inspected);
+        if (progress) { status += QObject::tr(" · 本轮%1").arg(execution_status_text(progress->status)); }
+        status += progress && !progress->quiescent ? QObject::tr(" · 等待本模块结果") : QObject::tr(" · 无对应调用结果");
+    }
+    if (previous) { status += QObject::tr(" · 结果来自此前配置"); }
+    return status;
 }
 
 std::optional<EnteredRunInputs> choose_delivered_frame(QWidget* parent, std::span<const RunHandle> runs,
@@ -333,6 +362,7 @@ void EditorWindow::create_run_dock()
         refresh_actions();
     });
     const auto follow = [this] {
+        image_source_strip_->cancel_preview();
         if (workspace_image_selection_->mode == WorkspaceImageSelection::Mode::Follow) { return; }
         workspace_image_selection_->mode = WorkspaceImageSelection::Mode::Follow;
         workspace_image_selection_->rendered_index = -2;
@@ -370,7 +400,8 @@ void EditorWindow::refresh_workspace_selection()
         if (current_node) { node = current_node->id; }
     }
     if ((flow != display.workflow && display.mode != WorkspaceImageSelection::Mode::DraftPreview)
-        || (node != display.node && display.mode == WorkspaceImageSelection::Mode::RunDetails)) {
+        || (node != display.node && (display.mode == WorkspaceImageSelection::Mode::RunDetails
+            || display.mode == WorkspaceImageSelection::Mode::SourcePreview))) {
         display.mode = WorkspaceImageSelection::Mode::Follow;
         display.rendered_index = -2;
         images_->set_manual_view(false);
@@ -407,30 +438,36 @@ void EditorWindow::refresh_workspace_statistics()
     if (!model_ || !workspace_image_selection_) { return; }
     const auto& display = *workspace_image_selection_;
     const auto* flow = display.workflow ? find_workflow(draft(), *display.workflow) : nullptr;
-    const auto run = module_history_->selected_run();
-    const auto* result_flow = run ? find_workflow(run->request().snapshot().solution(), run->identity().workflow) : flow;
+    const auto workspace_run = module_history_->selected_run();
+    const auto* result_flow = workspace_run ? find_workflow(workspace_run->request().snapshot().solution(), workspace_run->identity().workflow) : flow;
     const auto* node = result_flow && display.node ? find_node(*result_flow, *display.node) : nullptr;
     if (inspector_) {
         std::optional<NodeResult> selected;
-        const auto call = module_history_->selected_invocation();
-        if ((is_blob_analysis(node) || is_image_threshold(node)) && run && call && call->node == node->id) {
+        const auto pin = inspector_->pinned_node();
+        const auto run = pin ? module_history_->run_for(*pin) : workspace_run;
+        auto call = module_history_->selected_invocation();
+        const auto* consumer = node;
+        if (pin && (pin->workflow != display.workflow || pin->node != display.node)) {
+            const bool same_run = run && workspace_run && run->identity() == workspace_run->identity();
+            const auto scope = same_run ? module_history_->selected_scope() : std::nullopt;
+            call = run ? module_invocation(*run, *pin, scope) : std::nullopt;
+            const auto* pinned_flow = run ? find_workflow(run->request().snapshot().solution(), pin->workflow) : nullptr;
+            consumer = pinned_flow ? find_node(*pinned_flow, pin->node) : nullptr;
+        }
+        if (consumer && run && call && call->node == consumer->id) {
             const auto found = run->lookup(*call);
             if (const auto* record = std::get_if<std::optional<NodeResult>>(&found)) { selected = *record; }
         }
-        QString send_receipt;
-        std::optional<DataValue> send_payload;
-        if (is_send_data(node) && run) {
-            if (call && call->node == node->id) {
-                const auto found = run->lookup(*call);
-                const auto* record = std::get_if<std::optional<NodeResult>>(&found);
-                if (record && *record) {
-                    send_receipt = send_result_text(**record);
-                    send_payload = send_result_payload(**record);
-                }
-            }
-            if (send_receipt.isEmpty()) { send_receipt = module_history_->current_result(); }
+        const bool sending = is_send_data(consumer);
+        const auto receipt = sending && selected ? send_result_text(*selected) : QString{};
+        inspector_->set_send_result(sending ? std::optional{consumer->id} : std::nullopt, receipt,
+            sending && selected ? send_result_payload(*selected) : std::nullopt);
+        const auto generation = run ? display.capture_generations.find(run->identity().snapshot) : display.capture_generations.end();
+        const bool previous = generation == display.capture_generations.end() || generation->second != display.edit_generation;
+        if (pin) { configured_status_->setText(module_status(run, selected, !module_history_->following_latest(), previous)); }
+        if (auto* preview = inspector_->module_preview()) {
+            preview->present(run, selected, module_history_->following_latest(), previous, display.edit_generation);
         }
-        inspector_->set_send_result(is_send_data(node) ? std::optional{node->id} : std::nullopt, std::move(send_receipt), std::move(send_payload));
         inspector_->set_roi_preview(selected, [&] { return invocation_input_image(*run, *call); },
             [run, call](const InheritedRegion& source) { return inherited_preview_output(*run, *call, source); });
         inspector_->set_format_preview_inputs([run, call](const Workflow& draft_flow, const Node& draft_node) {
@@ -439,14 +476,14 @@ void EditorWindow::refresh_workspace_statistics()
         });
     }
     QStringList source;
-    if (run) {
-        const auto generation = display.capture_generations.find(run->identity().snapshot);
+    if (workspace_run) {
+        const auto generation = display.capture_generations.find(workspace_run->identity().snapshot);
         if (generation == display.capture_generations.end() || generation->second != display.edit_generation) {
             source << tr("结果来自此前配置");
         }
-        source << tr("流程第 %1 轮").arg(run->identity().run.value());
+        source << tr("流程第 %1 轮").arg(workspace_run->identity().run.value());
         const auto& report = run_controller_->solution_report();
-        source << (report && std::ranges::find(report->runs, run->identity(), &RunHandle::identity) != report->runs.end()
+        source << (report && std::ranges::find(report->runs, workspace_run->identity(), &RunHandle::identity) != report->runs.end()
             ? tr("方案第 %1 轮").arg(report->sequence) : tr("无可用的所属方案报告"));
     }
     results_->update(draft(), flow, node, registry_, display.edit_generation, source.join(QStringLiteral(" · ")), writable() && !busy_);
@@ -543,8 +580,9 @@ void EditorWindow::present_workspace_image()
             return;
         }
         const auto* selected_flow = find_workflow(run->request().snapshot().solution(), run->identity().workflow);
-        if (selected_flow && is_condition_detection(find_node(*selected_flow, selected->data().identity.invocation.node))) {
-            images_->set_condition_result(selected, layout, display_value_reader(*run, *call));
+        const auto* consumer_node = selected_flow ? find_node(*selected_flow, selected->data().identity.invocation.node) : nullptr;
+        if (is_condition_detection(consumer_node) || is_formatting(consumer_node)) {
+            images_->set_text_result(selected, layout, display_value_reader(*run, *call));
         }
         showing_run_image_ = true;
         images_->set_provenance(QStringLiteral("轮次 %1 · 快照 %2 · %3 · 调用 %4")
@@ -590,9 +628,32 @@ void EditorWindow::start_run(std::optional<DebugStatePolicy> debug, std::optiona
                 report_error(QStringLiteral("The selected node requires an available tool and its exact configuration version."));
                 return;
             }
+            // Match snapshot specialization without adding device parameters to the editable node.
+            std::optional<Node> projected;
+            if (tool.send_definition) {
+                projected.emplace(*node);
+                const auto checked = project_named_send(*projected, draft());
+                if (const auto* issue = std::get_if<Diagnostic>(&checked)) {
+                    report_error(QString::fromStdString(issue->message));
+                    return;
+                }
+            } else if (is_send_data(node)) {
+                namespace send = tools::send_data;
+                const auto* stored = source_value(*node, send::settings_id);
+                const auto settings = stored ? send::decode(*stored) : Result<send::Configuration>{send::default_configuration()};
+                if (const auto* issue = std::get_if<Diagnostic>(&settings)) {
+                    report_error(QString::fromStdString(issue->message));
+                    return;
+                }
+                if (std::get<send::Configuration>(settings).destination == send::Destination::Device) {
+                    report_error(tr("请先为设备发送节点选择方案发送定义。"));
+                    return;
+                }
+            }
+            const auto& input_node = projected ? *projected : *node;
             formatting = is_formatting(node) || is_send_data(node);
-            if (is_image_source(node) || is_condition_detection(node) || formatting) {
-                selected_descriptor = specialize_tool(*descriptor, *node);
+            if (descriptor->specialize) {
+                selected_descriptor = specialize_tool(*descriptor, input_node);
                 descriptor = &*selected_descriptor;
             }
             if (is_image_source(node)) {
@@ -603,7 +664,7 @@ void EditorWindow::start_run(std::optional<DebugStatePolicy> debug, std::optiona
             }
             inputs = descriptor->inputs;
             if (is_send_data(node)) {
-                constants = send_constant_inputs(*node, *descriptor);
+                constants = send_constant_inputs(input_node, *descriptor);
                 for (size_t i = 0; i < inputs.size(); ++i) {
                     const auto& port = inputs[i];
                     if (std::ranges::find(constants, port.id, &FixedToolInput::id) != constants.end()) { continue; }

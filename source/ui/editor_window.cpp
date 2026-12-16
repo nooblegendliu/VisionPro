@@ -64,7 +64,6 @@
 
 #include <algorithm>
 #include <exception>
-#include <ranges>
 
 namespace visionpro::ui {
 namespace {
@@ -183,9 +182,7 @@ EditorWindow::EditorWindow(Solution draft, ToolRegistry registry, QWidget* paren
     static_cast<QVBoxLayout*>(properties_dialog_->layout())->insertWidget(0, configured_status_);
     connect(configured_debug_, &QPushButton::clicked, this, [this] {
         if (const auto target = inspector_->pinned_node()) {
-            const auto* flow = find_workflow(this->draft(), target->workflow);
-            const bool sending = flow && is_send_data(find_node(*flow, target->node));
-            start_run(sending ? DebugStatePolicy::Active : DebugStatePolicy::Isolated, target);
+            start_run(inspector_->active_debug() ? DebugStatePolicy::Active : DebugStatePolicy::Isolated, target);
         }
     });
     connect(properties_dialog_, &QDialog::finished, this, [this] { inspector_->pin({}); });
@@ -628,6 +625,11 @@ void EditorWindow::create_docks()
     static_cast<QVBoxLayout*>(images_->layout())->addWidget(image_source_strip_);
     connect(image_source_strip_, &ImageSourceStrip::notice, this, &EditorWindow::show_status);
     connect(image_source_strip_, &ImageSourceStrip::preview_requested, this, &EditorWindow::open_source_preview);
+    connect(image_source_strip_, &ImageSourceStrip::preview_invalidated, this, [this] {
+        if (workspace_image_selection_->mode == WorkspaceImageSelection::Mode::SourcePreview) {
+            images_->clear_frame();
+        }
+    });
     auto* history = new QDockWidget(tr("模块历史结果"), results);
     result_history_dock_ = history;
     history->setObjectName(QStringLiteral("moduleHistoryDock"));
@@ -648,6 +650,7 @@ void EditorWindow::create_docks()
         if (!inspector_->focus_condition(id)) { show_status(tr("该历史条件已从当前配置中移除。")); }
     });
     connect(results_, &WorkspaceResults::source_preview_requested, this, [this](const OutputId& output) {
+        image_source_strip_->cancel_preview();
         auto& display = *workspace_image_selection_;
         display.mode = WorkspaceImageSelection::Mode::Follow;
         images_->set_manual_view(false);
@@ -748,6 +751,7 @@ void EditorWindow::replace_canvas(Solution replacement, bool editable)
     scene_ = std::move(scene);
     view_ = view.release();
     inspector_ = inspector.release();
+    inspector_->enable_module_preview();
     work_pages_->addWidget(view_);
     work_pages_->setCurrentWidget(view_);
     overview_action_->setChecked(false);
@@ -960,25 +964,22 @@ void EditorWindow::show_properties()
     const auto flow = model_->workflow_id();
     const auto target = flow && selected.size() == 1 ? std::optional{NodeTarget{*flow, selected.front()}} : std::nullopt;
     inspector_->pin(target);
-    const auto* workflow = flow ? find_workflow(draft(), *flow) : nullptr;
-    const auto* editing = workflow && target ? find_node(*workflow, target->node) : nullptr;
     auto* done = properties_dialog_->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Close);
-    done->setText(is_blob_analysis(editing) ? tr("确定") : tr("关闭"));
-    if (workflow && target && is_image_source(find_node(*workflow, target->node))) {
-        if (!properties_dialog_->property("sourceLayout").toBool()) {
+    done->setText(tr("关闭"));
+    const bool visual = inspector_->module_preview() != nullptr;
+    if (visual != properties_dialog_->property("visualLayout").toBool()) {
+        properties_dialog_->setProperty("visualLayout", visual);
+        if (visual) {
             properties_dialog_->setProperty("previousGeometry", properties_dialog_->saveGeometry());
-            properties_dialog_->setProperty("sourceLayout", true);
             const auto available = screen()->availableGeometry().adjusted(8, 8, -8, -40);
-            const auto size = QSize(490, 640).boundedTo(available.size());
-            const auto anchor = view_->mapToGlobal(QPoint(12, 12));
+            const auto size = QSize(1080, 690).boundedTo(available.size());
             properties_dialog_->resize(size);
-            properties_dialog_->move(std::clamp(anchor.x(), available.left(), available.right() - size.width() + 1),
-                std::clamp(anchor.y(), available.top(), available.bottom() - size.height() + 1));
+            properties_dialog_->move(available.center() - QPoint(size.width() / 2, size.height() / 2));
+        } else {
+            properties_dialog_->restoreGeometry(properties_dialog_->property("previousGeometry").toByteArray());
         }
-    } else if (properties_dialog_->property("sourceLayout").toBool()) {
-        properties_dialog_->restoreGeometry(properties_dialog_->property("previousGeometry").toByteArray());
-        properties_dialog_->setProperty("sourceLayout", false);
     }
+    refresh_workspace_statistics();
     properties_dialog_->show();
     refresh_properties_status();
     properties_dialog_->raise();
@@ -1014,29 +1015,10 @@ void EditorWindow::refresh_properties_status()
     }
     properties_dialog_->setWindowTitle(title);
     const auto* group = node ? std::get_if<GroupConfiguration>(&node->configuration) : nullptr;
-    configured_debug_->setText(is_send_data(node) ? tr("执行本模块") : tr("调试本模块"));
+    configured_debug_->setText(inspector_->active_debug() ? tr("执行本模块") : tr("调试本模块"));
     configured_debug_->setVisible(node && !(group && group->loop));
     configured_debug_->setEnabled(node && writable() && !busy_ && !close_confirmed_ && run_controller_->can_submit(*flow));
     configured_status_->setVisible(node);
-    if (!node) { return; }
-    for (const auto& run : std::views::reverse(run_controller_->runs())) {
-        const auto* debugged = std::get_if<NodeTarget>(&run.request().target());
-        if (!debugged || *debugged != *target) { continue; }
-        const auto result = run.inspect();
-        if (const auto* progress = std::get_if<RunProgress>(&result)) {
-            auto text = tr("模块调试 · 第 %1 轮 · %2 · 配置快照 %3").arg(run.identity().run.value())
-                .arg(execution_status_text(progress->status)).arg(run.identity().snapshot.snapshot.value());
-            if (progress->elapsed) { text += tr(" · %1 ms").arg(std::chrono::duration<double, std::milli>(*progress->elapsed).count(), 0, 'f', 1); }
-            const auto& display = *workspace_image_selection_;
-            const auto capture = display.capture_generations.find(run.identity().snapshot);
-            if (capture == display.capture_generations.end() || capture->second != display.edit_generation) {
-                text += tr(" · 结果来自此前配置");
-            }
-            configured_status_->setText(text);
-            return;
-        }
-    }
-    configured_status_->setText(tr("暂无本模块的独立调试记录"));
 }
 
 void EditorWindow::switch_canvas_view()

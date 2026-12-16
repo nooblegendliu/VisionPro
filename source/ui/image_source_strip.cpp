@@ -1,6 +1,8 @@
 #include "image_source_strip.hpp"
+#include "background_result.hpp"
 #include "control_scene.hpp"
 #include "image_source_fields.hpp"
+#include "../infrastructure/solution_images.hpp"
 #include <visionpro/core/id_factory.hpp>
 #include <QAction>
 #include <QCheckBox>
@@ -57,6 +59,62 @@ Node* edit_target(Solution& solution, const NodeTarget& target)
     if (flow == solution.workflows.end()) { return nullptr; }
     const auto node = std::ranges::find(flow->nodes, target.node, &Node::id);
     return node != flow->nodes.end() && is_image_source(&*node) ? &*node : nullptr;
+}
+
+// Directory sequences can also be passed as values, including inside a record,
+// list or optional. Other typed resource slots (cameras, ROI masks) cannot own one.
+bool references_sequence(const ConfigValue& value, const ResourceId& id)
+{
+    if (const auto* ref = value.as_resource_reference()) { return ref->id == id; }
+    if (const auto* item = value.optional_value()) { return references_sequence(*item, id); }
+    if (const auto* items = value.elements()) {
+        return std::ranges::any_of(*items, [&](const auto& item) { return references_sequence(item, id); });
+    }
+    if (const auto* fields = value.fields()) {
+        return std::ranges::any_of(*fields, [&](const auto& field) { return references_sequence(field.value, id); });
+    }
+    return false;
+}
+
+bool sequence_in_use(const Solution& solution, const ResourceId& id)
+{
+    const auto variable = [&](const GlobalVariableDefinition& item) { return references_sequence(item.initial_value, id); };
+    const auto uses = [&](const PublicInterface& ports, const auto& variables) {
+        if (std::ranges::any_of(variables, variable)) { return true; }
+        for (const auto& input : ports.inputs) {
+            if (input.default_value && references_sequence(*input.default_value, id)) { return true; }
+            for (const auto& value : input.constraints.allowed_values) {
+                if (references_sequence(value, id)) { return true; }
+            }
+        }
+        return false;
+    };
+    if (std::ranges::any_of(solution.variables, variable)) { return true; }
+    for (const auto& resource : solution.resources) {
+        const auto* device = std::get_if<DeviceResource>(&resource.location);
+        if (device && references_sequence(device->configuration, id)) { return true; }
+    }
+    for (const auto& flow : solution.workflows) {
+        if (uses(flow.interface, flow.local_variables)) { return true; }
+        for (const auto& node : flow.nodes) {
+            for (const auto& slot : node.resources) { if (slot.resource.id == id) { return true; } }
+            for (const auto& binding : node.bindings) {
+                for (const auto& source : binding.sources) {
+                    if (const auto* ref = std::get_if<ResourceReference>(&source); ref && ref->id == id) { return true; }
+                    if (const auto* value = std::get_if<ConfigValue>(&source); value && references_sequence(*value, id)) { return true; }
+                }
+            }
+            if (const auto* group = std::get_if<GroupConfiguration>(&node.configuration)) {
+                if (uses(group->interface, group->local_variables)) { return true; }
+                if (group->loop) {
+                    for (const auto& item : group->loop->exports) {
+                        if (item.initial && references_sequence(*item.initial, id)) { return true; }
+                    }
+                }
+            }
+        }
+    }
+    return false;
 }
 
 template<class Work, class Apply>
@@ -122,16 +180,31 @@ ImageSourceStrip::ImageSourceStrip(QWidget* parent) : QWidget(parent), watcher_(
     });
     menu_button(tr("显示首张"), [this] { if (list_->count()) { list_->setCurrentRow(0); preview(0); } });
     start_ = menu_button(tr("从当前图像开始运行"), [this] {
-        if (list_->currentRow() >= 0) { write_list(paths_, checked_indices(*list_), list_->currentRow()); }
+        const int row = list_->currentRow();
+        const auto* resource = selected_resource();
+        const auto* current = resource ? std::get_if<ImageSequenceResource>(&resource->location) : nullptr;
+        if (!current || row < 0 || current->initial_index == static_cast<std::size_t>(row)) { return; }
+        auto next = *current;
+        next.initial_index = static_cast<std::size_t>(row);
+        write_list(std::move(next));
     });
     remove_ = menu_button(tr("移除当前项"), [this] {
         const int i = list_->currentRow();
-        if (i < 0 || static_cast<std::size_t>(i) >= paths_.size()) { return; }
-        auto paths = paths_;
+        if (i < 0 || static_cast<std::size_t>(i) >= files_.size()) { return; }
+        if (files_.size() == 1) { write_list({}); return; }
+        auto sequence = explicit_sequence();
+        auto& paths = std::get<std::vector<ResourcePath>>(sequence.selection);
         paths.erase(paths.begin() + i);
-        write_list(std::move(paths), checked_indices(*list_, i), 0);
+        auto& hashes = sequence.embedded_sha256;
+        if (!hashes.empty()) {
+            if (hashes.size() != files_.size()) { emit notice(tr("图像清单与摘要数量不一致。")); return; }
+            hashes.erase(hashes.begin() + i);
+        }
+        if (sequence.initial_index > static_cast<std::size_t>(i)) { --sequence.initial_index; }
+        sequence.initial_index = std::min(sequence.initial_index, paths.size() - 1);
+        write_list(std::move(sequence), i);
     });
-    clear_ = menu_button(tr("清空图像清单"), [this] { write_list({}, {}, 0); });
+    clear_ = menu_button(tr("清空图像清单"), [this] { write_list({}); });
     for (QWidget* w : std::initializer_list<QWidget*>{count_,next_,range_,add_,folder_,more}) { bar->addWidget(w); }
     bar->addStretch();
     layout->addLayout(bar);
@@ -191,10 +264,24 @@ const Node* ImageSourceStrip::selected_node() const
     return flow ? find_node(*flow, target_->node) : nullptr;
 }
 
+const ResourceDefinition* ImageSourceStrip::selected_resource() const
+{
+    const auto* node = selected_node();
+    if (!node) { return nullptr; }
+    const auto& catalog = model_->draft().resources;
+    for (const auto& slot : node->resources) {
+        if (slot.slot.text() != "sequence" && slot.slot.text() != "source") { continue; }
+        const auto found = std::ranges::find(catalog, slot.resource.id, &ResourceDefinition::id);
+        if (found != catalog.end()) { return &*found; }
+    }
+    return nullptr;
+}
+
 void ImageSourceStrip::set_selection(ControlGraphModel* model, ControlScene* scene, std::optional<NodeTarget> target,
     const std::optional<std::filesystem::path>& directory, std::span<const infrastructure::NamedResourceRoot> roots, bool editable)
 {
     const bool changed = target_ != target || model_ != model;
+    if (model_ != model) { created_sequences_.clear(); }
     model_ = model; scene_ = scene; target_ = target; directory_ = directory; roots_.assign(roots.begin(), roots.end());
     const auto* node = selected_node();
     const bool local = is_image_source(node) && source_enum(*node, "source_type", "Local") == "Local";
@@ -203,9 +290,10 @@ void ImageSourceStrip::set_selection(ControlGraphModel* model, ControlScene* sce
     const bool previously_watching = watching_;
     watching_ = local && source_flag(*node, "subscribe_folder") && source_flag(*node, "refresh_thumbnails");
     if (!local || changed) {
+        if (!files_.empty() || requested_) { invalidate_preview(); }
         ++generation_;
         if (!watcher_->directories().isEmpty()) { watcher_->removePaths(watcher_->directories()); }
-        watched_path_.clear(); paths_.clear(); resolved_.clear(); list_->clear();
+        watched_path_.clear(); files_.clear(); resolved_.clear(); list_->clear();
     }
     if (!local) { return; }
     const QSignalBlocker a(next_), b(range_);
@@ -291,18 +379,25 @@ void ImageSourceStrip::load_entries(bool force)
 
 void ImageSourceStrip::set_paths(std::vector<ResourcePath> paths, QStringList resolved)
 {
-    paths_ = std::move(paths);
-    if (resolved_ == resolved && list_->count() == resolved.size()) { update_checks(); return; }
+    const auto* node = selected_node();
+    const auto* stored = node && !source_flag(*node, "subscribe_folder") ? source_value(*node, "source_names") : nullptr;
+    const auto* names = stored ? stored->elements() : nullptr;
+    files_ = std::move(paths);
+    const bool same_files = resolved_ == resolved && list_->count() == resolved.size();
+    if (!same_files) { invalidate_preview(); }
     const auto previous = resolved_.value(list_->currentRow());
     resolved_ = std::move(resolved);
-    const auto generation = ++generation_;
     const QSignalBlocker block(list_);
-    list_->clear();
-    for (std::size_t i = 0; i < paths_.size(); ++i) {
-        const auto shown = QString::fromStdString(paths_[i].path);
-        auto* item = new QListWidgetItem(QFileInfo(shown).fileName(), list_);
+    if (!same_files) { list_->clear(); }
+    for (std::size_t i = 0; i < files_.size(); ++i) {
+        const auto* name = names && i < names->size() ? (*names)[i].as_string() : nullptr;
+        const auto shown = QString::fromStdString(files_[i].path);
+        auto* item = same_files ? list_->item(static_cast<int>(i)) : new QListWidgetItem(list_);
+        item->setText(name && !name->empty() ? QString::fromStdString(*name) : QFileInfo(shown).fileName());
         item->setToolTip(shown);
     }
+    if (same_files) { update_checks(); return; }
+    const auto generation = ++generation_;
     list_->setCurrentRow(std::max(0, static_cast<int>(resolved_.indexOf(previous))));
     update_checks();
     if (resolved_.isEmpty()) { return; }
@@ -358,58 +453,148 @@ void ImageSourceStrip::set_parameter(std::string_view name, ConfigValue value)
     });
 }
 
-void ImageSourceStrip::add_files(const QStringList& files)
+ImageSequenceResource ImageSourceStrip::explicit_sequence() const
 {
-    if (files.isEmpty() || !editable_ || !target_ || source_flag(*selected_node(), "subscribe_folder")) { return; }
-    auto paths = paths_;
-    auto chosen = checked_indices(*list_);
-    for (const auto& file : files) {
-        if (!QDir::isAbsolutePath(file)) { emit notice(tr("请选择具有绝对路径的图片")); return; }
-        chosen.push_back(ConfigValue::integer(static_cast<std::int64_t>(paths.size())));
-        paths.push_back({PathBase::Absolute, file.toStdString(), {}});
+    const auto* source = selected_resource();
+    if (const auto* sequence = source ? std::get_if<ImageSequenceResource>(&source->location) : nullptr) {
+        auto next = *sequence;
+        if (std::holds_alternative<DirectorySelection>(next.selection)) {
+            // Editing individual members freezes the visible directory order.
+            next.selection = files_;
+            next.sort = SequenceSort::ExplicitOrder;
+        }
+        return next;
     }
-    write_list(std::move(paths), std::move(chosen), std::max(0,list_->currentRow()));
+    return {files_, SequenceSort::ExplicitOrder, SequenceAdvance::PerInvocation,
+        SequenceRepeat::Loop, SequenceMissing::Fail, SequenceTrigger::Manual, 0};
 }
 
-void ImageSourceStrip::write_list(std::vector<ResourcePath> files, std::vector<ConfigValue> checked, int initial)
+void ImageSourceStrip::add_files(const QStringList& files)
 {
-    if (!editable_ || !target_) { return; }
+    const auto* node = selected_node();
+    if (files.isEmpty() || !editable_ || !node || source_flag(*node, "subscribe_folder")) { return; }
+    std::vector<ResourcePath> added;
+    added.reserve(files.size());
+    for (const auto& file : files) {
+        if (!QDir::isAbsolutePath(file)) { emit notice(tr("请选择具有绝对路径的图片")); return; }
+        added.push_back({PathBase::Absolute, file.toStdString(), {}});
+    }
+    const auto* resource = selected_resource();
+    const auto* sequence = resource ? std::get_if<ImageSequenceResource>(&resource->location) : nullptr;
+    const auto* external = resource ? std::get_if<ExternalFileResource>(&resource->location) : nullptr;
+    const bool immutable = resource && (std::holds_alternative<ManagedResource>(resource->location)
+        || (sequence && !sequence->embedded_sha256.empty()) || (external && external->expected_sha256));
+    if ((immutable || source_flag(*node, "embed_images")) && files_.size() + added.size() > 120) {
+        emit notice(tr("方案存图最多支持 120 张图片。"));
+        return;
+    }
+    if (!immutable) {
+        auto next = explicit_sequence();
+        auto& paths = std::get<std::vector<ResourcePath>>(next.selection);
+        paths.insert(paths.end(), added.begin(), added.end());
+        write_list(std::move(next));
+        return;
+    }
+    if (!directory_) { emit notice(tr("请先保存方案，再追加内嵌图片。")); return; }
+    namespace storage = infrastructure::detail;
+    // The worker owns all staged files until the GUI accepts the edit. If the
+    // document closes or the sequence changes, rollback also runs off the GUI.
+    auto transaction = std::shared_ptr<storage::PackageAssets>(new storage::PackageAssets(model_->draft().id),
+        [](storage::PackageAssets* assets) {
+            QThreadPool::globalInstance()->start([owned = std::unique_ptr<storage::PackageAssets>(assets)] {});
+        });
+    using Prepared = Result<ImageSequenceResource>;
+    const auto before = std::make_shared<const ResourceDefinition>(*resource);
+    on_worker(this, [before, directory = directory_, roots = roots_, added = std::move(added), transaction]() mutable -> Prepared {
+        auto paths = storage::resource_paths(directory, roots);
+        if (const auto* error = std::get_if<Diagnostic>(&paths)) { return *error; }
+        return storage::stage_image_append(*before, std::move(added), std::get<storage::ResourcePaths>(paths), *transaction);
+    }, [this, before, transaction, generation = generation_, target = target_, directory = directory_](Prepared result) {
+        if (target != target_ || directory != directory_) { return; }
+        if (const auto* error = std::get_if<Diagnostic>(&result)) {
+            emit notice(QString::fromStdString(error->message));
+            return;
+        }
+        const auto* current = selected_resource();
+        if (generation != generation_ || !editable_ || !current || current->id != before->id || current->location != before->location
+            || source_flag(*selected_node(), "subscribe_folder")) {
+            emit notice(tr("图像清单已更改或不可编辑，请重新追加图片。"));
+            return;
+        }
+        if (write_list(std::get<ImageSequenceResource>(std::move(result)))) { transaction->confirm_publication(); }
+    });
+}
+
+bool ImageSourceStrip::write_list(std::optional<ImageSequenceResource> sequence, int removed)
+{
+    if (!editable_ || !target_ || !scene_) { return false; }
     const auto target = *target_;
-    scene_->edit_draft(tr("编辑本地图像清单"), [&](Solution& draft) -> Result<std::monostate> {
+    std::optional<ResourceId> created;
+    const bool edited = scene_->edit_draft(tr("编辑本地图像清单"), [&](Solution& draft) -> Result<std::monostate> {
         auto* node = edit_target(draft, target);
         if (!node) { return Diagnostic{ErrorCode::UnknownTarget, Severity::Error, {}, "The image source no longer exists."}; }
-        if (source_flag(*node, "embed_images") && files.size() > 120) {
-            return Diagnostic{ErrorCode::InvalidValue, Severity::Error, {}, "方案存图最多支持 120 张图片。"};
-        }
         const auto name = "图像源序列 · " + target.node.to_string();
         const auto bound = std::ranges::find_if(node->resources, [](const auto& slot) { return slot.slot.text() == "sequence"; });
         auto existing = bound == node->resources.end() ? draft.resources.end() : std::ranges::find(draft.resources, bound->resource.id, &ResourceDefinition::id);
-        if (existing != draft.resources.end()) {
-            const auto shared = std::ranges::any_of(draft.workflows,[&](const auto& flow) {
-                return std::ranges::any_of(flow.nodes,[&](const auto& other) {
-                    return other.id != target.node && std::ranges::any_of(other.resources,[&](const auto& slot) {
-                        return slot.resource.id == existing->id;
-                    });
-                });
-            });
-            if (existing->name != name || shared) { existing = draft.resources.end(); }
-        }
         std::erase_if(node->resources, [](const auto& x) { return x.slot.text() == "source" || x.slot.text() == "sequence"; });
-        if (!files.empty()) {
-            const auto start = std::min(files.size() - 1, static_cast<std::size_t>(std::max(0,initial)));
-            ImageSequenceResource sequence{std::move(files), SequenceSort::ExplicitOrder, SequenceAdvance::PerInvocation,
-                SequenceRepeat::Loop, SequenceMissing::Fail, SequenceTrigger::Manual, start};
-            if (existing == draft.resources.end()) {
-                auto id = IdFactory::generate<ResourceId>();
-                if (const auto* fail = std::get_if<Diagnostic>(&id)) { return *fail; }
-                draft.resources.push_back({std::get<ResourceId>(id), name, ResourceKind::DirectorySequence, std::move(sequence)});
-                existing = std::prev(draft.resources.end());
-            } else { existing->location = std::move(sequence); }
-            node->resources.push_back({source_key<SchemaId>("sequence"), {existing->id, ResourceKind::DirectorySequence, {}}});
+        if (existing != draft.resources.end() && (existing->kind != ResourceKind::DirectorySequence
+            || existing->name != name || sequence_in_use(draft, existing->id))) {
+            existing = draft.resources.end();
         }
-        set_source_value(*node, "selected_indices", std::get<ConfigValue>(ConfigValue::list(DataType::integer(), checked)));
+
+        const auto* paths = sequence ? std::get_if<std::vector<ResourcePath>>(&sequence->selection) : nullptr;
+        const auto count = sequence ? (paths ? paths->size() : files_.size()) : 0;
+        if (!sequence || count != files_.size()) {
+            auto checked = sequence ? checked_indices(*list_, removed) : std::vector<ConfigValue>{};
+            for (std::size_t i = files_.size(); i < count; ++i) {
+                checked.push_back(ConfigValue::integer(static_cast<std::int64_t>(i)));
+            }
+            set_source_value(*node, "selected_indices", std::get<ConfigValue>(ConfigValue::list(DataType::integer(), checked)));
+            if (const auto* stored = source_value(*node, "source_names"); stored && stored->elements()) {
+                auto names = *stored->elements();
+                if (names.size() > files_.size()) { names.erase(names.begin() + files_.size(), names.end()); }
+                if (removed >= 0 && static_cast<std::size_t>(removed) < names.size()) { names.erase(names.begin() + removed); }
+                if (!sequence || names.empty()) {
+                    const BindingTarget id{source_key<ParameterId>("source_names")};
+                    std::erase_if(node->bindings, [&](const auto& binding) { return binding.target == id; });
+                } else {
+                    set_source_value(*node, "source_names", std::get<ConfigValue>(ConfigValue::list(DataType::string(), names)));
+                }
+            }
+        }
+        if (!sequence) {
+            if (existing != draft.resources.end()) {
+                const auto owned = created_sequences_.find(existing->id);
+                if (owned != created_sequences_.end() && owned->second == target) { draft.resources.erase(existing); }
+            }
+            return std::monostate{};
+        }
+        if (existing == draft.resources.end()) {
+            auto id = IdFactory::generate<ResourceId>();
+            if (const auto* fail = std::get_if<Diagnostic>(&id)) { return *fail; }
+            created = std::get<ResourceId>(id);
+            draft.resources.push_back({*created, name, ResourceKind::DirectorySequence, std::move(*sequence)});
+            existing = std::prev(draft.resources.end());
+        } else { existing->location = std::move(*sequence); }
+        node->resources.push_back({source_key<SchemaId>("sequence"), {existing->id, ResourceKind::DirectorySequence, {}}});
         return std::monostate{};
     });
+    if (edited && created) { created_sequences_.emplace(*created, target); }
+    return edited;
+}
+
+std::optional<ImageSourceStrip::PreviewRequest> ImageSourceStrip::requested_preview() const
+{
+    if (!requested_ || !model_ || requested_->solution != model_->draft().id || requested_->target != target_
+        || requested_->generation != generation_ || requested_->row != list_->currentRow()
+        || requested_->file != resolved_.value(requested_->row)) { return {}; }
+    return requested_;
+}
+
+void ImageSourceStrip::invalidate_preview()
+{
+    cancel_preview();
+    emit preview_invalidated();
 }
 
 void ImageSourceStrip::preview(int row)
@@ -418,9 +603,16 @@ void ImageSourceStrip::preview(int row)
     if (!node || row < 0 || row >= resolved_.size()) { return; }
     const auto* value = source_value(*node, "frame_origin");
     const auto* origin = value ? value->as_point2d() : nullptr;
-    if (!origin || resolved_[row].isEmpty()) { emit notice(tr("请检查图像路径和像素坐标系")); return; }
+    if (!origin || resolved_[row].isEmpty()) {
+        invalidate_preview();
+        emit notice(tr("请检查图像路径和像素坐标系"));
+        return;
+    }
     count_->setText(tr("图像 %1/%2").arg(row + 1).arg(list_->count()));
-    emit preview_requested(resolved_[row], origin->coordinate_frame, source_enum(*node,"decode_mode","Gray8") == "Gray8");
+    requested_ = PreviewRequest{model_->draft().id, *target_, generation_, ++preview_serial_, row, resolved_[row],
+        source_flag(*node, "show_name", true) ? list_->item(row)->text() : QString{},
+        origin->coordinate_frame, source_enum(*node, "decode_mode", "Gray8") == "Gray8"};
+    emit preview_requested();
 }
 
 } // namespace visionpro::ui

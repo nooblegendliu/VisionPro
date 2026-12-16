@@ -296,22 +296,34 @@ struct CommunicationAutomation::Impl {
     }
 };
 
+Result<std::monostate> CommunicationAutomation::validate_rules(const Solution& solution)
+{
+    bool enabled = false;
+    for (const auto& rule : solution.communication_events) {
+        if (!rule.enabled) { continue; }
+        enabled = true;
+        auto validated = validate_communication_event(solution, rule);
+        if (auto* err = std::get_if<Diagnostic>(&validated)) { return *err; }
+    }
+    if (!enabled) { return failure(ErrorCode::InvalidState, "请先启用至少一条通信事件规则。"); }
+    return std::monostate{};
+}
+
 Result<std::shared_ptr<CommunicationAutomation>> CommunicationAutomation::start(std::shared_ptr<WorkflowSession> session,
     std::shared_ptr<SolutionDevices> devices, const ConfigSnapshot& snapshot, std::stop_token lifetime)
 {
     if (!session || !devices) { return failure(ErrorCode::InvalidResource, "缺少通信事件的方案会话或设备管理器。"); }
     auto active = session->inspect().active;
     if (!active || !active->same_capture(snapshot)) { return failure(ErrorCode::ResourceVersionMismatch, "只能监听已发布的方案。"); }
+    auto validated = validate_rules(snapshot.solution());
+    if (auto* err = std::get_if<Diagnostic>(&validated)) { return *err; }
     auto impl = std::make_unique<Impl>(std::move(session), snapshot);
     impl->cancel.emplace(lifetime, [p=impl.get()] { p->seal(); });
     std::map<ResourceId, std::vector<CommunicationEventRule>> groups;
     for (const auto& rule : snapshot.solution().communication_events) {
         if (!rule.enabled) { continue; }
-        auto validated = validate_communication_event(snapshot.solution(), rule);
-        if (auto* err = std::get_if<Diagnostic>(&validated)) { return *err; }
         groups[rule.device].push_back(rule);
     }
-    if (groups.empty()) { return failure(ErrorCode::InvalidState, "请先启用至少一条通信事件规则。"); }
     for (auto& [device, rules] : groups) {
         if (impl->stopping.stop_requested()) { return failure(ErrorCode::SourceCancelled, "已取消启动通信事件。"); }
         const auto& definition = *resource(snapshot.solution(), device);

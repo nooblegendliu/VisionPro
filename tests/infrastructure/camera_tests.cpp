@@ -12,6 +12,7 @@
 #include <array>
 #include <future>
 #include <iostream>
+#include <source_location>
 #include <stdexcept>
 #include <thread>
 
@@ -25,16 +26,21 @@ using Clock = std::chrono::steady_clock;
 void check(bool condition, const char* message)
 { if (!condition) { throw std::runtime_error(message); } }
 
-template<class T> T take(Result<T> value)
+template<class T> T take(Result<T> value, std::source_location where = std::source_location::current())
 {
-    if (const auto* failure = std::get_if<Diagnostic>(&value)) { throw std::runtime_error(failure->message); }
+    if (const auto* failure = std::get_if<Diagnostic>(&value)) {
+        throw std::runtime_error("camera_tests.cpp:" + std::to_string(where.line()) + " " + failure->message);
+    }
     return std::get<T>(std::move(value));
 }
 
-template<class T> Diagnostic rejects(Result<T> value, ErrorCode code)
+template<class T> Diagnostic rejects(Result<T> value, ErrorCode code, std::source_location where = std::source_location::current())
 {
     const auto* failure = std::get_if<Diagnostic>(&value);
-    check(failure && failure->code == code, "Expected a specific camera diagnostic.");
+    if (!failure || failure->code != code) {
+        throw std::runtime_error("camera_tests.cpp:" + std::to_string(where.line()) + " unexpected result: " +
+            (failure ? failure->message : "success"));
+    }
     return *failure;
 }
 
@@ -138,7 +144,9 @@ void camera_lease()
 
 void workflow_capture()
 {
-    const auto resource = device();
+    auto resource = device();
+    std::get<DeviceResource>(resource.location).configuration =
+        take(camera_device_config("SIM-001", 0, CameraAcquisitionSettings{CameraMode::Hardware, 2s}));
     const auto registry = take(ToolRegistry::create(std::array{visionpro::tools::image_source_registration()}));
     const auto type = key<ToolTypeId>("visionpro.image.source");
     const auto* descriptor = registry.find_descriptor(type);
@@ -149,8 +157,7 @@ void workflow_capture()
     };
     const auto fid = fresh<WorkflowId>();
     Node acquire{fresh<NodeId>(), "Acquire", ToolConfiguration{type, 1},
-        {choice("mode","Hardware"), choice("source_type","Camera"), choice("camera_input","Acquire"), choice("decode_mode","Native8"),
-         {key<ParameterId>("timeout_ms"), {ConfigValue::integer(2000)}},
+        {choice("source_type","Camera"), choice("camera_input","Acquire"), choice("decode_mode","Native8"),
          {key<ParameterId>("frame_origin"), {take(ConfigValue::point2d({coordinates, MeasurementUnit::Pixel, 0, 0}))}}},
         {{key<SchemaId>("camera"), {resource.id, ResourceKind::Device, {}}}}};
     const auto image = key<OutputId>("image");
@@ -160,13 +167,15 @@ void workflow_capture()
     Node second_capture = acquire;
     second_capture.id = fresh<NodeId>();
     second_capture.name = "Second capture";
-    second_capture.bindings.front() = choice("mode","Software");
     Workflow flow{fid, "Capture", {key<SchemaId>("capture"),1}, {acquire, forward, second_capture},
         {{fresh<ControlLinkId>(), acquire.id, {}, forward.id}, {fresh<ControlLinkId>(), forward.id, {}, second_capture.id}}, {}, {acquire.id}, {}};
     Solution solution{fresh<SolutionId>(), "Camera fixture",1,1, {flow}, {resource}, {}, {},
         {{coordinates,CoordinateKind::Image,MeasurementUnit::Pixel,{0,0},{1,0},{0,-1},Handedness::LeftHanded}}, {}};
     const auto files = take(FileResourceProvider::create(solution, {}));
     auto session = take(WorkflowSession::create(registry, files));
+    const auto sim = simulated_camera();
+    const auto before = sim->connection_counts();
+    sim->set_periodic_hardware_pulses(false);
     const auto active = take(session->activate(solution));
     const auto run = [&] {
         auto request = take(RunRequest::create(active, WorkflowTarget{fid}, {}, {TriggerKind::Manual, key<SchemaId>("test")}));
@@ -179,9 +188,6 @@ void workflow_capture()
         check(result.outcome == RunWaitOutcome::Satisfied, "Run did not reach physical exit.");
         return result.progress;
     };
-    const auto sim = simulated_camera();
-    const auto before = sim->connection_counts();
-    sim->set_periodic_hardware_pulses(false);
     const auto cancelled = run();
     check(sim->wait_until_armed(Clock::now()+1s), "Capture node did not arm its camera.");
     rejects(open_camera(resource), ErrorCode::InputUnavailable);
@@ -193,6 +199,8 @@ void workflow_capture()
     sim->pulse();
     const auto completed = run();
     check(sim->wait_until_armed(Clock::now()+1s), "A fresh run could not reacquire the camera after exit.");
+    sim->pulse();
+    check(sim->wait_until_armed(Clock::now()+1s), "Second capture did not arm.");
     sim->pulse();
     const auto finished = wait(completed);
     check(finished.status == ExecutionStatus::Succeeded && finished.nodes.size()==3, "Camera workflow failed.");
@@ -219,6 +227,15 @@ void workflow_capture()
     const auto after = sim->connection_counts();
     check(after.opens == before.opens + 1 && after.closes == before.closes,
         "Two capture nodes and a previously cancelled run must borrow one physical camera.");
+}
+
+void wait_for_camera(const ManagedCamera& owner, CameraPhase phase)
+{
+    const auto end = Clock::now() + 3s;
+    while (owner.status().phase != phase) {
+        if (Clock::now() >= end) { throw std::runtime_error("Camera did not reach the expected recovery state."); }
+        std::this_thread::sleep_for(5ms);
+    }
 }
 
 void managed_camera()
@@ -273,11 +290,13 @@ void managed_camera()
     auto fresh_access = take(owner->borrow());
     const auto last = take(fresh_access->capture(coordinates, CameraMode::Single, 100ms));
     check(last.image.frame != second.image.frame, "Reconnecting did not produce a fresh frame.");
-    // A cable interruption does not disable a legacy device. Its next new
-    // borrower can reconnect; the pre-interruption access cannot take a frame.
+    // Recovery is asynchronous. A new borrower must see the replacement connection.
     sim->set_connected(false);
     rejects(owner->borrow(), ErrorCode::ResourceNotFound);
+    wait_for_camera(*owner, CameraPhase::Reconnecting);
     sim->set_connected(true);
+    wait_for_camera(*owner, CameraPhase::Connected);
+    check(sim->connection_counts().opens == before.opens+4, "Automatic recovery must reopen the camera once.");
     auto resumed = take(owner->borrow());
     take(resumed->capture(coordinates, CameraMode::Software, 100ms));
     rejects(fresh_access->capture(coordinates, CameraMode::Single, 100ms), ErrorCode::SourceCancelled);
@@ -301,33 +320,26 @@ void camera_recovery_policy()
             "Device connection settings must round-trip independently of legacy node acquisition.");
         return take(ManagedCamera::create(resource));
     };
-    const auto until = [](const auto& predicate) {
-        const auto end = Clock::now()+3s;
-        while (!predicate()) {
-            if (Clock::now() >= end) { throw std::runtime_error("Camera did not reach the expected recovery state."); }
-            std::this_thread::sleep_for(5ms);
-        }
-    };
     const auto sim = simulated_camera();
     auto owner = configure({true, true, 400ms});
     const auto opens = sim->connection_counts().opens;
     check(owner->status().phase == CameraPhase::Offline && !owner->connected(), "A prepared draft connected a camera.");
     owner->activate();
     owner->activate();
-    until([&] { return owner->status().phase == CameraPhase::Connected; });
+    wait_for_camera(*owner, CameraPhase::Connected);
     auto stale_trigger = take(owner->borrow(true));
     sim->set_connected(false);
-    until([&] { return owner->status().phase == CameraPhase::Reconnecting; });
+    wait_for_camera(*owner, CameraPhase::Reconnecting);
     sim->set_connected(true);
-    until([&] { return owner->status().phase == CameraPhase::Connected; });
+    wait_for_camera(*owner, CameraPhase::Connected);
     rejects(stale_trigger->capture(coordinates, CameraMode::Single, 100ms), ErrorCode::SourceCancelled);
     auto fresh_node = take(owner->borrow());
     take(fresh_node->capture(coordinates, CameraMode::Software, 100ms));
     check(sim->connection_counts().opens == opens+2, "Restoring an idle cable must open exactly one new physical connection.");
 
     sim->set_connected(false);
-    until([&] { return owner->status().phase == CameraPhase::Reconnecting; });
-    until([&] { return owner->status().phase == CameraPhase::Offline; });
+    wait_for_camera(*owner, CameraPhase::Reconnecting);
+    wait_for_camera(*owner, CameraPhase::Offline);
     auto expired = owner->status();
     check(expired.reconnect_attempts > 0 && expired.last_error && expired.last_error->code == ErrorCode::SourceTimedOut,
         "The device must stop retrying at its configured total deadline.");
@@ -337,7 +349,7 @@ void camera_recovery_policy()
     check(!owner->connected() && sim->connection_counts().opens == opens+2, "A cable return after the deadline restarted recovery.");
     take(owner->connect());
     sim->set_connected(false);
-    until([&] { return owner->status().phase == CameraPhase::Reconnecting; });
+    wait_for_camera(*owner, CameraPhase::Reconnecting);
     take(owner->disconnect());
     sim->set_connected(true);
     owner->activate();
@@ -353,7 +365,7 @@ void camera_recovery_policy()
     rejects(owner->borrow(), ErrorCode::InputUnavailable);
     take(owner->connect());
     sim->set_connected(false);
-    until([&] { return owner->status().phase == CameraPhase::Offline; });
+    wait_for_camera(*owner, CameraPhase::Offline);
     sim->set_connected(true);
     rejects(owner->borrow(), ErrorCode::ResourceNotFound);
     std::this_thread::sleep_for(220ms);
@@ -368,7 +380,7 @@ void camera_recovery_policy()
     owner = configure({true, true, 500ms});
     sim->set_connected(false);
     owner->activate();
-    until([&] { return owner->status().phase == CameraPhase::Reconnecting; });
+    wait_for_camera(*owner, CameraPhase::Reconnecting);
     check(sim->wait_until_connecting(Clock::now()+2s), "Recovery did not enter the simulated driver.");
     sim->set_connected(true);
     take(owner->disconnect());

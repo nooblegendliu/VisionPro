@@ -1,6 +1,6 @@
 # 条件检测 v1 验收
 
-2026-12-02 在 Windows x64 上复核了工具 `visionpro.logic.condition_detection`。固定样例测得 3 个合格目标、总面积 62 px²。两项同时通过时发布 OK/1。将面积下限从 60 提高到 63 后，“全部”发布 NG/0，“任意”发布 OK/1。两种模式均保留顺序为 [OK, NG] 的单项结果，模块状态为 1。下游输出图像按综合结果将标注图写入 `results/OK` 或 `results/NG`。[样例方案](../../samples/condition-detection/solution.json) · [使用与输出契约](../design/condition-detection-node.md)
+2026-12-02 在 Windows x64 上复核了工具 `visionpro.logic.condition_detection`。固定样例测得 3 个合格目标、总面积 62 px²。两项同时通过时发布 OK/1。将面积下限从 60 提高到 63 后，“全部”发布 NG/0，“任意”发布 OK/1。两种模式均保留顺序为 [OK, NG] 的单项结果，模块状态为 1。下游输出图像按综合结果将标注图写入 `results/OK` 或 `results/NG`。[样例方案](https://github.com/nooblegendliu/VisionPro/blob/d3d1ab2153f59d96343a15327b01f2d4dc7d6f89/samples/condition-detection/solution.json) · [使用与输出契约](../design/condition-detection-node.md)
 
 ## 固定提交与复测
 
@@ -15,7 +15,7 @@
 | 补充回归 | `s67-headless` 重编并运行工具测试 | 1/1，0.26 s |
 | 补充回归 | 修正路径断言后，普通 Windows 用户环境重跑 `s67-gui` 全套 | 197/197，124.72 s |
 
-固定提交的全套测试使用 Windows 用户临时目录。Python 收到的 TEMP 包含 8.3 短目录名，CLI 回执使用长目录名。以短路径重新运行样例，两种路径打开的是同一张已写入的 PNG。旧断言按路径文本比较，将同一目录判为不同。修正后先检查回执文件存在，再用 `Path.samefile` 验证实际目录就是该次判定对应的 OK 或 NG 目录。[CLI 验收断言](../../tests/app/condition_detection_tests.py)
+固定提交的全套测试使用 Windows 用户临时目录。Python 收到的 TEMP 包含 8.3 短目录名，CLI 回执使用长目录名。以短路径重新运行样例，两种路径打开的是同一张已写入的 PNG。旧断言按路径文本比较，将同一目录判为不同。修正后先检查回执文件存在，再用 `Path.samefile` 验证实际目录就是该次判定对应的 OK 或 NG 目录。[CLI 验收断言](https://github.com/nooblegendliu/VisionPro/blob/d3d1ab2153f59d96343a15327b01f2d4dc7d6f89/tests/app/condition_detection_tests.py)
 
 ## 已覆盖的行为
 
@@ -28,7 +28,7 @@
 | 工作台与取消 | 新打开方案时详情为零行。补充用例在同一会话先得到 OK、NG，再在 Blob 之后、条件检测之前以空队列阻塞下一轮。等待期间已有本轮底图，详情和判定叠字都清空。取消后该轮状态为 Cancelled，条件节点未获派发，模块输出无综合判定或逐项数组。锁定先前成功轮仍可看到当时的 65 上限和 OK。 |
 | 下游与存档 | CLI 验证方案保存重载、`items[0].centroid.x` 的值 27.5，以及 OK 与 NG 标注图文件的目录和内容差异。工作台专项验证排序后定位配置行、文字颜色与坐标、关闭文字以及双画面对照。 |
 
-执行与绑定证据见[工具测试](../../tests/tools/condition_detection_tests.cpp)和[CLI 测试](../../tests/app/condition_detection_tests.py)。交互证据见[属性测试](../../tests/ui/inspector_tests.cpp)、[调试测试](../../tests/ui/editor_run_tests.cpp)和[工作台测试](../../tests/ui/workspace_tests.cpp)。
+执行与绑定证据见[工具测试](https://github.com/nooblegendliu/VisionPro/blob/d3d1ab2153f59d96343a15327b01f2d4dc7d6f89/tests/tools/condition_detection_tests.cpp)和[CLI 测试](https://github.com/nooblegendliu/VisionPro/blob/d3d1ab2153f59d96343a15327b01f2d4dc7d6f89/tests/app/condition_detection_tests.py)。交互证据见[属性测试](https://github.com/nooblegendliu/VisionPro/blob/d3d1ab2153f59d96343a15327b01f2d4dc7d6f89/tests/ui/inspector_tests.cpp)、[调试测试](https://github.com/nooblegendliu/VisionPro/blob/d3d1ab2153f59d96343a15327b01f2d4dc7d6f89/tests/ui/editor_run_tests.cpp)和[工作台测试](https://github.com/nooblegendliu/VisionPro/blob/d3d1ab2153f59d96343a15327b01f2d4dc7d6f89/tests/ui/workspace_tests.cpp)。
 
 ```powershell
 ctest --test-dir out/build/s67-gui -C Release -R '^(app\.condition_detection|tools\.condition_detection|visionpro_(inspector|editor_run|workspace)_tests)$' --output-on-failure --no-tests=error

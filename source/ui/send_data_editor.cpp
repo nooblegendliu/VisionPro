@@ -2,8 +2,6 @@
 #include "binary_editor.hpp"
 #include "formatting.hpp"
 #include "data_type_text.hpp"
-#include "endpoint_editor.hpp"
-#include "plc_address_fields.hpp"
 #include "formatting_text.hpp"
 #include "image_source_fields.hpp"
 #include "run_panel.hpp"
@@ -176,7 +174,7 @@ SendDataEditor::SendDataEditor(SendDraft draft, const Solution& solution, std::m
     const bool have_rows = !settings.rows.empty();
     subscribe->setEnabled(have_rows);
     constant->setEnabled(have_rows && !settings.whole_record);
-    process->setEnabled(have_rows && !settings.whole_record && !(settings.destination == Destination::Device && settings.device_mode == DeviceMode::ModbusSingleRegister));
+    process->setEnabled(have_rows && !settings.whole_record);
     if (settings.destination == Destination::GlobalVariables) {
         auto* order = new QHBoxLayout;
         layout->addLayout(order);
@@ -220,9 +218,6 @@ SendDataEditor::SendDataEditor(SendDraft draft, const Solution& solution, std::m
     preview_->setObjectName("sendPreview");
     preview_->setMaximumHeight(155);
     preview_layout->addWidget(preview_);
-    payload_button_ = button(*preview_layout, tr("查看完整字节…"), "sendPreviewBytes", [this] {
-        if (payload_) { show_binary(this, *payload_); }
-    });
     layout->addWidget(group);
 }
 
@@ -374,7 +369,6 @@ void SendDataEditor::edit_processing()
     auto next = draft_;
     auto& row = next.settings.rows[index];
     const auto target = target_types_[index];
-    const bool tcp = next.settings.destination == Destination::Device && next.settings.device_mode == DeviceMode::TcpRaw;
     QDialog dialog(this);
     dialog.setWindowTitle(tr("发送前处理"));
     auto* fields = new QFormLayout(&dialog);
@@ -423,7 +417,7 @@ void SendDataEditor::edit_processing()
         const QSignalBlocker block(type);
         type->clear();
         types.clear();
-        if (choice == Processing::Original) { types = tcp ? std::vector{DataType::string(), DataType::binary()} : std::vector{target}; }
+        if (choice == Processing::Original) { types = {target}; }
         if (choice == Processing::ToReal) { types = {DataType::integer()}; }
         if (choice == Processing::Substring) { types = {DataType::string()}; }
         if (choice == Processing::ToString) {
@@ -458,7 +452,6 @@ void SendDataEditor::edit_processing()
             if (!ok_start || row.start < 0 || (row.end == SliceEnd::Count && (!ok_count || row.count < 0)) ||
                 (row.end == SliceEnd::Marker && row.marker.empty())) { error->setText(tr("请输入非负字符位置、数量或非空结束标记。")); return; }
         }
-        if (tcp && processed_type(row) != DataType::string()) { next.settings.string_hex = false; }
         dialog.accept();
     });
     if (dialog.exec() == QDialog::Accepted) { save_(next); }
@@ -475,7 +468,6 @@ void SendDataEditor::set_preview_inputs(std::vector<FixedToolInput> inputs)
     QStringList lines;
     lines << (target_names_.isEmpty() ? tr("待选择目标") : target_names_.join(QStringLiteral(" → ")));
     const auto has = [&](InputId id) { return std::ranges::find(inputs, id, &FixedToolInput::id) != inputs.end(); };
-    payload_.reset();
     if (cfg.rows.empty() || std::ranges::any_of(cfg.rows, [&](const auto& row) { return !has(row.id); })
         || (cfg.explicit_correlation && !has(source_key<InputId>("correlation")))) { lines << tr("待输入"); }
     else {
@@ -483,10 +475,7 @@ void SendDataEditor::set_preview_inputs(std::vector<FixedToolInput> inputs)
         if (const auto* problem = std::get_if<Diagnostic>(&prepared)) { lines << QString::fromUtf8(problem->message); }
         else {
             const auto& value = std::get<PreparedSend>(prepared);
-            if (value.message) {
-                lines << payload_text(*value.message);
-                if (value.message->as_binary()) { payload_ = value.message; }
-            }
+            if (value.message) { lines << payload_text(*value.message); }
             for (size_t i = 0; i < value.variables.size(); ++i) {
                 lines << tr("%1 = %2").arg(i < labels_.size() ? labels_[i] : tr("目标缺失"),
                     value.variables[i] ? shared_value_text(*value.variables[i]) : tr("本轮跳过"));
@@ -494,7 +483,6 @@ void SendDataEditor::set_preview_inputs(std::vector<FixedToolInput> inputs)
             if (!value.message && value.variables.empty()) { lines << tr("无有效数据，未发送"); }
         }
     }
-    payload_button_->setVisible(payload_.has_value());
     preview_->setPlainText(lines.join(u'\n'));
 }
 

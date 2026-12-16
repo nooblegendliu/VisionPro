@@ -55,7 +55,7 @@ void tcp()
     Listener listener;
     auto def = listener.resource("visionpro.tcp");
     std::get<DeviceResource>(def.location).configuration = take(communication_config("127.0.0.1", ntohs(listener.address.sin_port),
-        255, {}, {}, Bytes{0x0D,0x0A}));
+        255, CommunicationSettings{true,false}, {}, Bytes{0x0D,0x0A}));
     const auto owner = take(open_communication(def));
     auto lease = owner->borrow("published");
     const auto monitor = lease->monitor();

@@ -20,7 +20,7 @@ if(VISIONPRO_WITH_OPENCV)
         vision/image_file_decode.cpp vision/image_file_decode.hpp vision/image_origin_contract.cpp vision/image_origin_contract.hpp
         vision/region_support.cpp vision/region_support.hpp vision/blob_component_contract.cpp vision/blob_component_contract.hpp
         vision/opencv_image.cpp vision/opencv_image.hpp vision/roi.cpp vision/roi.hpp vision/roi_mask.cpp vision/roi_mask.hpp
-        vision/region_geometry.cpp vision/region_geometry.hpp vision/segmentation_roi.cpp vision/segmentation_roi.hpp
+        vision/region_geometry.cpp vision/region_geometry.hpp vision/segmentation_roi.cpp vision/segmentation_roi.hpp vision/segmentation_fields.hpp
     )
     target_include_directories(visionpro_vision_support PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>")
     target_link_libraries(visionpro_vision_support PUBLIC visionpro_core PRIVATE visionpro_infrastructure

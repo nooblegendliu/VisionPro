@@ -96,10 +96,6 @@ Check send_device(const Configuration& settings, const InvocationContextData& ca
             item = std::get<infrastructure::PlcAddressItem>(resolved);
         } else return error(ErrorCode::InvalidResource,"请选择方案中的 PLC 写地址项。");
     }
-    if (!prepared.message) {
-        receipt.note(row, name, "skipped", "无有效数据，未发送");
-        return std::monostate{};
-    }
     const auto timeout = std::chrono::milliseconds{settings.timeout_ms};
     const auto& fixed=call.configuration.data();
     infrastructure::NamedSendRecord record{*fixed.send_definition,fixed.workflow,call.identity,{},

@@ -305,6 +305,7 @@ Result<Configuration> decode(const ConfigValue& v)
     return c;
 }
 
+namespace {
 Result<Configuration> named_configuration(std::string_view pattern, bool plc)
 {
     auto parsed = parse_send_pattern(pattern, plc);
@@ -315,6 +316,8 @@ Result<Configuration> named_configuration(std::string_view pattern, bool plc)
     for (const auto& f : c.named_pattern->fields) c.rows.push_back({f.id, f.type});
     return c;
 }
+} // namespace
+
 Result<Configuration> configuration(std::span<const FixedToolParameter> parameters)
 {
     auto p = std::ranges::find(parameters, key<ParameterId>("send_pattern"), &FixedToolParameter::id);

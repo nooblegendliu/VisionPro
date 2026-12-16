@@ -4,6 +4,7 @@
 #include "windows_path.hpp"
 #include <visionpro/infrastructure/solution_file.hpp>
 #include <visionpro/infrastructure/solution_devices.hpp>
+#include <visionpro/core/id_factory.hpp>
 #include <visionpro/core/runtime_id_factory.hpp>
 #include <visionpro/workflow/validation.hpp>
 
@@ -13,6 +14,7 @@
 #include "solution_storage.hpp"
 
 #include <algorithm>
+#include <map>
 #include <set>
 
 namespace visionpro::infrastructure {
@@ -36,30 +38,52 @@ Diagnostic unknown_content(const SolutionDocument& document)
 
 // Work on the captured legacy manifest so nested typed resource constants, bindings and
 // camera/communication rule references all keep their original revision and other fields.
-bool merge_identical_devices(detail::Json& manifest,const Solution& model,std::vector<Diagnostic>& notes)
+bool reconcile_identical_devices(detail::Json& manifest, const Solution& model, bool legacy,
+    std::vector<Diagnostic>& notes)
 {
-    std::map<std::string,std::string> aliases;
+    std::map<ResourceId, ResourceId> aliases;
+    std::set<ResourceId> seen;
+    // An ambiguous identity must reach validation without any rows being removed.
+    for (const auto& resource : model.resources) {
+        if (!seen.insert(resource.id).second) { return false; }
+    }
     for(auto it=model.resources.begin();it!=model.resources.end();++it) {
         const auto* device=std::get_if<DeviceResource>(&it->location);
-        if(!device || (!is_communication_adapter(device->adapter) && !device->adapter.text().starts_with("visionpro.camera.")) ||
+        if(!device || (!is_communication_adapter(device->adapter) && !(legacy && device->adapter.text().starts_with("visionpro.camera."))) ||
            device->adapter.text()=="visionpro.controller.simulated") continue;
         const auto match=std::find_if(model.resources.begin(),it,[&](const ResourceDefinition& other){
             return other.id!=it->id && other.kind==it->kind && other.location==it->location;
         });
         if(match==it) continue;
-        aliases.emplace(it->id.to_string(),match->id.to_string());
+        if (!legacy) {
+            DiagnosticLocation location;
+            location.solution = model.id;
+            location.resource = it->id;
+            notes.push_back({ErrorCode::InvalidResource, Severity::Warning, std::move(location),
+                "通信设备「" + it->name + "」与「" + match->name + "」(" + match->id.to_string() +
+                ") 配置相同。两个设备保留独立标识，启用后将分别连接。"});
+            continue;
+        }
+        aliases.emplace(it->id,match->id);
         notes.push_back({ErrorCode::InvalidResource,Severity::Info,{},"合并相同设备「"+it->name+"」到「"+match->name+"」，引用改用 "+match->id.to_string()+"。"});
     }
     if(aliases.empty()) return false;
+    const auto replacement = [&](const detail::Json& value) -> std::optional<ResourceId> {
+        const auto* text = value.get_ptr<const std::string*>();
+        if (!text) { return {}; }
+        const auto parsed = IdFactory::parse<ResourceId>(*text);
+        if (const auto* id = std::get_if<ResourceId>(&parsed)) {
+            const auto it = aliases.find(*id);
+            if (it != aliases.end()) { return it->second; }
+        }
+        return {};
+    };
     auto& catalog=manifest.at("resources");
     catalog.erase(std::remove_if(catalog.begin(),catalog.end(),[&](const auto& entry) {
-        return aliases.contains(entry.at("id").template get<std::string>());
+        return replacement(entry.at("id")).has_value();
     }),catalog.end());
     const auto rebind=[&](detail::Json& value) {
-        if(const auto* key=value.get_ptr<const std::string*>()) {
-            const auto it=aliases.find(*key);
-            if(it!=aliases.end()) value=it->second;
-        }
+        if (const auto id = replacement(value)) { value = id->to_string(); }
     };
     const auto visit=[&](auto&& self,detail::Json& item)->void {
         if(item.is_object()) {
@@ -148,14 +172,17 @@ core::Result<SolutionDocument> load_solution(const fs::path& directory, const To
         std::vector<Diagnostic> diagnostics;
         auto solution = detail::decode_solution(detail::Reader{json, diagnostics});
         const bool complete = std::ranges::all_of(diagnostics,[](const auto& item){return item.severity==Severity::Info;});
-        const bool offline_devices=has_solution_devices(solution) && !json.contains("device_format_version");
-        if(offline_devices) {
-            std::vector<Diagnostic> merged;
-            if(complete && merge_identical_devices(json,solution,merged)) {
+        const bool devices = has_solution_devices(solution);
+        const bool offline_devices = devices && !json.contains("device_format_version");
+        if (devices && complete) {
+            std::vector<Diagnostic> notes;
+            if (reconcile_identical_devices(json, solution, offline_devices, notes)) {
                 diagnostics.clear();
                 solution=detail::decode_solution(detail::Reader{json,diagnostics});
-                diagnostics.insert(diagnostics.end(),merged.begin(),merged.end());
             }
+            diagnostics.insert(diagnostics.end(), notes.begin(), notes.end());
+        }
+        if(offline_devices) {
             // Older TCP send nodes always added a length header, independently of the receive delimiter.
             for(const auto& flow:solution.workflows) for(const auto& node:flow.nodes) {
                 const auto* tool=std::get_if<ToolConfiguration>(&node.configuration);
@@ -287,25 +314,27 @@ core::Result<SolutionDocument> reload_saved_solution(const fs::path& directory,
     }
 }
 
+std::shared_ptr<FileResourceProvider> SolutionDocument::execution_resources() const
+{
+    // Share file provenance and the archive writer, never live devices across executions.
+    auto provider = resources_->with_devices(std::make_shared<SolutionDevices>());
+    provider->notify_loaded_on_activation_ = std::ranges::none_of(diagnostics_,
+        [](const auto& d) { return d.severity == Severity::Error; });
+    return provider;
+}
+
 core::Result<LoadedSolutionExecution> open_solution_execution(const SolutionDocument& document,
     const ToolRegistry& registry, WorkflowEngineOptions options)
 {
     if (!document.can_save()) { return unknown_content(document); }
     if(auto valid=validate_device_design(document.solution()); auto* issue=std::get_if<Diagnostic>(&valid)) return *issue;
     if(document.offline_device_draft()) return error(ErrorCode::InvalidResource,"请先保存已确认的设备迁移草稿。",document.solution().id);
-    // A document owns immutable file provenance and its archive writer. Two
-    // execution sessions opened from that same document must not share devices.
-    auto provider = document.resources_->with_devices(std::make_shared<SolutionDevices>());
-    auto created = WorkflowEngine::create(registry, provider, options);
+    auto created = WorkflowEngine::create(registry, document.execution_resources(), options);
     if (auto* failure = std::get_if<Diagnostic>(&created)) { return std::move(*failure); }
     auto engine = std::get<std::unique_ptr<WorkflowEngine>>(std::move(created));
     const auto version = std::get<ConfigSnapshotId>(RuntimeIdFactory::from_value<ConfigSnapshotId>(1));
     auto snapshot = ConfigSnapshot::capture(document.solution(), registry.descriptors(), {engine->session(), version});
     if (auto* failure = std::get_if<Diagnostic>(&snapshot)) { return std::move(*failure); }
-    provider->activate_devices(std::get<ConfigSnapshot>(snapshot));
-    if (std::ranges::none_of(document.diagnostics(), [](const auto& d) { return d.severity == Severity::Error; })) {
-        provider->device_manager()->solution_loaded(std::get<ConfigSnapshot>(snapshot).identity());
-    }
     return LoadedSolutionExecution{std::get<ConfigSnapshot>(std::move(snapshot)), std::move(engine)};
 }
 

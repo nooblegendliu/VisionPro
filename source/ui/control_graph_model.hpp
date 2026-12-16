@@ -45,7 +45,13 @@ public:
     QString scope_path() const;
     Qt::Orientation layout_orientation() const;
     std::size_t display_number(QtNodes::NodeId node) const { return nodes_.at(node).source_index + 1; }
-    void set_saved_revision(std::uint64_t revision) noexcept { draft_.revision = revision; }
+    void accept_saved_revision(const workflow::Solution& saved, bool current_edit)
+    {
+        draft_.revision = saved.revision;
+        // Saving can replace external image locations with immutable package members.
+        // Keep the undo stack and never install this catalog over a later edit.
+        if (current_edit) { draft_.resources = saved.resources; }
+    }
 
     std::unordered_set<QtNodes::NodeId> allNodeIds() const override;
     std::unordered_set<QtNodes::ConnectionId> allConnectionIds(QtNodes::NodeId node) const override;

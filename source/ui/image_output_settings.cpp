@@ -1,4 +1,5 @@
 #include "image_output_settings.hpp"
+#include "module_display.hpp"
 #include "display_style_editor.hpp"
 #include "image_archive_dialogs.hpp"
 #include "image_source_fields.hpp"
@@ -64,7 +65,7 @@ void layer_choices(QVBoxLayout& page, const Solution& solution, const Workflow& 
             for (const auto& item : output.display_items) {
                 const auto target = source_key<InputId>(item.text());
                 bool checked = false;
-                auto style = upstream_item_style(find_placement(solution, flow.id, node.id), item, is_condition_detection(&node));
+                auto style = module_display::upstream_style(find_placement(solution, flow.id, node.id), &node, item);
                 if (consumer) {
                     const auto field = std::ranges::find(consumer->inputs,target,&InputDescriptor::id);
                     if (field == consumer->inputs.end() || field->binding.cardinality != BindingCardinality::MultipleSources
@@ -77,12 +78,12 @@ void layer_choices(QVBoxLayout& page, const Solution& solution, const Workflow& 
                         return entry.item == target && entry.source == source;
                     });
                     if (existing != selected.display_styles.end()) { style = existing->style; }
-                } else if (placement && placement->upstream_display) {
+                } else if (placement && !placement->display.upstream.empty()) {
                     const IndexOutputReference ref{flow.id, node.id, output.id, {}};
-                    const auto saved = std::ranges::find_if(*placement->upstream_display, [&](const auto& entry) {
+                    const auto saved = std::ranges::find_if(placement->display.upstream, [&](const auto& entry) {
                         return entry.source == ref && entry.item == item;
                     });
-                    if (saved != placement->upstream_display->end()) {
+                    if (saved != placement->display.upstream.end()) {
                         checked = saved->visible;
                         if (saved->style) { style = *saved->style; }
                     }
@@ -122,23 +123,6 @@ void layer_choices(QVBoxLayout& page, const Solution& solution, const Workflow& 
     }
 }
 } // namespace
-
-DisplayItemStyle upstream_item_style(const NodePlacement* source, SchemaId item, bool condition)
-{
-    const BlobDisplay default_blob{};
-    const auto& blob = source && source->blob_display ? *source->blob_display : default_blob;
-    const auto& region = source && source->threshold_display ? *source->threshold_display : blob.region;
-    if (item.text() == "blob_boxes") { return blob.rotated_box.style; }
-    if (item.text() == "blob_centroids" || item.text() == "centroids" || item.text() == "points") { return blob.centroid.style; }
-    if (item.text() == "blob_aabbs" || item.text() == "bounds") { return blob.bounds.style; }
-    if (item.text() == "blob_contours") { return blob.contours.style; }
-    if (item.text() == "masks") { return region.mask.style; }
-    if (item.text() == "regions") { return region.detection.style; }
-    if (item.text() == "text" && condition) {
-        return source && source->condition_display ? source->condition_display->text.style : ConditionDisplay{}.text.style;
-    }
-    return region.text.style;
-}
 
 void upstream_display_settings(QVBoxLayout& page, const Solution& solution, const Workflow& flow, const Node& node,
     const ToolRegistry& registry, const UpstreamDisplayEdit& edit)

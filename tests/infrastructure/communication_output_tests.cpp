@@ -43,7 +43,7 @@ void ticks() {
 }
 void tcp() {
     Listener server;
-    const auto dev = server.resource("visionpro.tcp"); // Opted-in legacy output starts once.
+    const auto dev = server.resource("visionpro.tcp");
     const auto lease = take(open_communication(dev));
     const auto identity = initial();
     const auto flow = id<WorkflowId>(); const auto camera = id<ResourceId>();
@@ -56,6 +56,8 @@ void tcp() {
     CommunicationOutput out;
     CommunicationOutput::Targets targets{{dev.id, lease}};
     out.publish(identity, rules, targets);
+    check(!server.has_client(60ms), "Publishing output rules connected an unactivated device.");
+    lease->activate(); // SolutionDevices activates the destination after publishing its rules.
     out.solution_loaded(identity); out.solution_loaded(identity); // Initial connection may still be preparing.
     const auto peer = server.accept_client();
     expect(peer, {'L','\r','\n'});
@@ -134,7 +136,7 @@ void plc() {
     auto dev = l.resource("visionpro.modbus.tcp");
     const PlcAddressItem address{id<PlcAddressId>(),"ack",PlcFunction::WriteSingle,17,1000};
     std::get<DeviceResource>(dev.location).configuration = take(communication_config("127.0.0.1",ntohs(l.address.sin_port),
-        21, {}, std::vector{address}));
+        21, CommunicationSettings{true, false}, std::vector{address}));
     const auto lease = take(open_communication(dev));
     const auto identity = initial();
     const auto camera = id<ResourceId>();
@@ -148,6 +150,8 @@ void plc() {
     CommunicationOutput out;
     CommunicationOutput::Targets targets{{dev.id,lease},{tcp_device.id,tcp}};
     out.publish(identity, {rule,busy},targets);
+    lease->activate();
+    tcp->activate();
     const auto peer = l.accept_client(); until([&] { return lease->output_epoch().id >= 2; });
     const auto other=tcp_server.accept_client(); until([&] { return tcp->output_epoch().id >= 2; });
     auto req = [&](std::uint16_t addr) {
@@ -184,9 +188,9 @@ void typed_notification() {
     Listener server;
     auto device=server.resource("visionpro.modbus.tcp");
     PlcAddressItem address{id<PlcAddressId>(),"结果",PlcFunction::WriteMultiple,0x1234};
-    address.quantity=2;address.unit=5;address.value_type=PlcValueType::Float32;address.order=PlcByteOrder::CDAB;
+    address.quantity=2;address.unit=std::uint8_t{5};address.value_type=PlcValueType::Float32;address.order=PlcByteOrder::CDAB;
     std::get<DeviceResource>(device.location).configuration=take(communication_config("127.0.0.1",ntohs(server.address.sin_port),
-        7,{},std::vector{address}));
+        7,CommunicationSettings{true,false},std::vector{address}));
     auto lease=take(open_communication(device));
     const auto snapshot=initial();
     const auto camera=id<ResourceId>();
@@ -194,6 +198,7 @@ void typed_notification() {
         CameraStateSignal{CameraSignalState::Connected,camera,1},PlcSignalPayload{address.id,0,{},"1.5"}};
     CommunicationOutput out;
     out.publish(snapshot,{rule},{{device.id,lease}});
+    lease->activate();
     const auto peer=server.accept_client();until([&]{return lease->output_epoch().id>=2;});
     out.camera_state(snapshot.session,camera,true);
     std::array<std::uint8_t,17> request{};receive(peer,request);

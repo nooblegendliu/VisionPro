@@ -7,6 +7,8 @@
 #include "control_scene.hpp"
 #include "image_panel.hpp"
 #include "image_source_fields.hpp"
+#include "image_source_strip.hpp"
+#include "module_history_panel.hpp"
 
 #ifdef VISIONPRO_WITH_OPENCV
 #include "visual_preview.hpp"
@@ -149,6 +151,7 @@ struct EditorWindow::CommittedDocument {
     fs::path directory;
     std::optional<SolutionDocument> source;
     std::vector<QString> notices;
+    bool current_edit{true};
 };
 
 template<class Task, class Apply>
@@ -169,7 +172,11 @@ void EditorWindow::start_file_task(const QString& status, Task task, Apply apply
         busy_ = false;
         refresh_actions();
         try {
-            if (auto* issue = std::get_if<Diagnostic>(&outcome->value())) {
+            // A preview may be superseded during decoding. Its completion must
+            // check the request identity before reporting either kind of result.
+            if constexpr (std::is_invocable_v<Apply, Outcome>) {
+                apply(std::move(outcome->value()));
+            } else if (auto* issue = std::get_if<Diagnostic>(&outcome->value())) {
                 auto message = QString::fromStdString(issue->message);
                 const auto& location = issue->location;
                 QStringList identifiers;
@@ -289,7 +296,8 @@ void EditorWindow::begin_save(Continuation after)
             }
             return CommittedDocument{std::move(result.solution), directory, registry, roots, std::move(notices)};
         },
-        [this, after = std::move(after)](CommittedDocument committed) {
+        [this, generation = workspace_image_selection_->edit_generation, after = std::move(after)](CommittedDocument committed) {
+            committed.current_edit = generation == workspace_image_selection_->edit_generation;
             accept_committed(std::move(committed), false, after);
         });
 }
@@ -389,13 +397,19 @@ void EditorWindow::accept_committed(CommittedDocument committed, bool replace, c
 {
     const bool first_install=replace || !source_ || source_->offline_device_draft();
     if (replace) { replace_canvas(committed.saved); }
-    model_->set_saved_revision(committed.saved.revision);
-    scene_->undoStack().setClean();
+    model_->accept_saved_revision(committed.saved, committed.current_edit && !replace);
+    if (committed.current_edit) { scene_->undoStack().setClean(); }
+    else { scene_->undoStack().resetClean(); }
     directory_ = std::move(committed.directory);
     source_ = std::move(committed.source);
     pending_baseline_ = source_ ? std::nullopt : std::optional<Solution>{std::move(committed.saved)};
     file_notices_ = std::move(committed.notices);
     render_diagnostics();
+    if (!committed.current_edit) {
+        show_status(tr("已保存提交时的版本，后续编辑尚未保存。"));
+        return;
+    }
+    refresh_workspace_selection();
     if(first_install && source_ && !close_when_idle_ && !close_confirmed_) {
         run_controller_->document_installed(*source_,workspace_image_selection_->edit_generation);
     }
@@ -553,24 +567,29 @@ void EditorWindow::open_preview_image(const fs::path& file, CoordinateSystemId f
 #endif
 }
 
-void EditorWindow::open_source_preview(const QString& file, CoordinateSystemId frame, bool grayscale)
+void EditorWindow::open_source_preview()
 {
 #ifdef VISIONPRO_WITH_OPENCV
-    const auto workflow = model_->workflow_id();
-    const auto selected = scene_->selected_nodes();
-    const auto* flow = workflow ? find_workflow(draft(), *workflow) : nullptr;
-    const auto* node = flow && selected.size() == 1 ? find_node(*flow, selected.front()) : nullptr;
-    if (busy_ || !is_image_source(node)) { return; }
-    const auto label = source_flag(*node, "show_name", true) ? tr("本地预览 · %1").arg(QFileInfo(file).fileName()) : tr("本地预览");
-    start_file_task(tr("加载本地预览…"), [path=file_path(file), frame, grayscale] {
-        return app::read_preview_image(path, frame, grayscale);
-    }, [this, workflow, selected, label](ImageHandle image) {
-        if (model_->workflow_id() != workflow || selected != scene_->selected_nodes()) { return; }
-        accept_preview_frame(image);
-        images_->set_provenance(label);
+    if (busy_ || close_confirmed_ || !module_history_->following_latest()) { return; }
+    const auto request = image_source_strip_->requested_preview();
+    if (!request) { return; }
+    start_file_task(tr("加载本地预览…"), [request = *request] {
+        return app::read_preview_image(file_path(request.file), request.frame, request.grayscale);
+    }, [this, request = *request](Result<ImageHandle> result) {
+        const auto current = image_source_strip_->requested_preview();
+        if (!current || close_when_idle_ || close_confirmed_ || !module_history_->following_latest()) { return; }
+        // Keep one decode in flight and only start the last intervening selection.
+        if (*current != request) { open_source_preview(); return; }
+        image_source_strip_->cancel_preview();
+        if (const auto* issue = std::get_if<Diagnostic>(&result)) {
+            image_source_strip_->invalidate_preview();
+            report_error(QString::fromStdString(issue->message));
+            return;
+        }
+        accept_preview_frame(std::get<ImageHandle>(result),
+            request.name.isEmpty() ? tr("本地预览") : tr("本地预览 · %1").arg(request.name));
     });
 #else
-    Q_UNUSED(file); Q_UNUSED(frame); Q_UNUSED(grayscale);
     show_status(tr("当前构建未启用图像解码。"));
 #endif
 }
@@ -590,17 +609,19 @@ void EditorWindow::open_preview_resource(ResourceReference resource, CoordinateS
 #endif
 }
 
-void EditorWindow::accept_preview_frame(const ImageHandle& image)
+void EditorWindow::accept_preview_frame(const ImageHandle& image, std::optional<QString> source_label)
 {
     results_->image_tabs()->setCurrentIndex(0);
     if (const auto shown = images_->set_frame(image); const auto* failure = std::get_if<Diagnostic>(&shown)) {
+        if (source_label) { image_source_strip_->invalidate_preview(); }
         report_error(QString::fromStdString(failure->message));
         return;
     }
     showing_run_image_ = false;
-    workspace_image_selection_->mode = WorkspaceImageSelection::Mode::DraftPreview;
+    workspace_image_selection_->mode = source_label ? WorkspaceImageSelection::Mode::SourcePreview
+                                                   : WorkspaceImageSelection::Mode::DraftPreview;
     images_->set_manual_view(true);
-    images_->set_provenance(QStringLiteral("手动预览"));
+    images_->set_provenance(source_label.value_or(QStringLiteral("手动预览")));
     images_dock_->show();
     images_dock_->raise();
     show_status(QStringLiteral("Image ready."));

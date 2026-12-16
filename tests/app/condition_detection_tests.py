@@ -68,17 +68,18 @@ def exercise(cli, manifest):
 
     # Reopen the CLI's canonical save and use the same stable bindings.
     placement = next(p for p in model["layouts"][0]["nodes"] if p["node"] == node["id"])
-    style = {"version": 1, "prefix": "检验 ", "font_size": 24, "text_x": 3, "text_y": 8,
-             "text": {"visible": False, "color": "", "ok_color": "#115533", "ng_color": "#CC5522",
+    text = {"item": "text", "caption": "检验 ", "append_judgement": True, "font_size": 24, "text_x": 3, "text_y": 8,
+            "layer": {"visible": False, "color": "", "ok_color": "#115533", "ng_color": "#CC5522",
                       "opacity": 83, "thickness": 1}}
-    placement["condition_display"] = style
+    style = {"version": 2, "graphics": [], "texts": [text], "upstream": []}
+    placement["display"] = style
     manifest.write_text(json.dumps(model, ensure_ascii=False), encoding="utf-8")
     subprocess.run([cli, "save", "--solution", manifest], capture_output=True, check=True, timeout=30)
     model = json.loads(manifest.read_bytes())
     flow = model["workflows"][0]
     source, blob, node, archive = flow["nodes"]
     placement = next(p for p in model["layouts"][0]["nodes"] if p["node"] == node["id"])
-    assert placement["condition_display"] == style
+    assert placement["display"] == style
     rows = value(node, "conditions")["value"]
     bounds = field(rows[1], "real_range")["value"]
     field(bounds, "minimum")["value"] = 63

@@ -4,11 +4,9 @@
 #include <visionpro/workflow/model.hpp>
 #include <QWidget>
 #include <QStringList>
-#include <functional>
 #include <map>
 #include <set>
 
-class QComboBox;
 class QTableWidget;
 class QPushButton;
 class QSpinBox;
@@ -36,8 +34,4 @@ private:
     std::set<core::PlcAddressId> polling_sources_;
     std::map<core::PlcAddressId, QStringList> scalar_sources_;
 };
-
-QComboBox* plc_address_selector(QWidget* parent, const core::ResourceDefinition* device,
-    infrastructure::PlcFunction function, std::optional<core::PlcAddressId> selected,
-    std::function<void(std::optional<core::PlcAddressId>)> change);
 }

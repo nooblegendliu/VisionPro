@@ -1,15 +1,19 @@
 #pragma once
 
+#include "module_display_settings.hpp"
+
 #include <visionpro/core/image.hpp>
 #include <visionpro/core/tool_execution.hpp>
 #include <visionpro/workflow/run.hpp>
 
 #include <QWidget>
-#include <array>
 #include <functional>
+#include <map>
 
 class QScrollArea;
 class QTabBar;
+class QSplitter;
+class QVBoxLayout;
 
 namespace visionpro {
 namespace core { class ToolRegistry; }
@@ -17,6 +21,9 @@ namespace ui {
 
 class ControlGraphModel;
 class ControlScene;
+class ModulePreview;
+struct RoiEditContext;
+class ImageView;
 
 class EditorInspector final : public QWidget {
 public:
@@ -25,6 +32,11 @@ public:
     EditorInspector(ControlGraphModel& model, ControlScene& scene, const core::ToolRegistry& registry,
         QWidget* parent = nullptr, HashFile hash_file = {}, DeviceManager camera_manager = {},
         DeviceManager communication_manager = {}, std::function<void()> resource_manager = {});
+    void enable_module_preview();
+    ModulePreview* module_preview() const noexcept { return preview_enabled_ ? preview_ : nullptr; }
+    bool active_debug() const noexcept { return active_debug_; }
+    void draw_region(const RoiEditContext& context, const core::RegionDefinition* current,
+        std::function<void(core::RegionDefinition)> commit);
     void set_preview_image(std::optional<core::ImageHandle> image);
     using FormatPreviewInputs = std::function<std::vector<core::FixedToolInput>(const workflow::Workflow&, const workflow::Node&)>;
     void set_format_preview_inputs(FormatPreviewInputs inputs);
@@ -43,6 +55,7 @@ public:
 
 private:
     void queue_refresh();
+    void end_region_edit();
 
     ControlGraphModel& model_;
     ControlScene& scene_;
@@ -54,6 +67,14 @@ private:
     std::optional<core::NodeId> send_result_node_;
     QString send_result_text_;
     std::optional<core::DataValue> send_result_payload_;
+    QSplitter* split_{};
+    QWidget* fields_{};
+    QVBoxLayout* right_{};
+    ModulePreview* preview_{};
+    ImageView* drawing_{};
+    QWidget* region_editor_{};
+    bool preview_enabled_{};
+    bool active_debug_{};
     QScrollArea* scroll_;
     QTabBar* tabs_;
     std::optional<core::ImageHandle> preview_image_;
@@ -61,9 +82,9 @@ private:
     std::optional<workflow::ResultIdentity> roi_result_;
     std::optional<core::ImageHandle> roi_input_;
     RegionOutput roi_output_;
-    std::optional<std::int64_t> blob_threshold_;
-    bool blob_advanced_{false};
-    std::array<bool, 3> blob_sections_{true, true, false};
+    std::optional<workflow::NodeResult> preview_result_;
+    std::map<QString, bool> section_open_;
+    DisplaySectionState display_sections_;
     std::optional<core::NodeId> displayed_node_;
     std::optional<workflow::NodeTarget> pinned_;
     bool refresh_pending_{false};

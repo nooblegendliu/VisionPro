@@ -20,6 +20,8 @@ class QToolButton;
 
 namespace visionpro::ui {
 
+enum class ToolboxCategory;
+
 class WorkspaceToolbox final : public QWidget {
     Q_OBJECT
 public:
@@ -44,6 +46,7 @@ signals:
 private:
     bool eventFilter(QObject* watched, QEvent* event) override;
     struct Section {
+        ToolboxCategory category;
         QToolButton* header;
         QLabel* label;
         QGridLayout* grid;

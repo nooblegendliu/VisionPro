@@ -111,20 +111,23 @@ void tcp_events()
         "Disarming the event reader did not restore ordinary consumptive node reads.");
 }
 
-void legacy_and_capacity()
+void delimited_capacity()
 {
     Listener l;
-    const auto lease = take(open_communication(l.resource("visionpro.tcp")));
+    auto device = l.resource("visionpro.tcp");
+    std::get<DeviceResource>(device.location).configuration = take(communication_config("127.0.0.1",
+        ntohs(l.address.sin_port), 255, CommunicationSettings{true,false}, {}, Bytes{'\r','\n'}));
+    const auto lease = take(open_communication(device));
     lease->disconnect();
     auto stream = take(lease->arm_events());
     fails(stream->next(0ms), ErrorCode::InputUnavailable);
-    check(!l.has_client(60ms), "Arming reenabled a manually disabled legacy endpoint.");
+    check(!l.has_client(60ms), "Arming reenabled a manually disabled endpoint.");
     take(lease->connect());
     auto peer = l.accept_client();
     Bytes burst;
     for (unsigned i = 0; i < 160; ++i) {
-        burst.insert(burst.end(), {0,0,0,32});
         burst.insert(burst.end(), 32, static_cast<std::uint8_t>(i));
+        burst.insert(burst.end(), {'\r','\n'});
     }
     put(peer, burst);
     // Enough frames to fill the queue twice and cross a read block while the consumer is idle.
@@ -137,29 +140,29 @@ void legacy_and_capacity()
             "A slow consumer lost or reordered TCP input.");
     }
     fails(stream->next(60ms), ErrorCode::SourceTimedOut);
-    put(peer, Bytes{0,0,0,0});
-    check(std::get<Bytes>(take(stream->next(1s)).data).empty(), "Length-prefixed empty frame disappeared.");
+    put(peer, Bytes{'\r','\n'});
+    check(std::get<Bytes>(take(stream->next(1s)).data).empty(), "Delimited empty frame disappeared.");
     stream->stop();
 
     // Queue all bytes before arming so a single small loopback read has two old frames and
-    // an incomplete header left in its read-ahead block when the queue reaches capacity.
+    // an incomplete delimiter left in its read-ahead block when the queue reaches capacity.
     Bytes held;
-    for (int i = 0; i < 66; ++i) { held.insert(held.end(), {0,0,0,1,42}); }
-    held.insert(held.end(), {0,0,0});
+    for (int i = 0; i < 66; ++i) { held.insert(held.end(), {42,'\r','\n'}); }
+    held.insert(held.end(), {43,'\r'});
     put(peer, held);
     stream = take(lease->arm_events());
     std::this_thread::sleep_for(100ms);
     stream->stop();
     auto replacement = take(lease->arm_events());
-    put(peer, Bytes{1,43,0,0,0,1,44});
+    put(peer, Bytes{'\n',44,'\r','\n'});
     check(std::get<Bytes>(take(replacement->next(1s)).data) == Bytes{44},
-        "Disarming a full TCP queue leaked an old complete frame or partial header into the next subscription.");
+        "Disarming a full TCP queue leaked an old complete frame or partial delimiter into the next subscription.");
     replacement->stop();
     auto direct = std::async(std::launch::async, [&] { return lease->receive_frame(2s); });
-    put(peer, Bytes{0,0,0});
+    put(peer, Bytes{9,'\r'});
     std::this_thread::sleep_for(60ms);
     fails(lease->arm_events(), ErrorCode::QueueConsumerConflict);
-    put(peer, Bytes{1,9});
+    put(peer, Bytes{'\n'});
     check(take(direct.get()) == Bytes{9}, "Arming stole a frame from an in-flight node.");
 }
 
@@ -169,7 +172,7 @@ void plc_capacity()
     auto dev = l.resource("visionpro.modbus.tcp");
     const PlcAddressItem row{take(IdFactory::generate<PlcAddressId>()),"read",PlcFunction::ReadHolding,7,2000,1,false};
     std::get<DeviceResource>(dev.location).configuration = take(communication_config("127.0.0.1", ntohs(l.address.sin_port),
-        255, {}, std::vector{row}));
+        255, CommunicationSettings{true,false}, std::vector{row}));
     const auto lease = take(open_communication(dev));
     const auto stream = take(lease->arm_events());
     const auto peer = l.accept_client();
@@ -200,9 +203,9 @@ void plc_events()
     PlcAddressItem read{take(IdFactory::generate<PlcAddressId>()),"read",PlcFunction::ReadHolding,7,600,200,true};
     PlcAddressItem write{take(IdFactory::generate<PlcAddressId>()),"write",PlcFunction::WriteSingle,9};
     std::get<DeviceResource>(dev.location).configuration = take(communication_config("127.0.0.1", ntohs(l.address.sin_port),
-        255, {}, std::vector{read,write}));
+        255, CommunicationSettings{true,false}, std::vector{read,write}));
     const auto lease = take(open_communication(dev));
-    check(!l.has_client(20ms), "Dormant legacy device opened a connection.");
+    check(!l.has_client(20ms), "Dormant device opened a connection.");
     auto stream = take(lease->arm_events());
     auto peer = l.accept_client(); // Explicit arm initiates this otherwise-lazy connection.
     auto sample = [&](std::uint8_t value) {
@@ -248,7 +251,7 @@ int main()
         check(WSAStartup(MAKEWORD(2,2),&d) == 0, "Winsock unavailable.");
         struct Cleanup { ~Cleanup() { WSACleanup(); } } cleanup;
         tcp_events();
-        legacy_and_capacity();
+        delimited_capacity();
         plc_events();
         plc_capacity();
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

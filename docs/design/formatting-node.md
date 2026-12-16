@@ -1,6 +1,6 @@
 # 格式化
 
-在标准工具箱选择「逻辑工具 → 格式化」。节点把文本、整数、浮点数和它们的同类型数组编排为一条 UTF-8 字符串。下游可直接订阅 `text`。节点正常完成时，`module_status` 为 1，`elapsed_ms` 记录本次耗时。消息中出现 `NG` 也属于正常输出。
+在工具箱选择「逻辑工具 → 格式化」。工具 ID 为 `visionpro.logic.format`，配置和工具 Schema 均为 v1，基础构建即可使用。节点把文本、整数、浮点数和它们的同类型数组编排为一条 UTF-8 字符串。下游可直接订阅 `text`。节点正常完成时，`module_status` 为 1，`elapsed_ms` 记录本次耗时。消息中出现 `NG` 也属于正常输出。
 
 ## 配置一条消息
 
@@ -21,34 +21,18 @@
 
 数组输入应订阅整个数组，再在格式项内选择元素。例如 `[10,20,30]` 使用 `2,0,9` 得到 `30,10`，使用 `1~99` 得到 `20,30`。`*` 取全部，区间可省略一个端点，越界下标忽略，重复下标按填写顺序保留。普通来源路径中的越界仍会报告错误。文本启用拆分后按指定子串切开，连续和末尾分隔符产生的空项都保留。
 
-每条互斥分支的标签和数据可放在同一组。开启「格式化合并」后，若该组所有订阅都来自本轮未选中的分支，则连同标签一起跳过。已执行分支产生的空字符串、空数组仍算有效输入。生产者失败、普通绑定越界或可空测量为空时，本轮报告失败。所有通往格式化节点的控制路线都关闭时，节点跳过执行。
+每条互斥分支的标签和数据可放在同一组。开启「格式化合并」后，若该组所有订阅都来自本轮未选中的分支，则连同标签一起跳过。已执行分支产生的空字符串、空数组仍算有效输入。生产者失败、普通绑定越界或可空测量为空时，本轮报告失败。配置要求来源明确报告 `NotSelected` 才能用于跳过该分支。所有入边关闭时按[执行模型](execution-model.md)处理。
 
 结束符可选无、CR、LF、CRLF。非空正文只在末尾追加一次，空消息保持零字节。「可见字符」显示实际回车、换行、制表符、NUL 和反斜杠。「NUL 前文本」只影响查看。结果区显示完整原文的 UTF-8 字节数，可分别复制原文和可见字符。来自上游的路径或文本保留原有反斜杠。
 
-## 回放两个示例
+## 结果显示
 
-使用启用了 OpenCV 的构建，并确保 OpenCV DLL 所在目录已加入 `PATH`。从仓库根目录运行以下命令，或在工作台打开示例方案，选择任一流程并按 F5。[示例方案](../../samples/formatting/solution.json) · [输入序列](../../samples/formatting/runs.json)
+在「结果显示」中设置文字样式、坐标和前项。默认模板 `{text}` 显示所选调用的格式化结果，也可以填写固定文字或订阅动态文字。工作台在能追溯到的来源图上叠加文字。切换到没有结果的调用会清除旧文字。改动显示模板不会更改实际输出消息。
 
-```powershell
-out/build/s67-gui/source/app/visionpro_cli.exe replay --solution samples/formatting/solution.json --sequence samples/formatting/runs.json
-```
+## 持久化与验证
 
-| 流程及输入 | 本轮结果 |
-| --- | --- |
-| 检验消息，工件号 `000123` | `SN=000123,RESULT=NG,COUNT=3,AREA=62.000` 后接实际字节 `0D 0A`。输出图像订阅这条消息作标注，按条件检测的判定保存到 `results/NG`。 |
-| 分支合并，标志 `1` | `A=外观复核` |
-| 分支合并，标志 `4` | `B=尺寸复核` |
-| 分支合并，标志 `5` | `text` 输出 `A=外观复核;B=尺寸复核`，顺序由规则组决定，可直接订阅或以 UTF-8 发送。 |
-| 分支合并，标志 `0` | 两个分支均未选中，本轮跳过合并。 |
+规则组、输入顺序、格式、分隔符和稳定字段 ID 随配置保存。格式变化不会更改已生成的历史文本。当前专项验证文本字节、数值边界、下标选择和分支组缺值；组合样例还校对文本尾部 CRLF、标注图和选中分支顺序。[格式化描述符](../../source/tools/formatting_model.cpp) · [现行测试入口](../../tests/README.md) · [历史索引](../history/README.md)
 
-本地 V3.0.2 用户手册 §5.11.6（印刷页 115–116）描述了结束符、数组越界和分支合并。仓库中的 V4.3.1 C++ CHM 以 `FormatModuleTool`、`FormatParams`、`FormatResults` 列出相应接口，未在这三页列出额外进制或过滤算法。NUL 查看方式和浮点格式以本文为准。[本地手册索引](../Manual/VisionMaster-模块使用参考.md)
+在[格式化示例](../../samples/formatting/solution.json)中，工件号 000123 的检验消息预期为 `SN=000123,RESULT=NG,COUNT=3,AREA=62.000` 加 CRLF。分支合并示例的标志 5 预期为 `A=外观复核;B=尺寸复核`。示例文件包含视觉流程，整份样例使用启用 OpenCV 的运行环境。[回放输入](../../samples/formatting/runs.json)
 
-## 验收记录
-
-2026-12-03 在 Windows x64 Release 构建 GUI、CLI 与专项测试。基线为 `bd9a196`，K1–K6 通过。核心和 CLI 用例验证了消息字节、数组选择、真实空测量、分支组合、保存重开、标注 PNG 与 UTF-8 下游。Qt 用例验证了配置与撤销、草稿预览、隔离调试、控制字符复制和历史回看。
-
-```powershell
-ctest --test-dir out/build/s67-gui -C Release -R '^(tools\.formatting|app\.formatting|app\.tool_catalog|visionpro_inspector_tests|visionpro_editor_run_tests)$' --output-on-failure --no-tests=error
-```
-
-以上五项目标全部通过，耗时 14.99 秒。另以 Qt 的 offscreen 平台执行了 `visionpro_workspace_tests toolbox_category_grid_and_search`，确认标准工具箱能找到「逻辑工具 → 格式化」。本轮未运行全量回归或厂商客户端对照。
+本地 V3.0.2 用户手册 §5.11.6（印刷页 115–116）描述结束符、数组下标和分支合并。C++ CHM 的 `FormatModuleTool`、`FormatParams`、`FormatResults` 提供接口参考。NUL 显示切换、浮点格式与精度、Unicode 宽度和组级拼接采用上述项目规则。[原厂资料](../Manual/README.md)

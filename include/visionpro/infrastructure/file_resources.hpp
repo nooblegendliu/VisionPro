@@ -41,13 +41,21 @@ public:
         : ResourceLease(std::move(reference)), files_(std::move(files)), initial_(initial), digests_(std::move(digests)) {}
     [[nodiscard]] std::span<const std::filesystem::path> files() const noexcept { return files_; }
     [[nodiscard]] std::size_t initial_index() const noexcept { return initial_; }
+    // Selection, initial index and aliases refer to the configured list, even after skipping files.
+    [[nodiscard]] std::size_t configured_count() const noexcept { return configured_count_; }
+    [[nodiscard]] std::size_t configured_index(std::size_t index) const {
+        return positions_.empty() ? index : positions_.at(index);
+    }
     [[nodiscard]] std::optional<std::string_view> digest(std::size_t index) const {
         return digests_.empty() ? std::nullopt : std::optional<std::string_view>{digests_.at(index)};
     }
 private:
+    friend class FileResourceProvider;
     std::vector<std::filesystem::path> files_;
     std::size_t initial_;
     std::vector<std::string> digests_;
+    std::size_t configured_count_{files_.size()};
+    std::vector<std::size_t> positions_;
 };
 
 // Resolve an explicitly bound directory using the same wildcard and ordering as catalog sequences.
@@ -83,11 +91,14 @@ public:
     [[nodiscard]] core::Result<std::shared_ptr<const core::ResourceLease>> acquire(
         const core::ToolExecutionConfiguration& configuration, const core::ToolResourceBinding& binding) override;
 private:
+    friend class SolutionDocument;
+    bool track_device_owner(workflow::detail::SessionDeviceReleases&) const override;
     struct Storage;
     FileResourceProvider(std::shared_ptr<const Storage> storage, std::shared_ptr<SolutionDevices> devices, std::stop_token lifetime = {});
     std::stop_token lifetime_;
     std::shared_ptr<const Storage> storage_;
     std::shared_ptr<SolutionDevices> devices_;
+    bool notify_loaded_on_activation_{};
 };
 
 [[nodiscard]] core::Result<std::shared_ptr<const std::vector<std::byte>>> read_file_bytes(

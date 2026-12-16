@@ -1,4 +1,8 @@
-# 节点的几何、区域与结果契约
+# 节点共性契约
+
+GUI 和 CLI 使用 `make_production_tool_registry()` 装配正式节点。Group 和 Loop 由流程结构表达。新增节点时声明稳定工具 ID、配置版本、输入输出类型和错误语义，运行实例读取冻结配置。固定参数在构建快照时解析；允许运行时订阅的参数由描述符逐项声明。影响端口、资源或执行能力的结构设置决定特化后的有效描述符。
+
+绑定以稳定 ID 和结构化选择步骤表示。列表固定下标从 0 开始；动态下标、类型转换与缺值策略由目标端口显式允许。绑定验证应能在还没有运行结果时按描述符完成。数据的持久化、版本和所有权见[数据模型](../data-model.md)，执行、取消和当轮来源见[执行契约](execution-model.md)。[正式装配](../../source/app/production_tool_catalog.cpp) · [描述符接口](../../include/visionpro/core/tool_descriptor.hpp)
 
 ## 坐标与变换
 
@@ -10,15 +14,11 @@
 
 ## ROI、掩膜与几何结果
 
-在模块配置中点击“订阅…”可以按模块、输出、数组元素和字段选择来源。固定下标从 0 开始，即使尚未运行，也能按端口声明配置下标。普通参数沿用目标声明的类型、转换与动态下标能力。保存的是稳定 ID 和结构化选择步骤，模块改名后引用仍然有效。
-
-以“图像源 → Blob 分析 → 图像二值化”为例，让两个算法使用同一输入图。在二值化的检测区域中选择“继承区域”，再选择 Blob 的逐体结果、第 0 项和旋转框。目标移动或转动时，下游使用本轮目标框；选择 Blob 的 `effective_roi` 则会继承上游搜索范围。无目标或下标越界时，本轮无法取得必需区域。旋转框的角度在进入区域模型时由度转换为弧度。
-
-绘制的旋转矩形支持在预览图中平移、拖动边角调整尺寸和使用圆形手柄旋转，数值框随之更新。焦点位于预览图时，可以逐次撤销或重做拖动。确认区域对话框会把整次修改作为一项方案编辑提交，取消会丢弃本次草稿。继承区域按所选调用预览，改为绘制需要显式选择形状。坐标系、越界、填充和手工变换位于高级区域设置中。
+ROI 可继承本轮的目标框或有效区域。前者随目标移动和转动，后者继承上游的搜索范围。无目标或索引越界时，消费方按必需区域的绑定规则处理。图像交互见[工作台](workbench.md)。
 
 `RegionDefinition` 保存主区域、屏蔽区、边界和空区域策略。运行时按本次调用解析继承来源，`evaluate_roi` 使用冻结的区域值、变换及资源租约，求出成员掩膜及可发布的有效区域。形状上已有的变换、继承引用上的修正和当前放置变换按由内到外的顺序各作用一次。下游直接继承已发布的有效区域时，保留其中的形状和变换；显示也只使用所选调用的有效区域。ROI 的当前算法后端接受无标定、无有效域限制的相似或仿射修正。[区域声明](../../include/visionpro/core/geometry.hpp) · [区域求值](../../source/tools/vision/roi.cpp)
 
-二值化的 `roi_mask` 表示参与检测的像素。`output_mask` 开启时，`mask_image` 及其尺寸、格式输出提供图像型掩膜。`binary` 表示阈值处理和 ROI 外策略共同生成的结果图。一个像素可以属于检测区，同时在结果图中取背景值 0。图像型 ROI 按本轮掩膜像素及有效屏蔽区求成员，`effective_roi` 仅在图形 ROI 模式下声明。[二值化节点](image-binarization-node.md) · [二值化执行与发布](../../source/tools/vision/threshold.cpp)
+有效成员掩膜表达哪些像素参与检测。二值化的 `roi_mask` 保存这一成员掩膜。`output_mask` 开启时，`mask_image` 及其尺寸、格式输出提供图像型掩膜。`binary` 表示阈值处理和 ROI 外策略共同生成的结果图。一个像素可以属于检测区，同时在结果图中取背景值 0。图像型 ROI 按本轮掩膜像素及有效屏蔽区求成员，`effective_roi` 仅在图形 ROI 模式下声明。[二值化节点](image-binarization-node.md) · [二值化执行与发布](../../source/tools/vision/threshold.cpp)
 
 | 既有二值化结果 | 持久绑定依赖的含义 |
 | --- | --- |
@@ -37,7 +37,24 @@
 
 每条 `NodeResult` 携带 `ResultIdentity`，可追溯到会话与快照、流程运行、节点、作用域、调用和尝试。下游绑定按当前调用允许的来源读取。结果表、图像预览和输出图像的前项渲染按已选运行与调用解析。第二轮条件缺失时，第一轮保留的记录仍可通过其运行身份查看。回看历史仅读取记录，变量赋值和外部动作由实际执行触发。显示样式作用在叠层或单独渲染的输出图上，已发布的图像供下游只读使用。[结果读取与投影](../../source/workflow/resolver.cpp) · [工作台结果选择](../../source/ui/workspace_results.cpp)
 
-## 后续节点接入清单
+## 接入公共配置
+
+先在工具描述符声明字段、绑定策略和默认值。结构参数改变可用字段时，由 `specialize` 筛选本次使用的输入、参数、资源和输出。编辑与执行在副本上处理图像 ROI 和命名发送定义，保留草稿中的非活动配置。二值化和 Blob 复用 [分割字段声明](../../source/tools/vision/segmentation_fields.hpp)。
+
+例如新增一个带整数阈值的普通工具，可在已有描述符中使用下列声明。注册该工具后，默认配置页会提供数值编辑、订阅与重置。
+
+```cpp
+auto cutoff = subscribable_parameter("cutoff", DataType::integer());
+cutoff.display_name = "阈值";
+cutoff.required = false;
+cutoff.default_value = ConfigValue::integer(128);
+cutoff.constraints.integer_range = IntegerRange{0, 255};
+tool.parameters.push_back(std::move(cutoff));
+```
+
+示例使用 [descriptor_fields](../../source/tools/vision/descriptor_fields.hpp) 的帮助函数。需要专门的页面顺序、折叠分组或复合表格时，在 [模块配置注册表](../../source/ui/module_config.cpp) 添加工具类型与版本对应的声明。图层默认值和文字模板由 [显示定义](../../source/ui/module_display.cpp) 提供。新增配置应覆盖默认值、切换后恢复、订阅、撤销、重开以及无 GUI 执行。
+
+## 节点开发检查
 
 1. 为每个点、线、圆或位姿选择既有类型，说明输出坐标系、长度单位及角度约定。
 2. 声明固定参数、可订阅参数和改变有效输入输出的结构参数，列明配置版本。
@@ -52,9 +69,9 @@
 | 能力 | 已有实现与调用方 | 复用边界 |
 | --- | --- | --- |
 | 输入图像格式校验 | 运行值解析、图像触发、Blob 和二值化调用 [validate_image_support](../../source/core/tool_descriptor.cpp)。 | 支持的像素类型和通道来自有效描述符。 |
-| OpenCV 与发布图像的转换 | 读图、Blob、二值化、检测和输出渲染使用 [opencv_image](../../source/tools/vision/opencv_image.hpp)。 | 桥接函数显式处理通道、步长与拥有的副本；以原帧为模板生成结果时保留来源信息。 |
-| 通道转换与拼接 | 图像源、颜色检测和输出渲染复用 [image_source_pixels](../../source/tools/image_source_pixels.cpp) 的 `convert`。 | `stitch` 用于图像源的序列拼接，其前帧状态由图像源管理。 |
+| OpenCV 与发布图像的转换 | 图像解码、Blob、二值化和输出渲染使用 [opencv_image](../../source/tools/vision/opencv_image.hpp)。 | 桥接函数显式处理通道、步长与拥有的副本；以原帧为模板生成结果时保留来源信息。 |
+| 通道转换与拼接 | 图像源与输出渲染复用 [image_source_pixels](../../source/tools/image_source_pixels.cpp) 的 `convert`。 | `stitch` 用于图像源的序列拼接，其前帧状态由图像源管理。 |
 | ROI 继承与屏蔽 | Blob、二值化和预览使用[区域求值](../../source/tools/vision/roi.cpp)，静态掩膜解码及成员处理见 [roi_mask](../../source/tools/vision/roi_mask.cpp)。 | 求值传入显式区域、当次来源和资源。图像型 ROI 的像素规则由使用它的节点声明。 |
-| 二值化几何记录 | 描述符声明和执行发布共用 [region_geometry](../../source/tools/vision/region_geometry.cpp)。 | 矩形轴长、圆环直径和有符号角度用于原有结果记录。ROI 栅格化及 Qt 路径绘制各有不同的数值要求，本次保留私有适配。 |
+| 二值化几何记录 | 描述符声明和执行发布共用 [region_geometry](../../source/tools/vision/region_geometry.cpp)。 | 矩形轴长、圆环直径和有符号角度用于原有结果记录。ROI 栅格化使用像素成员规则，Qt 路径绘制使用显示坐标。 |
 | 显示样式输入 | [公共显示设置](../../source/ui/module_display_settings.cpp)和[输出前项](../../source/ui/image_output_settings.cpp)直接调用[样式编辑器](../../source/ui/display_style_editor.cpp)。 | 两处使用同一 `DisplayItemStyle`；确认后由各自的回调写入节点前项或布局显示设置，取消时不产生编辑。 |
 | 预览与归档渲染 | [工作台预览](../../source/ui/run_image.cpp)解析选中记录，[输出渲染](../../source/tools/vision/image_output_render.cpp)使用本次调用冻结的输入和样式。 | 工作台绘制可开关的显示层；输出图像节点按配置生成独立的渲染像素，供绑定、输出和归档使用。 |

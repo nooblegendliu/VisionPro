@@ -62,7 +62,8 @@ private:
     [[nodiscard]] Preparation prepare_camera(const RunRequest& request, std::shared_ptr<InvocationResourceProvider> provider);
     [[nodiscard]] RunSubmission admit_first_idle(const std::vector<std::shared_ptr<PreparedSubmission>>& prepared,
         std::span<const std::uint8_t> armed);
-    void begin_published_run(const RunIdentity& run);
+    static void report_gate_failure(const PreparedSubmission& prepared, const char* message) noexcept;
+    void begin_published_run(const RunIdentity& run, bool activation_failed);
 
     struct Impl;
     explicit WorkflowEngine(std::unique_ptr<Impl> impl);

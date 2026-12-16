@@ -206,6 +206,30 @@ void validation_bindings()
     auto base = fixture(); base.edge(1, 2); base.read(2, 1);
     check(ok(base.validate()), "ordinary output binding is valid");
     auto changed = base;
+    const auto edited = [&] {
+        return validate_edited_binding(changed.solution, changed.flow(), changed.at(2), key<InputId>("data"), changed.tools);
+    };
+    const auto malformed = [&](std::string_view description) {
+        const auto result = edited();
+        rejected(result, description, uuid<NodeId>(2));
+        const auto* diagnostic = std::get_if<Diagnostic>(&result);
+        check(diagnostic && diagnostic->code == ErrorCode::InvalidBinding && diagnostic->location.input == key<InputId>("data"),
+            "malformed edit identifies its input and reports InvalidBinding");
+        rejected(changed.validate(), "complete validation rejects the same malformed input");
+    };
+    changed.at(2).bindings.front().sources.clear();
+    malformed("a present binding with no sources is not an omitted input");
+    changed.at(2).bindings.front().sources = {ConfigValue::integer(1), ConfigValue::integer(2)};
+    malformed("an edited scalar cannot take two constants");
+    changed.at(2).bindings.front().sources = {ConfigValue::integer(1)};
+    changed.at(2).bindings.push_back(base.at(2).bindings.front());
+    malformed("a second binding for the edited target is rejected");
+    changed.at(2).bindings.back().target = key<ParameterId>("other");
+    changed.at(2).bindings.back().sources.clear();
+    check(ok(edited()), "an unrelated incomplete field does not block an edit");
+    changed.at(2).bindings.clear();
+    check(ok(edited()), "removing the binding restores its declared default");
+    changed = base;
     std::get<OutputReference>(changed.at(2).bindings[0].sources[0]).output = key<OutputId>("missing");
     auto missing_output = changed.validate();
     rejected(missing_output, "deleted output cannot silently become default", uuid<NodeId>(2));

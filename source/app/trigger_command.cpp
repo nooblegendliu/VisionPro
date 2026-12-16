@@ -1,6 +1,7 @@
 #include "trigger_command.hpp"
 #include "run_summary.hpp"
 #include <visionpro/infrastructure/camera_trigger.hpp>
+#include <visionpro/infrastructure/camera_trigger_route.hpp>
 #include <visionpro/infrastructure/solution_devices.hpp>
 
 namespace visionpro::app {
@@ -91,6 +92,39 @@ core::Result<TriggerReplay> replay_triggers(const infrastructure::SolutionDocume
     if (!local && flow->trigger->mode == TriggerMode::External && !sequence.advances.empty()) {
         return invalid(workflow, "Use --frame for an external entry.");
     }
+    const auto route = std::ranges::find_if(document.solution().camera_trigger_routes, [&](const auto& r) {
+        return sequence.camera_frames && std::ranges::find(r.workflows, workflow) != r.workflows.end();
+    });
+    const bool routed = route != document.solution().camera_trigger_routes.end();
+    if (routed) {
+        // The requested workflow selects the route. Any enabled candidate can receive the frame.
+        auto checked = infrastructure::validate_camera_trigger_route(document.solution(), *route);
+        if (const auto* failure = std::get_if<Diagnostic>(&checked)) { return *failure; }
+        if (std::ranges::none_of(route->workflows, [&](WorkflowId id) {
+                return find_workflow(document.solution(), id)->enabled;
+            })) {
+            DiagnosticLocation location;
+            location.resource = route->camera;
+            return Diagnostic{ErrorCode::InputUnavailable, Severity::Error, location, "路由没有已启用的候选流程。"};
+        }
+    } else if (!flow->enabled) {
+        return invalid(workflow, local ? "Image source workflow is absent or disabled."
+                                       : "Starting requires an enabled workflow with a trigger entry.");
+    }
+    if (sequence.camera_frames) {
+        const auto camera = flow->trigger->camera->device;
+        const auto& resources = document.solution().resources;
+        const auto device = std::ranges::find(resources, camera, &ResourceDefinition::id);
+        if (device != resources.end()) {
+            const auto settings = infrastructure::camera_connection_settings(*device);
+            const auto* policy = std::get_if<std::optional<infrastructure::CameraConnectionSettings>>(&settings);
+            if (policy && *policy && !(*policy)->enabled) {
+                DiagnosticLocation location;
+                location.resource = camera;
+                return Diagnostic{ErrorCode::InputUnavailable, Severity::Error, location, "Camera was disconnected by the solution."};
+            }
+        }
+    }
     auto created = WorkflowSession::create(registry);
     if (const auto* failure = std::get_if<Diagnostic>(&created)) { return *failure; }
     std::shared_ptr<WorkflowSession> session = std::get<std::unique_ptr<WorkflowSession>>(std::move(created));
@@ -99,10 +133,6 @@ core::Result<TriggerReplay> replay_triggers(const infrastructure::SolutionDocume
     if (const auto* failure = std::get_if<Diagnostic>(&activated)) { return *failure; }
     Clock::time_point now{};
     const auto& snapshot = std::get<ConfigSnapshot>(activated);
-    const auto route = std::ranges::find_if(document.solution().camera_trigger_routes, [&](const auto& r) {
-        return sequence.camera_frames && std::ranges::find(r.workflows, workflow) != r.workflows.end();
-    });
-    const bool routed = route != document.solution().camera_trigger_routes.end();
     std::shared_ptr<TriggerControl> control;
     std::shared_ptr<infrastructure::CameraTriggerStream> stream;
     if (!routed) {

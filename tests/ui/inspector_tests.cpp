@@ -6,6 +6,9 @@
 #include "image_archive_dialogs.hpp"
 #include "image_source_fields.hpp"
 #include "image_view.hpp"
+#include "image_panel.hpp"
+#include "module_display.hpp"
+#include <QGraphicsSimpleTextItem>
 #include "integer_branch.hpp"
 #include "formatting.hpp"
 #include "run_controller.hpp"
@@ -228,7 +231,7 @@ Node measurement_status(NodeId id)
     const std::vector<tools::condition_detection::Row> rows{{input, "Reading", {}, IntegerRange{0, 10}}};
     return {id, "实测", ToolConfiguration{key<ToolTypeId>(tools::condition_detection::tool_id), 1},
         {{key<ParameterId>("conditions"), {take(tools::condition_detection::encode_rows(rows))}},
-         {input, {ConfigValue::integer(1)}}}};
+         {input, {ConfigValue::integer(1)}, BindingCardinality::SingleSource, ConversionKind::WrapOptional}}};
 }
 
 } // namespace
@@ -382,15 +385,17 @@ void NodeUiTests::configures_binarization_methods_and_default_roi()
     QTRY_VERIFY(constant_editor<QComboBox>(inspector, "polarity"));
     QCOMPARE(method()->currentData().toString(), QStringLiteral("Sauvola"));
     tabs->setCurrentIndex(2);
-    const auto display = [&] { return find_placement(model.draft(), flow, id)->threshold_display; };
+    const auto display = [&]() -> const ModuleDisplayConfig& { return find_placement(model.draft(), flow, id)->display; };
+    const auto mask = [&] { return module_display::layer(display(), module_display::mask); };
+    const auto caption = [&] { return module_display::text(display(), module_display::region_text); };
     auto* mask_layer = inspector.findChild<QCheckBox*>("thresholdMask");
     QVERIFY(mask_layer && mask_layer->isVisible());
     mask_layer->click();
-    QTRY_VERIFY(display() && !display()->mask.visible);
+    QTRY_VERIFY(display().graphics.size() == 1 && !mask().visible);
     QCoreApplication::processEvents();
     const auto mask_style = [&] { return inspector.findChild<QPushButton*>("thresholdMask.style"); };
     QTRY_VERIFY(mask_style() && mask_style()->isVisible());
-    const auto original = display()->mask.style;
+    const auto original = mask().style;
     const auto undo_index = canvas.undoStack().index();
     const auto edit_opacity = [](QDialogButtonBox::StandardButton action) {
         return [action](QDialog& dialog) -> QPushButton* {
@@ -402,24 +407,24 @@ void NodeUiTests::configures_binarization_methods_and_default_roi()
     const auto cancel = exercise_dialog(inspector, *mask_style(), {edit_opacity(QDialogButtonBox::Cancel)});
     QVERIFY2(cancel.isEmpty(), qPrintable(cancel));
     QCOMPARE(canvas.undoStack().index(), undo_index);
-    QVERIFY(display()->mask.style == original);
+    QVERIFY(mask().style == original);
     const auto accept = exercise_dialog(inspector, *mask_style(), {edit_opacity(QDialogButtonBox::Ok)});
     QVERIFY2(accept.isEmpty(), qPrintable(accept));
-    QCOMPARE(display()->mask.style.opacity, 17);
-    QCOMPARE(display()->mask.style.thickness, original.thickness);
+    QCOMPARE(mask().style.opacity, 17);
+    QCOMPARE(mask().style.thickness, original.thickness);
     canvas.undoStack().undo();
-    QVERIFY(display()->mask.style == original);
+    QVERIFY(mask().style == original);
     QCoreApplication::processEvents();
     auto* text = inspector.findChild<QLineEdit*>("thresholdCaption");
     QVERIFY(text && text->isVisible());
     QTest::keyClicks(text, "Part A");
     QTest::keyClick(text, Qt::Key_Return);
-    QTRY_VERIFY(display() && display()->caption == "Part A");
+    QTRY_VERIFY(display().texts.size() == 1 && caption().caption == "Part A");
     QCoreApplication::processEvents();
     const auto screenshot = qEnvironmentVariable("VISIONPRO_BINARIZATION_SCREENSHOT");
     if (!screenshot.isEmpty()) { QVERIFY2(inspector.grab().save(screenshot), qPrintable(screenshot)); }
     canvas.undoStack().undo();
-    QVERIFY(display() && display()->caption.empty() && !display()->mask.visible);
+    QVERIFY(display().texts.empty() && caption().caption.empty() && !mask().visible);
     QCoreApplication::processEvents();
     auto* subscribe = inspector.findChild<QPushButton*>("thresholdTextX.source");
     QVERIFY(subscribe && subscribe->isVisible());
@@ -432,12 +437,12 @@ void NodeUiTests::configures_binarization_methods_and_default_roi()
             return accept_button(dialog);
         }});
     QVERIFY2(picked.isEmpty(), qPrintable(picked));
-    QTRY_VERIFY(display()->text_x_source.has_value());
-    QCOMPARE(display()->text_x_source->node, id);
-    QCOMPARE(display()->text_x_source->selector.size(), 2U);
+    QTRY_VERIFY(caption().text_x_source.has_value());
+    QCOMPARE(caption().text_x_source->node, id);
+    QCOMPARE(caption().text_x_source->selector.size(), 2U);
     QTRY_VERIFY(inspector.findChild<QPushButton*>("thresholdTextX.fixed"));
     inspector.findChild<QPushButton*>("thresholdTextX.fixed")->click();
-    QTRY_VERIFY(!display()->text_x_source);
+    QTRY_VERIFY(!caption().text_x_source);
 }
 
 void NodeUiTests::edits_integer_branch_routes()
@@ -646,7 +651,7 @@ void NodeUiTests::edits_and_subscribes_condition_rows()
     auto* tabs = inspector.findChild<QTabBar*>("moduleConfigTabs");
     QCOMPARE(tabs->tabText(0), QStringLiteral("基本参数"));
     QCOMPARE(tabs->tabText(1), QStringLiteral("结果显示"));
-    QVERIFY(!tabs->isTabVisible(2));
+    QCOMPARE(tabs->count(), 2);
     const auto current = [&] { return inspector.findChild<QTableView*>("conditionTable"); };
     const auto add = [&] { inspector.findChild<QPushButton*>("conditionAdd")->click(); };
     const auto sync = [&] {
@@ -731,7 +736,7 @@ void NodeUiTests::edits_and_subscribes_condition_rows()
     QVERIFY(check->isVisible() && check->isChecked());
     check->click();
     const auto* placement = find_placement(model.draft(), flow_id, node_id);
-    QVERIFY(placement && placement->condition_display && !placement->condition_display->text.visible);
+    QVERIFY(placement && placement->display.texts.size() == 1 && !placement->display.texts.front().layer.visible);
 }
 
 void NodeUiTests::reopens_feature_roi_and_display_configuration()
@@ -822,10 +827,14 @@ void NodeUiTests::reopens_feature_roi_and_display_configuration()
     QCOMPARE(std::get<InheritedRegion>(config(model.draft()).source), expected);
     const UpstreamDisplayItem box{{flow, blob, items, {}}, key<SchemaId>("blob_boxes")};
     QVERIFY(canvas.edit_upstream_display(flow, threshold, [&](UpstreamDisplay& layers) { layers.push_back(box); }));
-    QVERIFY(canvas.edit_threshold_display(flow, threshold, [](ThresholdDisplay& d) {
+    QVERIFY(canvas.edit_module_display(flow, threshold, [&](ModuleDisplayConfig& display) {
+        auto& d = module_display::edit_text(display, module_display::region_text);
         d.caption = "本轮目标";
-        d.text.visible = true;
+        d.layer.visible = true;
         d.font_size = 21;
+        d.caption_source = IndexOutputReference{flow, blob, key<OutputId>("judgement_text"), {}};
+        d.text_x_source = IndexOutputReference{flow, blob, key<OutputId>("count"), {}};
+        d.text_y_source = IndexOutputReference{flow, threshold, key<OutputId>("image_height"), {}};
     }));
     undo.undo();
     undo.undo();
@@ -847,9 +856,34 @@ void NodeUiTests::reopens_feature_roi_and_display_configuration()
     const auto input = std::ranges::find(node->bindings, image_binding.target, &Binding::target);
     QVERIFY(input != node->bindings.end() && input->sources == image_binding.sources);
     const auto* placement = find_placement(reopened, flow, threshold);
-    QVERIFY(placement && placement->upstream_display == UpstreamDisplay{box} && placement->threshold_display);
-    QCOMPARE(placement->threshold_display->caption, std::string("本轮目标"));
-    QCOMPARE(placement->threshold_display->font_size, 21);
+    QVERIFY(placement && placement->display.upstream == UpstreamDisplay{box} && placement->display.texts.size() == 1);
+    QCOMPARE(placement->display.texts.front().caption, std::string("本轮目标"));
+    QCOMPARE(placement->display.texts.front().font_size, 21);
+
+    canvas.clearSelection();
+    for (const auto id : {blob, threshold}) { canvas.nodeGraphicsObject(model.canvas_id(id))->setSelected(true); }
+    QVERIFY(canvas.copy_selected_nodes() && canvas.paste_nodes());
+    const auto& nodes = find_workflow(model.draft(), flow)->nodes;
+    const auto producer = std::ranges::find_if(nodes, [&](const Node& n) { return n.id != blob && is_blob_analysis(&n); });
+    const auto target = std::ranges::find_if(nodes, [&](const Node& n) { return n.id != threshold && is_image_threshold(&n); });
+    QVERIFY(producer != nodes.end() && target != nodes.end());
+    const auto producer_id = producer->id, target_id = target->id;
+    const auto copied = [&]() -> const ModuleDisplayConfig& { return find_placement(model.draft(), flow, target_id)->display; };
+    const auto before_delete = copied();
+    QVERIFY(before_delete.upstream.size() == 1 && before_delete.texts.size() == 1);
+    QCOMPARE(before_delete.upstream.front().source.node, producer_id);
+    QCOMPARE(before_delete.texts.front().caption_source.value().node, producer_id);
+    QCOMPARE(before_delete.texts.front().text_x_source.value().node, producer_id);
+    QCOMPARE(before_delete.texts.front().text_y_source.value().node, target_id);
+    canvas.clearSelection();
+    canvas.nodeGraphicsObject(model.canvas_id(producer_id))->setSelected(true);
+    QVERIFY(canvas.remove_selected_nodes());
+    QVERIFY(copied().upstream.empty() && copied().texts.size() == 1);
+    QVERIFY(!copied().texts.front().caption_source && !copied().texts.front().text_x_source);
+    QCOMPARE(copied().texts.front().text_y_source.value().node, target_id);
+    QCOMPARE(find_placement(model.draft(), flow, threshold)->display, placement->display);
+    undo.undo();
+    QCOMPARE(copied(), before_delete);
 }
 
 void NodeUiTests::subscribes_to_blob_centroid_from_result_tree()
@@ -913,6 +947,30 @@ void NodeUiTests::subscribes_to_blob_centroid_from_result_tree()
     QCOMPARE(done.progress.status, ExecutionStatus::Succeeded);
     const auto record = result_for(run, formatter);
     QCOMPARE(*std::get<DataValue>(record.output(key<OutputId>("text"))->content).as_string(), std::string("2.5"));
+    const auto sources = workspace_image_sources(run, record);
+    QVERIFY(!sources.empty() && sources.front().upstream && !sources.front().output);
+    QCOMPARE(sources.front().result.invocation.node, blob);
+    const auto& call = record.data().identity.invocation;
+    ImagePanel preview;
+    take(show_run_image(preview, run, sources.front().result.invocation, {}, &model.draft(), false, call));
+    QVERIFY(preview.frame() && *preview.frame() == handle);
+    preview.set_text_result(record, model.draft(), display_value_reader(run, call));
+    const auto has_caption = [&](const QString& expected_text) {
+        for (auto* item : preview.findChild<ImageView*>()->scene()->items()) {
+            const auto* label = qgraphicsitem_cast<QGraphicsSimpleTextItem*>(item);
+            if (label && label->isVisible() && label->text() == expected_text) { return true; }
+        }
+        return false;
+    };
+    QVERIFY(has_caption(QStringLiteral("2.5")));
+    QVERIFY(scene.edit_module_display(flow_id, formatter, [](ModuleDisplayConfig& display) {
+        module_display::edit_text(display, module_display::format_text).caption = "X = {text}";
+    }));
+    take(preview.refresh_display(model.draft()));
+    QVERIFY(has_caption(QStringLiteral("X = 2.5")));
+    preview.set_text_result(std::nullopt, model.draft());
+    QVERIFY(!has_caption(QStringLiteral("X = 2.5")));
+    QCOMPARE(take(run.inspect()).call_order, done.progress.call_order);
 }
 
 void NodeUiTests::configures_blob_analysis()
@@ -981,7 +1039,7 @@ void NodeUiTests::configures_blob_analysis()
     QVERIFY(bounds && bounds->isChecked());
     bounds->click();
     const auto* placement = find_placement(model.draft(), flow, node);
-    QVERIFY(placement && placement->blob_display && !placement->blob_display->bounds.visible);
+    QVERIFY(placement && placement->display.graphics.size() == 1 && !module_display::layer(placement->display, module_display::bounds).visible);
     canvas.undoStack().undo();
     QTRY_VERIFY(inspector.findChild<QCheckBox*>("blobBounds")->isChecked());
     const auto style = [&] { return inspector.findChild<QPushButton*>("blobBounds.style"); };
@@ -998,9 +1056,9 @@ void NodeUiTests::configures_blob_analysis()
     const auto apply = exercise_dialog(inspector, *style(), {edit_style(QDialogButtonBox::Ok)});
     QVERIFY2(apply.isEmpty(), qPrintable(apply));
     QCOMPARE(canvas.undoStack().index(), before_style + 1);
-    QCOMPARE(find_placement(model.draft(), flow, node)->blob_display->bounds.style.thickness, 4);
+    QCOMPARE(module_display::layer(find_placement(model.draft(), flow, node)->display, module_display::bounds).style.thickness, 4);
     canvas.undoStack().undo();
-    QVERIFY(!find_placement(model.draft(), flow, node)->blob_display);
+    QVERIFY(find_placement(model.draft(), flow, node)->display.empty());
 }
 
 void NodeUiTests::subscribes_to_a_shield_vertex_coordinate()
@@ -1080,7 +1138,23 @@ void NodeUiTests::edits_previews_and_reopens_formatting_rules()
         return found == all.end() ? nullptr : &*found;
     };
     QVERIFY(table() && button("formatRuleAdd"));
-    QVERIFY(!inspector.findChild<QTabBar*>("moduleConfigTabs")->isVisible());
+    auto* tabs = inspector.findChild<QTabBar*>("moduleConfigTabs");
+    QVERIFY(tabs && tabs->isVisible());
+    QCOMPARE(tabs->count(), 2);
+    QCOMPARE(tabs->tabText(0), QStringLiteral("基本参数"));
+    QCOMPARE(tabs->tabText(1), QStringLiteral("结果显示"));
+    tabs->setCurrentIndex(1);
+    auto* caption = inspector.findChild<QLineEdit*>("formatCaption");
+    QVERIFY(caption && caption->isVisible() && button("formatCaption.source"));
+    QCOMPARE(caption->text(), QStringLiteral("{text}"));
+    caption->setCursorPosition(0);
+    QTest::keyClicks(caption, "Result = ");
+    QTest::keyClick(caption, Qt::Key_Return);
+    sync();
+    const auto* placement = find_placement(window.draft(), flow.id, formatter);
+    QVERIFY(placement && placement->display.texts.size() == 1);
+    QCOMPARE(placement->display.texts.front().caption, std::string("Result = {text}"));
+    tabs->setCurrentIndex(0);
     const auto text = exercise_dialog(inspector, *button("formatRuleAdd"), {[](QDialog& dialog) {
         dialog.findChild<QPlainTextEdit*>("formatRuleContent")->setPlainText(QStringLiteral("值=\\t"));
         return accept_button(dialog);
@@ -1171,6 +1245,9 @@ void NodeUiTests::edits_previews_and_reopens_formatting_rules()
     EditorWindow reopened(take(make_empty_solution("Editor test")), catalog);
     reopened.open_document(path);
     QTRY_VERIFY(!reopened.file_busy() && reopened.draft().id == draft.id);
+    const auto* saved = find_placement(reopened.draft(), flow.id, formatter);
+    QVERIFY(saved && saved->display.texts.size() == 1);
+    QCOMPARE(saved->display.texts.front().caption, std::string("Result = {text}"));
     auto* second = reopened.findChild<RunController*>();
     reopened.findChild<QAction*>("runWorkflow")->trigger();
     QTRY_VERIFY(second->can_start() && second->runs().size() == 1);
@@ -1794,7 +1871,7 @@ void NodeUiTests::edits_threshold_inline_then_binds_output()
     const auto producer = take(IdFactory::generate<NodeId>());
     const auto consumer = take(IdFactory::generate<NodeId>());
     const auto target = key<ParameterId>("low_threshold");
-    flow.nodes = {measurement_status(producer), {consumer, "Threshold", ToolConfiguration{type, 1}, {{target, {ConfigValue::integer(128)}}}}};
+    flow.nodes = {measurement_status(producer), {consumer, "Threshold", ToolConfiguration{type, tools.find_descriptor(type)->config_version}, {{target, {ConfigValue::integer(128)}}}}};
     flow.control_links = {{take(IdFactory::generate<ControlLinkId>()), producer, {}, consumer}};
     flow.entries = {producer};
     ControlGraphModel model(draft, flow.id, tools);
@@ -1840,6 +1917,29 @@ void NodeUiTests::edits_threshold_inline_then_binds_output()
     const auto* output = std::get_if<OutputReference>(&source());
     QVERIFY(output && output->node == producer && std::get<OutputId>(output->output) == key<OutputId>("module_status"));
     QTRY_VERIFY(!spin());
+    const auto before_reset = canvas.undoStack().index();
+    const auto request_reset = [&](QMessageBox::StandardButton answer) {
+        auto* reset = inspector.findChild<QPushButton*>("resetRunParameters");
+        QVERIFY(reset && reset->isEnabled());
+        bool prompted = false;
+        QTimer::singleShot(0, &inspector, [&] {
+            auto* prompt = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+            if (!prompt) { return; }
+            prompted = prompt->text().contains(QStringLiteral("低阈值"));
+            prompt->button(answer)->click();
+        });
+        reset->click();
+        QVERIFY(prompted);
+    };
+    request_reset(QMessageBox::No);
+    QCOMPARE(canvas.undoStack().index(), before_reset);
+    QVERIFY(std::holds_alternative<OutputReference>(source()));
+    request_reset(QMessageBox::Yes);
+    QTRY_VERIFY(spin() && spin()->value() == 128);
+    QCOMPARE(canvas.undoStack().index(), before_reset + 1);
+    canvas.undoStack().undo();
+    QTRY_VERIFY(!spin());
+    QVERIFY(std::holds_alternative<OutputReference>(source()));
     auto* locate = inspector.findChild<QPushButton*>(QStringLiteral("locateBindingSource"));
     QVERIFY(locate);
     locate->click();

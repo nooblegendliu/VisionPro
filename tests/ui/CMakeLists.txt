@@ -4,6 +4,10 @@ target_link_libraries(visionpro_send_composition_tests PRIVATE visionpro_ui visi
 find_package(Qt6Test 6.11.1 EXACT CONFIG QUIET)
 if(TARGET Qt6::Test)
     if(VISIONPRO_WITH_OPENCV)
+        add_executable(visionpro_module_config_tests module_config_tests.cpp)
+        set_target_properties(visionpro_module_config_tests PROPERTIES AUTOMOC ON)
+        target_link_libraries(visionpro_module_config_tests PRIVATE
+            visionpro_ui visionpro_product_catalog visionpro_product_tools visionpro_build_options Qt6::Test)
         add_executable(visionpro_node_ui_tests
             node_ui_tests.hpp canvas_fixture.cpp ../fixtures/simulation/simulation.cpp
             editor_tests.cpp inspector_tests.cpp editor_run_tests.cpp visual_tests.cpp workspace_tests.cpp)
@@ -41,7 +45,7 @@ if(TARGET Qt6::Test)
     set_target_properties(visionpro_canvas_tests PROPERTIES AUTOMOC ON)
     target_link_libraries(visionpro_canvas_tests PRIVATE visionpro_ui visionpro_infrastructure visionpro_build_options Qt6::Test)
 
-    foreach(check IN ITEMS image_view run_lifecycle)
+    foreach(check IN ITEMS image_view run_lifecycle roi_editor)
         add_executable(visionpro_${check}_tests ${check}_tests.cpp)
         set_target_properties(visionpro_${check}_tests PROPERTIES AUTOMOC ON)
         target_link_libraries(visionpro_${check}_tests PRIVATE visionpro_ui visionpro_infrastructure visionpro_build_options Qt6::Test)

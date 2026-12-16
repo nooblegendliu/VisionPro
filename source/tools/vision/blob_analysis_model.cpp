@@ -1,7 +1,6 @@
 #include "blob_analysis.hpp"
-#include "region_geometry.hpp"
 #include "blob_analysis_result_contract.hpp"
-#include "region_support.hpp"
+#include "segmentation_fields.hpp"
 #include <visionpro/core/region_feature.hpp>
 
 #include <algorithm>
@@ -48,48 +47,33 @@ ResultTypes make_types()
 
 void specialize(ToolDescriptor& selected, std::span<const FixedToolParameter> fixed, std::span<const ToolResourceBinding>)
 {
-    const auto value = [&](std::string_view name) -> const ConfigValue* {
-        const auto field = std::ranges::find(fixed, key<ParameterId>(name), &FixedToolParameter::id);
-        return field == fixed.end() ? nullptr : &field->value;
-    };
-    const auto choice = [&](std::string_view name, std::string_view fallback) {
-        const auto* item = value(name);
-        return item && item->as_enum() ? item->as_enum()->text() : fallback;
-    };
-    const auto enabled = [&](std::string_view name, bool fallback = false) {
-        const auto* item = value(name);
-        return item && item->as_bool() ? *item->as_bool() : fallback;
-    };
-    const auto method = choice("threshold_method", "Single");
-    const bool geometry = choice("roi_mode", "Geometry") == "Geometry";
+    const segmentation_fields::FixedSettings settings{fixed};
+    const auto method = settings.choice("threshold_method", "Single");
+    segmentation_fields::specialize_roi(selected, settings, settings.choice("roi_mode", "Geometry") != "Geometry");
     std::set<std::string, std::less<>> inactive;
     if (method != "Single" && method != "Otsu") { inactive.emplace("polarity"); }
     if (method != "Single" && method != "Dual") { inactive.emplace("low_threshold"); }
     if (method != "Dual") { inactive.emplace("high_threshold"); }
-    if (choice("sort_key", "Area") == "ScanOrder") { inactive.emplace("sort_direction"); }
+    if (settings.choice("sort_key", "Area") == "ScanOrder") { inactive.emplace("sort_direction"); }
     const auto disable_range = [&](const std::string& prefix) {
         inactive.insert(prefix + "_min");
         inactive.insert(prefix + "_max");
     };
     for (const auto& feature : features) {
         const std::string name(feature.id);
-        if (feature.filter && !enabled(name + "_filter_enabled", feature.feature == Feature::Area)) { disable_range(name); }
-        if (feature.judge && !enabled("judge_" + name + "_enabled")) { disable_range("judge_" + name); }
+        if (feature.filter && !settings.enabled(name + "_filter_enabled", feature.feature == Feature::Area)) { disable_range(name); }
+        if (feature.judge && !settings.enabled("judge_" + name + "_enabled")) { disable_range("judge_" + name); }
     }
-    if (!enabled("judge_count_enabled")) {
+    if (!settings.enabled("judge_count_enabled")) {
         disable_range("judge_count");
         inactive.emplace("judge_count_source");
     }
-    if (!enabled("judge_total_area_enabled")) { disable_range("judge_total_area"); }
+    if (!settings.enabled("judge_total_area_enabled")) { disable_range("judge_total_area"); }
     std::erase_if(selected.parameters, [&](const auto& field) { return inactive.contains(field.id.text()); });
-    std::erase_if(selected.inputs, [&](const auto& input) {
-        return input.id.text() == (geometry ? "mask_source" : "placement");
-    });
     std::erase_if(selected.outputs, [&](const auto& port) {
         const auto id = port.id.text();
-        return (!geometry && id == "effective_roi") || (!enabled("output_mask") && id.starts_with("mask_"))
-            || (!enabled("output_binary", true) && id.starts_with("binary_"))
-            || (!enabled("output_blob_image", true) && id.starts_with("blob_"));
+        return (!settings.enabled("output_binary", true) && id.starts_with("binary_"))
+            || (!settings.enabled("output_blob_image", true) && id.starts_with("blob_"));
     });
 }
 } // namespace
@@ -107,50 +91,30 @@ ToolDescriptor blob_analysis_descriptor()
 {
     using namespace blob_analysis;
     const auto integer = DataType::integer(), real = DataType::real(), boolean = DataType::boolean();
-    const auto region = DataType::region2d(), image = DataType::image(), point = DataType::point2d();
-    constexpr ValueSemantics pixels{MeasurementUnit::Pixel, {}};
-    ToolDescriptor tool{key<ToolTypeId>(tool_id), "Blob分析", 1, {key<SchemaId>(tool_id), 1, {}},
-        {}, {}, {}, {}, {}, {}, {}, {}, {}, {}};
-    const std::vector<BindingSourceKind> sources{BindingSourceKind::Constant, BindingSourceKind::RunOutput, BindingSourceKind::PublicInput};
-    const auto parameter = [&](std::string_view id, std::string label, ConfigValue initial, bool dynamic) -> ParameterDescriptor& {
-        ParameterDescriptor field{key<ParameterId>(id), std::move(label), initial.type(), false, std::move(initial), {}, {}, {}};
-        field.subscribable = dynamic;
-        if (dynamic) { field.binding.allowed_sources = sources; }
-        else { field.binding.time = BindingTime::SnapshotBuild; }
-        return tool.parameters.emplace_back(std::move(field));
-    };
-    const auto choice = [&](std::string_view id, std::string label,
-        std::initializer_list<std::pair<std::string_view, std::string>> members, bool structural = false) {
-        auto type = enumeration(id, members);
-        auto initial = std::get<ConfigValue>(ConfigValue::enumeration(type, key<EnumMemberId>(members.begin()->first)));
-        parameter(id, std::move(label), std::move(initial), false).structural = structural;
-    };
-    const auto toggle = [&](std::string_view id, std::string label, bool initial, bool structural = true) {
-        parameter(id, std::move(label), ConfigValue::boolean(initial), false).structural = structural;
-    };
-    const auto number = [&](std::string_view id, std::string label, int initial, int low, int high) {
-        parameter(id, std::move(label), ConfigValue::integer(initial), true).constraints.integer_range = IntegerRange{low, high};
-    };
+    const auto image = DataType::image(), point = DataType::point2d();
+    using descriptor_fields::pixels;
+    auto tool = descriptor_fields::descriptor(tool_id, "Blob分析");
+    const segmentation_fields::Parameters parameters{tool};
     const auto numeric = [&](const std::string& id, std::string label, double initial, double low, double high) {
-        parameter(id, std::move(label), std::get<ConfigValue>(ConfigValue::real(initial)), true).constraints.real_range = RealRange{low, high};
+        parameters.add(id, std::move(label), std::get<ConfigValue>(ConfigValue::real(initial)), true).constraints.real_range = RealRange{low, high};
     };
-    choice("roi_mode", "ROI 区域类型", {{"Geometry","图形"}, {"Image","图像"}}, true);
-    parameter("roi", "检测区域", ConfigValue::none(region), true).semantics = pixels;
-    choice("threshold_method", "阈值方式", {{"Single","单阈值"}, {"Dual","双阈值"}, {"Otsu","自动阈值"}, {"None","不进行二值化"}}, true);
-    choice("polarity", "极性", {{"Dark","暗于背景"}, {"Bright","亮于背景"}});
-    number("low_threshold", "低阈值", 100, 0, 255);
-    number("high_threshold", "高阈值", 255, 0, 255);
-    number("max_results", "查找个数", 100, 1, 10000);
-    number("hole_fill_max_area", "孔洞最小面积 (px²)", 0, 0, 2147483646);
-    choice("connectivity", "连通性", {{"Eight","8 连通"}, {"Four","4 连通"}});
-    choice("sort_key", "排序特征", {{"Area","面积"}, {"Perimeter","周长"}, {"CentroidX","质心 X"},
+    parameters.roi_mode("ROI 区域类型", "图形", "图像");
+    tool.parameters.push_back(segmentation_fields::roi(false));
+    parameters.choice("threshold_method", "阈值方式", {{"Single","单阈值"}, {"Dual","双阈值"}, {"Otsu","自动阈值"}, {"None","不进行二值化"}}, true);
+    parameters.choice("polarity", "极性", {{"Dark","暗于背景"}, {"Bright","亮于背景"}});
+    parameters.integer("low_threshold", "低阈值", 100, 0, 255);
+    parameters.integer("high_threshold", "高阈值", 255, 0, 255);
+    parameters.integer("max_results", "查找个数", 100, 1, 10000);
+    parameters.integer("hole_fill_max_area", "孔洞最小面积 (px²)", 0, 0, 2147483646);
+    parameters.choice("connectivity", "连通性", {{"Eight","8 连通"}, {"Four","4 连通"}});
+    parameters.choice("sort_key", "排序特征", {{"Area","面积"}, {"Perimeter","周长"}, {"CentroidX","质心 X"},
         {"CentroidY","质心 Y"}, {"LongAxis","长轴"}, {"ShortAxis","短轴"}, {"Circularity","圆形度"}, {"ScanOrder","扫描顺序"}}, true);
-    choice("sort_direction", "排序方式", {{"Descending","降序"}, {"Ascending","升序"}});
-    choice("contour_mode", "轮廓输出", {{"None","不输出"}, {"Unordered","无序边界点"}, {"Ordered","有序闭合环"}});
-    toggle("output_binary", "输出二值图", true);
-    toggle("output_blob_image", "输出 Blob 图", true);
-    toggle("output_mask", "输出掩膜图", false);
-    toggle("output_histogram", "输出灰度直方图", false, false);
+    parameters.choice("sort_direction", "排序方式", {{"Descending","降序"}, {"Ascending","升序"}});
+    parameters.choice("contour_mode", "轮廓输出", {{"None","不输出"}, {"Unordered","无序边界点"}, {"Ordered","有序闭合环"}});
+    parameters.toggle("output_binary", "输出二值图", true);
+    parameters.toggle("output_blob_image", "输出 Blob 图", true);
+    parameters.toggle("output_mask", "输出掩膜图", false);
+    parameters.toggle("output_histogram", "输出灰度直方图", false, false);
     for (const auto& f : features) {
         const std::string name(f.id), label(f.label);
         const auto interval = [&](const std::string& prefix, const std::string& group, double initial_min) {
@@ -159,31 +123,30 @@ ToolDescriptor blob_analysis_descriptor()
         };
         if (f.filter) {
             const bool area = f.feature == Feature::Area;
-            toggle(name + "_filter_enabled", label + "筛选", area);
+            parameters.toggle(name + "_filter_enabled", label + "筛选", area);
             interval(name, "筛选", area ? 1 : f.lower);
         }
         if (f.judge) {
-            toggle("judge_" + name + "_enabled", label + "判断", false);
+            parameters.toggle("judge_" + name + "_enabled", label + "判断", false);
             interval("judge_" + name, "判断", f.lower);
         }
     }
-    toggle("judge_count_enabled", "数量判断", false);
-    choice("judge_count_source", "判断数量", {{"Eligible","筛选后、截断前数量"}, {"Output","实际输出数量"}});
-    number("judge_count_min", "数量下限", 1, 0, 2147483646);
-    number("judge_count_max", "数量上限", 1, 0, 2147483646);
-    toggle("judge_total_area_enabled", "总面积判断", false);
+    parameters.toggle("judge_count_enabled", "数量判断", false);
+    parameters.choice("judge_count_source", "判断数量", {{"Eligible","筛选后、截断前数量"}, {"Output","实际输出数量"}});
+    parameters.integer("judge_count_min", "数量下限", 1, 0, 2147483646);
+    parameters.integer("judge_count_max", "数量上限", 1, 0, 2147483646);
+    parameters.toggle("judge_total_area_enabled", "总面积判断", false);
     numeric("judge_total_area_min", "总面积下限 (px²)", 0, 0, 2147483646);
     numeric("judge_total_area_max", "总面积上限 (px²)", 2147483646, 0, 2147483646);
 
-    tool.inputs = {{key<InputId>("image"), "输入图像（Mono8）", image, true, {}, {}, {}, pixels},
-        {key<InputId>("mask_source"), "掩膜图像", image, true, {}, {}, {}, pixels},
-        {key<InputId>("shield_source"), "屏蔽区", DataType::string(), false, std::get<ConfigValue>(ConfigValue::string("")), {}, {}, {}},
-        {key<InputId>("placement"), "区域变换", DataType::optional(DataType::transform2d()), false, ConfigValue::none(DataType::transform2d()), {}, {}, {}}};
-    for (auto& input : tool.inputs) {
-        if (input.id.text() == "placement") { input.binding.allow_bound_none = false; }
-        input.binding.allowed_sources = input.type == image
-            ? std::vector{BindingSourceKind::RunOutput, BindingSourceKind::PublicInput} : sources;
-    }
+    segmentation_fields::declare_inputs(tool, "输入图像（Mono8）", "屏蔽区");
+    auto placement = descriptor_fields::input("placement", DataType::optional(DataType::transform2d()),
+        {BindingSourceKind::Constant, BindingSourceKind::RunOutput, BindingSourceKind::PublicInput});
+    placement.display_name = "区域变换";
+    placement.required = false;
+    placement.default_value = ConfigValue::none(DataType::transform2d());
+    placement.binding.allow_bound_none = false;
+    tool.inputs.push_back(std::move(placement));
     const auto port = [&](std::string_view id, std::string label, DataType type, ValueSemantics unit = {}) -> OutputDescriptor& {
         return tool.outputs.emplace_back(OutputDescriptor{key<OutputId>(id), std::move(label), std::move(type), unit});
     };
@@ -211,13 +174,10 @@ ToolDescriptor blob_analysis_descriptor()
         port(prefix + "_height", name + "高度", integer);
         port(prefix + "_pixel_format", name + "像素格式", integer);
     }
-    port("roi_mask", "有效区域掩膜", DataType::raster_mask(), pixels).display_items = {key<SchemaId>("masks")};
-    port("effective_roi", "有效检测区域", region, pixels).display_items = {key<SchemaId>("regions")};
-    region_geometry::declare_outputs(tool);
+    tool.outputs.push_back(segmentation_fields::roi_mask("有效区域掩膜"));
+    tool.outputs.push_back(segmentation_fields::effective_roi());
+    segmentation_fields::declare_region_support(tool);
     tool.module_status_output = key<OutputId>("module_status");
-    tool.resources = {{key<SchemaId>("mask"), ResourceKind::Mask, false}};
-    tool.region_capabilities = vision_region_capabilities();
-    tool.image_formats = {{PixelDepth::UInt8, ChannelOrder::Mono}};
     tool.execution.retry = ToolRetry::Idempotent;
     tool.execution.cancellation = ToolCancellation::Cooperative;
     tool.specialize = specialize;

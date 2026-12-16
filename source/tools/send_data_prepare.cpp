@@ -2,7 +2,6 @@
 
 #include <visionpro/core/runtime_id_factory.hpp>
 #include <visionpro/core/schema_id_factory.hpp>
-#include <visionpro/infrastructure/communication.hpp>
 
 #include <algorithm>
 #include <charconv>
@@ -81,47 +80,14 @@ Result<DataValue> process(const Row& row, const DataValue& value)
     return error(ErrorCode::TypeMismatch, "发送项的来源类型与处理方式不符。");
 }
 
-int nibble(char c)
-{
-    if (c >= '0' && c <= '9') { return c - '0'; }
-    if (c >= 'a' && c <= 'f') { return c - 'a' + 10; }
-    if (c >= 'A' && c <= 'F') { return c - 'A' + 10; }
-    return -1;
-}
-
-Result<DataValue> tcp_payload(const DataValue& value, bool hex)
-{
-    constexpr auto limit = infrastructure::CommunicationLease::max_payload_size;
-    const auto over_limit = [] { return error(ErrorCode::SizeOverflow, "TCP 正文超过 64 KiB。"); };
-    if (const auto* binary = value.as_binary(); binary && !hex) {
-        if (binary->size() > limit) { return over_limit(); }
-        return value;
-    }
-    const auto* source = value.as_string();
-    if (!source) { return error(ErrorCode::TypeMismatch, "TCP 正文需要文本或原始字节。"); }
-    if (!hex) {
-        if (source->size() > limit) { return over_limit(); }
-        return DataValue::binary({source->begin(), source->end()});
-    }
-    std::vector<std::uint8_t> bytes;
-    int high = -1;
-    for (const auto c : *source) {
-        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') { continue; }
-        const auto digit = nibble(c);
-        if (digit < 0) { return error(ErrorCode::InvalidValue, "十六进制正文含有无效字符。"); }
-        if (high < 0) { high = digit; continue; }
-        if (bytes.size() == limit) { return over_limit(); }
-        bytes.push_back(static_cast<std::uint8_t>(high * 16 + digit));
-        high = -1;
-    }
-    if (high >= 0) { return error(ErrorCode::InvalidValue, "十六进制正文需要成对的数字。"); }
-    return DataValue::binary(bytes);
-}
 } // namespace
 
 core::Result<PreparedSend> prepare_send(const Configuration& settings, std::span<const FixedToolInput> inputs)
 {
-    if (settings.named_pattern) {
+    if (settings.destination == Destination::Device) {
+        if (!settings.named_pattern) {
+            return error(ErrorCode::InvalidResource, "设备输出需要引用有效的方案发送定义。");
+        }
         const auto& pattern = *settings.named_pattern;
         PreparedSend result;
         const auto lookup = [&](const InputId& id) -> const DataValue* {
@@ -167,20 +133,8 @@ core::Result<PreparedSend> prepare_send(const Configuration& settings, std::span
         if (auto* issue = std::get_if<Diagnostic>(&converted)) { return fail(*issue); }
         auto value = std::get<DataValue>(std::move(converted));
         if (settings.destination == Destination::GlobalVariables) { prepared.variables.push_back(std::move(value)); }
-        else if (settings.destination == Destination::Queue) {
-            if (settings.whole_record) { prepared.message = std::move(value); }
-            else { fields.push_back({*row.field, std::move(value)}); }
-        } else if (settings.device_mode == DeviceMode::TcpRaw) {
-            auto bytes = tcp_payload(value, settings.string_hex);
-            if (auto* issue = std::get_if<Diagnostic>(&bytes)) { return fail(*issue); }
-            prepared.message = std::get<DataValue>(std::move(bytes));
-        } else {
-            const auto* word = value.as_int64();
-            if (!word || *word < 0 || *word > 65535) {
-                return fail(error(ErrorCode::ConstraintViolation, "单个保持寄存器的值必须是 0 至 65535 的整数。"));
-            }
-            prepared.message = std::move(value);
-        }
+        else if (settings.whole_record) { prepared.message = std::move(value); }
+        else { fields.push_back({*row.field, std::move(value)}); }
     }
     if (settings.destination == Destination::Queue) {
         if (settings.explicit_correlation) {

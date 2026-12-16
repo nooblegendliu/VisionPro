@@ -7,7 +7,6 @@
 #include <functional>
 #include <map>
 
-class QPushButton;
 class QPlainTextEdit;
 class QTreeWidget;
 class QVBoxLayout;
@@ -18,8 +17,6 @@ namespace visionpro::ui {
 struct SendDraft {
     tools::send_data::Configuration settings;
     std::vector<core::SharedTargetId> targets;
-    std::optional<core::ResourceReference> endpoint;
-    std::optional<core::PlcAddressId> plc_address;
 };
 
 class SendDataEditor final : public QWidget {
@@ -50,8 +47,6 @@ private:
     std::vector<core::DataType> target_types_;
     QStringList target_names_;
     QPlainTextEdit* preview_{};
-    QPushButton* payload_button_{};
-    std::optional<core::DataValue> payload_;
 };
 
 QString send_result_text(const workflow::NodeResult& result);

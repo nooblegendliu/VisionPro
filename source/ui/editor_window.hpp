@@ -124,8 +124,8 @@ private:
     void choose_resource_root();
     void choose_preview_image();
     void choose_preview_resource();
-    void open_source_preview(const QString& file, core::CoordinateSystemId frame, bool grayscale);
-    void accept_preview_frame(const core::ImageHandle& frame);
+    void open_source_preview();
+    void accept_preview_frame(const core::ImageHandle& frame, std::optional<QString> source_label = {});
     bool writable() const noexcept;
     template<class Task, class Apply>
     void start_file_task(const QString& status, Task task, Apply apply);

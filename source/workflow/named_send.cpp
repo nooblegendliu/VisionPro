@@ -10,6 +10,17 @@ using namespace core;
 namespace {
 Diagnostic issue(std::string msg) { return {ErrorCode::InvalidResource, Severity::Error, {}, std::move(msg)}; }
 template<class Id> Id key(std::string_view s) { return std::get<Id>(SchemaIdFactory::parse<Id>(s)); }
+
+Diagnostic parameter_issue(Diagnostic diagnostic, const Solution& solution, const SendDefinition& definition,
+    std::string_view parameter, std::optional<NodeId> node = {})
+{
+    diagnostic.location.solution = solution.id;
+    diagnostic.location.resource = definition.device;
+    diagnostic.location.node = node;
+    diagnostic.location.parameter = key<ParameterId>(parameter);
+    diagnostic.message = "发送定义 " + definition.id.to_string() + "：" + diagnostic.message;
+    return diagnostic;
+}
 }
 Result<std::monostate> validate_send_definitions(const Solution& s)
 {
@@ -22,7 +33,7 @@ Result<std::monostate> validate_send_definitions(const Solution& s)
         if (d.name.empty() || !ids.insert(d.id).second) return issue("发送定义缺少名称或标识重复。");
         if(d.timeout_ms==0 || d.timeout_ms>60000) return issue("发送定义的操作超时应为 1 至 60000 ms。");
         auto parsed = parse_send_pattern(d.pattern, d.address.has_value());
-        if (auto* e = std::get_if<Diagnostic>(&parsed)) return *e;
+        if (auto* e = std::get_if<Diagnostic>(&parsed)) return parameter_issue(std::move(*e), s, d, "send_pattern");
         if(d.direct_separator) {
             const auto& pattern=std::get<SendPattern>(parsed);
             const bool separated=!d.direct_separator->empty();
@@ -56,21 +67,31 @@ Result<std::monostate> project_named_send(Node& n, const Solution& s)
         auto e = issue("节点「"+n.name+"」引用的发送定义无效。"); e.location.node=n.id; return e;
     }
     const auto& d = *it;
+    // Binding edits can project a single node before the draft has been
+    // validated. Check all text before changing the node's editable fields.
+    auto pattern = ConfigValue::string(d.pattern);
+    if (auto* e = std::get_if<Diagnostic>(&pattern)) return parameter_issue(std::move(*e), s, d, "send_pattern", n.id);
+    std::optional<ConfigValue> address;
+    if (d.address) {
+        auto value = ConfigValue::string(d.address->to_string());
+        if (auto* e = std::get_if<Diagnostic>(&value)) return parameter_issue(std::move(*e), s, d, "plc_address_id", n.id);
+        address = std::get<ConfigValue>(std::move(value));
+    }
     std::erase_if(n.bindings,[](const Binding& b) { return std::holds_alternative<ParameterId>(b.target); });
     n.resources = {{key<SchemaId>("endpoint"), {d.device,ResourceKind::Device}}};
-    auto bind = [&](const char* param, const std::string& value) {
-        n.bindings.push_back({key<ParameterId>(param),{std::get<ConfigValue>(ConfigValue::string(value))}});
-    };
-    bind("send_pattern",d.pattern);
+    n.bindings.push_back({key<ParameterId>("send_pattern"), {std::get<ConfigValue>(std::move(pattern))}});
     n.bindings.push_back({key<ParameterId>("send_timeout_ms"),{ConfigValue::integer(d.timeout_ms)}});
-    if (d.address) bind("plc_address_id",d.address->to_string());
+    if (address) n.bindings.push_back({key<ParameterId>("plc_address_id"), {std::move(*address)}});
     return std::monostate{};
 }
 Result<std::monostate> project_named_sends(Solution& s)
 {
     for (auto& flow : s.workflows) for (auto& node : flow.nodes) {
         auto res = project_named_send(node,s);
-        if (auto* err = std::get_if<Diagnostic>(&res)) return *err;
+        if (auto* err = std::get_if<Diagnostic>(&res)) {
+            err->location.workflow = flow.id;
+            return std::move(*err);
+        }
     }
     return std::monostate{};
 }

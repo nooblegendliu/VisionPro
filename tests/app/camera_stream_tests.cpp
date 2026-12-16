@@ -62,6 +62,7 @@ void route_preflight()
     const auto a = draft.workflows.back().id;
     auto second = draft.workflows.back();
     const auto b = second.id = take(IdFactory::generate<WorkflowId>());
+    second.trigger->source = key<SchemaId>("camera.backup");
     auto& node = second.nodes.front();
     second.entries.front() = node.id = take(IdFactory::generate<NodeId>());
     std::get<ScopedInputReference>(node.bindings.front().sources.front()).workflow = b;
@@ -126,9 +127,56 @@ void route_preflight()
     auto skipped = take(old_draft.get());
     check(std::holds_alternative<RunRejected>(skipped.submission) && skipped.camera->device_frame_number==105,
         "A frame prepared against a replaced snapshot should be recorded once, without replay.");
-    expect_run(pulse(106).get(),a,3,106);
+    const auto captured = pulse(106).get();
+    expect_run(captured,a,3,106);
 
     take(stream->close());
+    // Exercise the source gate directly with a real simulated frame, including the
+    // case where a second commit could otherwise dispatch the same pulse to B.
+    const auto& receipt = std::get<TriggerReceipt>(captured);
+    const auto& run = std::get<RunHandle>(receipt.submission);
+    const auto& image = *run.request().input(draft.workflows.back().trigger->camera->image_input)->value.as_image();
+    const std::vector controls{take(TriggerControl::start(session,a)), take(TriggerControl::start(session,b))};
+    std::stop_source stop;
+    const auto route = [&](const WorkflowSession::AdmissionGate& gate) {
+        return TriggerControl::dispatch_camera_frame(draft.camera_trigger_routes.back(), controls,
+            receipt.frame, image, *receipt.correlation, stop.get_token(), &gate);
+    };
+    std::optional<RunSubmission> first_commit, duplicate;
+    const auto after_throw = route([&](const auto& admit) -> RunSubmission {
+        first_commit = admit();
+        duplicate = admit();
+        throw std::runtime_error("Camera source failed after admission.");
+    });
+    const auto first_run = std::get<RunHandle>(first_commit.value());
+    check(take(first_run.wait(RunWaitTarget::Quiescence,Clock::now()+2s)).progress.status==ExecutionStatus::Succeeded,
+        "The admitted camera frame never completed.");
+    const auto recovered = take(after_throw);
+    check(std::get<RunHandle>(recovered.submission).identity()==first_run.identity() &&
+        first_run.identity().workflow==a && first_run.identity().run.value()==4 &&
+        std::get<RunRejected>(duplicate.value()).diagnostic.code==ErrorCode::InvalidRunRequest,
+        "A duplicate commit or throwing source lost the original camera receipt.");
+    const auto diverted = take(route([&](const auto& admit) {
+        controls.front()->disarm();
+        return admit();
+    }));
+    const auto backup = std::get<RunHandle>(diverted.submission);
+    check(backup.identity().workflow==b && backup.identity().run.value()==5 &&
+        diverted.trigger.source==draft.workflows.back().trigger->source,
+        "The late disarm did not route exactly one frame to the remaining candidate.");
+    const auto cancelled = route([&](const auto& admit) {
+        stop.request_stop();
+        return admit();
+    });
+    check(std::get<Diagnostic>(cancelled).code==ErrorCode::SourceCancelled,
+        "A stopped stream entered a camera slot.");
+    for (const auto& candidate : controls) {
+        check(take(candidate->stop(TriggerStopMode::Drain,Clock::now()+2s))==RunWaitOutcome::Satisfied,
+            "Draining the recorded camera admissions did not reach physical exit.");
+    }
+    check(take(backup.inspect()).quiescent && take(backup.inspect()).status==ExecutionStatus::Succeeded,
+        "The backup camera candidate was not drained successfully.");
+
     auto legacy = draft;
     legacy.camera_trigger_routes.clear();
     snapshot = take(session->publish(snapshot,legacy,provider));
@@ -155,9 +203,15 @@ void migration()
     struct Restore { ~Restore() { simulated_camera()->set_periodic_hardware_pulses(true); } } restore;
     auto& capture = original.workflows.front().nodes.front();
     auto& trigger = *original.workflows.back().trigger->camera;
-    const auto first_config = std::get<DeviceResource>(original.resources.front().location).configuration;
+    // The published sample already shares the device's settings. Rebuild a legacy
+    // camera without acquisition or connection policy and an independent trigger.
+    const auto first_config = take(camera_device_config("SIM-001", 2, {}, std::nullopt));
+    std::get<DeviceResource>(original.resources.front().location).configuration = first_config;
+    trigger.settings_from_device = false;
+    trigger.mode = CameraMode::Hardware;
+    trigger.timeout_ms = 1000;
     {
-        // Published sample: the active node defaults to Single, while the entry uses Hardware.
+        // The active node defaults to Single, while the entry uses Hardware.
         DeviceMigrationReport conflict;
         migrate_camera_devices(original, conflict);
         check(conflict.applied.empty() && conflict.conflicts.size() == 2 && !trigger.settings_from_device &&
@@ -167,11 +221,14 @@ void migration()
             std::ranges::any_of(conflict.conflicts, [](const auto& i) { return i.detail.find("单次采集") != std::string::npos; }),
             "Both competing effective modes must be shown with their sources.");
     }
-    std::get<DeviceResource>(original.resources.front().location).configuration = take(camera_device_config("SIM-001", 2));
-    capture.bindings.push_back({key<ParameterId>("mode"), {take(ConfigValue::enumeration(mode->type, key<EnumMemberId>("Hardware")))}});
-    capture.bindings.push_back({key<ParameterId>("timeout_ms"), {ConfigValue::integer(900)}});
     capture.bindings.push_back({key<ParameterId>("control_exposure"), {ConfigValue::boolean(true)}});
     capture.bindings.push_back({key<ParameterId>("exposure_us"), {take(ConfigValue::real(2000.))}});
+    auto reference = document.solution();
+    reference.workflows.front().nodes.front().bindings = capture.bindings;
+    std::get<DeviceResource>(reference.resources.front().location).configuration = take(camera_device_config("SIM-001", 2,
+        CameraAcquisitionSettings{CameraMode::Hardware, 900ms}, CameraConnectionSettings{}));
+    capture.bindings.push_back({key<ParameterId>("mode"), {take(ConfigValue::enumeration(mode->type, key<EnumMemberId>("Hardware")))}});
+    capture.bindings.push_back({key<ParameterId>("timeout_ms"), {ConfigValue::integer(900)}});
     trigger.timeout_ms = 900;
     {
         auto multi = original;
@@ -218,9 +275,15 @@ void migration()
             image->image.copy_pixels().front() == static_cast<std::byte>(image->frame->sequence % 2 ? 14 : 62),
             "Physical frame identity, exposure override or strobe outputs changed after migration.");
 
-        const auto& armed = solution.workflows.back();
+        // The conflicting software and hardware choices require separate confirmed snapshots.
+        const auto& armed_solution = hardware_capture ? solution : reference;
+        if (!hardware_capture) {
+            auto replacement = take(FileResourceProvider::create(armed_solution, {}, {}, {}, devices));
+            take(session->publish(active, armed_solution, replacement));
+        }
+        const auto& armed = armed_solution.workflows.back();
         auto control = take(TriggerControl::start(session, armed.id));
-        auto stream = take(CameraTriggerStream::open(solution, armed.id, control, devices));
+        auto stream = take(CameraTriggerStream::open(armed_solution, armed.id, control, devices));
         auto pending = std::async(std::launch::async, [&] { return stream->next(); });
         check(sim->wait_until_armed(Clock::now()+2s), "Explicitly armed entry did not use its effective hardware mode.");
         sim->pulse(321);
@@ -233,7 +296,8 @@ void migration()
         take(control->stop(TriggerStopMode::Drain, Clock::now()+2s));
         take(session->close());
     };
-    capture_and_arm(original, true);
+    check(std::holds_alternative<Diagnostic>(validate_device_design(original)), "An unconfirmed legacy camera must not run.");
+    capture_and_arm(reference, true);
     auto migrated = original;
     DeviceMigrationReport report;
     auto counts = sim->connection_counts();
@@ -249,6 +313,10 @@ void migration()
     DeviceMigrationReport again;
     migrate_camera_devices(migrated, again);
     check(again.applied.empty() && again.conflicts.empty(), "Repeated migration changed an already migrated camera.");
+    check(std::holds_alternative<Diagnostic>(validate_device_design(migrated)), "Connection policy still requires confirmation.");
+    auto& device = migrated.resources.front();
+    std::get<DeviceResource>(device.location).configuration = take(camera_device_config(take(camera_serial(device)),
+        take(camera_strobe_channels(device)), take(camera_acquisition_settings(device)), CameraConnectionSettings{}));
     const auto temp = std::filesystem::temp_directory_path() / ("vp-camera-migration-" + take(IdFactory::generate<ResourceId>()).to_string());
     struct Temp { std::filesystem::path path; ~Temp() { std::error_code io; std::filesystem::remove_all(path, io); } } cleanup{temp};
     std::filesystem::create_directories(temp);
@@ -259,14 +327,19 @@ void migration()
     capture_and_arm(reopened.solution(), true);
 
     // v3 already governs the active source but must not silently change an explicit legacy trigger.
-    auto configured = original;
+    auto configured = reference;
+    configured.workflows.back().trigger = original.workflows.back().trigger;
     std::get<DeviceResource>(configured.resources.front().location).configuration = take(camera_device_config("SIM-001", 2,
-        CameraAcquisitionSettings{CameraMode::Software, 700ms}));
+        CameraAcquisitionSettings{CameraMode::Software, 700ms}, std::nullopt));
     DeviceMigrationReport old;
     migrate_camera_devices(configured, old);
     check(!old.conflicts.empty() && old.applied.empty() && !configured.workflows.back().trigger->camera->settings_from_device,
         "Existing v3 device settings must not overwrite an explicit legacy trigger.");
-    capture_and_arm(configured, false);
+    check(std::holds_alternative<Diagnostic>(validate_device_design(configured)), "Conflicting settings must prevent activation.");
+    auto software = reference;
+    std::get<DeviceResource>(software.resources.front().location).configuration = take(camera_device_config("SIM-001", 2,
+        take(camera_acquisition_settings(configured.resources.front())), CameraConnectionSettings{}));
+    capture_and_arm(software, false);
     auto unknown = original;
     auto& bindings = unknown.workflows.front().nodes.front().bindings;
     const auto dynamic = std::ranges::find(bindings, BindingTarget{key<ParameterId>("timeout_ms")}, &Binding::target);

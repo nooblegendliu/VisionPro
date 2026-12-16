@@ -291,6 +291,15 @@ public:
         return snapshot();
     }
 
+    void report_gate_failure(const char* message)
+    {
+        auto warning = error(ErrorCode::ExecutionBoundaryFailure, message, request());
+        warning.severity = Severity::Warning;
+        const std::lock_guard lock(mutex_);
+        // Keep a terminal execution failure, if any, as the last diagnostic.
+        progress_.diagnostics.insert(progress_.diagnostics.begin(), std::move(warning));
+    }
+
     Result<WorkflowPublicResult> public_result() const override
     {
         const std::lock_guard lock(mutex_);
@@ -699,13 +708,12 @@ public:
         }
     }
 
-    void unexpected_failure()
+    void unexpected_failure(const char* message = "The workflow worker raised an unexpected exception.")
     {
         const std::lock_guard lock(mutex_);
         observe_cancellation();
         if (terminal(progress_.status)) { return; }
-        progress_.diagnostics.push_back(error(ErrorCode::ExecutionBoundaryFailure,
-            "The workflow worker raised an unexpected exception.", request()));
+        progress_.diagnostics.push_back(error(ErrorCode::ExecutionBoundaryFailure, message, request()));
         stop(ExecutionStatus::Failed);
         finish_if_done();
     }
@@ -1632,6 +1640,7 @@ struct WorkflowEngine::PreparedSubmission {
     std::shared_ptr<SharedServices> previous_services, candidate_services, run_services;
     LocalInitialValues locals;
     bool consumed{false}; // Protected by the originating engine's scheduler mutex.
+    std::shared_ptr<EngineRun> admitted; // The gate may outlive retention in the session history.
     std::shared_ptr<SolutionCapture> pinned{};
 };
 
@@ -1647,8 +1656,30 @@ struct WorkflowEngine::Impl {
     bool on_worker_thread() const noexcept
     { return worker_engine == this || InvocationOperation::on_backend_thread(session); }
 
+    // A provider can call another engine which calls back into this one.
+    // Keep the stack on this thread so independent callers can still wait.
+    struct DeviceCallback {
+        explicit DeviceCallback(const Impl* engine) noexcept : owner(engine), previous(std::exchange(current, this)) {}
+        ~DeviceCallback() { current = previous; }
+
+        static bool active(const Impl* engine) noexcept
+        {
+            for (auto* call = current; call; call = call->previous) {
+                if (call->owner == engine) { return true; }
+            }
+            return false;
+        }
+        const Impl* owner;
+        const DeviceCallback* previous;
+        inline static thread_local const DeviceCallback* current{};
+    };
+
     Result<std::monostate> close()
     {
+        if (DeviceCallback::active(this)) {
+            return Diagnostic{ErrorCode::InvalidState, Severity::Error, {},
+                "Cannot close a workflow engine from its own device callback."};
+        }
         if (on_worker_thread()) {
             return Diagnostic{ErrorCode::InvalidState, Severity::Error, {}, "Cannot wait for session closure on its workflow worker."};
         }
@@ -1674,7 +1705,18 @@ struct WorkflowEngine::Impl {
                 retained.swap(history);
                 released.swap(default_resources);
             }
+            // Only a standalone engine has a default provider. Once it has
+            // admitted work, even a throwing activation may have opened devices.
+            if (released && last_admitted) {
+                const DeviceCallback callback{this};
+                try { released->release_devices(session); }
+                catch (...) { device_release_failed = true; }
+            }
         });
+        if (device_release_failed) {
+            return Diagnostic{ErrorCode::ExecutionBoundaryFailure, Severity::Error, {},
+                "Could not release devices for the standalone workflow session."};
+        }
         return std::monostate{};
     }
 
@@ -1744,6 +1786,24 @@ struct WorkflowEngine::Impl {
     {
         const std::lock_guard lock(events->mutex);
         return admit_locked(prepared, await_publication);
+    }
+
+    RunSubmission admit_standalone(PreparedSubmission& prepared)
+    {
+        // Admission can still refuse a preflighted request. Hold accepted work
+        // until the standalone provider is ready, outside the scheduler lock.
+        auto result = admit(prepared, static_cast<bool>(prepared.resources));
+        if (const auto* run = std::get_if<RunHandle>(&result); run && prepared.resources) {
+            bool activation_failed = false;
+            try {
+                std::call_once(devices_activated, [&] {
+                    const DeviceCallback callback{this};
+                    prepared.resources->activate_devices(run->request().snapshot());
+                });
+            } catch (...) { activation_failed = true; }
+            begin_published_run(run->identity(), activation_failed);
+        }
+        return result;
     }
 
     RunSubmission admit_first_idle(const std::vector<std::shared_ptr<PreparedSubmission>>& candidates,
@@ -1841,6 +1901,7 @@ struct WorkflowEngine::Impl {
             promote(workflow, slot->second);
             report_activity(workflow, slot->second, was_busy);
             last_admitted = run->identity().run;
+            prepared.admitted = run;
             if (!prepared.pinned) { services = prepared.candidate_services; }
             events->changed.notify_all();
             return accepted;
@@ -1957,6 +2018,7 @@ private:
         bool whole_workflow{};
         bool counted_activity{};
         bool await_publication{};
+        bool activation_failed{};
         std::shared_ptr<WorkflowActivitySink> activity{};
     };
     using WorkList = std::list<Entry>;
@@ -2051,7 +2113,7 @@ private:
     }
     static void start_entry(Entry& entry, WorkflowSlots& flow)
     {
-        if (entry.whole_workflow && !entry.run->cancelled_before_start()) {
+        if (entry.whole_workflow && !entry.activation_failed && !entry.run->cancelled_before_start()) {
             entry.counted_activity = true;
             ++flow.whole_in_flight;
             if (entry.activity) { flow.activity = entry.activity; }
@@ -2059,12 +2121,13 @@ private:
         entry.run->wakeup()->schedule();
     }
 public:
-    void begin_published_run(const RunIdentity& id)
+    void begin_published_run(const RunIdentity& id, bool activation_failed)
     {
         const std::lock_guard lock(events->mutex);
         auto entry = std::ranges::find_if(admitted, [&](const Entry& e) { return e.run->identity() == id; });
         if (entry == admitted.end() || !entry->await_publication) { return; }
         entry->await_publication = false;
+        entry->activation_failed = activation_failed;
         if (entry->has_slot) {
             auto& flow = slots.at(id.workflow);
             const bool was_busy = flow.whole_in_flight != 0;
@@ -2201,7 +2264,10 @@ private:
             auto next = WorkStep::Finished;
             const auto state_turn = [&](NodeId node) { return has_state_turn(entry, node); };
             const auto release_turns = [&] { release_finished_state_turns(entry, false); };
-            try { next = execute_step(work, states, arbitration, state_turn, release_turns); }
+            try {
+                if (entry->activation_failed) { work.run->unexpected_failure("Could not activate devices for the admitted run."); }
+                else { next = execute_step(work, states, arbitration, state_turn, release_turns); }
+            }
             catch (...) {
                 work.run->unexpected_failure();
                 if (!work.active_calls.empty()) {
@@ -2242,7 +2308,9 @@ private:
     detail::NodeStateService states;
     std::vector<std::shared_ptr<EngineRun>> history;
     std::size_t history_cursor{0};
+    std::once_flag devices_activated;
     std::once_flag joined;
+    bool device_release_failed{};
     std::vector<std::thread> workers;
 };
 
@@ -2279,9 +2347,12 @@ bool WorkflowEngine::on_worker_thread() const noexcept { return impl_->on_worker
 
 RunSubmission WorkflowEngine::submit(const RunRequest& request)
 {
+    if (Impl::DeviceCallback::active(impl_.get())) {
+        return RunRejected{error(ErrorCode::InvalidState, "Cannot submit work from the same engine's device callback.", request)};
+    }
     auto preparation = impl_->prepare(request);
     if (auto* prepared = std::get_if<std::shared_ptr<PreparedSubmission>>(&preparation)) {
-        return admit(std::move(*prepared));
+        return impl_->admit_standalone(**prepared);
     }
     if (auto* failure = std::get_if<RunRejected>(&preparation)) { return std::move(*failure); }
     return std::get<RunBusy>(preparation);
@@ -2305,7 +2376,14 @@ WorkflowEngine::Preparation WorkflowEngine::prepare_camera(const RunRequest& req
 RunSubmission WorkflowEngine::admit_first_idle(const std::vector<std::shared_ptr<PreparedSubmission>>& candidates,
     std::span<const std::uint8_t> armed)
 { return impl_->admit_first_idle(candidates, armed); }
-void WorkflowEngine::begin_published_run(const RunIdentity& id) { impl_->begin_published_run(id); }
+void WorkflowEngine::report_gate_failure(const PreparedSubmission& prepared, const char* message) noexcept
+{
+    if (!prepared.admitted) { return; }
+    try { prepared.admitted->report_gate_failure(message); }
+    catch (...) { /* A warning must never replace an already accepted run. */ }
+}
+void WorkflowEngine::begin_published_run(const RunIdentity& id, bool activation_failed)
+{ impl_->begin_published_run(id, activation_failed); }
 
 core::Result<std::monostate> WorkflowEngine::reset_node_state(const NodeTarget& target)
 {

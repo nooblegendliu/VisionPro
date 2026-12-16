@@ -39,7 +39,7 @@ struct WorkspaceImageSelection {
     std::uint64_t edit_generation{};
     std::map<workflow::SnapshotIdentity, std::uint64_t> capture_generations;
     std::optional<workflow::SnapshotIdentity> last_publication;
-    enum class Mode { Follow, DraftPreview, RunDetails };
+    enum class Mode { Follow, DraftPreview, SourcePreview, RunDetails };
     Mode mode{Mode::Follow};
 };
 

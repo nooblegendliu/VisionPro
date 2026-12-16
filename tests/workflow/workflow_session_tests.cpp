@@ -9,6 +9,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <future>
 #include <iostream>
 #include <mutex>
@@ -201,6 +202,31 @@ private:
     const bool unavailable_;
 };
 
+class InstallationProbe final : public InvocationResourceProvider {
+public:
+    bool fail{};
+    bool fail_release{};
+    unsigned attempts{};
+    unsigned releases{};
+    std::optional<SolutionSessionId> released_session;
+    std::shared_ptr<ExitGate> activation_gate;
+    void activate_devices(const ConfigSnapshot&) override
+    {
+        ++attempts;
+        if (activation_gate) { activation_gate->enter(); }
+        if (fail) { throw std::runtime_error("Simulated device installation failure."); }
+    }
+    void release_devices(SolutionSessionId session) override
+    {
+        ++releases;
+        released_session = session;
+        if (fail_release) { throw std::runtime_error("Simulated device release failure."); }
+    }
+    std::span<const ResourceKind> kinds() const noexcept override { return {}; }
+    Result<std::shared_ptr<const ResourceLease>> acquire(const ToolExecutionConfiguration&, const ToolResourceBinding&) override
+    { throw std::logic_error("The installation fixture has no resource bindings."); }
+};
+
 class Tool final : public ToolInstance {
 public:
     Tool(const ToolExecutionConfiguration& configuration, const std::shared_ptr<Driver>& driver)
@@ -377,6 +403,277 @@ void observation_closed(const RunObservation& observation)
 {
     const auto read = observation.wait(std::chrono::steady_clock::now() + 5s);
     check(read.closed && !read.event, "The session revoked the optional observation channel.");
+}
+
+void guarded_admission()
+{
+    Fixture fixture;
+    auto& session = *fixture.session;
+    const auto active = take(session.activate(solution(1, 11)));
+    const auto current = request(active);
+    const auto revoked = []() -> RunSubmission {
+        return RunRejected{{ErrorCode::SourceCancelled, Severity::Error, {}, "Source revoked."}};
+    };
+    rejected(session.submit_guarded(current, [](const auto&) -> RunSubmission {
+        throw std::runtime_error("fixture before admission");
+    }), ErrorCode::ExecutionBoundaryFailure, "A gate throwing before admission must reject the request.");
+    rejected(session.submit_guarded(current, [&](const auto&) { return revoked(); }), ErrorCode::SourceCancelled,
+        "A gate may revoke delivery without admitting the request.");
+    check(fixture.driver->created == 0, "Rejected deliveries must not start the backend.");
+
+    std::optional<RunSubmission> original;
+    const auto submitted = session.submit_guarded(current, [&](const auto& admit) -> RunSubmission {
+        original = admit();
+        throw std::runtime_error("private fixture exception");
+    });
+    const auto first = accepted(original.value());
+    const auto call = fixture.driver->await_call(0);
+    complete_successfully(call);
+    wait_for(first, RunWaitTarget::Quiescence);
+    value_is(lookup(first, call), 11);
+    const auto* reported = std::get_if<RunHandle>(&submitted);
+    check(reported && reported->identity() == first.identity() && first.identity().run.value() == 1,
+        "A gate throwing after admission lost the exact run that already executed.");
+    const auto progress = take(reported->inspect());
+    check(std::ranges::any_of(progress.diagnostics, [](const Diagnostic& d) {
+        return d.code == ErrorCode::ExecutionBoundaryFailure && d.severity == Severity::Warning &&
+            d.message.find("private fixture") == std::string::npos;
+    }), "An accepted run needs a sanitized warning when its admission gate throws.");
+    rejected(session.submit_guarded(current, [&](const auto&) -> RunSubmission { return first; }),
+        ErrorCode::InvalidRunRequest, "A gate cannot report a different run without using admission.");
+
+    std::optional<RunSubmission> repeated;
+    bool inspected = false;
+    const auto next = accepted(session.submit_guarded(current, [&](const auto& admit) {
+        inspected = session.inspect().active->same_capture(active);
+        original = admit();
+        repeated = admit();
+        return revoked();
+    }));
+    check(inspected && next.identity() == accepted(original.value()).identity() && next.identity().run.value() == 2,
+        "A gate may inspect the session but cannot replace an accepted result with a rejection.");
+    rejected(repeated.value(), ErrorCode::InvalidRunRequest, "Repeated admission must not reserve a second slot.");
+    complete_successfully(fixture.driver->await_call(1));
+    wait_for(next, RunWaitTarget::Quiescence);
+    check(fixture.driver->created == 2 && fixture.driver->live == 0, "Each delivery must execute and clean up once.");
+}
+
+void guarded_admission_races()
+{
+    Fixture fixture;
+    auto& session = *fixture.session;
+    const auto original = take(session.activate(solution(1, 11)));
+    const auto installer = std::make_shared<InstallationProbe>();
+    installer->activation_gate = std::make_shared<ExitGate>();
+    ExitGate publishing, closing;
+    std::future<RunSubmission> delivery;
+    std::future<Result<ConfigSnapshot>> publication;
+    std::future<Result<std::monostate>> shutdown;
+    const DrainOnExit drain{*fixture.driver};
+    const ReleaseOnExit release_install{*installer->activation_gate}, release_publish{publishing}, release_close{closing};
+    const auto submit = [&](ConfigSnapshot snapshot, ExitGate& source) {
+        return std::async(std::launch::async, [&, snapshot] {
+            return session.submit_guarded(request(snapshot), [&](const auto& admit) {
+                source.enter();
+                return admit();
+            });
+        });
+    };
+    delivery = submit(original, publishing);
+    publishing.wait_for_entry("The source did not enter its admission gate before publication.");
+    publication = std::async(std::launch::async, [&] { return session.publish(original, solution(2, 22), installer); });
+    installer->activation_gate->wait_for_entry("Publication could not enter installation while the source was held.");
+    publishing.release();
+    check(delivery.wait_for(3s) == std::future_status::ready,
+        "Final admission under the source lock waited on a superseding installation.");
+    rejected(delivery.get(), ErrorCode::ResultIdentityMismatch, "The superseded capture must not enter a slot.");
+    installer->activation_gate->release();
+    const auto current = take(publication.get());
+
+    bool inspected = false;
+    const auto reset = session.reset_node_state({id<WorkflowId>(), id<NodeId>()}, current, [&](const auto& commit) {
+        inspected = session.inspect().active->same_capture(current);
+        take(session.publish(current, solution(3, 33), {}));
+        commit();
+        return true;
+    });
+    rejected(reset, ErrorCode::ResourceVersionMismatch, "A communication reset must recheck the capture at commit.");
+    check(inspected, "A communication source must be able to inspect the session before resetting state.");
+
+    delivery = submit(*session.inspect().active, closing);
+    closing.wait_for_entry("The source did not enter its admission gate before closing.");
+    shutdown = std::async(std::launch::async, [&] { return session.close(); });
+    check(shutdown.wait_for(3s) == std::future_status::ready, "Closing waited on an uncommitted source callback.");
+    take(shutdown.get());
+    closing.release();
+    rejected(delivery.get(), ErrorCode::InvalidRunRequest, "A delayed gate must not admit work after close.");
+    check(fixture.driver->created == 0, "Stale and closed gates must not execute any work.");
+}
+
+void failed_device_installation()
+{
+    Fixture fixture;
+    auto& session = *fixture.session;
+    auto draft = solution(1, 11);
+    draft.format_version = 2;
+    draft.graph = SolutionGraph{{id<WorkflowId>()}, {}, {}};
+    const auto provider = std::make_shared<InstallationProbe>();
+    provider->fail = true;
+    rejected(session.activate(draft, provider), ErrorCode::ExecutionBoundaryFailure,
+        "An activation exception must be reported to the caller.");
+    const auto failed = session.inspect().active.value();
+    rejected(session.submit(request(failed)), ErrorCode::ExecutionBoundaryFailure,
+        "A failed initial installation must not admit work.");
+    bool entered_gate = false;
+    rejected(session.submit_guarded(request(failed), [&](const auto& admit) {
+        entered_gate = true;
+        return admit();
+    }), ErrorCode::ExecutionBoundaryFailure, "Guarded requests must also reject a failed installation.");
+    check(!entered_gate, "The admission gate must not run for a failed installation.");
+    rejected(session.run_solution(failed, {}, arguments().trigger), ErrorCode::ExecutionBoundaryFailure,
+        "Solution rounds must not run a capture whose devices failed to install.");
+
+    provider->fail = false;
+    const auto active = take(session.activate(draft, provider));
+    check(provider->releases == 1 && provider->released_session == failed.identity().session,
+        "Retiring a failed activation must clean up any partially installed devices.");
+    const auto first = accepted(session.submit(request(active)));
+    complete_successfully(fixture.driver->await_call(0));
+    wait_for(first, RunWaitTarget::Quiescence);
+
+    provider->fail = true;
+    rejected(session.publish(active, draft, provider), ErrorCode::ExecutionBoundaryFailure,
+        "A publication exception must be reported to the caller.");
+    const auto broken = session.inspect().active.value();
+    rejected(session.submit(request(broken)), ErrorCode::ExecutionBoundaryFailure,
+        "A failed publication must not admit work.");
+    provider->fail = false;
+    const auto repaired = take(session.publish(broken, draft, provider));
+    const auto next = accepted(session.submit(request(repaired)));
+    complete_successfully(fixture.driver->await_call(1));
+    wait_for(next, RunWaitTarget::Quiescence);
+    check(provider->attempts == 4 && fixture.driver->created == 2,
+        "Only explicit activation or publication may retry device installation.");
+
+    provider->fail_release = true;
+    const auto replacement = std::make_shared<InstallationProbe>();
+    const auto switching = session.activate(draft, replacement);
+    rejected(switching, ErrorCode::ExecutionBoundaryFailure,
+        "A release failure during a switch must be reported.");
+    const auto interrupted = session.inspect().active.value();
+    check(provider->releases == 2 && provider->released_session == repaired.identity().session,
+        "The old session must release its repeatedly published provider once.");
+    const auto blocked = session.submit(request(interrupted));
+    rejected(blocked, ErrorCode::ExecutionBoundaryFailure,
+        "A switch interrupted during retirement cannot admit work before installing the replacement.");
+    const auto& release = std::get<Diagnostic>(switching);
+    check(release.message == std::get<RunRejected>(blocked).diagnostic.message &&
+        release.message.find("release") != std::string::npos && release.message.find("Simulated") == std::string::npos,
+        "Later requests must retain the prior release failure without exposing the provider's exception.");
+    check(replacement->attempts == 0, "The new provider must not install over a failed retirement.");
+    take(session.publish(interrupted, draft, replacement));
+    check(replacement->attempts == 1, "Explicit publication must recover an interrupted installation.");
+}
+
+void waiting_submissions_reject_failed_installation()
+{
+    Fixture fixture;
+    auto& session = *fixture.session;
+    const auto draft = solution(1, 11);
+    const auto provider = std::make_shared<InstallationProbe>();
+    provider->activation_gate = std::make_shared<ExitGate>();
+    provider->fail = true;
+    std::atomic<unsigned> gate_calls{};
+    std::array<std::promise<void>, 2> started;
+    std::array<std::future<RunSubmission>, 2> pending;
+    auto activating = std::async(std::launch::async, [&] { return session.activate(draft, provider); });
+    const ReleaseOnExit release{*provider->activation_gate};
+    provider->activation_gate->wait_for_entry("Session activation did not enter the device callback.");
+    const auto current = request(session.inspect().active.value());
+    for (std::size_t i = 0; i < pending.size(); ++i) {
+        pending[i] = std::async(std::launch::async, [&, i, current] {
+            started[i].set_value();
+            return session.submit_guarded(current, [&](const auto& admit) {
+                ++gate_calls;
+                return admit();
+            });
+        });
+    }
+    for (auto& signal : started) {
+        check(signal.get_future().wait_for(5s) == std::future_status::ready, "A submitter did not start.");
+    }
+    for (auto& submission : pending) {
+        check(submission.wait_for(20ms) == std::future_status::timeout,
+            "A request must wait for the installing capture before deciding admission.");
+    }
+    provider->activation_gate->release();
+    const auto result = activating.get();
+    rejected(result, ErrorCode::ExecutionBoundaryFailure, "The blocked activation must report its exception.");
+    const auto& cause = std::get<Diagnostic>(result);
+    check(cause.message.find("installation") != std::string::npos && cause.message.find("Simulated") == std::string::npos,
+        "Installation diagnostics must identify the failing operation without disclosing callback text.");
+    for (auto& submission : pending) {
+        check(submission.wait_for(5s) == std::future_status::ready, "An installation failure left a submitter blocked.");
+        const auto refusal = submission.get();
+        rejected(refusal, ErrorCode::ExecutionBoundaryFailure, "Every waiting request must reject the failed capture.");
+        const auto& issue = std::get<RunRejected>(refusal).diagnostic;
+        check(issue.message == cause.message && issue.location.solution == draft.id && issue.location.workflow == id<WorkflowId>(),
+            "Each waiting request must report the same cause with its own workflow context.");
+    }
+    check(!gate_calls && !fixture.driver->created && provider->attempts == 1,
+        "Waiting submissions must not enter the gate, instantiate tools or retry installation.");
+}
+
+void retired_device_owners()
+{
+    for (bool fail_release : {false, true}) {
+        Fixture fixture;
+        auto& session = *fixture.session;
+        const auto draft = solution(1, 11);
+        const auto a = std::make_shared<InstallationProbe>();
+        const auto b = std::make_shared<InstallationProbe>();
+        const auto initial = take(session.activate(draft, a));
+        const auto run = accepted(session.publish_and_submit(initial, draft, arguments(), b));
+        complete_successfully(fixture.driver->await_call(0));
+        wait_for(run, RunWaitTarget::Quiescence);
+        const auto again = take(session.publish(run.request().snapshot(), draft, a));
+        take(session.publish(again, draft, {}));
+        check(a->attempts == 2 && b->attempts == 1 && !a->releases && !b->releases,
+            "Changing a publication must not retire the active session's device owners.");
+        a->fail_release = fail_release;
+        if (fail_release) {
+            rejected(session.close(), ErrorCode::ExecutionBoundaryFailure, "Release exceptions must be reported.");
+        } else { take(session.close()); }
+        take(session.close());
+        check(a->releases == 1 && b->releases == 1 &&
+            a->released_session == initial.identity().session && b->released_session == initial.identity().session,
+            "All live device owners must be released once even with a null final provider or a failing owner.");
+    }
+}
+
+void failed_admitted_publication()
+{
+    Fixture fixture;
+    auto& session = *fixture.session;
+    const auto draft = solution(1, 11);
+    const auto provider = std::make_shared<InstallationProbe>();
+    const auto base = take(session.activate(draft, provider));
+    provider->fail = true;
+    const auto run = accepted(session.publish_and_submit(base, draft, arguments(), provider));
+    const auto waited = take(run.wait(RunWaitTarget::Quiescence, std::chrono::steady_clock::now() + 5s));
+    check(waited.outcome == RunWaitOutcome::Satisfied && waited.progress.status == ExecutionStatus::Failed &&
+        !waited.progress.diagnostics.empty() && waited.progress.diagnostics.front().code == ErrorCode::ExecutionBoundaryFailure,
+        "An admitted device installation failure must reach Failed with a boundary diagnostic.");
+    check(fixture.driver->created == 0, "No tool may start before a successful device installation.");
+    const auto broken = session.inspect().active.value();
+    rejected(session.submit(request(broken)), ErrorCode::ExecutionBoundaryFailure,
+        "The failed publication cannot be resubmitted without installing its devices.");
+    provider->fail = false;
+    const auto next = accepted(session.publish_and_submit(broken, draft, arguments(), provider));
+    complete_successfully(fixture.driver->await_call(0));
+    wait_for(next, RunWaitTarget::Quiescence);
+    check(provider->attempts == 3 && fixture.driver->created == 1,
+        "A successful publication recovers the session and frees the failed admission slot.");
 }
 
 void bad_candidate_keeps_active()
@@ -889,10 +1186,21 @@ int main(int argc, char* argv[])
         if (test == "lifecycle") {
             bad_candidate_keeps_active();
             switch_and_close();
+            failed_device_installation();
+            waiting_submissions_reject_failed_installation();
+        } else if (test == "guarded-admission") {
+            auto tests = std::async(std::launch::async, [] { guarded_admission(); guarded_admission_races(); });
+            if (tests.wait_for(20s) != std::future_status::ready) {
+                std::cerr << "FAIL: admission callback did not return within 20 seconds.\n";
+                std::_Exit(EXIT_FAILURE);
+            }
+            tests.get();
         } else if (test == "publication") {
             publication_pins_running_resources();
             failed_publication_keeps_active();
             submission_rechecks_capture_after_preflight();
+            failed_admitted_publication();
+            retired_device_owners();
         } else if (test == "solution-graph") {
             solution_round_pins_later_children();
             solution_round_branches_and_joins();

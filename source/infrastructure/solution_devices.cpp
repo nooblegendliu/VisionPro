@@ -185,6 +185,7 @@ struct SolutionDevices::Impl {
     std::optional<SnapshotIdentity> active;
     std::set<SolutionSessionId> retired;
     bool closed{};
+    bool pending_base_change{};
     std::shared_ptr<CommunicationOutput> output = std::make_shared<CommunicationOutput>();
     std::shared_ptr<ActivitySink> activity = std::make_shared<ActivitySink>(output);
     std::stop_token installed_lifetime;
@@ -198,10 +199,11 @@ struct SolutionDevices::Impl {
             return issue(ErrorCode::InvalidResource, "Device service is closed or the selected resource is not a device.", r.id);
         }
         auto it = devices.find(r.id);
-        if (it != devices.end() && compare_config(it->second.config,r).base) {
+        const auto change = it == devices.end() ? ConfigChange{} : compare_config(it->second.config, r);
+        if (change.base) {
             return it->second.base_error.value_or(issue(ErrorCode::ResourceVersionMismatch,"相机基础参数尚未应用到当前连接。",r.id));
         }
-        if (it == devices.end() || !compare_config(it->second.config, r).reuse ||
+        if (!change.reuse ||
             (id && (!active || active->session != id->session || id->snapshot > active->snapshot ||
                 id->snapshot.value() < it->second.since))) {
             return issue(ErrorCode::ResourceVersionMismatch, "设备定义尚未发布或已变更。请先保存并安装方案，或发布运行配置。", r.id);
@@ -209,7 +211,18 @@ struct SolutionDevices::Impl {
         if (auto error = std::get_if<Diagnostic>(&it->second.handle)) { return *error; }
         return &it->second;
     }
+    void install(SnapshotIdentity id, std::span<const ResourceDefinition> definitions,
+        const std::vector<workflow::CommunicationSignalRule>& rules, std::stop_token lifetime,
+        const std::filesystem::path& directory);
+
+    bool installed(SnapshotIdentity id) const { return active == id && !pending_base_change; }
+
     void clear() {
+        {
+            const std::lock_guard guard(activity->mutex);
+            activity->active.reset();
+            activity->controllers.clear();
+        }
         if (active) { output->cancel(active->session); }
         output->clear();
         cancellation.reset();
@@ -217,6 +230,7 @@ struct SolutionDevices::Impl {
         for (auto& [_, d] : devices) { (void)disable(d); }
         devices.clear();
         active.reset();
+        pending_base_change = false;
     }
 };
 
@@ -229,38 +243,55 @@ void SolutionDevices::activate(SnapshotIdentity id, std::span<const ResourceDefi
     if (impl_->document_lifetime.stop_possible()) { lifetime = impl_->document_lifetime; }
     {
         const std::shared_lock read(impl_->mutex);
-        if (impl_->closed || lifetime.stop_requested() || (impl_->active == id &&
-            std::ranges::none_of(impl_->devices, [](const auto& e){ return e.second.base_error.has_value(); }))) { return; }
+        if (impl_->closed || lifetime.stop_requested() || impl_->installed(id)) { return; }
     }
     const std::lock_guard lock(impl_->mutex);
-    if (lifetime.stop_requested() || impl_->installed_lifetime.stop_requested() || impl_->closed ||
+    if (lifetime.stop_requested() || impl_->installed_lifetime.stop_requested() || impl_->closed || impl_->installed(id) ||
         impl_->retired.contains(id.session) || (impl_->active && (impl_->active->session != id.session ||
         impl_->active->snapshot > id.snapshot))) { return; }
-    std::set<ResourceId> keep;
+    try {
+        impl_->install(id, definitions, rules, lifetime, directory);
+    } catch (...) {
+        // Initial activation can fail after some connections have already started.
+        // There is no published session for release() yet. Leave this session retryable.
+        if (!impl_->active) { impl_->clear(); }
+        throw;
+    }
+    impl_->active = id;
+}
+
+void SolutionDevices::Impl::install(SnapshotIdentity id, std::span<const ResourceDefinition> definitions,
+    const std::vector<workflow::CommunicationSignalRule>& rules, std::stop_token lifetime,
+    const std::filesystem::path& directory)
+{
+    std::map<ResourceId, ConfigChange> keep;
     for (const auto& r : definitions) {
         const auto* config = std::get_if<DeviceResource>(&r.location);
         if (config && r.kind == ResourceKind::Device) {
-            const auto it = impl_->devices.find(r.id);
-            if (it != impl_->devices.end() && compare_config(it->second.config, r).reuse) { keep.insert(r.id); }
+            const auto it = devices.find(r.id);
+            if (it != devices.end()) {
+                const auto change = compare_config(it->second.config, r);
+                if (change.reuse) { keep.emplace(r.id, change); }
+            }
         }
     }
-    for (auto it = impl_->devices.begin(); it != impl_->devices.end();) {
+    for (auto it = devices.begin(); it != devices.end();) {
         if (keep.contains(it->first)) { ++it; continue; }
         if (it->second.watching_camera) {
             std::get<std::shared_ptr<ManagedCamera>>(it->second.handle)->observe_connection({});
         }
         (void)disable(it->second);
-        it = impl_->devices.erase(it);
+        it = devices.erase(it);
     }
     std::map<ResourceId, bool> enable_changes;
     for (const auto& r : definitions) {
         const auto* config = std::get_if<DeviceResource>(&r.location);
         if (!config || r.kind != ResourceKind::Device) { continue; }
-        auto it = impl_->devices.find(r.id);
-        if (it == impl_->devices.end()) {
-            it = impl_->devices.emplace(r.id, Device{*config, id.snapshot.value(), prepare(r, *config,directory)}).first;
+        auto it = devices.find(r.id);
+        if (it == devices.end()) {
+            it = devices.emplace(r.id, Device{*config, id.snapshot.value(), prepare(r, *config,directory)}).first;
         } else if (it->second.config != *config) {
-            auto changes = compare_config(it->second.config,r);
+            const auto& changes = keep.at(r.id);
             const auto enabled = changes.enable;
             if (changes.base) {
                 if (auto* cam=std::get_if<std::shared_ptr<ManagedCamera>>(&it->second.handle)) {
@@ -289,8 +320,8 @@ void SolutionDevices::activate(SnapshotIdentity id, std::span<const ResourceDefi
         if (!rule.enabled) { continue; }
         if (const auto* edge = std::get_if<workflow::CameraStateSignal>(&rule.source)) { watched.insert(edge->camera); }
         if (targets.contains(rule.device)) { continue; }
-        const auto it = impl_->devices.find(rule.device);
-        if (it == impl_->devices.end()) { continue; }
+        const auto it = devices.find(rule.device);
+        if (it == devices.end()) { continue; }
         const auto* comm = std::get_if<std::shared_ptr<CommunicationLease>>(&it->second.handle);
         if (!comm) { continue; }
         const auto r = std::ranges::find(definitions, rule.device, &ResourceDefinition::id);
@@ -300,35 +331,35 @@ void SolutionDevices::activate(SnapshotIdentity id, std::span<const ResourceDefi
             targets.emplace(r->id, (*comm)->borrow(r->name, cfg->addresses));
         }
     }
-    if (lifetime.stop_possible() && impl_->installed_lifetime != lifetime) {
-        impl_->installed_lifetime = lifetime;
-        impl_->cancellation.emplace(lifetime, [owner = impl_->output, session = id.session] { owner->cancel(session); });
+    if (lifetime.stop_possible() && installed_lifetime != lifetime) {
+        installed_lifetime = lifetime;
+        cancellation.emplace(lifetime, [owner = output, session = id.session] { owner->cancel(session); });
     }
     {
-        std::lock_guard guard(impl_->activity->mutex);
-        impl_->activity->active=id;
-        auto& list=impl_->activity->controllers;list.clear();
-        for(const auto& [key,device]:impl_->devices) {
+        std::lock_guard guard(activity->mutex);
+        activity->active=id;
+        auto& list=activity->controllers;list.clear();
+        for(const auto& [key,device]:devices) {
             if(auto lease=std::get_if<std::shared_ptr<CommunicationLease>>(&device.handle))
                 if(auto controller=(*lease)->simulated_controller())list.push_back(controller);
         }
     }
-    impl_->output->publish(id, rules, targets, impl_->installed_lifetime);
-    for (auto& [key, d] : impl_->devices) {
+    output->publish(id, rules, targets, installed_lifetime);
+    for (auto& [key, d] : devices) {
         if (auto* comm = std::get_if<std::shared_ptr<CommunicationLease>>(&d.handle)) {
             if (const auto it = enable_changes.find(key); it != enable_changes.end() && it->second &&
                 (*comm)->status().phase == CommunicationPhase::Disabled) { (void)enable(d); }
             (*comm)->activate();
         }
     }
-    for (auto& [key, d] : impl_->devices) {
+    for (auto& [key, d] : devices) {
         const auto* cam = std::get_if<std::shared_ptr<ManagedCamera>>(&d.handle);
         if (!cam) { continue; }
         const bool watch = watched.contains(key);
         if (d.watching_camera != watch) {
             if (watch) {
-                (*cam)->observe_connection([owner = std::weak_ptr{impl_->output}, session = id.session, key](bool online) {
-                    if (auto output = owner.lock()) { output->camera_state(session, key, online); }
+                (*cam)->observe_connection([owner = std::weak_ptr{output}, session = id.session, key](bool online) {
+                    if (auto channel = owner.lock()) { channel->camera_state(session, key, online); }
                 });
             } else { (*cam)->observe_connection({}); }
             d.watching_camera = watch;
@@ -339,7 +370,8 @@ void SolutionDevices::activate(SnapshotIdentity id, std::span<const ResourceDefi
         }
         (*cam)->activate();
     }
-    impl_->active = id;
+    // Acquisition of an installed snapshot only needs another pass after a failed camera update.
+    pending_base_change = std::ranges::any_of(devices, [](const auto& entry) { return entry.second.base_error.has_value(); });
 }
 void SolutionDevices::solution_loaded(SnapshotIdentity id)
 {

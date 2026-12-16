@@ -1,7 +1,9 @@
 #include "communication_loopback.hpp"
 #include "receive_gate.hpp"
+#include <visionpro/core/runtime_id_factory.hpp>
 #include <visionpro/infrastructure/file_resources.hpp>
 #include <visionpro/infrastructure/solution_devices.hpp>
+#include <visionpro/infrastructure/solution_file.hpp>
 #include <visionpro/workflow/workflow_session.hpp>
 #include <array>
 #include <iostream>
@@ -48,6 +50,109 @@ void complete(const Socket& peer, const RunHandle& run)
     send_frame(peer);
     wait_for(run, ExecutionStatus::Succeeded);
 }
+void scoped_execution(const ToolRegistry& registry, Solution solution, Listener& outputs, Listener& inputs)
+{
+    solution.communication_signals = {{id<CommunicationSignalId>(), "loaded", true, solution.resources.front().id,
+        SolutionLoadedSignal{}, TcpSignalPayload{{'L'}}}};
+    struct Package {
+        std::filesystem::path path = std::filesystem::temp_directory_path() / id<MessageId>().to_string();
+        ~Package() { std::error_code ec; std::filesystem::remove_all(path, ec); }
+    } package;
+    take(write_new_solution(package.path, solution));
+    const auto document = take(load_solution(package.path, registry));
+    auto scoped = take(open_solution_execution(document, registry));
+    check(!outputs.has_client(150ms) && !inputs.has_client(), "Opening a standalone execution activated a device.");
+    const auto request = take(RunRequest::create(scoped.snapshot, WorkflowTarget{solution.workflows.front().id}, {},
+        {TriggerKind::Manual, key<SchemaId>("test.signal")}));
+    const auto first = admitted(scoped.engine->submit(request));
+    auto receiver = outputs.accept_client();
+    auto peer = inputs.accept_client();
+    std::array<std::uint8_t, 1> loaded{};
+    receive(receiver, loaded);
+    check(loaded.front() == 'L', "The first accepted submission did not publish the load notification.");
+    complete(peer, first);
+    complete(peer, admitted(scoped.engine->submit(request)));
+    quiet(receiver);
+    check(!outputs.has_client() && !inputs.has_client(), "Repeated submissions reopened the standalone devices.");
+    take(scoped.engine->close());
+}
+void external_provider_lifetime(const ToolRegistry& registry, Solution solution, Listener& outputs, Listener& inputs)
+{
+    solution.communication_signals.clear();
+    auto devices = std::make_shared<SolutionDevices>();
+    auto files = take(FileResourceProvider::create(solution, std::filesystem::temp_directory_path(), {}, {}, devices));
+    for (int cycle = 0; cycle < 2; ++cycle) {
+        auto engine = take(WorkflowEngine::create(registry, files));
+        auto capture = [&](std::uint64_t revision) {
+            return take(ConfigSnapshot::capture(solution, registry.descriptors(),
+                {engine->session(), take(RuntimeIdFactory::from_value<ConfigSnapshotId>(revision))}));
+        };
+        auto submit = [&](const ConfigSnapshot& snapshot) {
+            return admitted(engine->submit(take(RunRequest::create(snapshot, WorkflowTarget{solution.workflows.front().id},
+                {}, {TriggerKind::Manual, key<SchemaId>("test.signal")}))));
+        };
+        const auto first = capture(1);
+        const auto newer = capture(2);
+        const auto run = submit(first);
+        auto receiver = outputs.accept_client();
+        auto peer = inputs.accept_client();
+        complete(peer, run);
+        complete(peer, submit(newer));
+        complete(peer, submit(first));
+        take(devices->communication(solution.resources.back(), newer.identity()));
+        check(!outputs.has_client() && !inputs.has_client(), "Borrowing an unchanged device opened a second connection.");
+        take(engine->close());
+        char byte{};
+        check(recv(receiver.value, &byte, 1, 0) == 0 && recv(peer.value, &byte, 1, 0) == 0,
+            "Standalone close left an externally owned provider's TCP connection open.");
+        for (const auto& resource : solution.resources) {
+            check(devices->status(resource).phase == DevicePhase::Unpublished,
+                "The closed standalone session still owns the shared manager's devices.");
+        }
+    }
+}
+void session_provider_lifetime(const ToolRegistry& registry, Solution solution, Listener& outputs, Listener& inputs)
+{
+    solution.communication_signals.clear();
+    auto files = [&] {
+        return take(FileResourceProvider::create(solution, std::filesystem::temp_directory_path()));
+    };
+    auto disconnected = [](const Socket& peer) {
+        char byte{};
+        check(recv(peer.value, &byte, 1, 0) == 0, "Session close left an old provider's connection open.");
+    };
+    // A pinned run must keep its connection even after a new manager is published.
+    auto session = take(WorkflowSession::create(registry));
+    auto a = files();
+    auto snapshot = take(session->activate(solution, a));
+    auto first = outputs.accept_client();
+    auto gate = inputs.accept_client();
+    auto old_run = admitted(session->submit(take(RunRequest::create(snapshot,
+        WorkflowTarget{solution.workflows.front().id}, {}, {TriggerKind::Manual, key<SchemaId>("test.signal")}))));
+    auto b = files();
+    snapshot = take(session->publish(snapshot, solution, b));
+    auto second = outputs.accept_client();
+    auto second_gate = inputs.accept_client();
+    complete(gate, old_run);
+    auto retained_manager = b->device_manager();
+    std::weak_ptr<FileResourceProvider> weak = b;
+    auto c = files();
+    snapshot = take(session->publish(snapshot, solution, c));
+    b.reset();
+    check(weak.expired(), "Historical file storage was retained after publication.");
+    auto third = outputs.accept_client();
+    auto third_gate = inputs.accept_client();
+    snapshot = take(session->publish(snapshot, solution, files()->with_devices(c->device_manager())));
+    check(!outputs.has_client() && !inputs.has_client(), "Publishing a shared manager opened a duplicate connection.");
+    take(session->publish(snapshot, solution, nullptr));
+    take(session->close());
+    take(session->close());
+    for (const auto* socket : {&first, &gate, &second, &second_gate, &third, &third_gate}) { disconnected(*socket); }
+    for (const auto& manager : {a->device_manager(), retained_manager, c->device_manager()}) {
+        check(manager->status(solution.resources.front()).phase == DevicePhase::Unpublished,
+            "The ended session left an externally owned manager active.");
+    }
+}
 void exercise()
 {
     Listener outputs, inputs;
@@ -64,6 +169,9 @@ void exercise()
             TcpSignalPayload{{static_cast<std::uint8_t>(state == WorkflowSignalState::Busy ? 'B' : 'I')}, {':'}, {10}}});
     }
     auto registry = take(ToolRegistry::create(std::array{receive_gate_registration()}));
+    scoped_execution(registry, sol, outputs, inputs);
+    external_provider_lifetime(registry, sol, outputs, inputs);
+    session_provider_lifetime(registry, sol, outputs, inputs);
     auto devices = std::make_shared<SolutionDevices>();
     auto files = take(FileResourceProvider::create(sol, std::filesystem::temp_directory_path(), {}, {}, devices));
     auto session = take(WorkflowSession::create(registry));

@@ -115,17 +115,9 @@ void wait_for_file(EditorWindow& window)
         "The editor file action did not finish.");
 }
 
-QPushButton* inspector_button(EditorWindow& window, const char* name, const QString& target, const QString& page = {})
+QPushButton* inspector_button(EditorWindow& window, const char* name, const QString& target)
 {
     action(window, "showProperties").trigger();
-    if (!page.isEmpty()) {
-        auto* tabs = window.findChild<QTabBar*>("moduleConfigTabs");
-        if (!tabs || !tabs->isVisible()) { return nullptr; }
-        int tab = 0;
-        while (tab < tabs->count() && tabs->tabText(tab) != page) { ++tab; }
-        if (tab == tabs->count() || !tabs->isTabVisible(tab)) { return nullptr; }
-        if (tabs->currentIndex() != tab) { QTest::mouseClick(tabs, Qt::LeftButton, {}, tabs->tabRect(tab).center()); }
-    }
     for (auto* button : window.findChildren<QPushButton*>(QString::fromLatin1(name))) {
         if (button->isVisible() && button->property("bindingTarget").toString() == target) { return button; }
     }
@@ -141,11 +133,11 @@ QPushButton* ok_button(QDialog& dialog)
 using DialogStep = std::function<QPushButton*(QDialog&)>;
 
 void drive_dialog(EditorWindow& window, const char* name, const QString& target,
-    std::initializer_list<DialogStep> steps, const QString& page = {})
+    std::initializer_list<DialogStep> steps)
 {
     QPushButton* start = nullptr;
     require(QTest::qWaitFor([&] {
-        start = inspector_button(window, name, target, page);
+        start = inspector_button(window, name, target);
         return start && start->isEnabled();
     }, 3000), "The inspector target did not become available: " + target.toStdString());
     auto next = steps.begin();
@@ -488,12 +480,11 @@ void DeviceRuntimeTests::configures_and_acquires_saved_camera()
         QVERIFY(scene(window).reveal_node(node_id));
         action(window,"showProperties").trigger();
         auto* tabs = window.findChild<QTabBar*>("moduleConfigTabs");
-        QVERIFY(tabs && tabs->tabText(1) == QStringLiteral("相机接入"));
-        tabs->setCurrentIndex(1);
+        QVERIFY(tabs && tabs->count() == 1 && !tabs->isVisible());
+        QCOMPARE(tabs->tabText(0), QStringLiteral("基本参数"));
         QLabel* shared = nullptr;
-        QTRY_VERIFY((shared = window.findChild<QLabel*>("sourceSharedAcquisition")) &&
+        QTRY_VERIFY((shared = window.findChild<QLabel*>("sourceSharedAcquisition")) && shared->isVisible() &&
             shared->text().contains(QStringLiteral("硬触发")));
-        tabs->setCurrentIndex(0);
         auto* manage = window.findChild<QToolButton*>("openSourceCameraManager");
         QVERIFY(manage);
         manage->click();
@@ -543,10 +534,9 @@ void DeviceRuntimeTests::configures_and_acquires_saved_camera()
         QVERIFY(device_edited);
         manager->close();
         QCOMPARE(find_node(*find_workflow(window.draft(), flow.id), node_id)->resources.front().resource.id, resource);
-        tabs->setCurrentIndex(1);
         QTRY_VERIFY(!window.findChild<QWidget*>("source_timeout_ms"));
         QVERIFY(!window.findChild<QComboBox*>("source_mode"));
-        QTRY_VERIFY((shared = window.findChild<QLabel*>("sourceSharedAcquisition")) &&
+        QTRY_VERIFY((shared = window.findChild<QLabel*>("sourceSharedAcquisition")) && shared->isVisible() &&
             shared->text().contains(QStringLiteral("软触发")) && shared->text().contains("1200"));
         window.transfer_document(saved, SolutionTransfer::SaveAs);
         wait_for_file(window);
@@ -593,7 +583,6 @@ void DeviceRuntimeTests::configures_and_acquires_saved_camera()
         QVERIFY(details->toPlainText().contains(QStringLiteral("设备原始帧号 = 1")));
         run_dock->hide();
         action(window,"showProperties").trigger();
-        window.findChild<QTabBar*>("moduleConfigTabs")->setCurrentIndex(1);
         QComboBox* input_mode = nullptr;
         QTRY_VERIFY((input_mode = window.findChild<QComboBox*>("source_camera_input")) && input_mode->isVisible());
         const int delivered = input_mode->findData("Delivered");
@@ -1194,18 +1183,19 @@ void DeviceRuntimeTests::binds_camera_trigger_and_frame_as_one_edit()
     QVERIFY(canvas.reveal_node(id));
     auto& inspector = properties(window);
     auto* tabs = inspector.findChild<QTabBar*>("moduleConfigTabs");
-    QVERIFY(tabs && tabs->isVisible());
-    QCOMPARE(tabs->tabText(1), QStringLiteral("相机接入"));
+    QVERIFY(tabs && tabs->count() == 1 && !tabs->isVisible());
+    QCOMPARE(tabs->tabText(0), QStringLiteral("基本参数"));
     auto* devices = inspector.findChild<QComboBox*>("selectNodeResource");
     auto* manager = inspector.findChild<QToolButton*>("openSourceCameraManager");
     QVERIFY(devices && devices->isVisible() && devices->currentIndex() > 0);
     QVERIFY(manager && manager->isVisible() && !manager->icon().isNull());
     QCOMPARE(devices->itemText(0), QStringLiteral("未关联"));
     auto* scroll = inspector.findChild<QScrollArea*>();
+    QVERIFY(scroll);
     QTRY_COMPARE(scroll->horizontalScrollBar()->maximum(), 0);
     QVERIFY(scroll->viewport()->rect().contains(manager->mapTo(scroll->viewport(), manager->rect().bottomRight())));
-    QVERIFY(!inspector.findChild<QComboBox*>("source_camera_input")->isVisible());
-    tabs->setCurrentIndex(1);
+    auto* acquisition = inspector.findChild<QComboBox*>("source_camera_input");
+    QVERIFY(acquisition && acquisition->isVisible() && acquisition->currentData() == "Acquire");
     QPushButton* entry{};
     QTRY_VERIFY((entry = inspector.findChild<QPushButton*>("configureSourceCameraTrigger")) && entry->isVisible());
     const auto baseline = canvas.undoStack().count();
@@ -1278,9 +1268,8 @@ void DeviceRuntimeTests::binds_camera_trigger_and_frame_as_one_edit()
     auto* origin = linked_panel.findChild<QLabel*>("sourceDeliveredCamera");
     QVERIFY(origin && origin->text().contains(QStringLiteral("流程触发相机 B")));
     QVERIFY(!linked_panel.findChild<QComboBox*>("selectNodeResource"));
-    linked_panel.findChild<QTabBar*>("moduleConfigTabs")->setCurrentIndex(1);
     auto* linked_edit = linked_panel.findChild<QPushButton*>("configureSourceCameraTrigger");
-    QVERIFY(linked_edit && linked_edit->isEnabled());
+    QVERIFY(linked_edit && linked_edit->isVisible() && linked_edit->isEnabled());
     QVERIFY(exercise_dialog(linked_panel, *linked_edit, {[](QDialog& dialog) { return ok_button(dialog); }}).isEmpty());
     QVERIFY(linked_window.draft().workflows.front().nodes.front().resources.front().resource.id == saved.solution().resources.front().id);
 
@@ -1297,8 +1286,8 @@ void DeviceRuntimeTests::binds_camera_trigger_and_frame_as_one_edit()
     auto* generic = input_panel.findChild<QLabel*>("sourceDeliveredCamera");
     QVERIFY(generic && generic->text() == QStringLiteral("由本轮图像输入提供"));
     QVERIFY(!input_panel.findChild<QComboBox*>("selectNodeResource"));
-    input_panel.findChild<QTabBar*>("moduleConfigTabs")->setCurrentIndex(1);
     auto* intake = input_panel.findChild<QComboBox*>("source_camera_input");
+    QVERIFY(intake && intake->isVisible() && intake->currentData() == "Delivered");
     const auto acquire = intake->findData("Acquire");
     QVERIFY(acquire >= 0);
     intake->setCurrentIndex(acquire);
@@ -1316,8 +1305,7 @@ void DeviceRuntimeTests::binds_camera_trigger_and_frame_as_one_edit()
     protected_window.show();
     QVERIFY(scene(protected_window).reveal_node(id));
     auto& protected_panel = properties(protected_window);
-    protected_panel.findChild<QTabBar*>("moduleConfigTabs")->setCurrentIndex(1);
-    QTRY_VERIFY((entry = protected_panel.findChild<QPushButton*>("configureSourceCameraTrigger")) && !entry->isEnabled());
+    QTRY_VERIFY((entry = protected_panel.findChild<QPushButton*>("configureSourceCameraTrigger")) && entry->isVisible() && !entry->isEnabled());
     QVERIFY(protected_window.draft().workflows.front().trigger->source == key<SchemaId>("other.clock"));
     QVERIFY(protected_panel.findChild<QPushButton*>("openSourceWorkflowTrigger")->isEnabled());
 }

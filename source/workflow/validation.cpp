@@ -10,6 +10,7 @@
 #include "validation_values.hpp"
 
 #include <algorithm>
+#include <deque>
 #include <map>
 #include <set>
 #include <tuple>
@@ -227,11 +228,8 @@ const ToolDescriptor* Validator::descriptor(const Node& node) const
     if (!it->second->specialize) { return it->second; }
     auto selected = specialized_.find(node.id);
     if (selected == specialized_.end()) {
-        if (tool->send_definition) {
-            auto projected=node;
-            (void)project_named_send(projected,solution_);
-            selected=specialized_.emplace(node.id,specialize_tool(*it->second,projected)).first;
-        } else selected = specialized_.emplace(node.id, specialize_tool(*it->second, node)).first;
+        // Full validation and execution already use the projected model.
+        selected = specialized_.emplace(node.id, specialize_tool(*it->second, node)).first;
     }
     return &selected->second;
 }
@@ -934,6 +932,7 @@ template<class Target> Check Validator::target(const Node& node, const Target& d
         return check(config(*descriptor.default_value, &node, &target_id, 0, capabilities, snapshot_build, &descriptor.binding));
     }
     const auto& binding = *it;
+    if (binding.sources.empty()) { return check(validate_binding_shape(binding)); }
     if (binding.cardinality != descriptor.binding.cardinality) {
         return check(error(ErrorCode::InvalidBinding, "Configured source cardinality does not match the target metadata."));
     }
@@ -1367,6 +1366,19 @@ Check Validator::public_catalog()
 core::Result<std::monostate> validate_public_catalog(const Solution& solution, std::span<const core::ToolDescriptor> tools)
 { return Validator(solution, tools, {}).public_catalog(); }
 
+// Apply only the selected node's projection. A draft can contain unrelated,
+// incomplete nodes that must not prevent editing another binding.
+namespace {
+Check project_binding_node(const Solution& solution, const Node& node, std::optional<Node>& copy)
+{
+    const auto* tool = std::get_if<ToolConfiguration>(&node.configuration);
+    if (!tool || (!tool->send_definition && !uses_image_roi(node))) { return std::monostate{}; }
+    copy = node;
+    if (tool->send_definition) { return project_named_send(*copy, solution); }
+    return project_image_roi(*copy);
+}
+} // namespace
+
 void Validator::prepare_binding_scope(const Workflow& flow, const Node& consumer)
 {
     begin_workflow(flow);
@@ -1381,10 +1393,21 @@ void Validator::prepare_binding_scope(const Workflow& flow, const Node& consumer
     combined_ = control_;
     const auto active = reachable(control_, group ? group->entries : flow.entries);
     scope_index(owner).reachable.assign(active.begin(), active.end());
-    // Use the same active target projections, embedded ROI and index dependencies as execution.
-    // An incomplete port does not prevent configuring another port in an editable draft.
-    for (const auto& node : flow.nodes) {
-        if (node.id == consumer.id || parent(node.id) != owner) { continue; }
+    // Only binding edits use an unprojected draft. Resolve each affected sibling once
+    // before following references, including references to nodes later in the file.
+    std::deque<Node> copies;
+    std::vector<const Node*> siblings;
+    (void)descriptor(consumer);
+    for (const auto& original : flow.nodes) {
+        if (original.id == consumer.id || parent(original.id) != owner) { continue; }
+        std::optional<Node> projected;
+        if (failed(project_binding_node(solution_, original, projected))) { continue; }
+        const auto& node = projected ? copies.emplace_back(std::move(*projected)) : original;
+        if (projected) { (void)descriptor(node); }
+        siblings.push_back(&node);
+    }
+    for (const auto* sibling : siblings) {
+        const auto& node = *sibling;
         const auto* tool = descriptor(node);
         if (!tool && !std::holds_alternative<GroupConfiguration>(node.configuration)) { continue; }
         const auto collect = [&](const auto& field) {
@@ -1439,9 +1462,29 @@ Result<DataType> selected_output_type(const DataType& type, const FixedSelector&
 Check validate_edited_binding(const Solution& solution, const Workflow& flow, const Node& consumer,
     const BindingTarget& target, std::span<const ToolDescriptor> tools)
 {
+    // Check the original field before projecting dynamic inputs. Other draft fields may be incomplete.
+    const auto bound = std::ranges::find(consumer.bindings, target, &Binding::target);
+    if (bound != consumer.bindings.end()) {
+        auto checked = validate_binding_shape(*bound);
+        if (auto* failure = std::get_if<Diagnostic>(&checked)) {
+            failure->location.solution = solution.id;
+            failure->location.workflow = flow.id;
+            failure->location.node = consumer.id;
+            return checked;
+        }
+        if (std::ranges::find(bound + 1, consumer.bindings.end(), target, &Binding::target) != consumer.bindings.end()) {
+            DiagnosticLocation where{solution.id, flow.id, consumer.id};
+            if (const auto* id = std::get_if<InputId>(&target)) { where.input = *id; }
+            else { where.parameter = std::get<ParameterId>(target); }
+            return error(ErrorCode::InvalidBinding, "The same target cannot have more than one binding.", where);
+        }
+    }
+    std::optional<Node> projected;
+    if (auto checked = project_binding_node(solution, consumer, projected); failed(checked)) { return checked; }
+    const auto& active = projected ? *projected : consumer;
     Validator validator(solution, tools, {});
-    validator.prepare_binding_scope(flow, consumer);
-    return validator.edited_target(consumer, target);
+    validator.prepare_binding_scope(flow, active);
+    return validator.edited_target(active, target);
 }
 
 core::Result<ValidationIndex> detail::validate_execution_scope(const RunRequest& request)

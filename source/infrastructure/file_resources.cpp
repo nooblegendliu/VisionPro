@@ -14,8 +14,9 @@
 #include "managed_cleanup.hpp"
 #include "resource_files.hpp"
 #include "solution_storage.hpp"
+#include "../workflow/session_device_releases.hpp"
 
-#include <windows.h>
+#include "native_file.hpp"
 
 #include <algorithm>
 #include <array>
@@ -122,6 +123,7 @@ Result<fs::path> existing_path(const ResourcePath& declaration, const ResourcePa
 namespace {
 using detail::absolute_path;
 using detail::existing_path;
+using detail::NativeFile;
 using detail::ResourcePaths;
 using detail::resource_paths;
 
@@ -163,20 +165,6 @@ Check check_digest(std::span<const std::byte> bytes, std::string_view expected)
     }
     return std::monostate{};
 }
-
-class NativeFile final {
-public:
-    explicit NativeFile(HANDLE handle) noexcept : handle_(handle) {}
-    NativeFile(const NativeFile&) = delete;
-    NativeFile& operator=(const NativeFile&) = delete;
-    ~NativeFile() { if (valid()) { CloseHandle(handle_); } }
-
-    [[nodiscard]] bool valid() const noexcept { return handle_ != INVALID_HANDLE_VALUE; }
-    [[nodiscard]] HANDLE get() const noexcept { return handle_; }
-
-private:
-    HANDLE handle_;
-};
 
 bool missing_file(DWORD code) noexcept
 { return code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND || code == ERROR_DELETE_PENDING; }
@@ -860,10 +848,17 @@ void FileResourceProvider::activate_devices(const workflow::ConfigSnapshot& snap
     if (snapshot.solution().id == storage_->solution) {
         devices_->activate(snapshot.identity(), snapshot.solution().resources, snapshot.solution().communication_signals,
             lifetime_, storage_->paths.directory);
+        if (notify_loaded_on_activation_) { devices_->solution_loaded(snapshot.identity()); }
     }
 }
 
 void FileResourceProvider::release_devices(SolutionSessionId session) { devices_->release(session); }
+
+bool FileResourceProvider::track_device_owner(workflow::detail::SessionDeviceReleases& releases) const
+{
+    releases.track(devices_, &SolutionDevices::release);
+    return true;
+}
 
 Result<std::shared_ptr<const std::vector<std::byte>>> read_file_bytes(const fs::path& absolute_file, std::optional<std::string_view> digest)
 {
@@ -1136,6 +1131,7 @@ Result<std::shared_ptr<const ResourceLease>> FileResourceProvider::acquire(
         if (const auto* sequence = std::get_if<ImageSequenceResource>(&entry.definition.location)) {
             std::vector<fs::path> files;
             std::vector<std::string> digests;
+            std::vector<std::size_t> positions;
             if (const auto* dir = std::get_if<DirectorySelection>(&sequence->selection)) {
                 auto directory = existing_path(dir->directory, storage_->paths, false, true);
                 if (auto* issue = std::get_if<Diagnostic>(&directory)) { return fail(*issue); }
@@ -1147,24 +1143,32 @@ Result<std::shared_ptr<const ResourceLease>> FileResourceProvider::acquire(
             } else {
                 const auto& paths = std::get<std::vector<ResourcePath>>(sequence->selection);
                 const bool embedded = !sequence->embedded_sha256.empty();
+                const bool skip_missing = !embedded && sequence->missing == SequenceMissing::Skip;
                 for (std::size_t i = 0; i < paths.size(); ++i) {
                     auto selected = existing_path(paths[i], storage_->paths, embedded);
                     if (auto* issue = std::get_if<Diagnostic>(&selected)) {
-                        if (!embedded && sequence->missing == SequenceMissing::Skip && issue->code == ErrorCode::ResourceNotFound) { continue; }
+                        if (skip_missing && issue->code == ErrorCode::ResourceNotFound) { continue; }
                         return fail(*issue);
                     }
                     files.push_back(std::get<fs::path>(std::move(selected)));
+                    if (skip_missing) { positions.push_back(i); }
                     if (embedded) { digests.push_back(sequence->embedded_sha256.at(i)); }
                 }
             }
-            return std::shared_ptr<const ResourceLease>(std::make_shared<FileSequenceLease>(
-                binding.resource, std::move(files), sequence->initial_index, std::move(digests)));
+            auto lease = std::make_shared<FileSequenceLease>(
+                binding.resource, std::move(files), sequence->initial_index, std::move(digests));
+            if (const auto* paths = std::get_if<std::vector<ResourcePath>>(&sequence->selection);
+                paths && paths->size() != lease->files().size()) {
+                lease->configured_count_ = paths->size();
+                lease->positions_ = std::move(positions);
+            }
+            return std::shared_ptr<const ResourceLease>(std::move(lease));
         }
         if (binding.resource.kind == ResourceKind::Device) {
             const SnapshotIdentity identity{configuration.data().session, configuration.data().snapshot};
-            // A successfully admitted worker can start before the publishing host returns.
-            // Older pinned runs may borrow unchanged devices but cannot reactivate retired definitions.
-            devices_->activate(identity, storage_->device_definitions, storage_->signals, lifetime_);
+            // Direct acquisition and newer standalone snapshots may need installation.
+            // The manager also retries pending camera settings and rejects stale definitions.
+            devices_->activate(identity, storage_->device_definitions, storage_->signals, lifetime_, storage_->paths.directory);
             if (entry.communication) {
                 if (const auto* failure = std::get_if<Diagnostic>(&*entry.communication)) { return fail(*failure); }
                 auto lease = devices_->communication(entry.definition, identity);

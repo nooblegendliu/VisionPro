@@ -15,25 +15,28 @@
 namespace visionpro::ui {
 
 namespace {
-template<class Display, class Edit>
-void layer(QFormLayout& form, const QString& label, const QString& id, const Display& display,
-    workflow::OverlayLayer Display::* member, bool line_width, const Edit& edit)
+using workflow::TextDisplayItem;
+using workflow::ModuleDisplayConfig;
+using workflow::OverlayLayer;
+
+template<class Edit>
+void layer(QFormLayout& form, const QString& label, const QString& id, const OverlayLayer& value,
+    bool line_width, const Edit& edit)
 {
-    const auto& value = display.*member;
     auto* row = new QHBoxLayout;
     auto* visible = new QCheckBox(label, form.parentWidget());
     visible->setObjectName(id);
     visible->setAccessibleName(QObject::tr("显示%1").arg(label));
     visible->setChecked(value.visible);
-    QObject::connect(visible, &QCheckBox::toggled, visible, [member, edit](bool checked) {
-        edit([&](auto& draft) { (draft.*member).visible = checked; });
+    QObject::connect(visible, &QCheckBox::toggled, visible, [edit](bool checked) {
+        edit([&](auto& draft) { draft.visible = checked; });
     });
     auto* style = new QPushButton(QObject::tr("样式…"), form.parentWidget());
     style->setObjectName(id + ".style");
     style->setAccessibleName(QObject::tr("%1样式").arg(label));
-    QObject::connect(style, &QPushButton::clicked, style, [style, initial = value.style, member, edit, line_width] {
+    QObject::connect(style, &QPushButton::clicked, style, [style, initial = value.style, edit, line_width] {
         if (const auto next = choose_display_style(style, initial, line_width)) {
-            edit([&](auto& draft) { (draft.*member).style = *next; });
+            edit([&](auto& draft) { draft.style = *next; });
         }
     });
     row->addWidget(visible, 1);
@@ -66,25 +69,30 @@ void source_row(QFormLayout& form, const QString& label, const QString& id, QWid
     form.addRow(label, row);
 }
 
-template<class Display, class Edit>
-void text_settings(QFormLayout& text, const Display& display, const QString& prefix, const QString& caption_id,
-    const QString& label, const QString& hint, std::string Display::*caption, const DisplaySourcePicker& picker,
-    const DisplaySourceLabel& source_label, const Edit& edit)
+template<class Edit>
+void text_settings(QFormLayout& text, const TextDisplayItem& display, const module_display::Text& spec,
+    const DisplaySourcePicker& picker, const DisplaySourceLabel& source_label, const Edit& edit)
 {
-    auto* field = new QLineEdit(QString::fromStdString(display.*caption), text.parentWidget());
+    const auto prefix = QString::fromLatin1(spec.prefix);
+    const auto caption_id = QString::fromLatin1(spec.caption_widget);
+    const auto label = QObject::tr(spec.caption_title);
+    auto* field = new QLineEdit(QString::fromStdString(display.caption), text.parentWidget());
     field->setObjectName(caption_id);
     field->setAccessibleName(label);
-    field->setPlaceholderText(hint);
-    QObject::connect(field, &QLineEdit::editingFinished, field, [field, caption, edit] {
+    field->setPlaceholderText(QObject::tr(spec.hint));
+    QObject::connect(field, &QLineEdit::editingFinished, field, [field, edit] {
         if (!field->isModified()) { return; }
         field->setModified(false);
-        edit([&](auto& draft) { draft.*caption = field->text().toStdString(); });
+        edit([&](auto& draft) { draft.caption = field->text().toStdString(); });
     });
-    source_row(text, label, caption_id, field, display.caption_source, picker, source_label, true, [edit](auto next) {
-        edit([&](auto& draft) { draft.caption_source = std::move(next); });
-    });
-    const auto number = [&](const QString& label, QString id, int Display::* member, int min, int max,
-                            std::optional<workflow::IndexOutputReference> Display::* source = nullptr) {
+    if (spec.per_object) { text.addRow(label, field); }
+    else {
+        source_row(text, label, caption_id, field, display.caption_source, picker, source_label, true, [edit](auto next) {
+            edit([&](auto& draft) { draft.caption_source = std::move(next); });
+        });
+    }
+    const auto number = [&](const QString& label, QString id, int TextDisplayItem::* member, int min, int max,
+                            std::optional<workflow::IndexOutputReference> TextDisplayItem::* source = nullptr) {
         auto* spin = new QSpinBox(text.parentWidget());
         spin->setRange(min, max);
         spin->setKeyboardTracking(false);
@@ -98,43 +106,29 @@ void text_settings(QFormLayout& text, const Display& display, const QString& pre
         source_row(text, label, id, spin, display.*source, picker, source_label, false,
             [edit, source](auto next) { edit([&](auto& draft) { draft.*source = std::move(next); }); });
     };
-    number(QObject::tr("字号"), prefix + "FontSize", &Display::font_size, 1, 512);
-    number(QObject::tr("位置 X（px）"), prefix + "TextX", &Display::text_x, 0, std::numeric_limits<int>::max(),
-        &Display::text_x_source);
-    number(QObject::tr("位置 Y（px）"), prefix + "TextY", &Display::text_y, 0, std::numeric_limits<int>::max(),
-        &Display::text_y_source);
-}
-
-}
-
-void condition_display_settings(QVBoxLayout& page, const workflow::ConditionDisplay& display,
-    const DisplaySourcePicker& pick, const DisplaySourceLabel& source_label,
-    const std::function<void(const ConditionDisplayChange&)>& edit)
-{
-    using workflow::ConditionDisplay;
-    auto* group = new QGroupBox(QObject::tr("文本显示"), page.parentWidget());
-    auto* form = new QFormLayout(group);
-    form->setRowWrapPolicy(QFormLayout::WrapLongRows);
-    page.addWidget(group);
-    layer(*form, QObject::tr("综合结果"), "conditionText", display, &ConditionDisplay::text, false, edit);
-    text_settings(*form, display, "condition", "conditionPrefix", QObject::tr("文本内容"), {}, &ConditionDisplay::prefix, pick, source_label, edit);
-    if (!display.caption_source) {
-        auto* verdict = new QCheckBox(QObject::tr("文字末尾显示 OK/NG"), group);
+    number(QObject::tr("字号"), prefix + "FontSize", &TextDisplayItem::font_size, 1, 512);
+    if (spec.per_object) { return; }
+    number(QObject::tr("位置 X（px）"), prefix + "TextX", &TextDisplayItem::text_x, 0, std::numeric_limits<int>::max(),
+        &TextDisplayItem::text_x_source);
+    number(QObject::tr("位置 Y（px）"), prefix + "TextY", &TextDisplayItem::text_y, 0, std::numeric_limits<int>::max(),
+        &TextDisplayItem::text_y_source);
+    if (spec.append_judgement && !display.caption_source) {
+        auto* verdict = new QCheckBox(QObject::tr("文字末尾显示 OK/NG"), text.parentWidget());
         verdict->setChecked(display.append_judgement);
         QObject::connect(verdict, &QCheckBox::toggled, verdict, [edit](bool enabled) {
             edit([&](auto& draft) { draft.append_judgement = enabled; });
         });
-        form->addRow(verdict);
+        text.addRow(verdict);
     }
 }
 
-void threshold_display_settings(QVBoxLayout& page, const workflow::ThresholdDisplay& display, bool geometry_roi,
+} // namespace
+
+void module_display_settings(QVBoxLayout& page, const ModuleDisplayConfig& display, const workflow::Node& node,
     const DisplaySourcePicker& pick, const DisplaySourceLabel& source_label,
-    const std::function<void(const ThresholdDisplayChange&)>& edit, const workflow::BlobDisplay* blob,
-    const std::function<void(const BlobDisplayChange&)>& edit_blob, std::array<bool, 3>* sections)
+    const std::function<void(const ModuleDisplayChange&)>& edit, DisplaySectionState& sections)
 {
-    using workflow::OverlayLayer;
-    using workflow::ThresholdDisplay;
+    const auto definition = module_display::definition(node);
     const auto section = [&](const QString& title) {
         auto* group = new QGroupBox(title, page.parentWidget());
         auto* form = new QFormLayout(group);
@@ -143,38 +137,29 @@ void threshold_display_settings(QVBoxLayout& page, const workflow::ThresholdDisp
         page.addWidget(group);
         return form;
     };
-    auto* graphics = sections ? collapsible_form(page, QObject::tr("图像显示"), "blobGraphics", (*sections)[1])
-                             : section(QObject::tr("图像显示"));
-    if (geometry_roi) {
-        layer(*graphics, QObject::tr("检测区域"), "thresholdDetection", display, &ThresholdDisplay::detection, true, edit);
+    if (!definition.graphics.empty()) {
+        auto* form = definition.collapsible ? collapsible_form(page, QObject::tr("图像显示"), "blobGraphics", sections.graphics)
+                                            : section(QObject::tr("图像显示"));
+        for (const auto* spec : definition.graphics) {
+            layer(*form, QObject::tr(spec->title), QString::fromLatin1(spec->widget), module_display::layer(display, *spec),
+                spec->line_width, [edit, spec](const auto& change) {
+                    edit([&](ModuleDisplayConfig& draft) { change(module_display::edit_layer(draft, *spec)); });
+                });
+        }
     }
-    if (geometry_roi || blob) {
-        layer(*graphics, QObject::tr("屏蔽区"), "thresholdShields", display, &ThresholdDisplay::shields, true, edit);
-    }
-    layer(*graphics, QObject::tr("区域掩膜"), "thresholdMask", display, &ThresholdDisplay::mask, false, edit);
-    if (blob) {
-        using workflow::BlobDisplay;
-        layer(*graphics, QObject::tr("轴对齐框"), "blobBounds", *blob, &BlobDisplay::bounds, true, edit_blob);
-        layer(*graphics, QObject::tr("旋转框"), "blobRotatedBox", *blob, &BlobDisplay::rotated_box, true, edit_blob);
-        layer(*graphics, QObject::tr("质心"), "blobCentroid", *blob, &BlobDisplay::centroid, true, edit_blob);
-        layer(*graphics, QObject::tr("轮廓（依赖轮廓输出）"), "blobContours", *blob, &BlobDisplay::contours, true, edit_blob);
-    }
-    auto* text = sections ? collapsible_form(page, QObject::tr("文本显示"), "blobText", (*sections)[2])
-                         : section(QObject::tr("文本显示"));
-    layer(*text, QObject::tr("文本"), "thresholdText", display, &ThresholdDisplay::text, false, edit);
-    text_settings(*text, display, "threshold", "thresholdCaption", blob ? QObject::tr("总览模板") : QObject::tr("内容"),
-        blob ? QObject::tr("支持 {count}、{total_area}、{judgement}") : QString{}, &ThresholdDisplay::caption, pick, source_label, edit);
-    if (blob) {
-        layer(*text, QObject::tr("逐体文字"), "blobLabels", *blob, &workflow::BlobDisplay::labels, false, edit_blob);
-        auto* format = new QLineEdit(QString::fromStdString(blob->label_template), text->parentWidget());
-        format->setAccessibleName(QObject::tr("逐体模板"));
-        format->setPlaceholderText(QObject::tr("支持 {ordinal}、{area}"));
-        QObject::connect(format, &QLineEdit::editingFinished, format, [format, edit_blob] {
-            if (!format->isModified()) { return; }
-            format->setModified(false);
-            edit_blob([&](auto& draft) { draft.label_template = format->text().toStdString(); });
+    if (definition.texts.empty()) { return; }
+    auto* form = definition.collapsible ? collapsible_form(page, QObject::tr("文本显示"), "blobText", sections.text)
+                                        : section(QObject::tr("文本显示"));
+    for (const auto* spec : definition.texts) {
+        const auto item = module_display::text(display, *spec);
+        const auto modify = [edit, spec](const auto& change) {
+            edit([&](ModuleDisplayConfig& draft) { change(module_display::edit_text(draft, *spec)); });
+        };
+        const auto id = QString::fromLatin1(spec->prefix) + (spec->per_object ? "Labels" : "Text");
+        layer(*form, QObject::tr(spec->title), id, item.layer, false, [modify](const auto& change) {
+            modify([&](TextDisplayItem& value) { change(value.layer); });
         });
-        text->addRow(QObject::tr("逐体模板"), format);
+        text_settings(*form, item, *spec, pick, source_label, modify);
     }
 }
 

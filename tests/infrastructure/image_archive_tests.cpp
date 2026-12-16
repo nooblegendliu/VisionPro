@@ -215,6 +215,81 @@ void packages()
     check(writer.save(a.call(), opts, {image({}, 12)}).failure.has_value(),
           "Global storage ignored free-space floor.");
 }
+void extraction_rollback()
+{
+    Temp t;
+    Calls calls;
+    ImageArchive writer(ArchivePackagePolicy{t.path / "source", 2});
+    const auto make_pair = [&](ArchiveImage second) {
+        success(writer.save(calls.call(), {}, {image({}, 8)}));
+        auto report = writer.save(calls.call(), {}, {std::move(second)});
+        success(report);
+        return report.images.at(0).package.value();
+    };
+    const auto read = [](const fs::path& file) {
+        std::ifstream stream(file, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(stream), {});
+    };
+    const auto children = [](const fs::path& dir) {
+        std::set<fs::path> paths;
+        for (const auto& item : fs::directory_iterator(dir)) {
+            paths.insert(item.path());
+        }
+        return paths;
+    };
+    const auto source = make_pair(image({}, 9));
+    const auto entries = take(list_image_package(source));
+    const auto dir = t.path / "batch";
+    fs::create_directory(dir);
+    const auto good = dir / "a.dat", bad = dir / "b.dat";
+    fs::copy_file(source, good);
+    auto corrupted = read(source);
+    corrupted.back() ^= 0x7f;
+    std::ofstream(bad, std::ios::binary) << corrupted;
+    check(take(read_image_package_entry(bad, 0)) == image({}, 8).bytes &&
+              std::holds_alternative<Diagnostic>(read_image_package_entry(bad, 1)),
+          "The damaged package must fail on its second member.");
+    const auto previous = dir / entries[0].name;
+    std::ofstream(previous) << "existing";
+    const auto original = children(dir);
+    for (int i = 0; i < 2; ++i) {
+        check(std::holds_alternative<Diagnostic>(extract_image_packages(bad, false)),
+              "A package with a damaged second member was extracted.");
+        check(children(dir) == original && read(previous) == "existing",
+              "A failed extraction leaked files or changed existing data.");
+    }
+    const auto batch = extract_image_packages(dir, true);
+    const auto* failure = std::get_if<Diagnostic>(&batch);
+    check(failure && failure->message.find("a.dat") != std::string::npos &&
+              failure->message.find("b.dat") != std::string::npos,
+          "Batch error omitted the completed or failed package.");
+    check(children(dir / "a").size() == 2 && !fs::exists(dir / "b") &&
+              read(dir / "a" / entries[0].name) == std::string(512, 8) &&
+              read(dir / "a" / entries[1].name) == std::string(512, 9),
+          "Batch rollback crossed a package boundary or left a partial directory.");
+    fs::copy_file(source, bad, fs::copy_options::overwrite_existing);
+    const auto recovered = take(extract_image_packages(bad, false));
+    check(recovered.size() == 2 && children(dir).size() == original.size() + 3 &&
+              read(previous) == "existing" && read(recovered[0]) == std::string(512, 8) &&
+              read(recovered[1]) == std::string(512, 9),
+          "Recovery did not publish exactly two new images beside the existing namesake.");
+
+    // Valid archive metadata, but the second destination exceeds the NTFS component limit.
+    auto too_long = image({}, 10);
+    too_long.prefix.assign(260, 'x');
+    const auto unwritable = make_pair(std::move(too_long));
+    check(take(read_image_package_entry(unwritable, 1)) == image({}, 10).bytes,
+          "The publication failure fixture must contain two readable entries.");
+    const auto output = unwritable.parent_path() / unwritable.stem();
+    fs::create_directory(output);
+    const auto existing = output / take(list_image_package(unwritable))[0].name;
+    std::ofstream(existing) << "keep";
+    check(std::holds_alternative<Diagnostic>(extract_image_packages(unwritable, true)) &&
+              children(output) == std::set<fs::path>{existing} && read(existing) == "keep",
+          "Failure on the second publication leaked a staged or published file.");
+    std::cout << "Extraction rollback: damaged retries=2, batch completed=1 failed=1, "
+                 "recovered images=2, publication failures=1, leaked files=0\n";
+}
 void retention()
 {
     Temp temp;
@@ -445,6 +520,7 @@ int main(int argc, char** argv)
             retention();
         } else if (mode == "packages") {
             packages();
+            extraction_rollback();
             package_receipts();
             concurrent_packages();
         } else if (mode == "ftp") {

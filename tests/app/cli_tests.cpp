@@ -187,7 +187,22 @@ void cameras(const fs::path& executable)
     const auto package = scratch.path / "camera";
     fs::copy(VISIONPRO_CAMERA_DIRECTORY, package, fs::copy_options::recursive);
     const auto manifest = package / "solution.json";
-    const auto legacy = read_file(manifest);
+    const auto sample = Json::parse(read_file(manifest));
+    // The published sample now uses the unified source. Reconstruct both legacy
+    // tool configurations on the copy, including the old subgraph's host needs.
+    auto original = sample;
+    for (std::size_t i = 0; i < 2; ++i) {
+        auto& node = original.at("workflows").at(i).at("nodes").at(0);
+        node.at("configuration").at("type") = i == 0 ? "visionpro.camera.acquire" : "visionpro.camera.frame";
+        auto& bindings = node.at("bindings");
+        const auto removed = std::remove_if(bindings.begin(), bindings.end(), [](const Json& binding) {
+            const auto& id = binding.at("target").at("id");
+            return id == "source_type" || id == "camera_input" || id == "decode_mode";
+        });
+        bindings.erase(removed, bindings.end());
+    }
+    const auto legacy = original.dump();
+    write_file(manifest, legacy);
     const auto single = success(invoke(executable, scratch.path, {L"run", L"--solution", manifest.native(),
         L"--workflow", L"5ca4f87a-ea1e-4d62-89b0-000000061010"}));
     const auto& call = single.at("nodes").at(0);
@@ -216,10 +231,9 @@ void cameras(const fs::path& executable)
     check(read_file(manifest) == legacy, "Reading and executing a legacy camera solution must never write its manifest.");
     const auto registry = take(visionpro::app::make_production_tool_registry());
     const auto loaded = take(load_solution(package, registry));
-    const auto original = Json::parse(legacy);
     // The requested CLI workflow selects the camera group. Only its saved candidate list determines priority.
     {
-        auto fixture = original;
+        auto fixture = sample;
         auto second = fixture.at("workflows").at(1);
         const std::string first_id = second.at("id"), old_node = second.at("nodes").at(0).at("id");
         const std::string second_id = "5ca4f87a-ea1e-4d62-89b0-000000061030", node_id = "5ca4f87a-ea1e-4d62-89b0-000000061031";
@@ -236,17 +250,18 @@ void cameras(const fs::path& executable)
         fs::create_directory(directory);
         const auto file = directory / "solution.json";
         const auto run = [&] {
-            return success(invoke(executable, scratch.path, {L"trigger", L"--solution", file.native(),
-                L"--workflow", L"5ca4f87a-ea1e-4d62-89b0-000000061020", L"--camera-frames", L"1"}));
+            return invoke(executable, scratch.path, {L"trigger", L"--solution", file.native(),
+                L"--workflow", L"5ca4f87a-ea1e-4d62-89b0-000000061020", L"--camera-frames", L"1"});
         };
         write_file(file, fixture.dump());
         const auto before = run();
-        check(!before.at("camera").contains("candidate_order") && before.at("events").front().at("source") == "s610.camera",
-            "Legacy multiple camera bindings acquired an implicit route.");
+        rejected(before, 1, "InvalidResource");
+        check(before.output.empty() && Json::parse(before.error).at("stage") == "trigger" && read_file(file) == fixture.dump(),
+            "Shared camera triggers must fail without running or saving an implicit route.");
         for (const auto& order : {std::vector{second_id,first_id}, std::vector{first_id,second_id}}) {
             fixture["camera_trigger_routes"] = Json::array({{{"camera",second.at("trigger").at("camera").at("device")},{"workflows",order}}});
             write_file(file, fixture.dump());
-            const auto armed = run();
+            const auto armed = success(run());
             const auto& event = armed.at("events").front();
             check(armed.at("events").size() == 1 && armed.at("camera").at("candidate_order") == order &&
                 armed.at("camera").at("accepted") == 1 && armed.at("camera").at("all_busy_not_inspected") == 0 &&
@@ -310,7 +325,10 @@ void cameras(const fs::path& executable)
     check(absent.at("workflows").at(0).at("nodes").at(0).at("configuration").at("type") == "visionpro.image.source"
         && absent.at("workflows").at(1).at("trigger") == original.at("workflows").at(1).at("trigger"),
         "Explicit save writes the unified node and preserves the original trigger declaration.");
-    absent.at("resources")[0]["location"]["configuration"]["value"][0]["value"]["value"] = "unavailable";
+    auto& fields = absent.at("resources").at(0).at("location").at("configuration").at("value");
+    const auto serial = std::ranges::find_if(fields, [](const Json& field) { return field.at("id") == "serial"; });
+    check(serial != fields.end() && serial->at("value").at("value") == "SIM-001", "Missing simulated camera serial.");
+    serial->at("value").at("value") = "unavailable";
     write_file(manifest, absent.dump());
     rejected(invoke(executable, scratch.path, {L"run", L"--solution", manifest.native(),
         L"--workflow", L"5ca4f87a-ea1e-4d62-89b0-000000061010"}), 1, "ResourceNotFound");

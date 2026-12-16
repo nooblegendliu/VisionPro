@@ -1,5 +1,6 @@
 #include <visionpro/core/send_pattern.hpp>
 #include <visionpro/core/schema_id_factory.hpp>
+#include <visionpro/core/text.hpp>
 #include <algorithm>
 #include <charconv>
 #include <array>
@@ -9,6 +10,9 @@ Result<SendPattern> parse_send_pattern(std::string_view text, bool plc)
 {
     const auto invalid = [](std::string message) { return Diagnostic{ErrorCode::InvalidValue, Severity::Error, {}, std::move(message)}; };
     if (text.empty()) return invalid("发送格式不能为空。");
+    if (!is_valid_utf8(text)) {
+        return Diagnostic{ErrorCode::InvalidUtf8, Severity::Error, {}, "发送格式包含无效的 UTF-8 文本。"};
+    }
     SendPattern result;
     std::string literal;
     auto flush = [&] { if (!literal.empty()) { result.parts.emplace_back(std::move(literal)); literal.clear(); } };

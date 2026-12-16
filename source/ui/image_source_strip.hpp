@@ -6,6 +6,7 @@
 #include <QWidget>
 #include <QPointer>
 #include <functional>
+#include <map>
 
 class QAction;
 class QCheckBox;
@@ -30,31 +31,52 @@ public:
     void add_files(const QStringList& files);
     std::function<std::optional<QString>(const workflow::GlobalReference&)> read_folder_variable;
     void refresh_bound_folder();
+    struct PreviewRequest {
+        core::SolutionId solution;
+        workflow::NodeTarget target;
+        std::uint64_t generation;
+        std::uint64_t serial;
+        int row;
+        QString file;
+        QString name;
+        core::CoordinateSystemId frame;
+        bool grayscale;
+        bool operator==(const PreviewRequest&) const = default;
+    };
+    std::optional<PreviewRequest> requested_preview() const;
+    void cancel_preview() { requested_.reset(); }
+    void invalidate_preview();
 
 signals:
-    void preview_requested(const QString& file, core::CoordinateSystemId frame, bool gray);
+    void preview_requested();
+    void preview_invalidated();
     void notice(const QString& message);
 
 private:
     const workflow::Node* selected_node() const;
+    const core::ResourceDefinition* selected_resource() const;
     void load_entries(bool force = false);
     void set_paths(std::vector<core::ResourcePath> paths, QStringList resolved);
-    void write_list(std::vector<core::ResourcePath> files, std::vector<core::ConfigValue> checked, int initial);
+    core::ImageSequenceResource explicit_sequence() const;
+    bool write_list(std::optional<core::ImageSequenceResource> sequence, int removed = -1);
     void set_parameter(std::string_view name, core::ConfigValue value);
     void preview(int row);
     void update_checks();
 
     QPointer<ControlGraphModel> model_;
     QPointer<ControlScene> scene_;
+    std::map<core::ResourceId, workflow::NodeTarget> created_sequences_;
     std::optional<workflow::NodeTarget> target_;
+    std::optional<PreviewRequest> requested_;
     std::optional<std::filesystem::path> directory_;
     std::vector<infrastructure::NamedResourceRoot> roots_;
-    std::vector<core::ResourcePath> paths_;
+    std::vector<core::ResourcePath> files_;
     QStringList resolved_;
     QString watched_path_;
     QString directory_pattern_;
     bool directory_descending_{};
     std::uint64_t generation_{};
+    std::uint64_t preview_serial_{};
     bool editable_{};
     bool watching_{};
     QFileSystemWatcher* watcher_;

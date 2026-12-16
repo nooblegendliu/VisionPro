@@ -1,6 +1,6 @@
 # 条件检测
 
-在标准工具箱打开「逻辑工具 → 条件检测」。双击节点，在「基本参数」选择 int 或 float，点击「添加条件」。选中一行后点击「订阅」，指定数据来源，填写最小值、最大值和注释。可以订阅前序模块的标量，也可以显式选择数组下标和记录字段，例如 Blob 的 `items[0].centroid.x`。
+在工具箱打开「逻辑工具 → 条件检测」。工具 ID 为 `visionpro.logic.condition_detection`，工具配置和 Schema 均为 v1，基础构建即可使用。双击节点，在「基本参数」选择 int 或 float，点击「添加条件」。选中一行后点击「订阅」，指定数据来源，填写最小值、最大值和注释。可以订阅前序模块的标量，也可以显式选择数组下标和记录字段，例如 Blob 的 `items[0].centroid.x`。
 
 ## 判断与结果
 
@@ -24,16 +24,10 @@
 
 模块结果列出六项常用输出，展开数组可查看单项。运行详情表显示本次测量、上下限和来源。修改草稿后，回看旧轮仍显示当时使用的实测值和阈值。双击结果行或按回车可定位到对应条件。
 
-「结果显示」页可设置文本前缀、显示开关、OK／NG 颜色、字号、不透明度和位置。在流程图像页选择底图来源，即可查看对应轮次的判定文字。只有数值来源时，也可直接查看结果表。单独调试会要求填入这次调用的数值。
+「结果显示」页可设置固定文字、是否追加 OK／NG、图层开关、颜色、字号、不透明度和位置。文字和 X/Y 可订阅同作用域的结果，保存在[模块显示配置](../data-model.md#模块显示配置)中。在流程图像页选择底图来源，即可查看对应轮次的判定文字。只有数值来源时，也可直接查看结果表。单独调试会要求填入这次调用的数值。
 
-工具 ID 为 `visionpro.logic.condition_detection`，配置和 Schema 版本均为 1。数值精度、编辑初值和逐项 OK／NG 字符串采用 VisionPro 的约定。
+## 持久化与验证
 
-## 复现
+条件的稳定标识、顺序、类型、注释和范围随配置保存，数值来源独立绑定。查看历史读取当时的配置和本轮值。[描述符](../../source/tools/condition_detection_model.cpp) · [执行模型](execution-model.md)
 
-打开[条件检测示例](../../samples/condition-detection/solution.json)，按 F5。固定图片中有 3 个合格目标，总面积为 62 px²。数量范围为 [3, 3]，面积范围为 [60, 65]，两项均通过，标注图写入示例的 `results/OK`。将面积下限改为 63，再运行，“全部”模式得到 NG，图像写入 `results/NG`。切换到“任意”后综合结果为 OK，面积一项仍为 NG。
-
-在配置了 Qt 和 OpenCV 的 Release 构建中，可以运行以下检查。CLI 验证在临时目录内执行，包含方案保存重载、字段选择和实际图像归档。
-
-```powershell
-ctest --test-dir out/build/s67-gui -C Release -R 'condition_detection|visionpro_editor_run_tests|visionpro_inspector_tests|visionpro_workspace_tests' --output-on-failure
-```
+[条件检测示例](../../samples/condition-detection/solution.json)的固定输入有 3 个合格目标，总面积 62 px²。区间 [3, 3] 和 [60, 65] 均通过；将面积下限改为 63，全部模式为 NG，任意模式仍为 OK。标注图按判定进入对应的 `results/OK` 或 `results/NG`。工具专项检查区间、缺值、类型以及综合与单项结果。样例的视觉部分使用启用 OpenCV 的构建。[现行测试入口](../../tests/README.md) · [历史验收](../acceptance/condition-detection.md)

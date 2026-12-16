@@ -39,12 +39,12 @@ public:
     [[nodiscard]] core::Result<std::monostate> set_frame(const core::ImageHandle& image,
         const std::optional<RunImageSource>& source = {});
     [[nodiscard]] core::Result<std::monostate> refresh_display(const workflow::Solution& draft);
-    [[nodiscard]] core::Result<std::monostate> set_threshold_display(const workflow::Solution& draft, bool ok,
+    [[nodiscard]] core::Result<std::monostate> set_region_display(const workflow::Solution& draft, bool ok,
         DisplayValueReader read);
     [[nodiscard]] core::Result<std::monostate> set_blob_display(const workflow::Solution& draft,
         const workflow::NodeResult& result, DisplayValueReader read);
     void select_blob(std::optional<workflow::ResultIdentity> identity, int row);
-    void set_condition_result(const std::optional<workflow::NodeResult>& result, const workflow::Solution& layout,
+    void set_text_result(const std::optional<workflow::NodeResult>& result, const workflow::Solution& layout,
         DisplayValueReader read = {});
     [[nodiscard]] core::Result<std::monostate> set_overlays(const std::optional<core::RegionDefinition>& region,
         const std::optional<core::RasterMask>& mask);
@@ -72,7 +72,7 @@ signals:
     void follow_requested();
 
 private:
-    void update_condition_display(const workflow::Solution& layout);
+    void update_text_display(const workflow::Solution& layout);
     ImageView* view_;
     QLabel* image_info_;
     QLabel* provenance_;
@@ -83,10 +83,15 @@ private:
     SourceThumbnailDelegate* thumbnail_delegate_;
     QPushButton* follow_;
     QToolButton* roi_toggle_;
-    struct ThresholdPresentation { bool ok; DisplayValueReader read; };
-    std::optional<ThresholdPresentation> threshold_presentation_;
-    struct ConditionPresentation { workflow::NodeTarget target; bool ok; DisplayValueReader read; };
-    std::optional<ConditionPresentation> condition_presentation_;
+    struct RegionPresentation { bool ok; DisplayValueReader read; };
+    std::optional<RegionPresentation> region_presentation_;
+    struct TextPresentation {
+        workflow::NodeTarget target;
+        bool ok;
+        std::optional<QString> formatted;
+        DisplayValueReader read;
+    };
+    std::optional<TextPresentation> text_presentation_;
     std::optional<workflow::NodeResult> blob_result_;
     std::optional<workflow::ResultIdentity> selected_blob_result_;
     int selected_blob_row_{-1};

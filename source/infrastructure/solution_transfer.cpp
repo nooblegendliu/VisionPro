@@ -1,3 +1,4 @@
+#include <visionpro/infrastructure/communication.hpp>
 #include <visionpro/infrastructure/device_migration.hpp>
 #include <visionpro/infrastructure/solution_file.hpp>
 
@@ -11,6 +12,7 @@
 #include "solution_images.hpp"
 
 #include <algorithm>
+#include <map>
 #include <set>
 #include <type_traits>
 #include <utility>
@@ -27,6 +29,45 @@ Diagnostic error(ErrorCode code, SolutionId solution, std::string message)
     DiagnosticLocation location;
     location.solution = solution;
     return {code, Severity::Error, std::move(location), std::move(message)};
+}
+
+// The simulated controller's judgement source is encoded in the adapter's
+// configuration. Keep parsing and rebuilding that configuration out of workflow.
+Check rebind_controller_sources(const Solution& original, SolutionCopy& copy)
+{
+    std::map<std::string, std::string> sources;
+    for (auto& resource : copy.solution.resources) {
+        auto* device = std::get_if<DeviceResource>(&resource.location);
+        if (!device || device->adapter.text() != "visionpro.controller.simulated") { continue; }
+        auto parsed = communication_endpoint(resource);
+        if (auto* failure = std::get_if<Diagnostic>(&parsed)) { return *failure; }
+        auto& endpoint = std::get<CommunicationEndpoint>(parsed);
+        bool changed = false;
+        for (auto& channel : endpoint.transport.controller.channels) {
+            if (channel.source_node.empty()) { continue; }
+            if (sources.empty()) {
+                for (const auto& flow : original.workflows) {
+                    for (const auto& node : flow.nodes) {
+                        sources.emplace(controller_node_key(flow.id, node.id),
+                            controller_node_key(copy.identities.workflows.at(flow.id), copy.identities.nodes.at(node.id)));
+                    }
+                }
+            }
+            const auto mapped = sources.find(channel.source_node);
+            if (mapped == sources.end()) {
+                auto failure = error(ErrorCode::UnknownTarget, original.id, "Cannot copy a controller with an unknown judgement source.");
+                failure.location.resource = resource.id;
+                return failure;
+            }
+            channel.source_node = mapped->second;
+            changed = true;
+        }
+        if (!changed) { continue; }
+        auto config = communication_config(endpoint);
+        if (auto* failure = std::get_if<Diagnostic>(&config)) { return *failure; }
+        device->configuration = std::get<ConfigValue>(std::move(config));
+    }
+    return std::monostate{};
 }
 
 std::string utf8(const fs::path& path)
@@ -88,10 +129,12 @@ public:
                     auto copied = add_file(paths[index], resource.id, digest.has_value(), digest);
                     if (std::holds_alternative<Diagnostic>(copied)) { return copied; }
                 }
+                return std::monostate{};
             } else if constexpr (std::is_same_v<Location, OutputPathResource>) {
                 return add_directory(location.directory);
+            } else {
+                return std::monostate{};
             }
-            return std::monostate{};
         }, resource.location);
         if (auto* failure = std::get_if<Diagnostic>(&result)) {
             failure->location.solution = solution_;
@@ -261,6 +304,8 @@ core::Result<SolutionTransferResult> transfer_solution(const fs::path& destinati
         if (operation == SolutionTransfer::IndependentCopy) {
             auto copied = clone_solution(draft, ExternalReferencePolicy::Reject);
             if (auto* failure = std::get_if<Diagnostic>(&copied)) { return std::move(*failure); }
+            auto rebound = rebind_controller_sources(draft, std::get<SolutionCopy>(copied));
+            if (auto* failure = std::get_if<Diagnostic>(&rebound)) { return std::move(*failure); }
             model = std::move(std::get<SolutionCopy>(copied).solution);
             model.revision = 1;
         } else if (operation != SolutionTransfer::SaveAs) {

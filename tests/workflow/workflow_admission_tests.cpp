@@ -1,13 +1,18 @@
 #include <visionpro/core/id_factory.hpp>
 #include <visionpro/core/runtime_id_factory.hpp>
 #include <visionpro/core/schema_id_factory.hpp>
+#include <visionpro/workflow/tool_execution.hpp>
 #include <visionpro/workflow/workflow_engine.hpp>
+#include <visionpro/workflow/workflow_session.hpp>
 
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <exception>
+#include <functional>
+#include <future>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -252,6 +257,225 @@ void check_output(const RunHandle& handle, const RunProgress& progress, std::int
     check(value && *value == DataValue::integer(expected), "Invocation used the wrong input or configuration snapshot.");
 }
 
+struct ActivationProbe final : InvocationResourceProvider {
+    Gate activation;
+    std::atomic<unsigned> attempts{};
+    std::atomic<unsigned> releases{};
+    std::optional<SolutionSessionId> released_session;
+    bool fail_first{};
+    bool fail_release{};
+    std::function<void(const ConfigSnapshot&)> on_activation;
+    std::function<void()> on_release;
+
+    void activate_devices(const ConfigSnapshot& snapshot) override
+    {
+        const auto attempt = ++attempts;
+        if (fail_first && attempt == 1) { throw std::runtime_error("activation failed"); }
+        if (on_activation) { on_activation(snapshot); }
+        activation.enter();
+    }
+    void release_devices(SolutionSessionId session) override
+    {
+        if (++releases == 1) { released_session = session; }
+        if (on_release) { on_release(); }
+        if (fail_release) { throw std::runtime_error("release failed"); }
+    }
+    std::span<const ResourceKind> kinds() const noexcept override { return {}; }
+    Result<std::shared_ptr<const ResourceLease>> acquire(const ToolExecutionConfiguration&, const ToolResourceBinding&) override
+    { throw std::logic_error("No resources are bound in this test."); }
+};
+
+void standalone_activation()
+{
+    Fixture fixture;
+    auto provider = std::make_shared<ActivationProbe>();
+    fixture.engine = take(WorkflowEngine::create(fixture.registry, provider));
+    auto draft = fixture.solution;
+    std::get<ToolConfiguration>(draft.workflows.front().nodes.front().configuration).type = key<ToolTypeId>("test.unavailable");
+    const auto snapshot = fixture.capture(draft);
+    const auto refused = fixture.engine->submit(request(snapshot, 1));
+    const auto* rejection = std::get_if<RunRejected>(&refused);
+    check(rejection && rejection->diagnostic.code == ErrorCode::UnknownTool && provider->attempts == 0,
+        "A rejected workflow must not activate devices.");
+    take(fixture.engine->close());
+    check(provider->releases == 0, "Closing after rejection must not touch the provider's devices.");
+    fixture.engine = take(WorkflowEngine::create(fixture.registry, provider));
+
+    const auto valid = request(fixture.capture(draft), 9, '2');
+    const auto first = [&] {
+        std::optional<RunSubmission> result;
+        std::jthread submitter([&] { result = fixture.engine->submit(valid); });
+        OpenOnExit release{provider->activation};
+        provider->activation.await(1, "The valid sibling was not admitted.");
+        const auto occupied = fixture.engine->submit(valid);
+        check(std::holds_alternative<RunBusy>(occupied) && fixture.calls->created == 0,
+            "Activation holds an admitted slot without blocking admission checks or starting tools.");
+        provider->activation.open();
+        submitter.join();
+        const auto run = accepted(*result);
+        busy(occupied, run.identity());
+        return run;
+    }();
+    check_output(first, quiescence(first), 7);
+    const auto repeated = accepted(fixture.engine->submit(valid));
+    check_output(repeated, quiescence(repeated), 7);
+    check(provider->attempts == 1, "Repeated runs share a single standalone activation.");
+    const auto session = fixture.engine->session();
+    fixture.engine.reset();
+    check(provider->releases == 1 && provider->released_session == session,
+        "Engine destruction must release the standalone session even when the caller keeps its provider.");
+
+    provider = std::make_shared<ActivationProbe>();
+    provider->fail_first = true;
+    provider->activation.open();
+    fixture.engine = take(WorkflowEngine::create(fixture.registry, provider));
+    const auto retry = request(fixture.capture(draft), 11, '2');
+    const auto failed = quiescence(accepted(fixture.engine->submit(retry)), ExecutionStatus::Failed);
+    check(!failed.diagnostics.empty() && failed.diagnostics.front().code == ErrorCode::ExecutionBoundaryFailure &&
+        fixture.calls->created == 2, "An activation exception must fail the admitted run without creating its tool.");
+    const auto recovered = accepted(fixture.engine->submit(retry));
+    check_output(recovered, quiescence(recovered), 9);
+    check(provider->attempts == 2, "An activation failure must allow a later submission to retry.");
+    take(fixture.engine->close());
+    take(fixture.engine->close());
+    check(provider->releases == 1 && provider->released_session == fixture.engine->session(),
+        "A retried activation must be released exactly once.");
+
+    provider = std::make_shared<ActivationProbe>();
+    provider->fail_first = true;
+    fixture.engine = take(WorkflowEngine::create(fixture.registry, provider));
+    quiescence(accepted(fixture.engine->submit(request(fixture.capture(draft), 11, '2'))), ExecutionStatus::Failed);
+    take(fixture.engine->close());
+    check(provider->releases == 1 && provider->released_session == fixture.engine->session(),
+        "An activation that threw may have opened devices and still needs cleanup.");
+}
+
+void concurrent_standalone_close()
+{
+    Fixture fixture('3');
+    auto provider = std::make_shared<ActivationProbe>();
+    provider->fail_release = true;
+    fixture.engine = take(WorkflowEngine::create(fixture.registry, provider));
+    auto observer = take(fixture.engine->observe());
+    const auto valid = request(fixture.capture(fixture.solution), 9, '2');
+    auto release_failed = [&] {
+        const auto result = fixture.engine->close();
+        const auto* error = std::get_if<Diagnostic>(&result);
+        return error && error->code == ErrorCode::ExecutionBoundaryFailure;
+    };
+    std::optional<RunSubmission> submitted;
+    std::array<bool, 2> failed{};
+    std::array<std::jthread, 2> closers;
+    std::jthread submitter([&] { submitted = fixture.engine->submit(valid); });
+    OpenOnExit allow_activation{provider->activation}, allow_cleanup{fixture.calls->cleanup};
+    provider->activation.await(1, "Activation was not attempted.");
+    for (std::size_t i = 0; i < closers.size(); ++i) {
+        closers[i] = std::jthread([&, i] { failed[i] = release_failed(); });
+    }
+    check(observer.wait(std::chrono::steady_clock::now() + 5s).closed && provider->releases == 0,
+        "Close must stop admission without releasing devices during activation.");
+    provider->activation.open();
+    submitter.join();
+    fixture.calls->cleanup.await(1, "Close must let the admitted tool finish.");
+    check(provider->releases == 0, "Devices were released before physical tool cleanup.");
+    fixture.calls->cleanup.open();
+    for (auto& thread : closers) { thread.join(); }
+    const auto run = accepted(*submitted);
+    check_output(run, quiescence(run), 7);
+    check(failed[0] && failed[1] && release_failed(), "All callers must see the same device release failure.");
+    const auto session = fixture.engine->session();
+    fixture.engine.reset();
+    check(provider->releases == 1 && provider->released_session == session,
+        "A failed release must not be repeated during close or destruction.");
+}
+
+void device_callback_reentry()
+{
+    Fixture fixture;
+    const auto independent = request(fixture.capture(fixture.solution), 10, '2');
+    auto other = std::move(fixture.engine);
+    auto provider = std::make_shared<ActivationProbe>();
+    provider->activation.open();
+    fixture.engine = take(WorkflowEngine::create(fixture.registry, provider));
+    const auto snapshot = fixture.capture(fixture.solution);
+    const auto nested = request(snapshot, 1); // A different workflow has an available slot.
+    const auto rejected = [&] {
+        const auto submitted = fixture.engine->submit(nested);
+        const auto closed = fixture.engine->close();
+        const auto* refusal = std::get_if<RunRejected>(&submitted);
+        const auto* issue = std::get_if<Diagnostic>(&closed);
+        return refusal && refusal->diagnostic.code == ErrorCode::InvalidState &&
+            issue && issue->code == ErrorCode::InvalidState;
+    };
+    std::optional<RunSubmission> separate;
+    bool activation_rejected{}, release_rejected{};
+    provider->on_activation = [&](const ConfigSnapshot&) {
+        separate = other->submit(independent);
+        activation_rejected = rejected();
+    };
+    provider->on_release = [&] { release_rejected = rejected(); };
+    const auto outer = fixture.engine->submit(request(snapshot, 9, '2'));
+    take(fixture.engine->close());
+    check(activation_rejected && release_rejected && provider->attempts == 1 && provider->releases == 1,
+        "Both device callbacks must reject synchronous submit and close on their own engine.");
+    const auto run = accepted(outer);
+    check_output(run, quiescence(run), 7);
+    const auto unrelated = accepted(separate.value());
+    check_output(unrelated, quiescence(unrelated), 8);
+}
+
+void session_provider_lifetime()
+{
+    Fixture fixture;
+    auto provider = std::make_shared<ActivationProbe>();
+    provider->activation.open();
+    auto session = take(WorkflowSession::create(fixture.registry, provider));
+    std::optional<RunSubmission> nested;
+    provider->on_activation = [&](const ConfigSnapshot& snapshot) {
+        nested = session->submit(request(snapshot, 9, '2'));
+    };
+    const auto active = take(session->activate(fixture.solution));
+    const auto* refusal = std::get_if<RunRejected>(&nested.value());
+    check(refusal && refusal->diagnostic.code == ErrorCode::InvalidState && fixture.calls->created == 0,
+        "The installer must not wait for itself when submitting the capture it is installing.");
+    const auto run = accepted(session->submit(request(active, 9, '2')));
+    check_output(run, quiescence(run), 7);
+    take(session->close());
+    check(provider->attempts == 1 && provider->releases == 1 && provider->released_session == active.identity().session,
+        "WorkflowSession alone must own the publication and release of its provider.");
+}
+
+void guarded_busy()
+{
+    Fixture fixture;
+    auto session = take(WorkflowSession::create(fixture.registry));
+    const OpenOnExit begin{fixture.calls->begin}, cleanup{fixture.calls->cleanup};
+    const auto snapshot = take(session->activate(fixture.solution));
+    std::optional<RunSubmission> winner, initial, duplicate;
+    const auto result = session->submit_guarded(request(snapshot, 10), [&](const auto& admit) {
+        // The other request wins after this one's preflight but before admission.
+        winner = session->submit(request(snapshot, 20));
+        initial = admit();
+        duplicate = admit();
+        return *winner;
+    });
+    check(winner && initial && duplicate, "The gate must run outside the session lock.");
+    const auto active = accepted(*winner);
+    busy(*initial, active.identity());
+    busy(result, active.identity());
+    const auto* repeated = std::get_if<RunRejected>(&*duplicate);
+    check(repeated && repeated->diagnostic.code == ErrorCode::InvalidRunRequest,
+        "A second commit must not retry a busy admission.");
+    fixture.calls->begin.open();
+    fixture.calls->cleanup.open();
+    check_output(active, quiescence(active), 23);
+    const auto next = accepted(session->submit_guarded(request(snapshot, 30), [](const auto& admit) { return admit(); }));
+    check_output(next, quiescence(next), 33);
+    check(next.identity().run.value() == active.identity().run.value() + 1 &&
+        fixture.calls->started == 4 && fixture.calls->cleaned == 4,
+        "Busy or duplicate admission consumed a run ID or executed a tool.");
+}
+
 void atomic_admission()
 {
     Fixture fixture;
@@ -416,9 +640,26 @@ int main(int argc, char** argv)
 {
     const std::string_view group = argc == 2 ? argv[1] : "";
     try {
-        if (group == "atomic_admission") { atomic_admission(); }
+        if (group == "atomic_admission") {
+            atomic_admission(); standalone_activation(); concurrent_standalone_close();
+            auto callbacks = std::async(std::launch::async, [] { device_callback_reentry(); session_provider_lifetime(); });
+            if (callbacks.wait_for(10s) != std::future_status::ready) {
+                // A self-deadlock cannot unwind through the future's blocking destructor.
+                std::cerr << "FAIL: device callback reentry did not return within 10 seconds.\n";
+                std::_Exit(EXIT_FAILURE);
+            }
+            callbacks.get();
+        }
+        else if (group == "guarded-busy") {
+            auto tests = std::async(std::launch::async, guarded_busy);
+            if (tests.wait_for(15s) != std::future_status::ready) {
+                std::cerr << "FAIL: guarded busy admission did not return within 15 seconds.\n";
+                std::_Exit(EXIT_FAILURE);
+            }
+            tests.get();
+        }
         else if (group == "sync_run_lifecycle") { synchronous_cancellation(); dropped_handle(); linear_scope_boundary(); }
-        else { throw std::runtime_error("Expected atomic_admission or sync_run_lifecycle."); }
+        else { throw std::runtime_error("Expected atomic_admission, guarded-busy or sync_run_lifecycle."); }
     } catch (const std::exception& error) {
         std::cerr << "FAIL after " << checks << " checks: " << error.what() << '\n';
         return 1;

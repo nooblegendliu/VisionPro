@@ -1,3 +1,10 @@
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include "../infrastructure/communication_loopback.hpp"
 #include "node_ui_tests.hpp"
 #include "control_scene.hpp"
 #include "condition_detection.hpp"
@@ -8,6 +15,7 @@
 #include "run_panel.hpp"
 #include "run_image.hpp"
 #include "production_tool_catalog.hpp"
+#include "send_data.hpp"
 
 #include <visionpro/core/id_factory.hpp>
 #include <visionpro/core/schema_id_factory.hpp>
@@ -33,6 +41,7 @@
 #include <QUndoStack>
 
 #include <algorithm>
+#include <array>
 #include <stdexcept>
 
 #include "integer_branch.hpp"
@@ -147,6 +156,25 @@ Solution counter_fixture()
             {second, "Second counter", counter, {{delta, {ConfigValue::integer(1)}}}}},
         {{id<ControlLinkId>(), first, {}, second}}, {}, {first}};
     return {id<SolutionId>(), "Counter draft", infrastructure::solution_format_version, 1, {std::move(flow)}};
+}
+
+struct LoopbackNetwork {
+    LoopbackNetwork()
+    {
+        WSADATA data{};
+        if (WSAStartup(MAKEWORD(2, 2), &data) != 0) { throw std::runtime_error("Winsock initialization failed."); }
+    }
+    ~LoopbackNetwork() { WSACleanup(); }
+};
+
+Solution named_send_fixture(ResourceDefinition device, std::string pattern, std::optional<PlcAddressId> address = {})
+{
+    const auto definition = id<SendDefinitionId>();
+    Node node{id<NodeId>(), "Send", ToolConfiguration{key<ToolTypeId>(tools::send_data::tool_id), 1, {}, definition}};
+    Workflow flow{id<WorkflowId>(), "Debug", {key<SchemaId>("test.send.debug"), 1}, {node}, {}, {}, {node.id}};
+    Solution draft{id<SolutionId>(), "Send", infrastructure::solution_format_version, 1, {flow}, {device}};
+    draft.send_definitions = {{definition, "Send", device.id, std::move(pattern), address, {}, 5000}};
+    return draft;
 }
 
 } // namespace
@@ -304,6 +332,164 @@ void NodeUiTests::debugs_dynamic_condition_inputs()
     QVERIFY(result.status == ExecutionStatus::Succeeded && result.call_order == std::vector{node});
     QCOMPARE(integer_output(run, node, key<OutputId>("module_status")), 1);
     QCOMPARE(integer_output(run, node, key<OutputId>("result_int")), 0);
+}
+
+void NodeUiTests::debugs_named_tcp_send()
+{
+    LoopbackNetwork network;
+    test::loopback::Listener tcp;
+    auto draft = named_send_fixture(tcp.resource("visionpro.tcp"), R"({tag:text}:{packet:bytes},{part:int}/{part:int}\r\n)");
+    auto& node = draft.workflows.front().nodes.front();
+    const auto tag = key<InputId>("tag");
+    node.bindings.push_back({tag, {take(ConfigValue::string("OK"))}, BindingCardinality::SingleSource, ConversionKind::WrapOptional});
+    EditorWindow window(draft, take(app::make_production_tool_registry()));
+    window.show();
+    QVERIFY(scene(window).reveal_node(node.id));
+    auto& controller = *window.findChild<RunController*>();
+    auto& debug = action(window, "debugSelectedNode");
+    bool cancelled = false;
+    QVERIFY(!submit_dialog(debug, [&](QDialog& dialog, QPushButton&) {
+        cancelled = dialog.objectName() == "runInputsDialog";
+        return false;
+    }));
+    QVERIFY(cancelled && controller.runs().empty() && !tcp.has_client());
+    QVERIFY(submit_dialog(debug, [](QDialog& dialog, QPushButton&) {
+        auto* packet = dialog.findChild<QPlainTextEdit*>("runInputValue.packet");
+        auto* part = dialog.findChild<QLineEdit*>("runInputValue.part");
+        if (!packet || !part || dialog.findChildren<QLineEdit*>("runInputValue.part").size() != 1 ||
+            dialog.findChild<QWidget*>("runInputValue.tag") ||
+            dialog.findChild<QWidget*>("runInputValue.data.message")) { return false; }
+        packet->setPlainText("41 00 FF");
+        part->setText("42");
+        return true;
+    }));
+    QTRY_VERIFY(controller.can_start() && controller.runs().size() == 1);
+    const auto run = controller.runs().front();
+    QCOMPARE(take(run.inspect()).status, ExecutionStatus::Succeeded);
+    QCOMPARE(integer_output(run, node.id, key<OutputId>("sent_count")), 1);
+    QVERIFY(tcp.has_client());
+    const auto peer = tcp.accept_client();
+    std::array<std::uint8_t, 14> bytes{};
+    test::loopback::receive(peer, bytes);
+    const std::array<std::uint8_t, 14> expected{'O', 'K', ':', 'A', 0, 255, ',', '4', '2', '/', '4', '2', '\r', '\n'};
+    QVERIFY(bytes == expected);
+    const auto& unchanged = window.draft().workflows.front().nodes.front();
+    QVERIFY(unchanged.resources.empty() && unchanged.bindings.size() == 1 && unchanged.bindings.front().target == BindingTarget{tag});
+    QVERIFY(std::get<ToolConfiguration>(unchanged.configuration).send_definition == draft.send_definitions.front().id);
+}
+
+void NodeUiTests::debugs_named_plc_send()
+{
+    LoopbackNetwork network;
+    test::loopback::Listener plc;
+    auto device = plc.resource("visionpro.modbus.tcp");
+    const auto address = id<PlcAddressId>();
+    std::get<DeviceResource>(device.location).configuration = take(infrastructure::communication_config(
+        "127.0.0.1", ntohs(plc.address.sin_port), 7, infrastructure::CommunicationSettings{},
+        std::vector<infrastructure::PlcAddressItem>{{address, "Output", infrastructure::PlcFunction::WriteSingle, 420}}));
+    const auto draft = named_send_fixture(device, "{setpoint:int}", address);
+    EditorWindow window(draft, take(app::make_production_tool_registry()));
+    window.show();
+    QVERIFY(scene(window).reveal_node(id<NodeId>()));
+    QVERIFY(submit_dialog(action(window, "debugSelectedNode"), [](QDialog& dialog, QPushButton&) {
+        auto* setpoint = dialog.findChild<QLineEdit*>("runInputValue.setpoint");
+        if (!setpoint || dialog.findChild<QWidget*>("runInputValue.data.message")) { return false; }
+        setpoint->setText("513");
+        return true;
+    }));
+    QTRY_VERIFY(plc.has_client());
+    const auto peer = plc.accept_client();
+    std::array<std::uint8_t, 12> request{};
+    test::loopback::receive(peer, request);
+    const std::array<std::uint8_t, 10> expected{0, 0, 0, 6, 7, 6, 1, 164, 2, 1};
+    QVERIFY(std::equal(expected.begin(), expected.end(), request.begin() + 2));
+    QCOMPARE(::send(peer.value, reinterpret_cast<const char*>(request.data()), static_cast<int>(request.size()), 0), 12);
+    auto& controller = *window.findChild<RunController*>();
+    QTRY_VERIFY(controller.can_start() && controller.runs().size() == 1);
+    QCOMPARE(take(controller.runs().front().inspect()).status, ExecutionStatus::Succeeded);
+    QCOMPARE(integer_output(controller.runs().front(), id<NodeId>(), key<OutputId>("sent_count")), 1);
+    const auto& unchanged = window.draft().workflows.front().nodes.front();
+    QVERIFY(unchanged.resources.empty() && unchanged.bindings.empty());
+}
+
+void NodeUiTests::debugs_constant_named_send_and_rejects_invalid_edits()
+{
+    LoopbackNetwork network;
+    test::loopback::Listener tcp;
+    auto draft = named_send_fixture(tcp.resource("visionpro.tcp"), "{message:text}");
+    auto& node = draft.workflows.front().nodes.front();
+    {
+        auto unconfigured = draft;
+        std::get<ToolConfiguration>(unconfigured.workflows.front().nodes.front().configuration).send_definition.reset();
+        EditorWindow window(unconfigured, take(app::make_production_tool_registry()));
+        window.show();
+        QVERIFY(scene(window).reveal_node(node.id));
+        bool prompted = false;
+        QVERIFY(!submit_dialog(action(window, "debugSelectedNode"), [&](QDialog&, QPushButton&) {
+            prompted = true;
+            return false;
+        }));
+        QVERIFY(!prompted && window.findChild<RunController*>()->runs().empty() && !tcp.has_client());
+        QVERIFY(window.statusBar()->currentMessage().contains(QStringLiteral("发送定义")));
+    }
+    node.bindings.push_back({key<InputId>("message"), {take(ConfigValue::string("OK"))},
+        BindingCardinality::SingleSource, ConversionKind::WrapOptional});
+    EditorWindow window(draft, take(app::make_production_tool_registry()));
+    window.show();
+    QVERIFY(scene(window).reveal_node(node.id));
+    auto& controller = *window.findChild<RunController*>();
+    // The canvas rejects missing or malformed definitions before they can become a debug target.
+    for (const auto* pattern : {static_cast<const char*>(nullptr), "", "{message:unknown}"}) {
+        QVERIFY(!scene(window).edit_draft("Invalid send", [pattern](Solution& candidate) -> Result<std::monostate> {
+            if (pattern) { candidate.send_definitions.front().pattern = pattern; }
+            else { candidate.send_definitions.clear(); }
+            return std::monostate{};
+        }));
+        QVERIFY(!window.statusBar()->currentMessage().isEmpty());
+        QCOMPARE(window.draft().send_definitions.size(), 1u);
+        QCOMPARE(window.draft().send_definitions.front().pattern, draft.send_definitions.front().pattern);
+        QVERIFY(controller.runs().empty() && !tcp.has_client());
+    }
+    bool prompted = false;
+    QVERIFY(!submit_dialog(action(window, "debugSelectedNode"), [&](QDialog&, QPushButton&) {
+        prompted = true;
+        return false;
+    }));
+    QVERIFY(!prompted);
+    QTRY_VERIFY(controller.can_start() && controller.runs().size() == 1);
+    QCOMPARE(take(controller.runs().front().inspect()).status, ExecutionStatus::Succeeded);
+    QVERIFY(tcp.has_client());
+    const auto peer = tcp.accept_client();
+    std::array<std::uint8_t, 2> bytes{};
+    test::loopback::receive(peer, bytes);
+    QVERIFY(bytes[0] == 'O' && bytes[1] == 'K');
+}
+
+void NodeUiTests::debugs_shared_send()
+{
+    namespace sd = tools::send_data;
+    const auto target = id<VariableId>();
+    sd::Configuration settings;
+    settings.destination = sd::Destination::GlobalVariables;
+    settings.rows = {{key<InputId>("count"), DataType::integer()}};
+    Node node{id<NodeId>(), "Send", ToolConfiguration{key<ToolTypeId>(sd::tool_id), 1, {target}},
+        {{key<ParameterId>(sd::settings_id), {take(sd::encode(settings))}}}};
+    Workflow flow{id<WorkflowId>(), "Debug", {key<SchemaId>("test.send.shared"), 1}, {node}, {}, {}, {node.id}};
+    Solution draft{id<SolutionId>(), "Send", infrastructure::solution_format_version, 1, {flow}};
+    draft.variables = {{target, "Count", DataType::integer(), ConfigValue::integer(0)}};
+    EditorWindow window(draft, take(app::make_production_tool_registry()));
+    window.show();
+    QVERIFY(scene(window).reveal_node(node.id));
+    QVERIFY(submit_dialog(action(window, "debugSelectedNode"), [](QDialog& dialog, QPushButton&) {
+        auto* count = dialog.findChild<QLineEdit*>("runInputValue.count");
+        if (!count) { return false; }
+        count->setText("37");
+        return true;
+    }));
+    auto& controller = *window.findChild<RunController*>();
+    QTRY_VERIFY(controller.can_start() && controller.runs().size() == 1);
+    QCOMPARE(take(controller.runs().front().inspect()).status, ExecutionStatus::Succeeded);
+    QCOMPARE(integer_output(controller.runs().front(), node.id, key<OutputId>("sent_count")), 1);
 }
 
 void NodeUiTests::publishes_draft_and_isolates_debug()

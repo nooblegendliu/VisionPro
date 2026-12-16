@@ -4,6 +4,17 @@ target_link_libraries(visionpro_production_dependency_tests PRIVATE
 add_test(NAME app.production_catalog COMMAND visionpro_production_dependency_tests catalog)
 add_test(NAME app.production_dependency_smoke COMMAND visionpro_production_dependency_tests workflow)
 set_tests_properties(app.production_catalog app.production_dependency_smoke PROPERTIES TIMEOUT 45)
+
+# Paths for the optional PowerShell suites come from the imported targets.
+set(regression_runtime "")
+if(VISIONPRO_WITH_GUI)
+    string(APPEND regression_runtime "$<TARGET_FILE_DIR:Qt6::Core>\n")
+endif()
+if(VISIONPRO_WITH_OPENCV)
+    string(APPEND regression_runtime "$<TARGET_FILE_DIR:opencv_core>\n")
+endif()
+file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/runtime-$<CONFIG>.txt" CONTENT "${regression_runtime}")
+
 if(VISIONPRO_WITH_OPENCV)
     target_compile_definitions(visionpro_production_dependency_tests PRIVATE VISIONPRO_WITH_OPENCV
         VISIONPRO_BLOB_SAMPLE="${PROJECT_SOURCE_DIR}/samples/blob-analysis")
@@ -57,3 +68,12 @@ if(TARGET visionpro_visual_preview)
     add_executable(visionpro_preview_dependency_tests EXCLUDE_FROM_ALL preview_dependency_tests.cpp)
     target_link_libraries(visionpro_preview_dependency_tests PRIVATE visionpro_visual_preview visionpro_build_options)
 endif()
+
+add_executable(visionpro_historical_compatibility_tests EXCLUDE_FROM_ALL historical_compatibility_tests.cpp)
+target_link_libraries(visionpro_historical_compatibility_tests PRIVATE
+    visionpro_product_catalog visionpro_infrastructure visionpro_build_options)
+target_include_directories(visionpro_historical_compatibility_tests SYSTEM PRIVATE
+    "${PROJECT_SOURCE_DIR}/third_party/nlohmann_json/include")
+target_compile_definitions(visionpro_historical_compatibility_tests PRIVATE
+    VISIONPRO_HISTORICAL_SAMPLES="${PROJECT_SOURCE_DIR}/tests/fixtures/historical-samples"
+    $<$<BOOL:${VISIONPRO_WITH_OPENCV}>:VISIONPRO_WITH_OPENCV>)

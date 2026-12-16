@@ -27,6 +27,8 @@ struct EventObservation {
 // Explicitly armed against a published solution. One sequential consumer per device.
 class CommunicationAutomation final {
 public:
+    // Validate the requested listener without publishing a solution or touching its devices.
+    [[nodiscard]] static core::Result<std::monostate> validate_rules(const workflow::Solution& solution);
     [[nodiscard]] static core::Result<std::shared_ptr<CommunicationAutomation>> start(
         std::shared_ptr<workflow::WorkflowSession> session, std::shared_ptr<SolutionDevices> devices,
         const workflow::ConfigSnapshot& snapshot, std::stop_token lifetime = {});

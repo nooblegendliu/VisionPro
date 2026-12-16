@@ -27,6 +27,13 @@ using namespace workflow;
 
 enum HistoryColumn { Round, Execution, Verdict, Summary, Elapsed };
 
+bool matches_module(const RunHandle& run, const std::optional<WorkflowId>& workflow, const std::optional<NodeId>& node)
+{
+    if (run.identity().workflow != workflow) { return false; }
+    const auto* target = std::get_if<NodeTarget>(&run.request().target());
+    return !target || target->node == node;
+}
+
 void set_verdict_ink(QTreeWidgetItem& item, const QString& verdict)
 {
     if (verdict == QStringLiteral("OK")) { item.setForeground(Verdict, workspace_colors().positive); }
@@ -215,6 +222,18 @@ void ModuleHistoryPanel::browse_run(const RunHandle& run)
     emit browse_requested();
 }
 
+std::optional<RunHandle> ModuleHistoryPanel::run_for(const NodeTarget& target) const
+{
+    // A modeless properties window can stay on a different node from the canvas.
+    if (pinned_run_ || (workflow_ == target.workflow && node_ == target.node)) {
+        return workflow_ == target.workflow ? selected_run_ : std::nullopt;
+    }
+    for (auto it = retained_.rbegin(); it != retained_.rend(); ++it) {
+        if (matches_module(*it, target.workflow, target.node)) { return *it; }
+    }
+    return {};
+}
+
 ModuleHistoryPanel::RunSummary ModuleHistoryPanel::summarize(const RunHandle& run) const
 {
     RunSummary summary;
@@ -246,8 +265,9 @@ ModuleHistoryPanel::RunSummary ModuleHistoryPanel::summarize(const RunHandle& ru
         const auto& call = *it;
         if (call.node != definition->id) { continue; }
         auto label = QStringLiteral("#%1").arg(run.identity().run.value());
-        if ((is_image_source(definition) || is_formatting(definition))
-            && std::holds_alternative<NodeTarget>(run.request().target())) { label += tr(" · 隔离调试"); }
+        if (std::holds_alternative<NodeTarget>(run.request().target())) {
+            label += run.request().debug_state() == DebugStatePolicy::Active ? tr(" · 模块执行") : tr(" · 隔离调试");
+        }
         auto tooltip = QStringLiteral("快照 %1").arg(run.identity().snapshot.snapshot.value());
         if (call.scope) {
             tooltip += QStringLiteral(" · 作用域 %1").arg(call.scope->value());
@@ -370,13 +390,7 @@ void ModuleHistoryPanel::refresh()
     const auto previous_message = message_;
     std::vector<RunHandle> visible;
     for (auto it = retained_.rbegin(); it != retained_.rend(); ++it) {
-        if (it->identity().workflow != workflow_) { continue; }
-        if (const auto* target = std::get_if<NodeTarget>(&it->request().target())) {
-            const auto* flow = find_workflow(it->request().snapshot().solution(), it->identity().workflow);
-            const auto* target_node = flow ? find_node(*flow, target->node) : nullptr;
-            if (target->node != node_ || (!is_formatting(target_node) && !is_send_data(target_node))) { continue; }
-        }
-        visible.push_back(*it);
+        if (matches_module(*it, workflow_, node_)) { visible.push_back(*it); }
     }
     if (pinned_run_ && std::ranges::find(visible, pinned_run_->identity(), &RunHandle::identity) == visible.end()) {
         visible.push_back(*pinned_run_);

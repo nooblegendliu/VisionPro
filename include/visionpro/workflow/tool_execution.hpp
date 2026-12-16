@@ -7,6 +7,7 @@
 namespace visionpro::workflow {
 
 class ExecutionPlan;
+namespace detail { class SessionDeviceReleases; }
 
 struct TargetResolution { BindingTarget target; BindingResolution resolution; };
 struct PreparedInvocation {
@@ -36,8 +37,12 @@ public:
 class InvocationResourceProvider {
 public:
     virtual ~InvocationResourceProvider() = default;
-    // Called for a committed session publication, never for an unaccepted draft.
+    // Called on session publication or the first standalone admission, outside
+    // the scheduler lock and before work starts. A later standalone admission
+    // retries if activation threw.
     virtual void activate_devices(const ConfigSnapshot&) {}
+    // The owning session releases its devices after draining work. A standalone
+    // engine releases once if activation was attempted, even if it threw.
     virtual void release_devices(core::SolutionSessionId) {}
     [[nodiscard]] virtual std::shared_ptr<WorkflowActivitySink> activity_sink() const noexcept { return {}; }
     // Concurrent runs may share a provider. Exclusive slots are arbitrated by
@@ -57,6 +62,11 @@ public:
     // Called once per configured slot after all bindings resolve.
     [[nodiscard]] virtual core::Result<std::shared_ptr<const core::ResourceLease>> acquire(
         const core::ToolExecutionConfiguration& configuration, const core::ToolResourceBinding& binding) = 0;
+private:
+    friend class detail::SessionDeviceReleases;
+    // Providers that share an independently owned device service register that
+    // service instead of retaining a complete file catalog for every publication.
+    virtual bool track_device_owner(detail::SessionDeviceReleases&) const { return false; }
 };
 
 // Snapshot-to-core projection only. It owns the workflow snapshot, but creates no

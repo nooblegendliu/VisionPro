@@ -1,4 +1,5 @@
 #include "run_controller.hpp"
+#include "../workflow/solution_preflight.hpp"
 #include "background_result.hpp"
 #include <visionpro/core/schema_id_factory.hpp>
 #include <visionpro/infrastructure/device_migration.hpp>
@@ -125,10 +126,9 @@ Result<SolutionRunReport> execute_solution(WorkflowSession& session, const Solut
     const auto base = session.inspect().active;
     const RunTrigger trigger{TriggerKind::Manual, std::get<SchemaId>(SchemaIdFactory::parse<SchemaId>("visionpro.editor.solution"))};
     if (base) {
-        auto preview = ConfigSnapshot::capture(draft, base->tools(), base->identity());
-        if (auto* failure = std::get_if<Diagnostic>(&preview)) { return std::move(*failure); }
-        auto checked = validate_solution_inputs(std::get<ConfigSnapshot>(preview), inputs, trigger);
-        if (auto* failure = std::get_if<Diagnostic>(&checked)) { return std::move(*failure); }
+        if (auto failure = workflow::detail::preflight_solution_inputs(draft, base->tools(), base->identity(), inputs, trigger)) {
+            return std::move(failure->diagnostic);
+        }
     }
     auto resources = std::get<std::shared_ptr<FileResourceProvider>>(std::move(provider));
     auto capture = base ? session.publish(*base, draft, resources) : session.activate(draft, resources);

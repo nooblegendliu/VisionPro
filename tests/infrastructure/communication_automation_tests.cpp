@@ -65,10 +65,13 @@ struct Host {
     std::shared_ptr<SolutionDevices> devices = std::make_shared<SolutionDevices>();
     std::shared_ptr<WorkflowSession> session;
     std::shared_ptr<CommunicationAutomation> automation;
-    explicit Host(const Solution& draft,const std::function<void(const std::filesystem::path&)>& alter_file={}) : fixture(draft.id) {
-        auto registry = take(ToolRegistry::create(std::array{receive_gate_registration(), visionpro::tools::send_data::registration(),
+    static ToolRegistry registry_for_events() {
+        return take(ToolRegistry::create(std::array{receive_gate_registration(), visionpro::tools::send_data::registration(),
             visionpro::tools::formatting::registration(), visionpro::tools::condition_detection::registration(),
             visionpro::tools::integer_branch::registration()}));
+    }
+    explicit Host(const Solution& draft,const std::function<void(const std::filesystem::path&)>& alter_file={}) : fixture(draft.id) {
+        auto registry = registry_for_events();
         session = take(WorkflowSession::create(registry));
         take(write_new_solution(fixture.directory, draft));
         if(alter_file) alter_file(fixture.directory/solution_manifest_name);
@@ -242,7 +245,69 @@ void tcp_order()
     check(host.automation->status().replies == 5 && !server.has_client(), "Responses duplicated after reconnect.");
 }
 
-void mapped_node_and_switch_generation()
+Solution transferred(const Solution& draft, SolutionTransfer mode)
+{
+    Host::Fixture output(id<SolutionId>());
+    const auto saved = take(transfer_solution(output.directory, draft, mode));
+    const auto reopened = take(load_solution(output.directory, Host::registry_for_events()));
+    check(reopened.can_save() && reopened.solution().communication_events == saved.solution.communication_events,
+        "Transferred communication events must reopen unchanged.");
+    return reopened.solution();
+}
+
+void event_transfer_matrix()
+{
+    Listener peer;
+    auto endpoint = delimited(peer);
+    auto a = flow("station A", DataType::integer()), b = flow("station B", DataType::integer());
+    a.interface.inputs.clear();
+    b.interface.inputs.clear();
+    Solution draft{id<SolutionId>(), "events", 1, 1, {a,b}, {endpoint}};
+    for (const auto action : {0, 1, 2}) {
+        CommunicationEventTarget target{a.id};
+        if (action) { target.node = a.nodes.front().id; }
+        target.reset_state = action == 2;
+        draft.communication_events = {{id<CommunicationEventId>(), "transfer", true, endpoint.id,
+            TcpFrameEvent{}, {target, {b.id}}}};
+        for (const auto mode : {SolutionTransfer::SaveAs, SolutionTransfer::IndependentCopy}) {
+            const auto copy = transferred(draft, mode);
+            const auto& event = copy.communication_events.front();
+            const auto& mapped = event.targets.front();
+            const bool independent = mode == SolutionTransfer::IndependentCopy;
+            check((copy.id != draft.id) == independent && (mapped.workflow != a.id) == independent
+                && mapped.workflow == copy.workflows.front().id && mapped.reset_state == target.reset_state
+                && mapped.node.has_value() == target.node.has_value() && event.device == copy.resources.front().id
+                && (!mapped.node || (*mapped.node == copy.workflows.front().nodes.front().id
+                    && (*mapped.node != *target.node) == independent))
+                && event.targets.back().workflow == copy.workflows.back().id && !event.targets.back().node,
+                "An event must retain its action and point to the transferred workflow and node.");
+            if (independent && target.reset_state) {
+                // A stateless node reports the exact reset target. The second
+                // workflow acts as a barrier after dispatch of the first action.
+                Host host(copy);
+                auto socket = peer.accept_client();
+                send_bytes(socket, {'r', 13, 10});
+                const auto runs = host.runs(1, 1);
+                const auto failure = host.automation->status().last_error;
+                check(runs.front().identity().workflow == copy.workflows.back().id
+                    && failure && failure->code == ErrorCode::InvalidState
+                    && failure->location.workflow == mapped.workflow && failure->location.node == mapped.node,
+                    "Reset must address the copied node without scheduling it as a run.");
+            }
+        }
+    }
+    draft.communication_events.front().targets.front().node = b.nodes.front().id;
+    Host::Fixture output(id<SolutionId>());
+    const auto rejected = transfer_solution(output.directory, draft, SolutionTransfer::IndependentCopy);
+    const auto* error = std::get_if<Diagnostic>(&rejected);
+    check(error && error->code == ErrorCode::UnknownTarget && error->location.workflow == a.id
+        && error->location.node == b.nodes.front().id && error->location.resource == endpoint.id
+        && error->message.find(draft.communication_events.front().id.to_string()) != std::string::npos
+        && !std::filesystem::exists(output.directory/solution_manifest_name),
+        "A node belonging to another workflow must not be published.");
+}
+
+void mapped_node_and_switch_generation(bool independent = false)
 {
     Listener peer;
     auto endpoint=delimited(peer);
@@ -266,11 +331,19 @@ void mapped_node_and_switch_generation()
     CommunicationEventRule all{id<CommunicationEventId>(),"all enabled",true,endpoint.id,TcpFrameEvent{Bytes{'a'}}};
     all.all_workflows=true;
     solution.communication_events.push_back(all);
+    if (independent) {
+        solution = transferred(solution, SolutionTransfer::IndependentCopy);
+        endpoint = solution.resources.front();
+        f = solution.workflows[0];
+        g = solution.workflows[1];
+    }
     Host host(solution);
     auto socket=peer.accept_client();
     send_bytes(socket,{'7',13,10});
     auto runs=host.runs(1,1);
     check(std::holds_alternative<NodeTarget>(runs.front().request().target()) &&
+        std::get<NodeTarget>(runs.front().request().target()).node == f.nodes.front().id &&
+        runs.front().identity().workflow == f.id &&
         *runs.front().request().input(mapped)->value.as_int64()==7,"Single-module field mapping lost the event's input.");
     auto request=host.automation->take_solution_switch();
     check(request && request->current() && request->path==*rule.switch_solution,"Missing live scheme switch.");
@@ -314,7 +387,7 @@ void edge_rules()
         take(event_reply_bytes(TcpEventReply{{},"{b:bytes}"},fields))==Bytes{0,255},"AND/OR or hex-to-raw reply changed the wire bytes.");
 }
 
-void controller_pulses()
+void controller_pulses(bool independent = false)
 {
     auto f=flow("IO4",DataType::integer());
     namespace condition = visionpro::tools::condition_detection;
@@ -336,6 +409,11 @@ void controller_pulses()
     EventColumn input4{key<FieldId>("channel4"),"IO4",EventColumnType::Int64,{},PlcByteSlice{3,1},EventComparison::Rising};
     DelimitedEventText parser{",",{input4},{EventInputFormat::Bytes,4}};
     sol.communication_events.push_back({id<CommunicationEventId>(),"IO4 上升",true,source.id,TcpFrameEvent{{},parser},{{f.id,{},{{input4.id,input}}}}});
+    if (independent) {
+        sol = transferred(sol, SolutionTransfer::IndependentCopy);
+        source = sol.resources.front();
+        f = sol.workflows.front();
+    }
     Host host(sol);
     auto lease=take(host.devices->communication(source));
     auto controller=lease->simulated_controller();
@@ -607,6 +685,8 @@ int main(int argc, char** argv)
         const std::string_view test = argv[1];
         if (test == "tcp") { observed_barcode(); tcp_order(); fields_across_workflows(); gauge_reply(); upload_switches_without_rearming(); } else if (test == "disable") { disable_with_pending_work(); }
         else if(test=="rules") {edge_rules();controller_pulses();mapped_node_and_switch_generation();}
+        else if(test=="transfer") {event_transfer_matrix();mapped_node_and_switch_generation(true);}
+        else if(test=="controller-copy") {controller_pulses(true);}
         else if (test == "plc") { plc_updates(); plc_block_fields(); } else { return 2; }
         return 0;
     } catch (const std::exception& ex) { std::cerr << ex.what() << '\n'; return 1; }

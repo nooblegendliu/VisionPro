@@ -155,35 +155,19 @@ struct OverlayLayer {
     core::DisplayItemStyle style;
     bool operator==(const OverlayLayer&) const = default;
 };
-struct RegionDisplay {
-    OverlayLayer detection{true, {{}, {}, 100, 2, "#FFD155"}};
-    OverlayLayer shields{true, {{}, {}, 100, 2, "#FB7C87"}};
-    OverlayLayer mask{true, {{}, {}, 39, 1, "#10D3A6"}};
-    OverlayLayer text{true, {{}, {}, 100, 1, "#FFFFFF"}};
+struct GraphicDisplayItem {
+    core::SchemaId item;
+    OverlayLayer layer;
+    bool operator==(const GraphicDisplayItem&) const = default;
+};
+struct TextDisplayItem {
+    core::SchemaId item;
+    OverlayLayer layer;
     std::string caption;
     int font_size{16}, text_x{}, text_y{};
-    std::optional<IndexOutputReference> text_x_source{}, text_y_source{};
-    std::optional<IndexOutputReference> caption_source{};
-    bool operator==(const RegionDisplay&) const = default;
-};
-using ThresholdDisplay = RegionDisplay;
-struct BlobDisplay {
-    RegionDisplay region{};
-    OverlayLayer bounds{true, {{}, {}, 100, 1, "#7BC2FF"}};
-    OverlayLayer rotated_box{false, {{}, {}, 100, 1, "#FFD155"}};
-    OverlayLayer centroid{true, {{}, {}, 100, 2, "#7BC2FF"}};
-    OverlayLayer contours{true, {{}, {}, 100, 1, "#10D3A6"}};
-    OverlayLayer labels{false, {{}, {}, 100, 1, "#FFFFFF"}};
-    std::string label_template{"{ordinal} · {area} px²"};
-    bool operator==(const BlobDisplay&) const = default;
-};
-struct ConditionDisplay {
-    OverlayLayer text{true, {"#45B887", "#E85C61", 100, 1, {}}};
-    std::string prefix{"结果："};
-    int font_size{16}, text_x{}, text_y{};
     std::optional<IndexOutputReference> text_x_source{}, text_y_source{}, caption_source{};
-    bool append_judgement{true};
-    bool operator==(const ConditionDisplay&) const = default;
+    bool append_judgement{false};
+    bool operator==(const TextDisplayItem&) const = default;
 };
 struct UpstreamDisplayItem {
     IndexOutputReference source;
@@ -193,30 +177,30 @@ struct UpstreamDisplayItem {
     bool operator==(const UpstreamDisplayItem&) const = default;
 };
 using UpstreamDisplay = std::vector<UpstreamDisplayItem>;
+inline constexpr std::uint32_t module_display_version = 2;
+struct ModuleDisplayConfig {
+    std::vector<GraphicDisplayItem> graphics;
+    std::vector<TextDisplayItem> texts;
+    UpstreamDisplay upstream;
+    [[nodiscard]] bool empty() const noexcept { return graphics.empty() && texts.empty() && upstream.empty(); }
+    bool operator==(const ModuleDisplayConfig&) const = default;
+};
 struct NodePlacement {
     core::NodeId node;
     double x;
     double y;
     ClassPalette class_palette{};
-    std::optional<ThresholdDisplay> threshold_display{};
-    std::optional<BlobDisplay> blob_display{};
-    std::optional<ConditionDisplay> condition_display{};
-    std::optional<UpstreamDisplay> upstream_display{};
+    ModuleDisplayConfig display{};
 };
 template<class Visitor>
 void visit_display_references(NodePlacement& placement, Visitor visit)
 {
-    const auto coordinates = [&](auto& display) {
+    for (auto& display : placement.display.texts) {
         if (display.text_x_source) { visit(*display.text_x_source); }
         if (display.text_y_source) { visit(*display.text_y_source); }
         if (display.caption_source) { visit(*display.caption_source); }
-    };
-    if (placement.threshold_display) { coordinates(*placement.threshold_display); }
-    if (placement.blob_display) { coordinates(placement.blob_display->region); }
-    if (placement.condition_display) { coordinates(*placement.condition_display); }
-    if (placement.upstream_display) {
-        for (auto& entry : *placement.upstream_display) { visit(entry.source); }
     }
+    for (auto& entry : placement.display.upstream) { visit(entry.source); }
 }
 struct WorkflowLayout { core::WorkflowId workflow; std::vector<NodePlacement> nodes; };
 inline constexpr std::uint32_t solution_graph_manifest_version = 2;

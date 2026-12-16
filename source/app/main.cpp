@@ -1,8 +1,10 @@
 #include "run_summary.hpp"
+#include "../workflow/solution_preflight.hpp"
 #include "production_tool_catalog.hpp"
 #include "trigger_command.hpp"
 
 #include <visionpro/core/id_factory.hpp>
+#include <visionpro/core/runtime_id_factory.hpp>
 #include <visionpro/core/text.hpp>
 #include <visionpro/core/schema_id_factory.hpp>
 #include <visionpro/infrastructure/solution_file.hpp>
@@ -402,6 +404,14 @@ int run(const Arguments& args, const SolutionDocument& document, const ToolRegis
 
 int listen(const Arguments& args, SolutionDocument active, const ToolRegistry& registry)
 {
+    // Only the initial listen command requires enabled rules. A switch may end listening.
+    auto rules = CommunicationAutomation::validate_rules(active.solution());
+    if (const auto* issue = std::get_if<Diagnostic>(&rules); issue && active.can_save()) {
+        const auto diagnostics = active.diagnostics();
+        const auto load_error = std::ranges::find(diagnostics, Severity::Error, &Diagnostic::severity);
+        if (load_error != diagnostics.end()) { return report_failure("load", *load_error); }
+        return report_failure("listen", *issue);
+    }
     auto created=WorkflowSession::create(registry);
     if(const auto* issue=std::get_if<Diagnostic>(&created))return report_failure("session",*issue);
     std::shared_ptr<WorkflowSession> session=std::get<std::unique_ptr<WorkflowSession>>(std::move(created));
@@ -467,13 +477,30 @@ int run_solution(const Arguments& args, const SolutionDocument& document, const 
         }
         inputs.push_back({entry.workflow, fixed_inputs(entry, flow->interface)});
     }
+    const RunTrigger trigger{TriggerKind::Manual, argument_value(SchemaIdFactory::parse<SchemaId>("visionpro.cli"))};
+    // Activation opens devices and emits solution_loaded. Validate every entry on an inert capture first.
+    // Unsupported documents are rejected directly by activate_solution before it installs any resources.
+    if (document.can_save()) {
+        const auto owner = IdFactory::generate<SolutionSessionId>();
+        if (const auto* failure = std::get_if<Diagnostic>(&owner)) { return report_failure("session", *failure); }
+        const auto version = std::get<ConfigSnapshotId>(RuntimeIdFactory::from_value<ConfigSnapshotId>(1));
+        if (auto failure = workflow::detail::preflight_solution_inputs(solution, registry.descriptors(),
+                {std::get<SolutionSessionId>(owner), version}, inputs, trigger)) {
+            if (failure->capture_failed) { return report_failure("load", failure->diagnostic); }
+            // Keep graph and other load errors ahead of run-request diagnostics.
+            const auto errors = document.diagnostics();
+            const auto issue = std::ranges::find(errors, Severity::Error, &Diagnostic::severity);
+            if (issue != errors.end()) { return report_failure("load", *issue); }
+            failure->diagnostic.location.solution = solution.id;
+            return report_failure("solution", failure->diagnostic);
+        }
+    }
     auto created = WorkflowSession::create(registry);
     if (const auto* failure = std::get_if<Diagnostic>(&created)) { return report_failure("session", *failure); }
     auto& session = *std::get<std::unique_ptr<WorkflowSession>>(created);
     auto activated = activate_solution(session, document);
     if (const auto* failure = std::get_if<Diagnostic>(&activated)) { return report_failure("load", *failure); }
-    const auto trigger = argument_value(SchemaIdFactory::parse<SchemaId>("visionpro.cli"));
-    auto result = session.run_solution(std::get<ConfigSnapshot>(activated), inputs, {TriggerKind::Manual, trigger});
+    auto result = session.run_solution(std::get<ConfigSnapshot>(activated), inputs, trigger);
     if (const auto* failure = std::get_if<Diagnostic>(&result)) { return report_failure("solution", *failure); }
     const auto& run = std::get<SolutionRunReport>(result);
     auto summary = summarize_solution(run, solution, document.diagnostics());

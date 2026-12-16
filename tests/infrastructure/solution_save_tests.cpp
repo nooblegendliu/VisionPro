@@ -1,4 +1,5 @@
 #include "../../source/infrastructure/solution_save.hpp"
+#include "image_source.hpp"
 #include "integer_branch.hpp"
 
 #include <visionpro/core/id_factory.hpp>
@@ -841,6 +842,8 @@ void reusable_packages()
     flow.containment = {{group, child}};
     const ClassPalette palette{{255, {128, 0, 255}}};
     draft.layouts = {{flow.id, {{child, 14, 25, palette}}}};
+    const IndexOutputReference own_byte{flow.id, child, port, {}};
+    draft.layouts.front().nodes.front().display.texts.push_back({key<SchemaId>("byte_label"), {}, "字节", 16, 4, 2, own_byte});
     const auto directory = fixture.scratch.path / "group-export";
     take(export_subgraph_package(directory, draft, flow.id, group, tools, &source));
     rejected(export_subgraph_package(directory, draft, flow.id, group, tools, &source), ErrorCode::SolutionAlreadyExists,
@@ -896,6 +899,11 @@ void reusable_packages()
         && instance.outputs.front().source.node == instance_child && instance.outputs.front().source.workflow == target
         && final.layouts.front().nodes.front().node == instance_child && final.layouts.front().nodes.front().class_palette == palette,
         "Public Schema/version, body, exported result and layout rebase on the new owning workflow.");
+    for (const auto& placement : final.layouts.front().nodes) {
+        const auto& text = placement.display.texts.at(0);
+        check(text.text_x_source == IndexOutputReference{target, placement.node, port, {}},
+            "Each imported Group rebases the display source to its own child and the host workflow.");
+    }
     const auto& bindings = find_node(imported_flow, instance_child)->bindings;
     const auto& outer = std::get<ScopedInputReference>(bindings[0].sources.front());
     const auto& nested = std::get<DynamicElementSelection>(outer.selector.front()).source;
@@ -965,6 +973,60 @@ void reusable_packages()
     }
     check(completed.progress.status == ExecutionStatus::Succeeded, "The imported Group still runs after moving the source and both packages.");
 }
+void embedded_image_sequence_integrity()
+{
+    ScratchDirectory scratch;
+    const auto images = scratch.path / "external";
+    const auto package = scratch.path / "source";
+    const auto tools = take(ToolRegistry::create(std::array{visionpro::tools::image_source_registration()}));
+    write(images / "A.pgm", "P2\n1 1\n255\n40\n");
+    write(images / "B.pgm", "P2\n1 1\n255\n41\n");
+    const auto frame = key<CoordinateSystemId>("images.pixels");
+    const std::vector<ResourcePath> members{{PathBase::Absolute, utf8(images / "A.pgm"), {}},
+        {PathBase::Absolute, utf8(images / "B.pgm"), {}}};
+    const ResourceDefinition sequence{id<ResourceId>(), "Images", ResourceKind::DirectorySequence,
+        ImageSequenceResource{members, SequenceSort::ExplicitOrder, SequenceAdvance::PerInvocation,
+            SequenceRepeat::Loop, SequenceMissing::Fail, SequenceTrigger::Manual, 0}};
+    const Node source{id<NodeId>(), "Source", ToolConfiguration{key<ToolTypeId>("visionpro.image.source"), 1},
+        {{key<ParameterId>("embed_images"), {ConfigValue::boolean(true)}},
+         {key<ParameterId>("frame_origin"), {take(ConfigValue::point2d({frame, MeasurementUnit::Pixel, 0, 0}))}}},
+        {{key<SchemaId>("sequence"), {sequence.id, sequence.kind, {}}}}};
+    const Workflow flow{id<WorkflowId>(), "Read", {key<SchemaId>("test.images"), 1}, {source}, {}, {}, {source.id}};
+    Solution model{id<SolutionId>(), "Images", solution_format_version, 1, {flow}, {sequence}};
+    model.coordinates = {{frame, CoordinateKind::Image, MeasurementUnit::Pixel, {0,0}, {1,0}, {0,-1}, Handedness::LeftHanded}};
+    take(write_new_solution(package, model));
+    const auto document = take(load_solution(package, tools));
+    auto edit = document.solution();
+    auto& current = std::get<ImageSequenceResource>(edit.resources.front().location);
+    current.initial_index = 1;
+    check(current.embedded_sha256.size() == 2 && current.embedded_sha256[0] != current.embedded_sha256[1],
+        "The package must retain a digest for each distinct image.");
+    const auto first = package / std::get<std::vector<ResourcePath>>(current.selection).front().path;
+    const auto before = read(package / "solution.json");
+    const auto pixels = read(first);
+    write(first, read(images / "B.pgm"));
+    rejected(read_file_bytes(first, current.embedded_sha256.front()), ErrorCode::ResourceVersionMismatch,
+        "Reading a modified image must reject the saved digest.");
+    rejected(save_solution(document, edit), ErrorCode::ResourceVersionMismatch,
+        "Changing the initial index must not re-sign a modified image.");
+    check(read(package / "solution.json") == before && read(first) == read(images / "B.pgm"),
+        "A rejected save must leave both the manifest and the user's file untouched.");
+    write(first, pixels);
+    take(save_solution(document, edit));
+    const auto reopened = take(load_solution(package, tools));
+    check(std::get<ImageSequenceResource>(reopened.solution().resources.front().location) == current,
+        "Reopening must retain the original paths, digests and edited start.");
+    const auto copy = scratch.path / "copy";
+    take(transfer_solution(copy, reopened.solution(), SolutionTransfer::SaveAs, &reopened));
+    const auto copied = take(load_solution(copy, tools));
+    const auto& saved = std::get<ImageSequenceResource>(copied.solution().resources.front().location);
+    check(saved.initial_index == 1 && saved.embedded_sha256 == current.embedded_sha256,
+        "Save As must retain the start and ordered digest set after relocating the files.");
+    for (std::size_t i = 0; i < saved.embedded_sha256.size(); ++i) {
+        take(read_file_bytes(copy / std::get<std::vector<ResourcePath>>(saved.selection)[i].path, saved.embedded_sha256[i]));
+    }
+}
+
 void named_branch_packages()
 {
     namespace branch = visionpro::tools::integer_branch;
@@ -1063,6 +1125,7 @@ int main(int argc, char** argv)
         else if (group == "subgraph") { reusable_packages(); reusable_result_variable_mappings(); }
         else if (group == "branch-subgraph") { named_branch_packages(); }
         else if (group == "transfer") {
+            embedded_image_sequence_integrity();
             transfer_packages();
             transfer_failures_and_explicit_copy();
         } else { throw std::runtime_error("Expected failures, conflict, cleanup, external-failures, external-conflict or transfer."); }

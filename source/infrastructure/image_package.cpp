@@ -180,6 +180,58 @@ struct PackageReader {
         return data;
     }
 };
+
+// Every path is registered only after exclusive creation. A successful rename
+// transfers that entry from its temporary name to its final name.
+struct Extraction {
+    fs::path directory;
+    std::vector<fs::path> owned;
+    bool created_directory{};
+    bool committed{};
+    ~Extraction()
+    {
+        if (committed) { return; }
+        for (const auto& path : owned) { DeleteFileW(path.c_str()); }
+        if (created_directory) { RemoveDirectoryW(directory.c_str()); }
+    }
+};
+
+ArchiveCheck extract_package(const fs::path& file, bool same_name_folder, std::vector<fs::path>& files)
+{
+    try {
+        PackageReader reader(file);
+        Extraction pending;
+        pending.directory = same_name_folder ? file.parent_path() / file.stem() : file.parent_path();
+        const auto& dir = pending.directory;
+        if (same_name_folder) {
+            pending.created_directory = fs::create_directory(dir);
+            if ((GetFileAttributesW(dir.c_str()) & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+                !fs::equivalent(fs::canonical(dir).parent_path(), fs::canonical(file.parent_path()))) {
+                return issue("Invalid extraction destination.");
+            }
+        }
+
+        pending.owned.reserve(reader.entries.size());
+        for (std::size_t i = 0; i < reader.entries.size(); ++i) {
+            const auto data = reader.read(i);
+            auto temp = dir / (".visionpro-stage-" + uuid());
+            auto written = detail::write_staged_file(temp, std::as_bytes(std::span(data)));
+            if (std::holds_alternative<core::Diagnostic>(written)) { return written; }
+            pending.owned.push_back(std::move(temp));
+        }
+        for (std::size_t i = 0; i < reader.entries.size(); ++i) {
+            auto target = unique_path(dir / path_from(reader.entries[i].info.name));
+            auto published = detail::publish_file(pending.owned[i], target, false);
+            if (std::holds_alternative<core::Diagnostic>(published)) { return published; }
+            pending.owned[i] = std::move(target);
+            files.push_back(detail::windows_display_path(pending.owned[i]));
+        }
+        pending.committed = true;
+        return std::monostate{};
+    } catch (const std::exception& e) {
+        return issue(e.what());
+    }
+}
 } // namespace
 ArchiveCheck write_package(const fs::path& target, std::span<const PackageImage> images)
 {
@@ -279,22 +331,16 @@ core::Result<std::vector<fs::path>> extract_image_packages(const fs::path& sourc
         if (packages.empty()) {
             return issue("No .dat image packages found.");
         }
-        for (const auto& file : packages) {
-            PackageReader reader(file);
-            const auto dir = same_name_folder ? file.parent_path() / file.stem() : file.parent_path();
-            fs::create_directories(dir);
-            if (same_name_folder && ((GetFileAttributesW(dir.c_str()) & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
-                !fs::equivalent(fs::canonical(dir).parent_path(), fs::canonical(file.parent_path())))) {
-                return issue("Invalid extraction destination.");
-            }
-            for (std::size_t i = 0; i < reader.entries.size(); ++i) {
-                auto data = reader.read(i);
-                auto target = unique_path(dir / path_from(reader.entries[i].info.name));
-                auto written = atomic_file(target, std::as_bytes(std::span(data)));
-                if (auto* d = std::get_if<core::Diagnostic>(&written)) {
-                    return *d;
+        for (std::size_t i = 0; i < packages.size(); ++i) {
+            auto result = extract_package(packages[i], same_name_folder, files);
+            if (auto* failure = std::get_if<core::Diagnostic>(&result)) {
+                std::string message = "Failed package: " + utf8(packages[i].filename()) + ". " + failure->message;
+                if (packages.size() > 1) {
+                    message += " Completed packages (" + std::to_string(i) + "):";
+                    for (std::size_t j = 0; j < i; ++j) { message += " " + utf8(packages[j].filename()); }
                 }
-                files.push_back(detail::windows_display_path(target));
+                failure->message = std::move(message);
+                return std::move(*failure);
             }
         }
         return files;

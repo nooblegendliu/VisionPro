@@ -7,7 +7,6 @@
 
 #include <QGraphicsView>
 #include <QImage>
-#include <QPolygonF>
 
 #include <array>
 #include <cstdint>
@@ -43,14 +42,16 @@ class ImageView final : public QGraphicsView {
 
 public:
     enum class DrawingMode { Off, Rectangle, Vertex };
+    enum class BlobMarker { Bounds, Centroids };
     explicit ImageView(QWidget* parent = nullptr);
 
     [[nodiscard]] core::Result<std::monostate> set_image(const core::ImageHandle& image, bool same_source = false);
     [[nodiscard]] core::Result<std::monostate> set_overlays(
         const std::optional<core::RegionDefinition>& effective_region,
         const std::optional<core::RasterMask>& member_mask,
-        std::span<const BlobAnnotation> blobs = {}, bool append = false,
-        bool bounds = true, bool centers = true, const core::DisplayItemStyle& style = {}, bool ok = true);
+        bool append = false, const core::DisplayItemStyle& style = {}, bool ok = true);
+    [[nodiscard]] core::Result<std::monostate> append_blob_annotations(
+        std::span<const BlobAnnotation> blobs, BlobMarker marker, const core::DisplayItemStyle& style, bool ok);
     [[nodiscard]] core::Result<std::monostate> append_geometry(const core::DataValue& value, const core::DisplayItemStyle& style, bool ok);
     void set_roi_visible(bool visible);
     BlobGraphics& blob_graphics() { return blob_graphics_; }
@@ -58,10 +59,10 @@ public:
         const core::DisplayItemStyle& style);
     void clear_blob_layers();
     core::Result<std::monostate> set_shields(std::span<const core::RegionSource> shields);
-    [[nodiscard]] core::Result<std::monostate> set_threshold_display(const workflow::ThresholdDisplay& display, bool ok,
+    [[nodiscard]] core::Result<std::monostate> set_region_display(const module_display::RegionOverlay& display, bool ok,
         std::optional<QPointF> caption_position = {});
-    void set_condition_display(const workflow::ConditionDisplay& display, std::optional<bool> ok, const QString& text = {}, QPointF position = {});
-    void append_text(const QString& text, const workflow::ConditionDisplay& display, bool ok, QPointF position);
+    void set_text_display(const workflow::TextDisplayItem* display, std::optional<bool> ok, const QString& text = {}, QPointF position = {});
+    void append_text(const QString& text, const workflow::TextDisplayItem& display, bool ok, QPointF position);
     void clear_image(bool retain_view = false);
     void clear_overlays();
     void fit_image();
@@ -69,7 +70,6 @@ public:
     void actual_size();
     void set_drawing_mode(DrawingMode mode);
     void set_editable_rectangle(std::optional<core::RotatedRect> rectangle);
-    void set_rectangle_drawing(bool enabled) { set_drawing_mode(enabled ? DrawingMode::Rectangle : DrawingMode::Off); }
 
     // Scene coordinates coincide with local Pixel coordinates. Integer positions are pixel centers.
     [[nodiscard]] std::optional<QPointF> image_coordinates(const QPoint& viewport_position) const;
@@ -110,7 +110,7 @@ private:
     void update_pixel(const QPoint& viewport_position);
     [[nodiscard]] std::optional<ImagePixel> read_pixel(const QPoint& local) const;
     void describe_pixel(const std::optional<ImagePixel>& pixel);
-    void style_condition_caption(QGraphicsSimpleTextItem& label, const workflow::ConditionDisplay& display, bool ok,
+    void style_caption(QGraphicsSimpleTextItem& label, const workflow::TextDisplayItem& display, bool ok,
         const QString& text, QPointF position);
     void zoom_at(double scale, const QPoint& viewport_position);
     void finish_gesture();
@@ -131,16 +131,14 @@ private:
     QGraphicsRectItem* own_blobs_;
     QGraphicsPathItem* inclusion_item_;
     QGraphicsPathItem* exclusions_item_;
-    QGraphicsPathItem* blob_bounds_item_;
     QGraphicsRectItem* drawing_item_;
     QGraphicsSimpleTextItem* caption_item_;
-    QGraphicsSimpleTextItem* condition_caption_{};
+    QGraphicsSimpleTextItem* text_caption_{};
     std::vector<QGraphicsSimpleTextItem*> extra_captions_;
     std::optional<core::RasterMask> displayed_mask_;
-    workflow::ThresholdDisplay display_;
+    module_display::RegionOverlay display_{module_display::region_overlay()};
     bool roi_visible_{true};
     bool display_ok_{true};
-    QPolygonF blob_centroids_;
     BlobGraphics blob_graphics_;
     std::vector<BlobGraphics> extra_blobs_;
     bool fit_on_resize_{true};

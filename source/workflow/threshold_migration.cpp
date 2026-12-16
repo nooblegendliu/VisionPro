@@ -51,7 +51,6 @@ bool uses_image_roi(const Node& node)
     return choice("method") != "Legacy" && choice("roi_mode") == "Image";
 }
 
-namespace {
 Result<std::monostate> project_image_roi(Node& node)
 {
     if (!uses_image_roi(node)) { return std::monostate{}; }
@@ -96,6 +95,7 @@ Result<std::monostate> project_image_roi(Node& node)
     return std::monostate{};
 }
 
+namespace {
 std::optional<Diagnostic> incompatible_binding(const Node& node)
 {
     const auto& tool = std::get<ToolConfiguration>(node.configuration);

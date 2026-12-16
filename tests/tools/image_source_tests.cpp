@@ -4,6 +4,7 @@
 #include <visionpro/core/schema_id_factory.hpp>
 #include <visionpro/core/shared_data.hpp>
 #include <visionpro/infrastructure/camera.hpp>
+#include <visionpro/infrastructure/device_migration.hpp>
 #include <visionpro/infrastructure/file_resources.hpp>
 #include <visionpro/infrastructure/solution_file.hpp>
 #include <visionpro/workflow/workflow_session.hpp>
@@ -390,14 +391,20 @@ void camera() {
     check(unsupported && unsupported->code == ErrorCode::MissingCapability, "Unverified hardware strobe mappings report the missing capability");
     f.select("source_type","Camera"); f.coordinate("frame_origin", f.raw);
     const auto device = fresh<ResourceId>();
-    f.select("mode", "Hardware");
-    f.set("timeout_ms", ConfigValue::integer(10));
     simulated_camera()->set_periodic_hardware_pulses(false);
     f.resources.push_back({device,"Simulated camera",ResourceKind::Device,
         DeviceResource{key<SchemaId>("visionpro.camera.simulated"),
             take(camera_device_config("SIM-001", 2, CameraAcquisitionSettings{CameraMode::Software, 1200ms}))}});
     f.node.resources.push_back({key<SchemaId>("camera"),{device,ResourceKind::Device,{}}});
     f.set("control_exposure", ConfigValue::boolean(true)); f.set("exposure_us", take(ConfigValue::real(2000)));
+    // Conflicting legacy values require an explicit device migration before activation.
+    auto legacy = f;
+    legacy.select("mode", "Hardware");
+    legacy.set("timeout_ms", ConfigValue::integer(10));
+    legacy.flow.nodes.push_back(legacy.node);
+    const auto conflict = validate_device_design({fresh<SolutionId>(), "Legacy camera", 1, 1, {legacy.flow}, legacy.resources});
+    const auto* issue = std::get_if<Diagnostic>(&conflict);
+    check(issue && issue->code == ErrorCode::InvalidResource, "Conflicting legacy camera settings must block activation");
     const auto before = simulated_camera()->connection_counts();
     auto session = f.activate();
     const auto capture = f.run(*session);
@@ -487,6 +494,56 @@ struct Files {
         return path;
     }
 };
+void sparse_sequence() {
+    Files files;
+    const auto path = [](const fs::path& file) {
+        const auto name = file.generic_u8string();
+        return ResourcePath{PathBase::Absolute, {name.begin(), name.end()}, {}};
+    };
+    const auto bmp = path(files.write("B.bmp", visionpro::test_fixtures::bmp));
+    const auto png = path(files.write("D.png", visionpro::test_fixtures::png));
+    const std::vector<ResourcePath> paths{path(files.directory/"A.bmp"), bmp, path(files.directory/"C.bmp"), png, bmp};
+    const auto id = fresh<ResourceId>();
+    Fixture f;
+    f.coordinate("frame_origin", f.raw);
+    f.select("decode_mode", "Native8");
+    f.set("cache_size", ConfigValue::integer(3));
+    f.set("selected_only", ConfigValue::boolean(true));
+    f.set("selected_indices", take(ConfigValue::list(DataType::integer(), {ConfigValue::integer(0),
+        ConfigValue::integer(1), ConfigValue::integer(3), ConfigValue::integer(4)})));
+    std::vector<ConfigValue> names;
+    for (const auto* name : {"A", "B", "C", "D", "second-B"}) { names.push_back(take(ConfigValue::string(name))); }
+    f.set("source_names", take(ConfigValue::list(DataType::string(), names)));
+    f.resources.push_back({id, "Sparse", ResourceKind::DirectorySequence, ImageSequenceResource{paths,
+        SequenceSort::ExplicitOrder, SequenceAdvance::PerInvocation, SequenceRepeat::Loop, SequenceMissing::Skip,
+        SequenceTrigger::Manual, 0}});
+    f.node.resources.push_back({key<SchemaId>("sequence"), {id, ResourceKind::DirectorySequence, {}}});
+    auto session = f.activate();
+    const auto verify = [&](const ResourcePath& file, std::string_view alias, std::byte pixel, bool last) {
+        const auto frame = f.run(*session);
+        check(*output(frame, "file_name").as_string() == alias, "Original name must follow the selected occurrence");
+        const auto native_path = [](const std::string& value) { return fs::path(std::u8string(value.begin(), value.end())); };
+        const auto actual = native_path(*output(frame, "file_path").as_string());
+        const auto expected = native_path(file.path);
+        check(actual.filename() == expected.filename() && fs::equivalent(actual, expected),
+            "Missing files must not shift the selected path");
+        check(output(frame, "image").as_image()->image.copy_pixels().front() == pixel, "Expected the selected file's first native pixel");
+        check((frame.data().flow == InvocationFlow::EndContinuous) == last, "Only the last selected image ends the sequence");
+    };
+    verify(bmp, "B", std::byte{255}, false);
+    // The next invocation rebuilds the lease. Restoring an earlier entry
+    // must not change which occurrence was prefetched or repeat B.
+    const auto restored = path(files.write("A.bmp", visionpro::test_fixtures::bmp));
+    verify(png, "D", std::byte{0}, false);
+    verify(bmp, "second-B", std::byte{255}, true);
+    verify(restored, "A", std::byte{255}, false);
+    verify(bmp, "B", std::byte{255}, false);
+    fs::remove(files.directory / "A.bmp");
+    verify(png, "D", std::byte{0}, false);
+    verify(bmp, "second-B", std::byte{255}, true);
+    files.write("A.bmp", visionpro::test_fixtures::bmp);
+    verify(restored, "A", std::byte{255}, false);
+}
 void sequence() {
     Files files;
     Fixture f;
@@ -514,8 +571,22 @@ void sequence() {
     legacy.coordinate("frame_origin", legacy.raw); legacy.select("decode_mode","Native8");
     legacy.resources = f.resources;
     legacy.node.resources = f.node.resources;
+    const auto original_names = take(ConfigValue::list(DataType::string(),
+        {take(ConfigValue::string("original.bmp")), take(ConfigValue::string("original.png"))}));
+    legacy.set("source_names", original_names);
     auto native_session = legacy.activate();
     const auto native = legacy.run(*native_session);
+    check(*output(native, "file_name").as_string() == "original.bmp", "An imported sequence preserves the original filename");
+    Fixture subscribed;
+    subscribed.coordinate("frame_origin", subscribed.raw);
+    subscribed.set("source_names", original_names);
+    subscribed.set("subscribe_folder", ConfigValue::boolean(true));
+    subscribed.set("folder_path", take(ConfigValue::string(to_path(files.directory).path)));
+    auto folder_session = subscribed.activate();
+    const auto current = subscribed.run(*folder_session);
+    check(*output(current, "file_name").as_string() == "a.bmp"
+        && *output(current, "file_path").as_string() == paths.front().path,
+        "Subscribed files report their actual names and paths even with a saved local list");
     const auto& pixels = output(native,"image").as_image()->image;
     check(pixels.format().order == ChannelOrder::BGR && pixels.copy_pixels().front() == std::byte{255}
         && *output(native,"pixel_format").as_int64() == 35127317, "Legacy Native8 retains the decoder's BGR byte order");
@@ -546,6 +617,7 @@ int main() {
         sdk(); camera(); sdk_order(); result_variables(); group_result_variables();
 #ifdef VISIONPRO_WITH_OPENCV
         sequence();
+        sparse_sequence();
 #endif
         return 0;
     } catch (const std::exception& failure) { std::cerr << failure.what() << '\n'; return 1; }

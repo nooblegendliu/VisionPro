@@ -6,6 +6,7 @@
 #include <visionpro/core/schema_id_factory.hpp>
 #include <visionpro/infrastructure/file_resources.hpp>
 #include <visionpro/workflow/threshold_migration.hpp>
+#include <visionpro/workflow/validation.hpp>
 #include <visionpro/workflow/workflow_engine.hpp>
 
 #include <algorithm>
@@ -543,6 +544,18 @@ void dynamic_mask(const Fixture& fixture)
         && !produced(result, "shield_string").as_string()->empty(), "Image ROI keeps shield geometry and has no synthetic detection box.");
     auto stale = roi;
     stale.source = InheritedRegion{id<WorkflowId>(), id<NodeId>('9'), key<OutputId>("effective_roi"), camera(), pixels};
+    const auto roi_id = key<ParameterId>("roi");
+    Node draft{id<NodeId>(), "Image ROI", ToolConfiguration{fixture.type, threshold_config_version},
+        {fixture.choice("roi_mode", "Image"), {roi_id, {take(ConfigValue::region2d(stale))}}}};
+    auto partial = fixture.solution(input, {draft});
+    auto& flow = partial.workflows.front();
+    auto& edited = flow.nodes.front();
+    take(validate_edited_binding(partial, flow, edited, roi_id, fixture.registry.descriptors()));
+    check(std::get<ConfigValue>(edited.bindings.back().sources.front()).as_region2d() != nullptr,
+        "Checking shields preserves the draft's unwrapped geometric ROI.");
+    edited.bindings.front() = fixture.choice("roi_mode", "Geometry");
+    check(std::holds_alternative<Diagnostic>(validate_edited_binding(partial, flow, edited, roi_id, fixture.registry.descriptors())),
+        "Switching back to geometry must check the original inherited source.");
     const auto missing_primary = binarize(fixture, input, stale, "Hard", settings, &mask);
     expect_pixels(produced(missing_primary, "binary").as_image()->image, output);
     check(std::holds_alternative<InheritedRegion>(stale.source),

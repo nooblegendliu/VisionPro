@@ -5,6 +5,7 @@
 #include "image_source_fields.hpp"
 #include "image_source_strip.hpp"
 #include "module_history_panel.hpp"
+#include "module_display.hpp"
 #include "run_controller.hpp"
 #include "run_image.hpp"
 #include "production_tool_catalog.hpp"
@@ -25,7 +26,9 @@
 #include <QDialogButtonBox>
 #include <QPushButton>
 #include <QDockWidget>
+#include <QFile>
 #include <QFileDialog>
+#include <QFileInfo>
 #include <QDir>
 #include <QGraphicsSimpleTextItem>
 #include <QLabel>
@@ -36,6 +39,8 @@
 #include <QScopeGuard>
 #include <QScreen>
 #include <QSettings>
+#include <QSignalSpy>
+#include <QStatusBar>
 #include <QSplitter>
 #include <QTabBar>
 #include <QTableView>
@@ -50,6 +55,7 @@
 #include <cmath>
 #include <filesystem>
 #include <iterator>
+#include <ranges>
 #include <stdexcept>
 
 namespace visionpro::ui {
@@ -214,19 +220,44 @@ void NodeUiTests::remembers_and_resets_workspace_layout()
     QSize stored_size;
     {
         EditorWindow first(sample.solution(), registry, nullptr, &settings);
-        stored_size = QSize(1280, 720).boundedTo(first.screen()->availableGeometry().size() - QSize(16, 48));
-        first.resize(stored_size);
+        const auto requested = QSize(1280, 720).boundedTo(first.screen()->availableGeometry().size() - QSize(16, 48));
+        first.resize(requested);
         first.show();
         QVERIFY(QTest::qWaitForWindowExposed(&first));
         auto* splitter = control<QSplitter>(first, "workspaceSplitter");
         const int rail_width = splitter->sizes().front();
+        auto* rail = control<QWidget>(first, "toolCategoryRail");
+        QStringList categories;
+        QToolButton* communication = nullptr;
+        for (auto* button : rail->findChildren<QToolButton*>()) {
+            if (!button->isCheckable()) { continue; }
+            QVERIFY(button->isVisible() && !button->icon().isNull());
+            categories << button->text();
+            if (button->text() == QStringLiteral("通信")) { communication = button; }
+        }
+        QCOMPARE(categories, QStringList({"图像采集", "定位", "图像处理", "逻辑工具", "通信"}));
+        QVERIFY(communication);
+        communication->click();
+        QStringList visible_tools;
+        for (auto* button : control<QWidget>(first, "toolDrawer")->findChildren<QToolButton*>()) {
+            if (button->isVisible() && button->property("toolType").isValid()) {
+                visible_tools << button->property("toolType").toString();
+            }
+        }
+        QCOMPARE(visible_tools, QStringList({"visionpro.communication.send_data"}));
+        communication->click();
         control<QToolButton>(first, "searchToolbox")->click();
         QCOMPARE(splitter->sizes().front(), rail_width);
+        const auto collapsed_minimum = first.minimumWidth();
         control<QToolButton>(first, "pinToolDrawer")->click();
+        QTRY_VERIFY(first.minimumWidth() > collapsed_minimum);
         QVERIFY(splitter->sizes().front() > rail_width);
         splitter->setSizes({320, 470, 480});
         pinned_width = splitter->sizes().front();
         control<QAction>(first, "showResultPanel")->setChecked(false);
+        // At high DPI the available desktop can be narrower than the pinned layout.
+        stored_size = requested.expandedTo(first.minimumSize());
+        QCOMPARE(first.size(), stored_size);
         QVERIFY(first.close());
     }
     QCOMPARE(settings.value("workspace/layout/version").toInt(), 1);
@@ -299,7 +330,8 @@ void NodeUiTests::blob_analysis_workspace_layout()
         QVERIFY(advanced->isChecked());
         QVERIFY(!advanced->visibleRegion().isEmpty());
         auto* ok = dialog->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Close);
-        QVERIFY(ok && ok->text() == QStringLiteral("确定") && !ok->visibleRegion().isEmpty());
+        QTRY_VERIFY(control<QWidget>(*dialog, "modulePreview")->isVisible());
+        QVERIFY(ok && ok->text() == QStringLiteral("关闭") && !ok->visibleRegion().isEmpty());
         ok->setFocus();
         QTest::keyClick(ok, Qt::Key_Space);
         QTRY_VERIFY(!visible_properties(window));
@@ -393,9 +425,10 @@ void NodeUiTests::condition_detection_history_and_overlay()
     (*text_layer)->setChecked(true);
     QVERIFY(find_caption(*compare_image, QStringLiteral("结果：OK")));
     comparison->setChecked(false);
-    QVERIFY(scene.edit_condition_display(flow.id, node->id, [](ConditionDisplay& style) {
-        style.prefix = "检测 ";
-        style.text.style.ng_color = "#C03365";
+    QVERIFY(scene.edit_module_display(flow.id, node->id, [](ModuleDisplayConfig& display) {
+        auto& style = module_display::edit_text(display, module_display::condition_text);
+        style.caption = "检测 ";
+        style.layer.style.ng_color = "#C03365";
         style.font_size = 23;
         style.text_x = 7;
         style.text_y = 9;
@@ -637,7 +670,448 @@ void NodeUiTests::binarization_shield_vertices_display_and_export_coordinates()
     QCOMPARE(vertex->child(0)->text(2).toDouble(), 6.5);
     QCOMPARE(vertex->child(1)->text(0), QStringLiteral("多边形点Y"));
     QCOMPARE(vertex->child(1)->text(2).toDouble(), 2.25);
+
+    // Keep the properties window on the threshold while browsing a different canvas node.
+    control<QAction>(window, "showProperties")->trigger();
+    auto* dialog = visible_properties(window);
+    QVERIFY(dialog);
+    auto* preview = control<ImagePanel>(*dialog, "modulePreviewImage");
+    QTRY_VERIFY(preview->frame());
+    const auto original_width = preview->frame()->width();
+    const auto first = controller->runs().front();
+    auto* history = window.findChild<ModuleHistoryPanel*>();
+    history->browse_run(first);
+    QVERIFY(scene.reveal_node(flow.nodes.front().id));
+    const auto path_to_image = scratch.filePath("debug.png");
+    QImage debug_image(310, 170, QImage::Format_Grayscale8);
+    debug_image.fill(Qt::white);
+    QVERIFY(debug_image.save(path_to_image));
+    bool supplied = false;
+    bool requested_mask = false;
+    QTimer interaction;
+    interaction.setSingleShot(true);
+    connect(&interaction, &QTimer::timeout, dialog, [&] {
+        auto* inputs = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+        if (!inputs) { return; }
+        requested_mask = inputs->findChild<QLineEdit*>("runInputFile.mask_source") != nullptr;
+        auto* file = inputs->findChild<QLineEdit*>("runInputFile.image");
+        if (!file || requested_mask) { inputs->reject(); return; }
+        file->setText(path_to_image);
+        inputs->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Ok)->click();
+        supplied = inputs->result() == QDialog::Accepted;
+        if (!supplied) { inputs->reject(); }
+    });
+    interaction.start(0);
+    control<QPushButton>(*dialog, "debugConfiguredNode")->click();
+    QVERIFY(!requested_mask);
+    QVERIFY(supplied);
+    QTRY_VERIFY_WITH_TIMEOUT(controller->can_start() && controller->runs().size() == 2, 10000);
+    const auto debug = controller->runs().back();
+    QCOMPARE(take(debug.inspect()).status, ExecutionStatus::Succeeded);
+    QVERIFY(!history->following_latest() && history->selected_run()->identity() == first.identity());
+    QVERIFY(preview->frame() && preview->frame()->width() == original_width);
+    auto* status = control<QLabel>(*dialog, "configuredRunStatus");
+    QVERIFY(status->text().contains(QStringLiteral("第 %1 轮").arg(first.identity().run.value())));
+    control<QCheckBox>(window, "followLatest")->setChecked(true);
+    QTRY_VERIFY(preview->frame() && preview->frame()->width() == 310);
+    QVERIFY(control<QLabel>(*dialog, "blobInputFormat")->text().contains(QStringLiteral("310 × 170")));
+    QVERIFY(status->text().contains(QStringLiteral("第 %1 轮").arg(debug.identity().run.value())));
+    QCOMPARE(history->selected_run()->identity(), first.identity());
+    QVERIFY(scene.reveal_node(node->id));
+    QTRY_VERIFY(history->selected_run() && history->selected_run()->identity() == debug.identity());
+    QVERIFY(history->selected_invocation() && history->selected_invocation()->node == node->id);
+    const auto current = take(debug.lookup(*history->selected_invocation()));
+    QVERIFY(current);
+    const auto thumbnail = take(workspace_thumbnail(debug,
+        {current->data().identity, {}, QStringLiteral("实际输入"), false}, window.draft()));
+    QCOMPARE(thumbnail.size(), debug_image.size().scaled({80, 48}, Qt::KeepAspectRatio));
+    QCOMPARE(thumbnail.pixelColor(0, 0), QColor(Qt::white));
+    history->browse_run(first);
+    QTRY_VERIFY(preview->frame() && preview->frame()->width() == original_width);
+    QVERIFY(!control<QLabel>(*dialog, "blobInputFormat")->text().contains(QStringLiteral("310 × 170")));
 }
+
+namespace {
+struct SequenceEditor {
+    QTemporaryDir pictures;
+    QTemporaryDir package;
+    QStringList paths;
+    EditorWindow window{Solution{fixture_id<SolutionId>("6172"), "图像清单", infrastructure::solution_format_version, 1,
+        {{inspection_id, "取像流程", {source_key<SchemaId>("test.image.source"), 1}}}}, take(app::make_production_tool_registry())};
+    ImageSourceStrip* strip = control<ImageSourceStrip>(window, "imageSourceStrip");
+    QListWidget* rows = control<QListWidget>(*strip, "imageSourceThumbnails");
+
+    ControlScene& scene() { return dynamic_cast<ControlScene&>(*control<QGraphicsView>(window, "workflowCanvas")->scene()); }
+    const Node& source() const { return window.draft().workflows.front().nodes.front(); }
+    const ImageSequenceResource& sequence(std::size_t flow = 0) const {
+        const auto& resources = window.draft().resources;
+        const auto& node = window.draft().workflows.at(flow).nodes.at(0);
+        const auto it = std::ranges::find(resources, node.resources.at(0).resource.id, &ResourceDefinition::id);
+        if (it == resources.end()) { throw std::runtime_error("Missing sequence resource"); }
+        return std::get<ImageSequenceResource>(it->location);
+    }
+    void command(const QString& label) {
+        for (auto* action : strip->findChildren<QAction*>()) {
+            if (action->text() == label && action->isEnabled()) { action->trigger(); return; }
+        }
+        throw std::runtime_error(label.toStdString());
+    }
+    void preview(int row) {
+        rows->setCurrentRow(row);
+        emit rows->itemClicked(rows->item(row));
+    }
+    SequenceEditor() {
+        window.show();
+        if (!pictures.isValid() || !package.isValid() ||
+            !scene().add_tool(source_key<ToolTypeId>("visionpro.image.source"), QPointF(100, 90))) {
+            throw std::runtime_error("Could not prepare the image source");
+        }
+        for (int i = 0; i < 3; ++i) {
+            QImage image(9 + i, 6, QImage::Format_Grayscale8);
+            image.fill(QColor(40 + i, 40 + i, 40 + i));
+            paths << pictures.filePath(QStringLiteral("sample-%1.png").arg(i));
+            if (!image.save(paths.back())) { throw std::runtime_error("Could not write a sample image"); }
+        }
+        strip->add_files(paths);
+    }
+};
+} // namespace
+
+void NodeUiTests::image_source_sequence_edits() try
+{
+    SequenceEditor editor;
+    QTRY_COMPARE(editor.rows->count(), 3);
+    QVERIFY(editor.scene().edit_draft("清单策略", [](Solution& draft) -> Result<std::monostate> {
+        auto& sequence = std::get<ImageSequenceResource>(draft.resources.front().location);
+        sequence.advance = SequenceAdvance::ExplicitCommand;
+        sequence.repeat = SequenceRepeat::Stop;
+        sequence.missing = SequenceMissing::Skip;
+        sequence.trigger = SequenceTrigger::External;
+        return std::monostate{};
+    }));
+    editor.rows->item(1)->setCheckState(Qt::Unchecked);
+    editor.rows->setCurrentRow(1);
+    editor.strip->add_files({editor.paths.front()});
+    QTRY_COMPARE(editor.rows->count(), 4);
+    QCOMPARE(editor.sequence().initial_index, 0u);
+    QCOMPARE(editor.sequence().advance, SequenceAdvance::ExplicitCommand);
+    QCOMPARE(editor.sequence().repeat, SequenceRepeat::Stop);
+    QCOMPARE(editor.sequence().missing, SequenceMissing::Skip);
+    QCOMPARE(editor.sequence().trigger, SequenceTrigger::External);
+    editor.rows->setCurrentRow(2);
+    editor.command(QStringLiteral("从当前图像开始运行"));
+    QCOMPARE(editor.sequence().initial_index, 2u);
+    editor.rows->setCurrentRow(0);
+    editor.command(QStringLiteral("移除当前项"));
+    QTRY_COMPARE(editor.rows->count(), 3);
+    QCOMPARE(editor.sequence().initial_index, 1u);
+    QCOMPARE(editor.rows->item(0)->checkState(), Qt::Unchecked);
+    QCOMPARE(editor.rows->item(1)->checkState(), Qt::Checked);
+    editor.rows->setCurrentRow(1);
+    editor.command(QStringLiteral("移除当前项"));
+    QTRY_COMPARE(editor.rows->count(), 2);
+    QCOMPARE(editor.sequence().initial_index, 1u);
+    QCOMPARE(editor.rows->item(1)->text(), QStringLiteral("sample-0.png"));
+    editor.rows->setCurrentRow(1);
+    editor.command(QStringLiteral("移除当前项"));
+    QTRY_COMPARE(editor.rows->count(), 1);
+    QCOMPARE(editor.sequence().initial_index, 0u);
+    editor.command(QStringLiteral("清空图像清单"));
+    QTRY_VERIFY(editor.source().resources.empty());
+    QVERIFY(editor.window.draft().resources.empty());
+    control<QAction>(editor.window, "undoDraft")->trigger();
+    QTRY_COMPARE(editor.rows->count(), 1);
+    QCOMPARE(editor.sequence().missing, SequenceMissing::Skip);
+    for (const auto& path : editor.paths) { QVERIFY(QFileInfo::exists(path)); }
+    control<QAction>(editor.window, "redoDraft")->trigger();
+    QTRY_COMPARE(editor.rows->count(), 0);
+    editor.strip->add_files(editor.paths);
+    QTRY_COMPARE(editor.rows->count(), 3);
+    const auto root = fs::path(editor.package.path().toStdU16String());
+    take(infrastructure::write_new_solution(root, editor.window.draft()));
+    const auto saved = take(infrastructure::load_solution(root, take(app::make_production_tool_registry())));
+    QCOMPARE(saved.solution().resources.size(), 1u);
+
+    const auto shared_id = editor.source().resources.front().resource.id;
+    const auto before = editor.sequence();
+    QVERIFY(editor.scene().edit_draft("输入默认值引用清单", [](Solution& draft) -> Result<std::monostate> {
+        auto& flow = draft.workflows.front();
+        const auto ref = take(ConfigValue::resource_reference(flow.nodes.front().resources.front().resource));
+        const auto list = take(ConfigValue::list(DataType::resource_reference(), {ref}));
+        flow.interface.inputs.push_back({source_key<InputId>("series"), "清单", list.type(), false, list});
+        return std::monostate{};
+    }));
+    editor.command(QStringLiteral("清空图像清单"));
+    QTRY_COMPARE(editor.rows->count(), 0);
+    QCOMPARE(editor.window.draft().resources.size(), 1u);
+    QCOMPARE(editor.window.draft().resources.front().id, shared_id);
+    editor.scene().undoStack().undo();
+    editor.scene().undoStack().undo();
+    QTRY_COMPARE(editor.rows->count(), 3);
+    QVERIFY(editor.scene().edit_draft("共享图像清单", [](Solution& draft) -> Result<std::monostate> {
+        auto& flow = draft.workflows.front();
+        auto other = flow.nodes.front();
+        other.id = fixture_id<NodeId>("7824");
+        other.name = "另一图像源";
+        flow.nodes.push_back(std::move(other));
+        return std::monostate{};
+    }));
+    QVERIFY(editor.scene().reveal_node(editor.source().id));
+    editor.rows->setCurrentRow(2);
+    editor.command(QStringLiteral("从当前图像开始运行"));
+    QCOMPARE(editor.sequence().initial_index, 2u);
+    QVERIFY(editor.source().resources.front().resource.id != shared_id);
+    editor.command(QStringLiteral("清空图像清单"));
+    QTRY_COMPARE(editor.rows->count(), 0);
+    QCOMPARE(editor.window.draft().resources.size(), 1u);
+    QCOMPARE(editor.window.draft().workflows.front().nodes.back().resources.front().resource.id, shared_id);
+    QVERIFY(std::get<ImageSequenceResource>(editor.window.draft().resources.front().location) == before);
+
+    editor.window.open_document(root);
+    QTRY_VERIFY(!editor.window.file_busy());
+    const auto node = editor.source().id;
+    QVERIFY(editor.scene().reveal_node(node));
+    QVERIFY(editor.scene().edit_draft("方案存图", [](Solution& draft) -> Result<std::monostate> {
+        set_source_value(draft.workflows.front().nodes.front(), "embed_images", ConfigValue::boolean(true));
+        return std::monostate{};
+    }));
+    editor.window.save_document();
+    QTRY_VERIFY(!editor.window.file_busy());
+    const auto reopened = take(infrastructure::load_solution(root, take(app::make_production_tool_registry())));
+    const auto& embedded = std::get<ImageSequenceResource>(reopened.solution().resources.front().location);
+    QCOMPARE(embedded.embedded_sha256.size(), 3u);
+    QVERIFY(editor.sequence() == embedded);
+    control<QAction>(editor.window, "undoDraft")->trigger();
+    QTRY_VERIFY(editor.sequence().embedded_sha256.empty());
+    control<QAction>(editor.window, "redoDraft")->trigger();
+    QTRY_VERIFY(editor.sequence() == embedded);
+    editor.rows->setCurrentRow(2);
+    editor.command(QStringLiteral("从当前图像开始运行"));
+    QCOMPARE(editor.sequence().initial_index, 2u);
+    editor.window.save_document();
+    QVERIFY(editor.window.file_busy());
+    // Simulate a command arriving after the save snapshot and before its callback.
+    editor.scene().undoStack().undo();
+    QTRY_VERIFY(!editor.window.file_busy());
+    QVERIFY(editor.sequence() == embedded);
+    QVERIFY(!editor.scene().undoStack().isClean());
+    const auto latest = take(infrastructure::load_solution(root, take(app::make_production_tool_registry())));
+    QCOMPARE(std::get<ImageSequenceResource>(latest.solution().resources.front().location).initial_index, 2u);
+}
+catch (const std::exception& error) { QFAIL(error.what()); }
+
+void NodeUiTests::image_source_embedded_edits() try
+{
+    SequenceEditor editor;
+    QTRY_COMPARE(editor.rows->count(), 3);
+    const auto node = editor.source().id;
+    auto draft = editor.window.draft();
+    auto& source = draft.workflows.front().nodes.front();
+    set_source_value(source, "embed_images", ConfigValue::boolean(true));
+    set_source_value(source, "source_names", take(ConfigValue::list(DataType::string(),
+        {take(ConfigValue::string("A.png")), take(ConfigValue::string("B.png")), take(ConfigValue::string("C.png"))})));
+    const auto root = fs::path(editor.package.path().toStdU16String());
+    take(infrastructure::write_new_solution(root, draft));
+    editor.window.open_document(root);
+    QTRY_VERIFY(!editor.window.file_busy());
+    QVERIFY(editor.scene().reveal_node(node));
+    QTRY_COMPARE(editor.rows->count(), 3);
+    const auto original = editor.sequence();
+    QCOMPARE(original.embedded_sha256.size(), 3u);
+    editor.rows->setCurrentRow(1);
+    editor.command(QStringLiteral("从当前图像开始运行"));
+    auto expected = original;
+    expected.initial_index = 1;
+    QCOMPARE(editor.sequence().initial_index, 1u);
+    QCOMPARE(editor.sequence().embedded_sha256, original.embedded_sha256);
+    QVERIFY(editor.sequence() == expected);
+    control<QAction>(editor.window, "runWorkflow")->trigger();
+    auto* history = editor.window.findChild<ModuleHistoryPanel*>();
+    QTRY_VERIFY_WITH_TIMEOUT(history->selected_invocation(), 10000);
+    const auto record = take(history->selected_run()->lookup(*history->selected_invocation()));
+    QVERIFY(record);
+    const auto& output = std::get<DataValue>(record->output(source_key<OutputId>("image"))->content).as_image()->image;
+    QCOMPARE(output.width(), 10u);
+    QCOMPARE(take(output.row(0))[0], std::byte{41});
+    QCOMPARE(*std::get<DataValue>(record->output(source_key<OutputId>("file_name"))->content).as_string(), std::string("B.png"));
+
+    QSignalSpy errors(editor.strip, &ImageSourceStrip::notice);
+    const auto& files = std::get<std::vector<ResourcePath>>(original.selection);
+    const auto first = editor.package.filePath(QString::fromStdString(files.front().path));
+    QVERIFY(QFile::remove(first) && QFile::copy(editor.paths[1], first));
+    editor.strip->add_files({editor.paths.front()});
+    QTRY_VERIFY(!errors.isEmpty());
+    QVERIFY(editor.sequence() == expected);
+    QVERIFY(QFile::remove(first) && QFile::copy(editor.paths.front(), first));
+    editor.strip->add_files({editor.paths.front()});
+    QTRY_COMPARE(editor.rows->count(), 4);
+    const auto appended = editor.sequence();
+    QCOMPARE(appended.initial_index, 1u);
+    QCOMPARE(appended.embedded_sha256.size(), 4u);
+    QVERIFY(std::ranges::equal(files, std::get<std::vector<ResourcePath>>(appended.selection) | std::views::take(3)));
+    QVERIFY(std::ranges::equal(original.embedded_sha256, appended.embedded_sha256 | std::views::take(3)));
+    QCOMPARE(appended.embedded_sha256.back(), original.embedded_sha256.front());
+    control<QAction>(editor.window, "undoDraft")->trigger();
+    QTRY_VERIFY(editor.sequence() == expected);
+    control<QAction>(editor.window, "redoDraft")->trigger();
+    QTRY_VERIFY(editor.sequence() == appended);
+    editor.rows->setCurrentRow(0);
+    editor.command(QStringLiteral("移除当前项"));
+    QTRY_COMPARE(editor.rows->count(), 3);
+    QCOMPARE(editor.rows->item(0)->text(), QStringLiteral("B.png"));
+    QCOMPARE(editor.sequence().initial_index, 0u);
+    QVERIFY(std::ranges::equal(editor.sequence().embedded_sha256, appended.embedded_sha256 | std::views::drop(1)));
+
+    const auto folders = [&] { return QDir(editor.package.path()).entryList(QDir::Dirs | QDir::NoDotAndDotDot); };
+    const auto before = folders();
+    errors.clear();
+    editor.strip->add_files({editor.paths.back(), editor.pictures.filePath("missing.png")});
+    QTRY_VERIFY(!errors.isEmpty());
+    QTRY_VERIFY(folders() == before);
+    QCOMPARE(editor.rows->count(), 3);
+    errors.clear();
+    editor.strip->add_files({editor.paths.front()});
+    editor.rows->setCurrentRow(1);
+    editor.command(QStringLiteral("从当前图像开始运行"));
+    QTRY_VERIFY(!errors.isEmpty());
+    QTRY_VERIFY(folders() == before);
+    QCOMPARE(editor.rows->count(), 3);
+    QCOMPARE(editor.sequence().initial_index, 1u);
+    const auto package = fs::path(editor.pictures.path().toStdU16String()) / "export";
+    const auto exported = editor.sequence();
+    editor.window.export_subgraph(package);
+    QTRY_VERIFY(!editor.window.file_busy());
+    QVERIFY(fs::exists(package / "subgraph.json"));
+    errors.clear();
+    editor.strip->add_files(QStringList(117, editor.paths.front()));
+    QTRY_COMPARE_WITH_TIMEOUT(editor.rows->count(), 120, 15000);
+    QCOMPARE(editor.sequence().embedded_sha256.size(), 120u);
+    QVERIFY(errors.isEmpty());
+    editor.strip->add_files({editor.paths.front()});
+    QCOMPARE(errors.count(), 1);
+    QCOMPARE(editor.rows->count(), 120);
+    const auto registry = take(app::make_production_tool_registry());
+    editor.window.save_document();
+    QTRY_VERIFY_WITH_TIMEOUT(!editor.window.file_busy(), 15000);
+    const auto saved = take(infrastructure::load_solution(root, registry));
+    QVERIFY(std::get<ImageSequenceResource>(saved.solution().resources.front().location) == editor.sequence());
+
+    editor.window.import_subgraph(package);
+    QTRY_VERIFY(!editor.window.file_busy());
+    QCOMPARE(editor.window.draft().workflows.size(), 2u);
+    const auto imported = editor.window.draft().workflows.back().nodes.front().id;
+    QVERIFY(editor.scene().reveal_node(imported));
+    QTRY_COMPARE(editor.rows->count(), 3);
+    QCOMPARE(editor.rows->item(0)->text(), QStringLiteral("B.png"));
+    QCOMPARE(editor.sequence(1).embedded_sha256, exported.embedded_sha256);
+    editor.strip->add_files({editor.paths.back()});
+    QTRY_COMPARE(editor.rows->count(), 4);
+    QCOMPARE(editor.sequence(1).initial_index, exported.initial_index);
+    QCOMPARE(editor.sequence(1).embedded_sha256.size(), 4u);
+    QCOMPARE(editor.sequence().embedded_sha256.size(), 120u);
+}
+catch (const std::exception& error) { QFAIL(error.what()); }
+
+void NodeUiTests::image_source_latest_preview() try
+{
+    SequenceEditor editor;
+    QTRY_COMPARE(editor.rows->count(), 3);
+    auto* panel = control<ImagePanel>(editor.window, "imagePanel");
+    auto* label = control<QLabel>(*panel, "imageProvenance");
+    QVERIFY(editor.scene().edit_draft("图像原名", [](Solution& draft) -> Result<std::monostate> {
+        set_source_value(draft.workflows.front().nodes.front(), "source_names", take(ConfigValue::list(DataType::string(),
+            {take(ConfigValue::string("A.png")), take(ConfigValue::string("B.png")), take(ConfigValue::string(""))})));
+        return std::monostate{};
+    }));
+    QTRY_COMPARE(editor.rows->item(1)->text(), QStringLiteral("B.png"));
+    // Deliver all clicks before the event loop can consume the first decode.
+    editor.preview(0);
+    editor.preview(2);
+    editor.preview(1);
+    QTRY_VERIFY(panel->frame() && panel->frame()->width() == 10);
+    QCOMPARE(take(panel->frame()->row(0))[0], std::byte{41});
+    QVERIFY(label->toolTip().contains(QStringLiteral("B.png")));
+    QVERIFY(editor.scene().edit_draft("相同路径的不同条目", [](Solution& draft) -> Result<std::monostate> {
+        auto& sequence = std::get<ImageSequenceResource>(draft.resources.front().location);
+        auto& paths = std::get<std::vector<ResourcePath>>(sequence.selection);
+        paths[1] = paths[0];
+        return std::monostate{};
+    }));
+    editor.preview(0);
+    editor.preview(1);
+    QTRY_VERIFY(!editor.window.file_busy() && panel->frame() && panel->frame()->width() == 9);
+    QVERIFY(label->toolTip().contains(QStringLiteral("B.png")));
+    editor.scene().undoStack().undo();
+    editor.preview(2);
+    QTRY_VERIFY(panel->frame() && panel->frame()->width() == 11);
+    QCOMPARE(editor.rows->item(2)->text(), QStringLiteral("sample-2.png"));
+    QVERIFY(label->toolTip().contains(QStringLiteral("sample-2.png")));
+
+    QVERIFY(editor.scene().edit_draft("订阅文件夹", [&](Solution& draft) -> Result<std::monostate> {
+        auto& source = draft.workflows.front().nodes.front();
+        set_source_value(source, "subscribe_folder", ConfigValue::boolean(true));
+        set_source_value(source, "folder_path", take(ConfigValue::string(editor.pictures.path().toStdString())));
+        return std::monostate{};
+    }));
+    QTRY_VERIFY(editor.rows->count() == 3 && editor.rows->item(0)->text() == QStringLiteral("sample-0.png"));
+    editor.preview(0);
+    QTRY_VERIFY(panel->frame() && panel->frame()->width() == 9);
+    QVERIFY(label->toolTip().contains(QStringLiteral("sample-0.png")));
+    editor.scene().undoStack().undo();
+    QTRY_COMPARE(editor.rows->item(0)->text(), QStringLiteral("A.png"));
+    QVERIFY(QFile::remove(editor.paths[1]));
+    editor.preview(1);
+    editor.preview(0);
+    QTRY_VERIFY(!editor.window.file_busy() && panel->frame() && label->toolTip().contains(QStringLiteral("A.png")));
+    QVERIFY(!editor.window.statusBar()->currentMessage().contains(QStringLiteral("sample-1.png")));
+    editor.preview(1);
+    QTRY_VERIFY(!panel->frame() && editor.window.statusBar()->currentMessage().contains(QStringLiteral("sample-1.png")));
+    editor.preview(0);
+    QTRY_VERIFY(panel->frame() && label->toolTip().contains(QStringLiteral("A.png")));
+    editor.command(QStringLiteral("清空图像清单"));
+    QTRY_COMPARE(editor.rows->count(), 0);
+    QTRY_VERIFY(!panel->frame() && !label->toolTip().contains(QStringLiteral("A.png")));
+}
+catch (const std::exception& error) { QFAIL(error.what()); }
+
+void NodeUiTests::image_source_preview_preserves_manual_and_history() try
+{
+    SequenceEditor editor;
+    QTRY_COMPARE(editor.rows->count(), 3);
+    auto* panel = control<ImagePanel>(editor.window, "imagePanel");
+    auto* label = control<QLabel>(*panel, "imageProvenance");
+    auto* history = editor.window.findChild<ModuleHistoryPanel*>();
+    control<QAction>(editor.window, "runWorkflow")->trigger();
+    QTRY_VERIFY_WITH_TIMEOUT(history->selected_invocation() && panel->frame(), 10000);
+    const auto first = *history->selected_run();
+    QCOMPARE(panel->frame()->width(), 9u);
+    editor.preview(2);
+    history->browse_run(first);
+    QTRY_VERIFY(!editor.window.file_busy());
+    QVERIFY(!history->following_latest() && panel->frame());
+    QCOMPARE(panel->frame()->width(), 9u);
+    editor.command(QStringLiteral("清空图像清单"));
+    QTRY_COMPARE(editor.rows->count(), 0);
+    QVERIFY(panel->frame() && panel->frame()->width() == 9);
+    editor.scene().undoStack().undo();
+    QTRY_COMPARE(editor.rows->count(), 3);
+    control<QCheckBox>(editor.window, "followLatest")->setChecked(true);
+    const auto frame = source_value(editor.source(), "frame_origin")->as_point2d()->coordinate_frame;
+    editor.window.open_preview_image(fs::path(editor.paths[2].toStdU16String()), frame, true);
+    QTRY_VERIFY(!editor.window.file_busy() && panel->frame() && panel->frame()->width() == 11);
+    const auto description = label->toolTip();
+    QVERIFY(description.contains(QStringLiteral("手动预览")));
+    QVERIFY(QFile::remove(editor.paths[1]));
+    editor.preview(1);
+    QTRY_VERIFY(editor.window.statusBar()->currentMessage().contains(QStringLiteral("sample-1.png")));
+    QVERIFY(panel->frame() && panel->frame()->width() == 11);
+    QCOMPARE(label->toolTip(), description);
+    editor.command(QStringLiteral("清空图像清单"));
+    QTRY_COMPARE(editor.rows->count(), 0);
+    QVERIFY(panel->frame() && panel->frame()->width() == 11);
+    QCOMPARE(label->toolTip(), description);
+}
+catch (const std::exception& error) { QFAIL(error.what()); }
 
 void NodeUiTests::image_source_workbench()
 {
@@ -678,6 +1152,47 @@ void NodeUiTests::image_source_workbench()
     strip->add_files(paths);
     QTRY_COMPARE(thumbs->count(), 2);
     QTRY_VERIFY(!thumbs->item(0)->icon().isNull());
+    // Subgraphs keep original filenames even when the packaged paths have changed.
+    QVERIFY(scene.edit_draft("保留原始图像名称", [](Solution& draft) -> Result<std::monostate> {
+        set_source_value(draft.workflows.front().nodes.front(), "source_names",
+            take(ConfigValue::list(DataType::string(), {take(ConfigValue::string("A.png")), take(ConfigValue::string("B.png"))})));
+        return std::monostate{};
+    }));
+    QTRY_COMPARE(thumbs->item(0)->text(), QStringLiteral("A.png"));
+    QVERIFY(scene.edit_draft("切换到订阅文件夹", [&](Solution& draft) -> Result<std::monostate> {
+        auto& source = draft.workflows.front().nodes.front();
+        set_source_value(source, "subscribe_folder", ConfigValue::boolean(true));
+        set_source_value(source, "folder_path", take(ConfigValue::string(pictures.path().toStdString())));
+        return std::monostate{};
+    }));
+    QTRY_VERIFY(thumbs->count() == 2 && thumbs->item(0)->text() == QStringLiteral("sample-0.png"));
+    QVERIFY(!add_images->isEnabled());
+    control<QAction>(window, "undoDraft")->trigger();
+    QTRY_VERIFY(add_images->isEnabled() && thumbs->count() == 2 && thumbs->item(0)->text() == QStringLiteral("A.png"));
+    strip->add_files({paths.front()});
+    QTRY_COMPARE(thumbs->count(), 3);
+    QCOMPARE(thumbs->item(1)->text(), QStringLiteral("B.png"));
+    QCOMPARE(thumbs->item(2)->text(), QStringLiteral("sample-0.png"));
+    QAction* remove = nullptr;
+    QAction* clear = nullptr;
+    for (auto* action : strip->findChildren<QAction*>()) {
+        if (action->text() == QStringLiteral("移除当前项")) { remove = action; }
+        if (action->text() == QStringLiteral("清空图像清单")) { clear = action; }
+    }
+    QVERIFY(remove && clear);
+    thumbs->setCurrentRow(0);
+    remove->trigger();
+    QTRY_COMPARE(thumbs->count(), 2);
+    QCOMPARE(thumbs->item(0)->text(), QStringLiteral("B.png"));
+    const auto* names = source_value(window.draft().workflows.front().nodes.front(), "source_names");
+    QVERIFY(names && names->elements() && !names->elements()->empty());
+    QCOMPARE(*names->elements()->front().as_string(), std::string("B.png"));
+    clear->trigger();
+    QTRY_COMPARE(thumbs->count(), 0);
+    QVERIFY(!source_value(window.draft().workflows.front().nodes.front(), "source_names"));
+    strip->add_files(paths);
+    QTRY_COMPARE(thumbs->count(), 2);
+    QCOMPARE(thumbs->item(0)->text(), QStringLiteral("sample-0.png"));
     thumbs->item(0)->setCheckState(Qt::Unchecked);
     auto* range = control<QComboBox>(*strip, "imageSourceRange");
     range->setCurrentIndex(1);
@@ -753,6 +1268,10 @@ void NodeUiTests::image_source_workbench()
         return static_cast<QComboBox*>(nullptr);
     };
     QTRY_VERIFY(active_combo());
+    auto* preview = control<ImagePanel>(*properties, "modulePreviewImage");
+    QTRY_VERIFY(preview->isVisible() && preview->frame());
+    QCOMPARE(preview->frame()->height(), 6U);
+    QVERIFY(preview->frame()->width() == 9U || preview->frame()->width() == 10U);
     auto* choose = active_combo();
     const int sdk = choose->findData("SDK");
     QVERIFY(sdk >= 0);
@@ -761,11 +1280,8 @@ void NodeUiTests::image_source_workbench()
     QTRY_VERIFY(!strip->isVisible());
     QVERIFY(source_enum(*find_node(window.draft().workflows.front(),selected),"source_type","Local") == "SDK");
     auto* input_tabs = control<QTabBar>(*properties, "moduleConfigTabs");
-    QTRY_VERIFY(input_tabs->isVisible() && input_tabs->tabText(1) == QStringLiteral("SDK 接入"));
-    QVERIFY(control<QWidget>(*properties, "source_sn_initial")->isVisible());
-    auto* flow_input = control<QPushButton>(*properties, "createSourceFlowInput");
-    QVERIFY(!flow_input->isVisible());
-    input_tabs->setCurrentIndex(1);
+    QTRY_VERIFY(!input_tabs->isVisible());
+    QTRY_VERIFY(control<QWidget>(*properties, "source_sn_initial")->isVisible());
     QPushButton* expose = nullptr;
     QTRY_VERIFY((expose = properties->findChild<QPushButton*>("createSourceFlowInput")) && expose->isVisible());
     expose->click();
@@ -810,6 +1326,11 @@ void NodeUiTests::image_source_workbench()
         QCOMPARE(pixels.height(),debug ? 2U : 6U);
         if (debug) { QCOMPARE(pixels.format().order, ChannelOrder::Mono); }
         QCOMPARE(std::holds_alternative<NodeTarget>(run.request().target()),debug);
+        QTRY_VERIFY(history->selected_run() && history->selected_run()->identity() == run.identity());
+        QCOMPARE(history->selected_invocation(), progress.nodes.front().invocation);
+        QTRY_VERIFY(preview->frame() && *preview->frame() == pixels);
+        auto* workspace = control<ImagePanel>(window, "imagePanel");
+        QTRY_VERIFY(workspace->frame() && *workspace->frame() == pixels);
     }
     tabs->setCurrentIndex(2);
     QTRY_COMPARE(outputs->topLevelItemCount(), 1);

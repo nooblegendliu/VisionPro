@@ -13,6 +13,8 @@ namespace workflow { struct Solution; struct Workflow; struct Node; }
 
 namespace ui {
 
+class ImageView;
+
 struct RoiEditContext {
     const workflow::Solution& solution;
     const core::ToolRegistry& registry;
@@ -27,6 +29,11 @@ struct RoiEditContext {
 
 [[nodiscard]] std::optional<core::RegionDefinition> edit_roi(QWidget* parent, const RoiEditContext& context,
     const core::RegionDefinition* current);
+
+// The panel owns a snapshot of the model and borrows the preview for the edit.
+// The host removes the panel and restores its preview on completion (nullopt on cancel).
+[[nodiscard]] QWidget* make_roi_editor(QWidget* parent, ImageView& view, const RoiEditContext& context,
+    const core::RegionDefinition* current, std::function<void(std::optional<core::RegionDefinition>)> finished);
 
 } // namespace ui
 } // namespace visionpro

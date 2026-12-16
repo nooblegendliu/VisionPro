@@ -41,7 +41,6 @@ struct Configuration {
 };
 
 [[nodiscard]] Configuration default_configuration();
-[[nodiscard]] core::Result<Configuration> named_configuration(std::string_view pattern, bool plc);
 [[nodiscard]] core::DataType processed_type(const Row& row);
 [[nodiscard]] core::Result<std::monostate> validate_configuration(const Configuration& settings);
 [[nodiscard]] core::Result<core::ConfigValue> encode(const Configuration& settings);

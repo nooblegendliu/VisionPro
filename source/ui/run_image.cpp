@@ -1,6 +1,7 @@
 #include "run_image.hpp"
 
 #include "image_panel.hpp"
+#include "module_display.hpp"
 #include "image_output_settings.hpp"
 #include "image_source_fields.hpp"
 #include "toolbox_catalog.hpp"
@@ -27,11 +28,6 @@ const ToolConfiguration* run_tool(const RunHandle& run, const NodeId& node)
     const auto* flow = find_workflow(run.request().snapshot().solution(), run.identity().workflow);
     const auto* configured = flow ? find_node(*flow, node) : nullptr;
     return configured ? std::get_if<ToolConfiguration>(&configured->configuration) : nullptr;
-}
-
-bool version_one_tool(const ToolConfiguration* tool, std::string_view type)
-{
-    return tool && tool->config_version == 1 && tool->type.text() == type;
 }
 
 Result<DataValue> available_output(const OutputSlot* slot)
@@ -320,7 +316,7 @@ std::optional<ImageHandle> display_image_origin(const RunHandle& run, const RunP
     std::set<InvocationKey> visited;
     while (visited.insert(call).second) {
         const auto* tool = run_tool(run, call.node);
-        if (!is_image_threshold(tool) && !version_one_tool(tool, "visionpro.locate.blob_analysis")) { break; }
+        if (!is_image_threshold(tool) && !is_blob_analysis(tool)) { break; }
         auto traced = traced_input_value(run, progress, call, source_key<InputId>("image"));
         const auto* value = std::get_if<TracedValue>(&traced);
         if (!value || !value->value.as_image()) { return {}; }
@@ -527,8 +523,8 @@ std::vector<WorkspaceImageSource> workspace_image_sources(const RunHandle& run, 
             if (!found || !*found || (*found)->data().identity.attempt != *trace->attempt) { continue; }
             const auto* slot = (*found)->output(*output);
             if (slot && std::holds_alternative<DataValue>(slot->content)) {
-                // A numeric condition's source refers to a measurement on this exact producer call.
-                append(**found, is_condition_detection(consumer) ? nullptr : slot, true);
+                // A subscribed scalar can identify an image from the exact producing invocation.
+                append(**found, module_display::result_text(consumer) ? nullptr : slot, true);
             }
         }
     }
@@ -550,29 +546,23 @@ Result<QImage> workspace_thumbnail(const RunHandle& run, const WorkspaceImageSou
     if (!record || record->data().identity != source.result) {
         return issue(ErrorCode::ResultIdentityMismatch, "The image preview has no matching result.");
     }
-    const auto mask = [&]() -> const RasterMask* {
-        const auto* slot = record->output(std::get<OutputId>(SchemaIdFactory::parse<OutputId>("roi_mask")));
-        const auto* value = slot ? std::get_if<DataValue>(&slot->content) : nullptr;
-        return value ? value->as_raster_mask() : nullptr;
-    };
-    const auto* tool = run_tool(run, source.result.invocation.node);
     if (!source.output) {
         auto traced = traced_input_image(run, source.result.invocation, "image");
         if (const auto* error = std::get_if<Diagnostic>(&traced)) { return *error; }
-        const bool analysis = version_one_tool(tool, "visionpro.locate.blob_analysis");
-        return sample_thumbnail(std::get<TracedImage>(traced).image, analysis ? nullptr : mask());
+        return sample_thumbnail(std::get<TracedImage>(traced).image, nullptr);
     }
     const auto available = available_output(record->output(*source.output));
     if (const auto* error = std::get_if<Diagnostic>(&available)) { return *error; }
     const auto& value = std::get<DataValue>(available);
     if (const auto* image = value.as_image()) {
-        const bool threshold = is_image_threshold(tool) && source.output->text() == "binary";
-        if (threshold) {
+        if (source.output->text() == "binary" && is_image_threshold(run_tool(run, source.result.invocation.node))) {
             const auto* placement = find_placement(display_config, source.result.run.workflow, source.result.invocation.node);
-            const auto layer = placement && placement->threshold_display ? placement->threshold_display->mask : ThresholdDisplay{}.mask;
+            const auto layer = module_display::layer(module_display::config(placement), module_display::mask);
             auto tint = overlay_color(layer.style, "#10D3A6", record->data().status == ExecutionStatus::Succeeded);
             tint.setAlphaF(layer.style.opacity / 100.0F);
-            return sample_thumbnail(image->image, layer.visible ? mask() : nullptr, tint.rgba());
+            const auto* slot = layer.visible ? record->output(source_key<OutputId>("roi_mask")) : nullptr;
+            const auto* mask = slot ? std::get_if<DataValue>(&slot->content) : nullptr;
+            return sample_thumbnail(image->image, mask ? mask->as_raster_mask() : nullptr, tint.rgba());
         }
         return sample_thumbnail(image->image, nullptr);
     }
@@ -602,7 +592,7 @@ static Result<std::monostate> show_image_channel(ImagePanel& panel, const RunHan
         if (const auto* image = value.as_image()) { return panel.set_frame(image->image, channel); }
         if (const auto* mask = value.as_raster_mask()) { return panel.set_frame(mask->pixels, channel); }
     }
-    if (version_one_tool(tool, "visionpro.locate.blob_analysis") && (!exact_port || output)) {
+    if (is_blob_analysis(tool) && (!exact_port || output)) {
         Result<std::monostate> shown;
         if (!output) {
             const auto input = traced_input_image(run, invocation, "image");
@@ -633,7 +623,7 @@ static Result<std::monostate> show_image_channel(ImagePanel& panel, const RunHan
         auto shown = panel.present_result(*selected, slot->id, threshold ? &*selected : nullptr);
         if (!threshold || std::holds_alternative<Diagnostic>(shown)) { return shown; }
         const auto& layout = display_config ? *display_config : run.request().snapshot().solution();
-        return panel.set_threshold_display(layout, selected->data().status == ExecutionStatus::Succeeded,
+        return panel.set_region_display(layout, selected->data().status == ExecutionStatus::Succeeded,
             display_value_reader(run, invocation));
     }
     if (const auto* mask = data.as_raster_mask()) {
@@ -653,7 +643,7 @@ Result<std::monostate> show_run_image(ImagePanel& panel, const RunHandle& run, c
     const auto& layout = display_config ? *display_config : snapshot.solution();
     const auto* placement = find_placement(layout, run.identity().workflow, consumer.node);
     const auto* flow = find_workflow(snapshot.solution(), run.identity().workflow);
-    if (!flow || !placement || !placement->upstream_display || consumer.workflow_run != invocation.workflow_run || consumer.scope != invocation.scope) {
+    if (!flow || !placement || placement->display.upstream.empty() || consumer.workflow_run != invocation.workflow_run || consumer.scope != invocation.scope) {
         return shown;
     }
     const auto inspected = run.inspect();
@@ -669,7 +659,7 @@ Result<std::monostate> show_run_image(ImagePanel& panel, const RunHandle& run, c
     std::map<InvocationKey, std::optional<ImageHandle>> source_images;
     std::set<std::tuple<NodeId, OutputId, SchemaId>> drawn;
     QStringList unavailable;
-    for (const auto& entry : *placement->upstream_display) {
+    for (const auto& entry : placement->display.upstream) {
         const auto* port = std::get_if<OutputId>(&entry.source.output);
         if (!entry.visible || !port || entry.source.workflow != flow->id || !entry.source.selector.empty()
             || !upstream.contains(entry.source.node) || !drawn.emplace(entry.source.node, *port, entry.item).second) { continue; }

@@ -239,20 +239,26 @@ void ImageViewTests::aligns_effective_mask_and_geometry_in_the_crop()
         }
     }
 
-    take(view.set_overlays(region, mask, blobs));
+    take(view.set_overlays(region, mask));
+    take(view.append_blob_annotations(blobs, ui::ImageView::BlobMarker::Bounds, {}, true));
+    take(view.append_blob_annotations(blobs, ui::ImageView::BlobMarker::Centroids, {{}, {}, 100, 3, "#7BC2FF"}, true));
     const auto outlines = visible_paths(view);
-    QCOMPARE(outlines.size(), std::size_t{3});
+    QCOMPARE(outlines.size(), std::size_t{4});
+    QCOMPARE(outlines[0].boundingRect(), QRectF(3.5, 2.5, 3, 3));
+    QCOMPARE(outlines[1].boundingRect(), QRectF(3, 2, 4, 4));
     const auto a = 1 / std::sqrt(2.0);
-    const auto first = outlines[0].elementAt(0);
-    const auto second = outlines[0].elementAt(1);
+    const auto first = outlines[2].elementAt(0);
+    const auto second = outlines[2].elementAt(1);
     QVERIFY(std::abs(first.x - (5 - a)) < 1e-9 && std::abs(first.y - (4 - 3 * a)) < 1e-9);
     QVERIFY(std::abs(second.x - (5 + 3 * a)) < 1e-9 && std::abs(second.y - (4 + a)) < 1e-9);
-    QVERIFY(!outlines[0].contains(QPointF(3.1, 2.1)));
-    QCOMPARE(outlines[1].boundingRect(), QRectF(5, 4, 1, 1));
-    QCOMPARE(outlines[2].boundingRect(), QRectF(3.5, 2.5, 3, 3));
+    QVERIFY(!outlines[2].contains(QPointF(3.1, 2.1)));
+    QCOMPARE(outlines[3].boundingRect(), QRectF(5, 4, 1, 1));
     const auto center_position = view.mapFromScene(QPointF(5, 4));
+    // The shield starts at the centroid and is painted above appended annotations.
+    view.set_roi_visible(false);
+    QVERIFY(render_viewport(view).pixelColor(center_position).blue() > 200);
+    view.set_roi_visible(true);
     const auto center_color = render_viewport(view).pixelColor(center_position);
-    QVERIFY(center_color.blue() > 200);
     QCOMPARE(view.pixel_at(center_position)->samples[0], std::uint8_t{40});
 
     auto invalid_mask = mask;
@@ -270,6 +276,8 @@ void ImageViewTests::aligns_effective_mask_and_geometry_in_the_crop()
     QCOMPARE(visible_paths(view), outlines);
     QCOMPARE(render_viewport(view).pixelColor(center_position), center_color);
 
+    view.clear_overlays();
+    QVERIFY(visible_paths(view).empty());
     auto sector = region;
     auto& shape = std::get<core::RegionPrimitive>(sector.source);
     shape.geometry = core::SectorRingRegion{4, 4, 1, 3, -std::numbers::pi / 4, std::numbers::pi / 2};
@@ -302,7 +310,7 @@ void ImageViewTests::preserves_business_coordinates_through_zoom_pan_and_draw()
     QVERIFY(after_zoom.has_value());
     QVERIFY(QLineF(*after_zoom, *fixed_coordinate).length() < 3 / view.transform().m11());
 
-    view.set_rectangle_drawing(true);
+    view.set_drawing_mode(ui::ImageView::DrawingMode::Rectangle);
     QSignalSpy rectangle_drawn(&view, &ui::ImageView::rectangle_drawn);
     const auto pan_end = cursor + QPoint(32, -20);
     QTest::mousePress(viewport, Qt::MiddleButton, Qt::NoModifier, cursor);

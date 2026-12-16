@@ -1,4 +1,5 @@
 #include "control_scene.hpp"
+#include "module_config.hpp"
 #include "image_source_fields.hpp"
 #include "workspace_appearance.hpp"
 #include "workspace_style.hpp"
@@ -269,6 +270,16 @@ EditResult append_node(Solution& draft, const ControlGraphModel& model, Node nod
     return std::monostate{};
 }
 
+void remove_display_sources(ModuleDisplayConfig& display, const auto& removed)
+{
+    std::erase_if(display.upstream, [&](const UpstreamDisplayItem& entry) { return removed(entry.source); });
+    for (auto& text : display.texts) {
+        for (auto* ref : {&text.caption_source, &text.text_x_source, &text.text_y_source}) {
+            if (*ref && removed(**ref)) { ref->reset(); }
+        }
+    }
+}
+
 void delete_subgraph(Solution& draft, Workflow& flow, const std::set<core::NodeId>& removed)
 {
     const auto obsolete_output = [&](const OutputMapping& export_item) {
@@ -305,11 +316,9 @@ void delete_subgraph(Solution& draft, Workflow& flow, const std::set<core::NodeI
         layout != draft.layouts.end()) {
         std::erase_if(layout->nodes, [&](const NodePlacement& position) { return removed.contains(position.node); });
         for (auto& position : layout->nodes) {
-            if (!position.upstream_display) { continue; }
-            std::erase_if(*position.upstream_display, [&](const UpstreamDisplayItem& entry) {
-                return entry.source.workflow == flow.id && removed.contains(entry.source.node);
+            remove_display_sources(position.display, [&](const IndexOutputReference& ref) {
+                return ref.workflow == flow.id && removed.contains(ref.node);
             });
-            if (position.upstream_display->empty()) { position.upstream_display.reset(); }
         }
     }
 }
@@ -474,31 +483,15 @@ bool ControlScene::edit_draft(const QString& label, const DraftEdit& edit)
     }
 }
 
-bool ControlScene::edit_threshold_display(core::WorkflowId flow, core::NodeId node, const std::function<void(workflow::ThresholdDisplay&)>& change)
-{
-    return edit_display(tr("修改二值化结果显示"), flow, node, &workflow::NodePlacement::threshold_display, change);
-}
-
-bool ControlScene::edit_blob_display(core::WorkflowId flow, core::NodeId node, const std::function<void(workflow::BlobDisplay&)>& change)
-{
-    return edit_display(tr("修改 Blob 结果显示"), flow, node, &workflow::NodePlacement::blob_display, change);
-}
-
-bool ControlScene::edit_condition_display(core::WorkflowId flow, core::NodeId node, const std::function<void(workflow::ConditionDisplay&)>& change)
-{
-    return edit_display(tr("修改条件检测结果显示"), flow, node, &workflow::NodePlacement::condition_display, change);
-}
-
 bool ControlScene::edit_upstream_display(core::WorkflowId flow, core::NodeId node, const std::function<void(workflow::UpstreamDisplay&)>& change)
 {
-    return edit_display(tr("修改前项显示"), flow, node, &workflow::NodePlacement::upstream_display, change);
+    return edit_module_display(flow, node, [&](auto& display) { change(display.upstream); });
 }
 
-template<class Display>
-bool ControlScene::edit_display(const QString& label, core::WorkflowId flow, core::NodeId node,
-    std::optional<Display> workflow::NodePlacement::* member, const std::function<void(Display&)>& change)
+bool ControlScene::edit_module_display(core::WorkflowId flow, core::NodeId node,
+    const std::function<void(workflow::ModuleDisplayConfig&)>& change)
 {
-    return edit_draft(label, [&](workflow::Solution& draft) -> EditResult {
+    return edit_draft(tr("修改结果显示"), [&](workflow::Solution& draft) -> EditResult {
         const auto* active = find_workflow(draft, flow);
         if (!active || !find_node(*active, node)) { return edit_error(core::ErrorCode::UnknownTarget, "The display node no longer exists."); }
         auto& placements = layout_for(draft, flow).nodes;
@@ -510,11 +503,7 @@ bool ControlScene::edit_display(const QString& label, core::WorkflowId flow, cor
             placements.push_back({node, position.x(), position.y()});
             found = std::prev(placements.end());
         }
-        auto& saved = (*found).*member;
-        auto display = saved.value_or(Display{});
-        change(display);
-        if (display == Display{}) { saved.reset(); }
-        else { saved = std::move(display); }
+        change(found->display);
         return std::monostate{};
     });
 }
@@ -581,21 +570,8 @@ bool ControlScene::add_tool(core::ToolTypeId type, QPointF position)
         if (auto* failure = std::get_if<core::Diagnostic>(&generated)) { return std::move(*failure); }
         added = std::get<core::NodeId>(generated);
         workflow::Node node{*added, tool->display_name, workflow::ToolConfiguration{type, tool->config_version}, {}, {}};
-        if (is_image_source(&node)) {
-            const auto created = ensure_source_frame(draft, node, false);
-            if (const auto* failure = std::get_if<core::Diagnostic>(&created)) { return *failure; }
-        } else if (is_blob_analysis(&node)) {
-            default_image_frame(draft, node);
-        } else if (is_image_threshold(&node) && tool->config_version >= 2) {
-            const auto region = core::IdFactory::generate<core::RegionId>();
-            if (const auto* failure = std::get_if<core::Diagnostic>(&region)) { return *failure; }
-            const auto frame = default_image_frame(draft, node);
-            constexpr auto pixels = core::MeasurementUnit::Pixel;
-            auto roi = core::ConfigValue::region2d({std::get<core::RegionId>(region), frame, pixels,
-                core::RegionPrimitive{frame, pixels, core::FullImageRegion{}}, {}});
-            if (const auto* failure = std::get_if<core::Diagnostic>(&roi)) { return *failure; }
-            set_source_value(node, "roi", std::get<core::ConfigValue>(std::move(roi)));
-        }
+        const auto initialized = ModuleEditorRegistry::initialize(draft, node, *tool);
+        if (const auto* failure = std::get_if<core::Diagnostic>(&initialized)) { return *failure; }
         return append_node(draft, model_, std::move(node), position);
     });
     if (changed) { reveal_node(*added); }
@@ -704,6 +680,10 @@ bool ControlScene::paste_nodes()
             if (root) { roots.push_back(id->second); }
             auto clone = position;
             clone.node = id->second;
+            // A source outside the clipboard may have been deleted since the copy.
+            remove_display_sources(clone.display, [&](const workflow::IndexOutputReference& ref) {
+                return ref.workflow == flow.id && !fragment.identities.nodes.contains(ref.node) && !workflow::find_node(flow, ref.node);
+            });
             workflow::visit_display_references(clone, [&](workflow::IndexOutputReference& ref) {
                 if (ref.workflow != flow.id) { return; }
                 const auto mapped = fragment.identities.nodes.find(ref.node);

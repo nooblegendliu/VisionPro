@@ -1,12 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
 
-# ------------------------------------------------------------------
-# VisionPro
-# Windows x64 / MSVC / C++20 / Cmake
-# 
-# - 子依赖项：QT / OpenCV
-# - 第三方依赖项：
-# ------------------------------------------------------------------
 project(
     VisionPro
     VERSION 0.1.0
@@ -65,17 +58,7 @@ if(VISIONPRO_WITH_OPENCV)
 endif()
 
 # ------------------------------------------------------------------
-# 2. 工程目录
-# ------------------------------------------------------------------
-set(VISIONPRO_ROOT_DIR "${PROJECT_SOURCE_DIR}")
-set(VISIONPRO_SOURCE_DIR "${PROJECT_SOURCE_DIR}/source")
-set(VISIONPRO_INCLUDE_DIR "${PROJECT_SOURCE_DIR}/include")
-set(VISIONPRO_TESTS_DIR "${PROJECT_SOURCE_DIR}/tests")
-set(VISIONPRO_PLUGINS_DIR "${PROJECT_SOURCE_DIR}/plugins")
-set(VISIONPRO_THIRD_PARTY_DIR "${PROJECT_SOURCE_DIR}/third_party")
-
-# ------------------------------------------------------------------
-# 3. 统一编译标准
+# 2. 统一编译标准
 # ------------------------------------------------------------------
 add_library(visionpro_build_options INTERFACE)
 
@@ -109,7 +92,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 # ------------------------------------------------------------------
-# 4. 核心库、应用与测试
+# 3. 核心库、应用与测试
 # ------------------------------------------------------------------
 find_package(Threads REQUIRED)
 add_subdirectory(source/core)
@@ -137,17 +120,19 @@ if(BUILD_TESTING)
 endif()
 
 # ------------------------------------------------------------------
-# 5. 将现有项目文档加入工程文件视图
+# 4. 将现有项目文档加入工程文件视图
 # ------------------------------------------------------------------
 set(VISIONPRO_PROJECT_DOCUMENTS
     "${PROJECT_SOURCE_DIR}/README.md"
     "${PROJECT_SOURCE_DIR}/AGENTS.md"
 
+    "${PROJECT_SOURCE_DIR}/docs/README.md"
+    "${PROJECT_SOURCE_DIR}/docs/status.md"
     "${PROJECT_SOURCE_DIR}/docs/requirements.md"
     "${PROJECT_SOURCE_DIR}/docs/architecture.md"
     "${PROJECT_SOURCE_DIR}/docs/data-model.md"
     "${PROJECT_SOURCE_DIR}/docs/development.md"
-    "${PROJECT_SOURCE_DIR}/docs/s3-acceptance.md"
+    "${PROJECT_SOURCE_DIR}/docs/history/s3-acceptance.md"
 )
 
 add_custom_target(
@@ -157,7 +142,7 @@ add_custom_target(
 )
 
 # ------------------------------------------------------------------
-# 6. 当前阶段状态显示
+# 5. 当前阶段状态显示
 # ------------------------------------------------------------------
 message(STATUS "========== VisionPro Configuration ==========")
 message(STATUS "Project version : ${PROJECT_VERSION}")

@@ -886,6 +886,74 @@ void threshold_migration_roundtrip(const PackageDirectories& directories)
     }
 }
 
+void module_display_roundtrip(Solution draft, const ToolRegistry& registry, const PackageDirectories& directories)
+{
+    const auto directory = directories.package(u8"模块显示");
+    const auto& flow = draft.workflows.front();
+    auto& placement = draft.layouts.front().nodes.back();
+    const IndexOutputReference input{flow.id, flow.nodes.front().id, key<OutputId>("total"), {}};
+    const IndexOutputReference own{flow.id, placement.node, key<OutputId>("measurement"),
+        {FieldSelection{key<FieldId>("items")}, ElementSelection{3}}};
+    const IndexOutputReference label{flow.id, placement.node, SystemField::Judgement, {}};
+    const DisplayItemStyle style{"#00CC00", "#CC0000", 65, 3, "#0000CC"};
+    auto& display = placement.display;
+    display.graphics.push_back({key<SchemaId>("custom.contours"), {false, style}});
+    display.texts.push_back({key<SchemaId>("title"), {true, style}, "检测", 22, 0, 42, own, input, label, true});
+    display.texts.push_back({key<SchemaId>("secondary"), {}, "附注"});
+    display.upstream.push_back({input, key<SchemaId>("text"), false, style});
+    take(write_new_solution(directory, draft));
+    const auto manifest = read_manifest(directory);
+    const auto json = nlohmann::json::parse(manifest);
+    const auto& rows = json.at("layouts").at(0).at("nodes");
+    check(!rows.front().contains("display") && rows.back().at("display").at("version") == 2,
+        "Only configured modules write a version 2 display block.");
+    const auto loaded = take(load_solution(directory, registry));
+    check(loaded.can_save() && loaded.solution().layouts.front().nodes.back().display == display,
+        "Custom layers, text sources, fixed selectors and upstream styles round-trip without a renderer.");
+    const auto copy = take(clone_solution(loaded.solution(), ExternalReferencePolicy::Reject));
+    const auto& copied = copy.solution.layouts.front().nodes.back().display;
+    const auto copied_flow = copy.identities.workflows.at(flow.id);
+    const auto remapped = [&](IndexOutputReference source) {
+        source.workflow = copied_flow;
+        source.node = copy.identities.nodes.at(source.node);
+        return source;
+    };
+    const auto& title = copied.texts.front();
+    check(title.text_x_source == remapped(own) && title.text_y_source == remapped(input)
+        && title.caption_source == remapped(label) && copied.upstream.front().source == remapped(input),
+        "Copy rebases every display source while retaining selector steps.");
+    auto invalid = loaded.solution();
+    invalid.layouts.front().nodes.back().display.texts.front().font_size = 513;
+    const auto failed_save = save_solution(loaded, invalid);
+    const auto* issue = std::get_if<Diagnostic>(&failed_save);
+    check(issue && issue->code == ErrorCode::ConstraintViolation && read_manifest(directory) == manifest,
+        "Display validation prevents an unreadable manifest replacing the existing solution.");
+
+    const auto rejected = [&](auto change, ErrorCode code, std::string_view reason) {
+        auto candidate = json;
+        change(candidate.at("layouts").at(0).at("nodes").back());
+        const auto bytes = candidate.dump();
+        { std::ofstream out(directory / solution_manifest_name, std::ios::binary | std::ios::trunc); out << bytes; }
+        const auto opened = load_solution(directory, registry);
+        const auto* failure = std::get_if<Diagnostic>(&opened);
+        check(failure && failure->code == code && read_manifest(directory) == bytes, reason);
+    };
+    for (const auto* legacy : {"threshold_display", "blob_display", "condition_display", "upstream_display"}) {
+        rejected([&](auto& row) { row[legacy] = nullptr; }, ErrorCode::UnsupportedSolutionContent,
+            "A legacy display field cannot be mixed with version 2.");
+    }
+    rejected([](auto& row) { row["display"]["version"] = 3; }, ErrorCode::UnsupportedSolutionContent,
+        "Unknown display versions are rejected.");
+    rejected([](auto& row) { row["display"]["texts"][0]["font_size"] = 513; }, ErrorCode::ConstraintViolation,
+        "Loading enforces the same font size limit as saving.");
+    rejected([](auto& row) { row["display"]["texts"][0]["text_x"] = 2147483648U; }, ErrorCode::ConstraintViolation,
+        "An oversized coordinate cannot wrap into a negative display position.");
+    rejected([](auto& row) { row["display"]["graphics"][0]["item"] = "title"; }, ErrorCode::DuplicateIdentity,
+        "Loading rejects repeated local layer IDs.");
+    rejected([](auto& row) { row["display"]["upstream"][0]["style"]["opacity"] = 101; }, ErrorCode::ConstraintViolation,
+        "Upstream override opacity is validated on load.");
+}
+
 void roundtrip()
 {
     auto tool = counter_tool();
@@ -898,6 +966,7 @@ void roundtrip()
     take(validate_solution(original, registry.descriptors()));
 
     const PackageDirectories directories;
+    module_display_roundtrip(original, registry, directories);
     const auto first = directories.package(u8"第一份方案");
     const auto second = directories.package(u8"第二份方案");
     take(write_new_solution(first, original));

@@ -66,6 +66,7 @@ enum class OutputNaming { FixedName, SequenceNumber, CorrelationKey };
 enum class OutputOverwrite { Fail, Replace, UniqueSuffix };
 struct OutputPathResource {
     ResourcePath directory;
+    // Persisted for compatibility. The image output tool uses its own naming and format settings.
     OutputNaming naming;
     std::string stem;
     std::string extension;

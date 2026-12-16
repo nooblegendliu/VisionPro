@@ -225,12 +225,14 @@ public:
         std::stop_token stop = {});
     void disconnect();
     [[nodiscard]] CommunicationStatus status() const;
+    // Optional worker warm-up for explicit callers. Does not schedule a connection.
     void prepare_output() const;
     [[nodiscard]] bool shares_connection(const CommunicationLease& other) const noexcept;
     [[nodiscard]] CommunicationOutputEpoch output_epoch(bool include_first_connection = false) const noexcept;
     [[nodiscard]] CommunicationOutputEpoch destination_epoch(bool include_first_connection = false) const noexcept;
     [[nodiscard]] core::Result<std::monostate> output_raw(std::uint64_t epoch, const std::vector<std::uint8_t>& bytes,
         std::stop_token stop = {}) const;
+    // Retained for single-register callers. New notification paths use typed output_plc().
     [[nodiscard]] core::Result<std::monostate> output_register(std::uint64_t epoch, const PlcAddressItem& address,
         std::uint16_t value, std::stop_token stop = {}) const;
     [[nodiscard]] core::Result<std::monostate> debug_write_plc(std::uint64_t epoch, const PlcAddressItem&, const PlcValue&, std::chrono::milliseconds timeout, std::stop_token stop = {}) const;
@@ -277,7 +279,7 @@ private:
     friend class CommunicationEventStream;
 };
 
-// Constructs a dormant endpoint. Legacy v1 endpoints connect on the first explicit I/O.
+// Constructs a dormant endpoint. Migrate unconfirmed connection and receive policies first.
 [[nodiscard]] core::Result<std::shared_ptr<CommunicationLease>> open_communication(const core::ResourceDefinition& resource);
 
 } // namespace visionpro::infrastructure

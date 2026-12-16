@@ -46,6 +46,10 @@ private slots:
     void runs_and_debugs_selected_group_with_public_inputs();
     void debugs_formatting_optional_list_and_measurement();
     void debugs_dynamic_condition_inputs();
+    void debugs_named_tcp_send();
+    void debugs_named_plc_send();
+    void debugs_constant_named_send_and_rejects_invalid_edits();
+    void debugs_shared_send();
     void publishes_draft_and_isolates_debug();
     void blob_analysis_result_history_and_display();
     void upstream_display_uses_selected_invocation();
@@ -59,6 +63,10 @@ private slots:
     void image_output_keeps_exact_history_and_result_fields();
     void binarization_shield_vertices_display_and_export_coordinates();
     void image_source_workbench();
+    void image_source_sequence_edits();
+    void image_source_embedded_edits();
+    void image_source_latest_preview();
+    void image_source_preview_preserves_manual_and_history();
     void edits_image_result_variables();
     void restricts_image_result_variables_to_direct_group();
 

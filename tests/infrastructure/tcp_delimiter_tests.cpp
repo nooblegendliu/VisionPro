@@ -11,8 +11,8 @@ using namespace visionpro::test::loopback;
 using namespace std::chrono_literals;
 using Bytes = std::vector<std::uint8_t>;
 
-std::shared_ptr<CommunicationLease> device(const Listener& listener, std::optional<Bytes> delimiter,
-    std::optional<CommunicationSettings> settings = {})
+std::shared_ptr<CommunicationLease> device(const Listener& listener, Bytes delimiter,
+    CommunicationSettings settings = {true, false})
 {
     auto resource = listener.resource("visionpro.tcp");
     std::get<DeviceResource>(resource.location).configuration = take(communication_config("127.0.0.1",
@@ -51,7 +51,7 @@ void validate_device_delimiter()
     }
     auto plc = listener.resource("visionpro.modbus.tcp");
     std::get<DeviceResource>(plc.location).configuration = take(communication_config("127.0.0.1",
-        ntohs(listener.address.sin_port), 255, {}, {}, Bytes{'\n'}));
+        ntohs(listener.address.sin_port), 255, CommunicationSettings{}, {}, Bytes{'\n'}));
     check(std::holds_alternative<Diagnostic>(open_communication(plc)), "A TCP stream delimiter was accepted for Modbus.");
 }
 
@@ -60,7 +60,7 @@ void raw_reads_follow_socket_reads()
     Listener listener;
     auto resource = listener.resource("visionpro.tcp");
     std::get<DeviceResource>(resource.location).configuration = take(communication_config("127.0.0.1",
-        ntohs(listener.address.sin_port), 255, {}, {}, {}, {}, TcpReceiveMode::ReadChunk));
+        ntohs(listener.address.sin_port), 255, CommunicationSettings{true,false}, {}, {}, {}, TcpReceiveMode::ReadChunk));
     check(take(communication_endpoint(resource)).receive_mode == TcpReceiveMode::ReadChunk, "Raw read mode did not roundtrip.");
     const auto owner = take(open_communication(resource));
     take(owner->connect());
@@ -105,9 +105,12 @@ void fragmented_and_coalesced_messages()
 
     take(a->send_frame({0x12}, 1s));
     take(b->send_raw({0x13}, 1s));
-    std::array<std::uint8_t, 6> sent{};
+    std::array<std::uint8_t, 2> sent{};
     receive(peer, sent);
-    check(sent == std::array<std::uint8_t, 6>{0, 0, 0, 1, 0x12, 0x13}, "Receive delimiter changed framed or raw sends.");
+    check(sent == std::array<std::uint8_t, 2>{0x12, 0x13}, "TCP sends added an implicit header or receive delimiter.");
+    owner->disconnect();
+    char extra{};
+    check(recv(peer.value, &extra, 1, 0) == 0, "Unexpected trailing TCP framing bytes.");
 }
 
 void overlap_and_size_limit()
@@ -179,15 +182,28 @@ void automatic_reconnect_drops_partial_message()
         "Automatic reconnect duplicated the connection or retained the previous partial message.");
 }
 
-void legacy_length_header()
+void legacy_receive_mode_requires_migration()
 {
     Listener listener;
-    const auto owner = device(listener, {});
+    auto legacy = listener.resource("visionpro.tcp");
+    auto& config = std::get<DeviceResource>(legacy.location).configuration;
+    const auto port = ntohs(listener.address.sin_port);
+    for (const auto& unconfirmed : {
+            take(communication_config("127.0.0.1", port, 255, CommunicationSettings{})),
+            take(communication_config("127.0.0.1", port, 255, {}, {}, Bytes{';'}))}) {
+        config = unconfirmed;
+        const auto result = open_communication(legacy);
+        const auto* issue = std::get_if<Diagnostic>(&result);
+        check(issue && issue->code == ErrorCode::InvalidResource && issue->location.resource == legacy.id
+            && !listener.has_client(), "An unspecified receive mode or connection policy was implicitly activated.");
+    }
+    // Opting into delimiter framing keeps length-like prefixes and embedded CRLF as payload.
+    const auto owner = device(listener, Bytes{';'});
     take(owner->connect());
     const auto peer = listener.accept_client();
-    send_bytes(peer, {0, 0, 0, 4, 'A', '\r', '\n', 'Z', 0, 0, 0, 0});
-    check(take(owner->receive_frame(1s)) == Bytes{'A', '\r', '\n', 'Z'} && take(owner->receive_frame(1s)).empty(),
-        "An existing length-prefixed endpoint interpreted payload bytes as terminators.");
+    send_bytes(peer, {0, 0, 0, 4, 'A', '\r', '\n', 'Z', ';', ';'});
+    check(take(owner->receive_frame(1s)) == Bytes{0, 0, 0, 4, 'A', '\r', '\n', 'Z'}
+        && take(owner->receive_frame(1s)).empty(), "Only the configured delimiter should end a frame.");
 }
 
 void changing_delimiter_retires_old_stream()
@@ -228,7 +244,7 @@ int main()
         overlap_and_size_limit();
         old_connection_data_is_discarded();
         automatic_reconnect_drops_partial_message();
-        legacy_length_header();
+        legacy_receive_mode_requires_migration();
         changing_delimiter_retires_old_stream();
         return 0;
     } catch (const std::exception& issue) { std::cerr << issue.what() << '\n'; return 1; }

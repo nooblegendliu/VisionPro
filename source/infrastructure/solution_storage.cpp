@@ -1,7 +1,7 @@
 #include "windows_path.hpp"
 #include "solution_storage.hpp"
 
-#include <windows.h>
+#include "native_file.hpp"
 #include <bcrypt.h>
 
 #include <algorithm>
@@ -36,21 +36,6 @@ bool regular_attributes(DWORD attributes) noexcept
     return attributes != INVALID_FILE_ATTRIBUTES
         && (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == 0;
 }
-
-class NativeFile final {
-public:
-    explicit NativeFile(HANDLE handle) noexcept : handle_(handle) {}
-    NativeFile(const NativeFile&) = delete;
-    NativeFile& operator=(const NativeFile&) = delete;
-    ~NativeFile() { if (valid()) { CloseHandle(handle_); } }
-
-    [[nodiscard]] bool valid() const noexcept { return handle_ != INVALID_HANDLE_VALUE; }
-    [[nodiscard]] HANDLE get() const noexcept { return handle_; }
-    [[nodiscard]] HANDLE release() noexcept { return std::exchange(handle_, INVALID_HANDLE_VALUE); }
-
-private:
-    HANDLE handle_;
-};
 
 Check check_local_ntfs(const fs::path& directory)
 {

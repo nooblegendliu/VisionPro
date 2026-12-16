@@ -1,4 +1,5 @@
 #pragma once
+#include "module_display.hpp"
 #include <visionpro/core/tool_execution.hpp>
 #include <visionpro/workflow/run.hpp>
 #include <QPainterPath>
@@ -15,7 +16,7 @@ public:
     void select(const std::optional<workflow::ResultIdentity>& result, int row);
     void clear();
     const std::optional<workflow::ResultIdentity>& identity() const { return identity_; }
-    workflow::BlobDisplay display;
+    module_display::BlobOverlay display{module_display::blob_overlay()};
 
 private:
     struct Shape {

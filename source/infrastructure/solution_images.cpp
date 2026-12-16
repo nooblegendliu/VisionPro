@@ -121,4 +121,30 @@ Check stage_image_resource(ResourceDefinition& resource, const ResourcePaths& fr
         return std::move(error.diagnostic);
     }
 }
+Result<ImageSequenceResource> stage_image_append(ResourceDefinition current, std::vector<ResourcePath> additions,
+    const ResourcePaths& from, PackageAssets& transaction)
+{
+    auto verified = stage_image_resource(current, from, from.directory, transaction, false);
+    if (auto* error = std::get_if<Diagnostic>(&verified)) { return *error; }
+    if (const auto* file = std::get_if<ManagedResource>(&current.location)) {
+        current.location = ImageSequenceResource{std::vector{file->path}, SequenceSort::ExplicitOrder,
+            SequenceAdvance::PerInvocation, SequenceRepeat::Loop, SequenceMissing::Fail, SequenceTrigger::Manual, 0,
+            {file->sha256}};
+    }
+    auto& sequence = std::get<ImageSequenceResource>(current.location);
+    auto& paths = std::get<std::vector<ResourcePath>>(sequence.selection);
+    if (additions.empty() || paths.size() + additions.size() > 120) {
+        return Diagnostic{ErrorCode::InvalidResource, Severity::Error, {}, "An embedded sequence needs 1 to 120 images."};
+    }
+    ResourceDefinition extra{current.id, current.name, ResourceKind::DirectorySequence,
+        ImageSequenceResource{std::move(additions), SequenceSort::ExplicitOrder, sequence.advance,
+            sequence.repeat, sequence.missing, sequence.trigger, 0}};
+    auto staged = stage_image_resource(extra, from, from.directory, transaction, false);
+    if (auto* error = std::get_if<Diagnostic>(&staged)) { return *error; }
+    auto& batch = std::get<ImageSequenceResource>(extra.location);
+    const auto& members = std::get<std::vector<ResourcePath>>(batch.selection);
+    paths.insert(paths.end(), members.begin(), members.end());
+    sequence.embedded_sha256.insert(sequence.embedded_sha256.end(), batch.embedded_sha256.begin(), batch.embedded_sha256.end());
+    return std::move(sequence);
+}
 } // namespace visionpro::infrastructure::detail

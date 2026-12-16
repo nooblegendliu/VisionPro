@@ -3,6 +3,7 @@
 #include "integer_branch.hpp"
 #include "send_data.hpp"
 
+#include <visionpro/core/send_pattern.hpp>
 #include <visionpro/core/shared_data.hpp>
 #include <visionpro/infrastructure/file_resources.hpp>
 #include <visionpro/infrastructure/device_migration.hpp>
@@ -11,6 +12,8 @@
 #include <visionpro/infrastructure/solution_file.hpp>
 #include <visionpro/infrastructure/subgraph_package.hpp>
 #include <visionpro/workflow/copy.hpp>
+#include <visionpro/workflow/named_send.hpp>
+#include <visionpro/workflow/validation.hpp>
 #include <visionpro/workflow/workflow_session.hpp>
 
 #include <algorithm>
@@ -201,27 +204,45 @@ void raw_network()
     no_waiting_client(listener);
 }
 
-void text_processing()
+void unnamed_device_requires_definition()
 {
     auto settings = sd::default_configuration();
-    auto& row = settings.rows.front();
-    const auto prepare = [&](DataValue value) {
-        const std::array input{FixedToolInput{row.id, DataValue::some(std::move(value))}};
-        return *take(sd::prepare_send(settings, input)).message->as_binary();
+    const auto rejected = [&](DataValue value) {
+        const std::array input{FixedToolInput{settings.rows.front().id, DataValue::some(std::move(value))}};
+        const auto result = sd::prepare_send(settings, input);
+        const auto* issue = std::get_if<Diagnostic>(&result);
+        check(issue && issue->code == ErrorCode::InvalidResource, "Device output accepted a missing send definition.");
     };
-    row.type = DataType::list(DataType::integer());
-    row.processing = sd::Processing::ToString;
-    row.separator = "|";
-    const auto array = take(DataValue::list(DataType::integer(), {DataValue::integer(9007199254740993), DataValue::integer(-1)}));
-    check(prepare(array) == bytes("9007199254740993|-1"), "Integer list lost precision or separator.");
-    row.type = DataType::real();
-    check(prepare(take(DataValue::real(1.5))) == bytes("1.500"), "Float conversion lost fixed precision.");
-    row.type = DataType::string();
-    row.processing = sd::Processing::Substring;
-    row.start = 1;
-    row.end = sd::SliceEnd::Marker;
-    row.marker = "!";
-    check(prepare(string("甲😀乙!尾")) == bytes("😀乙"), "Substring split Unicode or retained the end marker.");
+    rejected(string("message"));
+    settings.device_mode = sd::DeviceMode::ModbusSingleRegister;
+    settings.rows.front().type = DataType::integer();
+    rejected(DataValue::integer(42));
+}
+
+void text_processing()
+{
+    const auto joined = fresh<VariableId>(), decimal = fresh<VariableId>(), part = fresh<VariableId>();
+    sd::Configuration settings;
+    settings.destination = sd::Destination::GlobalVariables;
+    settings.rows = {{key<InputId>("data.list"), DataType::list(DataType::integer())},
+        {key<InputId>("data.real"), DataType::real()}, {key<InputId>("data.text")}};
+    settings.rows[0].processing = sd::Processing::ToString;
+    settings.rows[0].separator = "|";
+    settings.rows[1].processing = sd::Processing::ToString;
+    settings.rows[2].processing = sd::Processing::Substring;
+    settings.rows[2].start = 1;
+    settings.rows[2].end = sd::SliceEnd::Marker;
+    settings.rows[2].marker = "!";
+    const auto list = take(ConfigValue::list(DataType::integer(), {ConfigValue::integer(9007199254740993), ConfigValue::integer(-1)}));
+    const auto flow = simple("send.text", sender(settings, {list, take(ConfigValue::real(1.5)), text("甲😀乙!尾")}, {joined, decimal, part}));
+    Fixture fixture({fresh<SolutionId>(), "Text processing", 1, 1, {flow}, {},
+        {{joined, "Joined", DataType::string(), text("")}, {decimal, "Decimal", DataType::string(), text("")},
+         {part, "Part", DataType::string(), text("")}}});
+    counts(success(fixture.run(flow), flow.nodes.front().id), 3, 0);
+    const auto data = take(fixture.session->shared_preview());
+    check(take(data->read(joined)).current_value == string("9007199254740993|-1"), "Integer list lost precision or separator.");
+    check(take(data->read(decimal)).current_value == string("1.500"), "Float conversion lost fixed precision.");
+    check(take(data->read(part)).current_value == string("😀乙"), "Substring split Unicode or retained the end marker.");
 }
 
 void named_copy_and_packages(const std::filesystem::path& directory, const Solution& saved, const ToolRegistry& registry,
@@ -293,6 +314,49 @@ void named_copy_and_packages(const std::filesystem::path& directory, const Solut
     char extra; check(recv(peer.value, &extra, 1, 0) == 0, "The imported node sent extra bytes.");
 }
 
+void invalid_named_send_encoding(Solution draft, const ToolRegistry& registry)
+{
+    const auto part = key<InputId>("part");
+    const auto parameter = key<ParameterId>("send_pattern");
+    const auto payload = DataValue::binary({0, 128, 255});
+    const auto valid = take(parse_send_pattern("结果,{part:bytes}", false));
+    const auto rendered = take(render_send_pattern(valid, [&](const InputId& id) { return id == part ? &payload : nullptr; }));
+    check(rendered == "结果,"s + std::string("\0\x80\xff", 3), "Valid UTF-8 text must still allow arbitrary binary field data.");
+
+    auto& flow = draft.workflows.front();
+    auto& consumer = flow.nodes.front();
+    auto& sibling = flow.nodes.back();
+    take(validate_edited_binding(draft, flow, consumer, part, registry.descriptors()));
+    auto broken = draft.send_definitions.front();
+    broken.id = fresh<SendDefinitionId>();
+    broken.pattern += static_cast<char>(0xff);
+    draft.send_definitions.push_back(broken);
+    std::get<ToolConfiguration>(sibling.configuration).send_definition = broken.id;
+    take(validate_edited_binding(draft, flow, consumer, part, registry.descriptors()));
+
+    const auto encoding_error = [](const auto& result) {
+        const auto* diagnostic = std::get_if<Diagnostic>(&result);
+        check(diagnostic && diagnostic->code == ErrorCode::InvalidUtf8 && is_valid_diagnostic(*diagnostic),
+            "Invalid template bytes must return a well-formed UTF-8 diagnostic.");
+        return diagnostic->location;
+    };
+    encoding_error(parse_send_pattern(broken.pattern, false));
+    const auto definition = encoding_error(validate_send_definitions(draft));
+    check(definition.solution == draft.id && definition.resource == broken.device && definition.parameter == parameter,
+        "The invalid definition must identify the solution, device and template parameter.");
+    const auto full = encoding_error(validate_solution(draft, registry.descriptors()));
+    check(full.workflow == flow.id && full.node == sibling.id && full.parameter == parameter,
+        "Full validation must reject and locate the node using the invalid template.");
+    std::get<ToolConfiguration>(consumer.configuration).send_definition = broken.id;
+    const auto edited = encoding_error(validate_edited_binding(draft, flow, consumer, part, registry.descriptors()));
+    check(edited.node == consumer.id && edited.parameter == parameter, "The edited node must diagnose its own invalid template.");
+    consumer.bindings.push_back({key<ParameterId>("send_timeout_ms"), {ConfigValue::integer(250)}});
+    encoding_error(project_named_send(consumer, draft));
+    check(consumer.bindings.size() == 2 && consumer.resources.empty() &&
+        std::get<ConfigValue>(consumer.bindings.back().sources.front()) == ConfigValue::integer(250),
+        "Failed projection must preserve the editable node's bindings and resources.");
+}
+
 void shared_named_send_snapshots()
 {
     Listener tcp,plc;
@@ -337,6 +401,21 @@ void shared_named_send_snapshots()
     const auto doc=take(load_solution(package.path,definitions));
     check(doc.can_save() && doc.diagnostics().empty(),"Reopening the named-send configuration needs repair.");
     auto& saved=doc.solution();
+    invalid_named_send_encoding(saved, definitions);
+    {
+        auto draft = saved;
+        auto& flow = draft.workflows.front();
+        auto& consumer = flow.nodes.front();
+        // An unfinished sibling must not prevent editing a valid named input.
+        std::get<ToolConfiguration>(flow.nodes.back().configuration).send_definition = fresh<SendDefinitionId>();
+        take(validate_edited_binding(draft, flow, consumer, part, definitions.descriptors()));
+        check(consumer.resources.empty() && consumer.bindings.size() == 1,
+            "Binding validation leaked projected parameters into the editable node.");
+        std::get<ToolConfiguration>(consumer.configuration).send_definition = fresh<SendDefinitionId>();
+        const auto invalid = validate_edited_binding(draft, flow, consumer, part, definitions.descriptors());
+        check(std::holds_alternative<Diagnostic>(invalid) && std::get<Diagnostic>(invalid).code == ErrorCode::InvalidResource,
+            "The edited node must diagnose its own missing send definition.");
+    }
     check(saved.send_definitions.size()==4 && saved.send_definitions[0].id==shared && saved.send_definitions[0].device==target.id &&
         saved.send_definitions[0].pattern==sol.send_definitions[0].pattern && saved.send_definitions[1].address==write_id &&
         std::get<ToolConfiguration>(saved.workflows[0].nodes[0].configuration).send_definition==shared &&
@@ -666,6 +745,7 @@ int main()
         WSADATA info{};
         check(WSAStartup(MAKEWORD(2, 2), &info) == 0, "Winsock initialization failed.");
         struct Cleanup { ~Cleanup() { WSACleanup(); } } cleanup;
+        unnamed_device_requires_definition();
         text_processing();
         raw_network();
         shared_named_send_snapshots();

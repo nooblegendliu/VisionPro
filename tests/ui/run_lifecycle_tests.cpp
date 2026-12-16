@@ -390,14 +390,27 @@ void RunLifecycleTests::routes_one_camera_stream_across_busy_workflows() try
 }
 catch(const std::exception& error) { QFAIL(error.what()); }
 
-void RunLifecycleTests::retires_manually_connected_devices_without_a_run()
+void RunLifecycleTests::retires_manually_connected_devices_without_a_run() try
 {
     const ResourceDefinition camera{uuid<ResourceId>('3'), "Camera", ResourceKind::Device,
-        DeviceResource{key<SchemaId>("visionpro.camera.simulated"), take(camera_device_config("SIM-001"))}};
-    RunController controller(registry_for(std::make_shared<Driver>()));
+        DeviceResource{key<SchemaId>("visionpro.camera.simulated"),
+            take(camera_device_config("SIM-001", 0, {}, CameraConnectionSettings{false}))}};
+    const auto registry = registry_for(std::make_shared<Driver>());
+    auto solution = solution_for('1');
+    solution.resources.push_back(camera);
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const auto root = fs::path(tmp.path().toStdU16String());
+    take(write_new_solution(root, solution));
+    const auto document = take(load_solution(root, registry));
+    RunController controller(registry);
     QVERIFY(!controller.existing_device_manager() && !controller.has_session_work());
     const auto devices = controller.device_manager();
     QVERIFY(devices);
+    QCOMPARE(std::get<Diagnostic>(devices->connect(camera)).code, ErrorCode::ResourceVersionMismatch);
+    controller.document_installed(document, 1);
+    QTRY_VERIFY(controller.can_start() && devices->status(camera).phase == DevicePhase::Disabled);
+    QVERIFY(controller.runs().empty());
     take(devices->connect(camera));
     QVERIFY(devices->status(camera).phase == DevicePhase::Connected);
     controller.reset_document();
@@ -407,11 +420,15 @@ void RunLifecycleTests::retires_manually_connected_devices_without_a_run()
     QVERIFY(std::holds_alternative<Diagnostic>(devices->connect(camera)));
     const auto next = controller.device_manager();
     QVERIFY(next && next != devices);
+    controller.document_installed(document, 2);
+    QTRY_VERIFY(controller.can_start() && next->status(camera).phase == DevicePhase::Disabled);
+    QVERIFY(controller.runs().empty());
     take(next->connect(camera));
     QVERIFY(next->status(camera).phase == DevicePhase::Connected);
     controller.reset_document();
     QTRY_VERIFY(!controller.has_session_work());
 }
+catch (const std::exception& error) { QFAIL(error.what()); }
 
 void RunLifecycleTests::trigger_busy_diagnostic_and_cancel_wait_for_cleanup()
 {

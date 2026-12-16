@@ -1,6 +1,6 @@
 # 相机与通信管理的六项原厂资料核查
 
-2026-12-07。本文保留六项原厂资料核查的依据和边界。核查后的六项建议已获用户确认，正式策略见[改造方案第 6 节](../plans/device-management.md#device-policies)，前三项的实机对照列在[第 7.2 节](../plans/device-management.md#device-field-tests)，均待执行。
+2026-12-07。本文保留六项原厂资料核查的依据和边界。VisionPro 的已采纳策略见[方案设备管理](device-management.md#device-policies)，前三项的实机对照见[设备取证](../plans/device-management-follow-up.md#hw-001)。
 
 **核查口径。** 以仓库内 [VisionMaster 4.4.3 Lite 用户手册](../Manual/VisionMaster算法开发平台_用户手册_4.4.3Lite_20260515.pdf)核对产品行为，以下页码均为印刷页。用 [VisionMaster C++ SDK 开发指南 4.3.1](../Manual/VisionMaster算法平台SDK开发指南V4.3.1（C++）.chm)核对模块接口及编程示例，文中给出可在帮助中检索的符号或章节。另核对海康 MVS 5.0.0 随附的《工业相机 Windows SDK 开发指南 V4.7.0（C）》、C++ 示例说明和示例源码，安装包所列工业相机 SDK 为 4.7.1.4。MVS 资料只证明相机驱动层的行为。不同版本的 SDK 接口、示例中作者选择的操作，都不能单独证明 VM 4.4.3 Lite 客户端的默认行为。本次没有运行原厂客户端或连接实物设备。
 
@@ -10,7 +10,7 @@
 
 **尚无结论。** “只对 A 有效”没有交代什么时候向物理相机写回原参数，也没有给出 B 首帧的实际曝光。MVS 的 `BasicDemo` 在手动设置时先关闭对应的自动模式，再写曝光／增益；它没有运行两个 VM 节点。MVS 的 `ChunkData` 示例可以读取设备随帧报告的曝光时间和帧号，比只读设置页更能说明这张照片用了什么值。
 
-**核查时的建议（已采纳）。** 对需要固定亮度的两个工步，先让它们分别明确自己的曝光。对于未指定值的 B，建议按方案中的基础模式和值拍摄，例如基础值为 2 毫秒，B 就不沿用 A 的 8 毫秒。若基础模式为连续自动，恢复自动调节；若是一次自动，不因每次切换节点而重新触发一次自动曝光。这样 B 的图像不会仅因前一个运行的节点不同而改变。对照原厂时固定光照，交替运行 A、B，记录各自帧号、可用的随帧曝光／增益和实际自动模式，再确定后端应在何时恢复。
+已采纳的 VisionPro 行为见[主动采图](device-management.md#主动采图与生产预览)，物理首帧按 [HW-001](../plans/device-management-follow-up.md#hw-001) 取证。
 
 ## 2. 两个流程都忙，新来的图怎么办？
 
@@ -21,7 +21,7 @@
 
 **尚无结论。** 对第一种直接绑定，没找到两流程全忙时必定保留、覆盖或丢弃指定帧的保证。第二种的队列规则不能直接套用。
 
-**核查时的建议（已采纳）。** 必须逐件检测的产线优先沿用原厂的显式队列做法，并把工件号和帧号一起传下去。队列容量按允许的检测延迟确定。若满载或超过工件的判定期限，要能查到哪件“未检”并报警，不能把迟到结果算给下一件。直接绑定保留原分派方式，不新增看不见的缓存。用连续编号工件让 A、B 同时忙，分别测试直接绑定和显式队列，逐件对照触发、帧号及结果。
+VisionPro 分别定义直接采图路由和显式队列，现场按 [HW-002](../plans/device-management-follow-up.md#hw-002) 逐件核对。 [相机分派](device-management.md#camera-routing)
 
 ## 3. 相机恢复在线后，下一次硬触发会自动启动检测吗？
 
@@ -29,7 +29,7 @@
 
 **尚无结论。** 没找到 VM 客户端保证掉线重连后自动恢复原流程等待触发状态的说明，也没找到保证它必定清除此状态的说明。
 
-**核查时的建议（已采纳）。** 界面分别显示“相机在线”和“检测流程正在等待触发”。默认保留 VisionPro 现有的显式恢复检测，避免维修中一插网线就意外恢复生产。若无人值守线需要自动恢复，建议只恢复掉线前已在检测、没有被人工停止、且仍属同一方案的流程；只接收新的工件触发。核对原厂时，在恢复在线后不点击启动，给一件新的已编号工件一个触发，分别记录相机帧号和流程运行次数。
+VisionPro 当前显式重新布防的验收及无人值守候选条件见 [HW-003](../plans/device-management-follow-up.md#hw-003)。
 
 ## 4. 同一条 TCP 来信，两个节点和一个事件能否各拿到一份？
 
@@ -37,7 +37,7 @@
 
 VM SDK 的 `CommManagerModuleTool::GetReadData` 说明如何从指定设备取得数据；“全局模块相关操作”示例只读了一次。`ReadDatasResults::GetResult`／`GetOutputString` 读取模块结果。这些接口没有承诺两个接收节点各有独立副本，也没有规定哪个先取走消息。“只读”不能据此解释为“下一个节点一定还能读到同一条”。
 
-**核查时的建议（已采纳）。** 两道工序都要用 `SN001` 时，由一个入口收取和解析一次，再把同一个编号作为本件工件的输入分别交给 A、B。这样 B 不会因调度稍晚而取到 `SN002`。保留既有顺序读取；未经确认不把所有来信广播给每个节点。对照时给两个接收节点依次发 `SN001`、`SN002`，分别记录两个节点及事件得到的内容和次数，再单独测试只有一个节点加事件的情况。
+核查原厂时，依次发送 `SN001`、`SN002`，分别记录一个节点加事件、两个节点加事件时各自取得的内容和次数。VisionPro 方案采用一处解析并显式映射本条字段。 [通信读入口](device-management.md#通信端点和读入口)
 
 ## 5. TCP／Modbus 掉线多久重试，何时放弃？
 
@@ -45,7 +45,7 @@ VM SDK 的 `CommManagerModuleTool::GetReadData` 说明如何从指定设备取�
 
 **尚无结论。** 未查到普通 TCP 客户端和 Modbus TCP 保证的重试间隔、重试次数或统一停止条件。相机与视觉控制器的数值或规则不能代用。
 
-**核查时的建议（已采纳）。** 只给已启用且勾选自动重连的设备安排后台重试。可先试得快一些，再降低频率，例如间隔 1、2、5 秒，之后每 5 秒尝试一次。数字是建议起点，不是海康默认值。PLC 可能断电维修很久，建议保持离线提示和尝试次数，不因达到次数上限而悄悄放弃；人工停用或退出方案立即停止。恢复的是连接，上次写入若已发出但没有收到确认，不自动重发。原厂时序可用本地 TCP 对端和 Modbus TCP 模拟器分别测量停机、延时重启时收到的连接请求时间。
+原厂待验证时序可用本机 TCP 和 Modbus TCP 对端分别记录停机、延时重启时收到的连接请求时间。VisionPro 的退避节奏见[设备连接约定](device-management.md#device-policies)。
 
 ## 6. 手动断开后保存或不保存，下次打开方案会怎样？
 
@@ -53,7 +53,15 @@ VM SDK 的 `CommManagerModuleTool::GetReadData` 说明如何从指定设备取�
 
 **尚无结论。** 未找到能分别证明相机连接开关、通信设备启用开关在“停用后放弃保存”和“停用后保存”两种路径下，原厂客户端各自如何恢复的字段说明或示例。
 
-**核查时的建议（已采纳）。** 操作员主动关闭开关，本次立即停用且节点不能自行连回；若把此设置保存进方案，下次仍停用。放弃未保存的改动则按上一次保存的设置启动。设备因拔线而暂时离线，只记录为现场状态，不应变成下次启动的“停用”。这样既能临时调试，也能保存长期停用的工位。对照时从同一份副本开始，关闭自动保存并检查文件内容是否变化，相机和通信设备分别做“放弃／保存”两组；重开后同时看界面开关和对端是否真的连上。
+核查原厂时从同一份副本开始，关闭自动保存并核对文件变化，相机和通信设备分别做放弃、保存两组；重开后核对界面开关和实际连接。VisionPro 保存逻辑见[启用意图](device-management.md#device-policies)。
+
+## 其他 PLC 的协议资料
+
+下列文档供比对[现有 PLC 协议子集](device-management.md#plc-地址和协议)的帧编码，具体回环覆盖见[协议专项](../../tests/infrastructure/plc_protocol_tests.cpp)。
+
+- 三菱 MC 3E 网口、MC 串口及 FX 串口。 [三菱 3E 与 SLMP](https://dl.mitsubishielectric.com/dl/fa/document/manual/plcf/jy997d56001/jy997d56001k.pdf#page=152) · [MC 串口格式](https://dl.mitsubishielectric.com/dl/fa/document/manual/plc/sh080008/sh080008ab.pdf#page=30) · [FX 串口示例](https://dl.mitsubishielectric.com/dl/fa/document/manual/plc_fx/jy997d16901/jy997d16901r.pdf#page=302)
+- 欧姆龙 FINS 命令和网口封装。 [W342 命令](https://assets.omron.eu/downloads/latest/manual/en/w342_cs_cj_cp_nsj_communications_commands_reference_manual_en.pdf#page=26) · [W421 网口封装](https://assets.omron.eu/downloads/latest/manual/en/w421_cj1w-etn21_cs1w-etn21_ethernet_units_-_construction_of_applications_operation_manual_en.pdf#page=192)
+- 松下 MEWTOCOL-COM 串口、横河 PC Link Ethernet、Rockwell Logix 标签。 [松下帧示例](https://mediap.industry.panasonic.eu/assets/download-files/import/mn_63489_0020_en_fp2_mcu.pdf#page=96) · [横河 Ethernet 命令](https://web-material3.yokogawa.com/IM_34M6P41-01E.us.pdf#page=41) · [Rockwell 标签](https://literature.rockwellautomation.com/idc/groups/literature/documents/pm/1756-pm020_-en-p.pdf#page=27)
 
 ### 随安装包复查示例
 

@@ -536,8 +536,11 @@ Check validate_communication_event_shape(const Solution& solution, const Communi
     std::set<std::pair<core::WorkflowId,std::optional<core::NodeId>>> seen;
     for (const auto& target : rule.targets) {
         const auto* flow = find_workflow(solution, target.workflow);
-        if (!flow) { return fail(core::ErrorCode::UnknownTarget, "目标流程不存在。", target.workflow); }
-        if (target.node && !find_node(*flow,*target.node)) return fail(core::ErrorCode::UnknownTarget,"模块不存在。",flow->id);
+        if (!flow || (target.node && !find_node(*flow, *target.node))) {
+            auto issue = fail(core::ErrorCode::UnknownTarget, flow ? "模块不存在。" : "目标流程不存在。", target.workflow);
+            issue.location.node = target.node;
+            return issue;
+        }
         if(target.reset_state && !target.node) return fail(core::ErrorCode::UnknownTarget,"模块动作需要指定模块。",flow->id);
         if (!seen.emplace(flow->id,target.node).second) { return fail(core::ErrorCode::DuplicateIdentity, "同一事件不能重复添加同一目标流程。", flow->id); }
         if(target.node) {
@@ -627,6 +630,72 @@ Check validate_camera_trigger_route_shape(const Solution& solution, const Camera
     return std::monostate{};
 }
 
+namespace {
+Check validate_module_display(const Workflow& flow, const NodePlacement& placement)
+{
+    const auto parent = [&](core::NodeId node) -> std::optional<core::NodeId> {
+        const auto found = std::ranges::find(flow.containment, node, &Containment::child);
+        if (found == flow.containment.end()) { return {}; }
+        return found->parent;
+    };
+    const auto scope = parent(placement.node);
+    const auto local = [&](const IndexOutputReference& source) {
+        return source.workflow == flow.id && find_node(flow, source.node) && parent(source.node) == scope;
+    };
+    std::set<core::SchemaId> items;
+    const auto layer = [&](const auto& entry) -> Check {
+        if (!items.insert(entry.item).second) {
+            return error(core::ErrorCode::DuplicateIdentity, "Display layer IDs must be unique across graphics and text.");
+        }
+        if (!entry.layer.style.valid()) {
+            return error(core::ErrorCode::ConstraintViolation, "A display layer has an invalid color, opacity or thickness.");
+        }
+        return std::monostate{};
+    };
+    for (const auto& graphic : placement.display.graphics) {
+        if (auto checked = layer(graphic); failed(checked)) { return checked; }
+    }
+    for (const auto& text : placement.display.texts) {
+        if (auto checked = layer(text); failed(checked)) { return checked; }
+        if (text.font_size < 1 || text.font_size > 512 || text.text_x < 0 || text.text_y < 0
+            || !core::is_valid_utf8(text.caption)) {
+            return error(core::ErrorCode::ConstraintViolation, "Display text needs UTF-8, a font size of 1 to 512 and nonnegative coordinates.");
+        }
+        for (const auto* source : {&text.text_x_source, &text.text_y_source, &text.caption_source}) {
+            if (!*source) { continue; }
+            if (!local(**source)) {
+                return error(core::ErrorCode::ScopeViolation, "Display text must reference a node in the same workflow and scope.");
+            }
+            if (const auto* field = std::get_if<SystemField>(&(*source)->output)) {
+                switch (*field) {
+                case SystemField::ExecutionStatus: case SystemField::Judgement:
+                case SystemField::Diagnostics: case SystemField::Elapsed: break;
+                default: return error(core::ErrorCode::InvalidEnumValue, "Display text references an unknown system field.");
+                }
+            }
+        }
+    }
+    std::set<std::tuple<core::NodeId, core::OutputId, core::SchemaId>> upstream;
+    for (const auto& entry : placement.display.upstream) {
+        const auto& ref = entry.source;
+        const auto* port = std::get_if<core::OutputId>(&ref.output);
+        if (!port || !ref.selector.empty()) {
+            return error(core::ErrorCode::InvalidSelector, "An upstream display layer needs a complete output port.");
+        }
+        if (!local(ref) || ref.node == placement.node) {
+            return error(core::ErrorCode::ScopeViolation, "An upstream display layer requires another node in the same workflow and scope.");
+        }
+        if (!upstream.emplace(ref.node, *port, entry.item).second) {
+            return error(core::ErrorCode::DuplicateIdentity, "An upstream display layer occurs twice for the same source output.");
+        }
+        if (entry.style && !entry.style->valid()) {
+            return error(core::ErrorCode::ConstraintViolation, "An upstream display layer has an invalid style.");
+        }
+    }
+    return std::monostate{};
+}
+} // namespace
+
 Check validate_global_invariants(const Solution& solution)
 {
     if (auto r = validate_send_definitions(solution); failed(r)) return r;
@@ -675,6 +744,20 @@ Check validate_global_invariants(const Solution& solution)
             if (!links.insert(link.id).second) {
                 auto result = error(core::ErrorCode::DuplicateIdentity, "Control link identities must be unique across the solution.");
                 result.location.control_link = link.id; return with_workflow(std::move(result));
+            }
+        }
+    }
+    for (const auto& layout : solution.layouts) {
+        const auto* flow = find_workflow(solution, layout.workflow);
+        for (const auto& placement : layout.nodes) {
+            if (placement.display.empty()) { continue; }
+            auto checked = flow && find_node(*flow, placement.node)
+                ? validate_module_display(*flow, placement)
+                : Check{error(core::ErrorCode::UnknownTarget, "A module display needs an existing workflow and node.")};
+            if (auto* failure = std::get_if<core::Diagnostic>(&checked)) {
+                failure->location.workflow = layout.workflow;
+                failure->location.node = placement.node;
+                return contextualize(std::move(checked));
             }
         }
     }
@@ -745,46 +828,6 @@ Check detail::validate_layouts(const Solution& solution)
                 auto result = error(core::ErrorCode::InvalidModel, "Placements require unique existing nodes and finite coordinates.");
                 result.location.solution = solution.id; result.location.workflow = layout.workflow; result.location.node = placement.node;
                 return result;
-            }
-            if (placement.blob_display) {
-                const auto& display = *placement.blob_display;
-                const auto& region = display.region;
-                const auto layers = {&region.detection, &region.shields, &region.mask, &region.text,
-                    &display.bounds, &display.rotated_box, &display.centroid, &display.contours, &display.labels};
-                if (region.font_size < 1 || region.font_size > 512 || region.text_x < 0 || region.text_y < 0
-                    || !std::ranges::all_of(layers, [](const auto* layer) { return layer->style.valid(); })) {
-                    auto result = error(core::ErrorCode::ConstraintViolation, "Invalid Blob overlay style or text placement.");
-                    result.location.solution = solution.id;
-                    result.location.workflow = layout.workflow;
-                    result.location.node = placement.node;
-                    return result;
-                }
-            }
-            if (placement.upstream_display) {
-                std::set<std::tuple<core::NodeId, core::OutputId, core::SchemaId>> items;
-                for (const auto& entry : *placement.upstream_display) {
-                    const auto& ref = entry.source;
-                    const auto* port = std::get_if<core::OutputId>(&ref.output);
-                    if (!port || !ref.selector.empty() || ref.workflow != layout.workflow || ref.node == placement.node
-                        || !find_node(*workflow, ref.node) || (entry.style && !entry.style->valid())
-                        || !items.emplace(ref.node, *port, entry.item).second) {
-                        auto result = error(core::ErrorCode::InvalidModel, "An upstream display item needs a unique source output and a valid style.");
-                        result.location.node = placement.node;
-                        result.location.workflow = layout.workflow;
-                        return result;
-                    }
-                }
-            }
-            if (placement.condition_display) {
-                const auto& d = *placement.condition_display;
-                if (!d.text.style.valid() || d.font_size < 1 || d.font_size > 512
-                    || d.text_x < 0 || d.text_y < 0 || !core::is_valid_utf8(d.prefix)) {
-                    auto result = error(core::ErrorCode::ConstraintViolation, "Invalid condition display style or text placement.");
-                    result.location.solution = solution.id;
-                    result.location.workflow = layout.workflow;
-                    result.location.node = placement.node;
-                    return result;
-                }
             }
         }
     }

@@ -320,37 +320,4 @@ PlcAddressTable PlcAddressFields::values() const
     }
     return result;
 }
-
-QComboBox* plc_address_selector(QWidget* parent, const core::ResourceDefinition* device, PlcFunction function,
-    std::optional<core::PlcAddressId> selected, std::function<void(std::optional<core::PlcAddressId>)> change)
-{
-    auto* box = new QComboBox(parent);
-    box->setObjectName("plcAddressItem");
-    std::vector<std::optional<core::PlcAddressId>> keys;
-    if (!selected) {
-        box->addItem(QObject::tr("请选择方案地址项"));
-        keys.push_back(std::nullopt);
-    }
-    if (device) {
-        auto parsed = communication_endpoint(*device);
-        const auto* e = std::get_if<CommunicationEndpoint>(&parsed);
-        if (e && e->addresses) { for (const auto& item : *e->addresses) {
-            if (item.function != function || item.quantity != 1 || (item.value_type!=PlcValueType::UInt16 &&
-                !(function==PlcFunction::ReadHolding && item.value_type==PlcValueType::Int16))) { continue; }
-            keys.push_back(item.id);
-            box->addItem(QObject::tr("%1 · 寄存器 %2").arg(QString::fromStdString(item.name)).arg(item.address));
-        } }
-    }
-    auto where = std::ranges::find(keys, selected);
-    if (where != keys.end()) { box->setCurrentIndex(static_cast<int>(where-keys.begin())); }
-    else {
-        keys.push_back(selected);
-        box->addItem(QObject::tr("引用的地址项不可用 · %1").arg(QString::fromStdString(selected->to_string())));
-        box->setCurrentIndex(box->count()-1);
-    }
-    QObject::connect(box, &QComboBox::currentIndexChanged, box, [keys=std::move(keys), change=std::move(change)](int i) {
-        if (i >= 0) { change(keys.at(i)); }
-    });
-    return box;
-}
 }

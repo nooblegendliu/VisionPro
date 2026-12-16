@@ -265,8 +265,6 @@ ImageView::ImageView(QWidget* parent)
     inclusion_item_->setZValue(2);
     exclusions_item_ = display_scene->addPath({}, overlay_pen(QColor(251, 124, 135), 2, Qt::DashLine));
     exclusions_item_->setZValue(3);
-    blob_bounds_item_ = display_scene->addPath({}, overlay_pen(QColor(123, 194, 255), 1.5));
-    blob_bounds_item_->setZValue(4);
     drawing_item_ = display_scene->addRect({}, overlay_pen(QColor(245, 247, 251), 1, Qt::DashLine));
     drawing_item_->setZValue(5);
     drawing_item_->hide();
@@ -314,7 +312,7 @@ void ImageView::set_roi_visible(bool visible)
     mask_item_->setVisible(visible && display_.mask.visible);
 }
 
-core::Result<std::monostate> ImageView::set_threshold_display(const workflow::ThresholdDisplay& display, bool ok,
+core::Result<std::monostate> ImageView::set_region_display(const module_display::RegionOverlay& display, bool ok,
     std::optional<QPointF> caption_position)
 {
     const auto mask_color = overlay_color(display.mask.style, "#10D3A6", ok);
@@ -332,47 +330,41 @@ core::Result<std::monostate> ImageView::set_threshold_display(const workflow::Th
     outline_style(inclusion_item_, display.detection.style, "#FFD155", Qt::SolidLine);
     outline_style(exclusions_item_, display.shields.style, "#FB7C87", Qt::DashLine);
     mask_item_->setOpacity(display.mask.style.opacity / 100.0);
-    caption_item_->setText(QString::fromStdString(display.caption));
-    caption_item_->setVisible(caption_position.has_value() && display.text.visible && !display.caption.empty());
-    caption_item_->setBrush(overlay_color(display.text.style, "#FFFFFF", ok));
-    caption_item_->setOpacity(display.text.style.opacity / 100.0);
-    auto font = this->font();
-    font.setPixelSize(display.font_size);
-    caption_item_->setFont(font);
-    if (caption_position) { caption_item_->setPos(*caption_position + QPointF(pixel_edge, pixel_edge)); }
+    caption_item_->setVisible(caption_position && display.text.layer.visible && !display.text.caption.empty());
+    style_caption(*caption_item_, display.text, ok, QString::fromStdString(display.text.caption), caption_position.value_or(QPointF{}));
     set_roi_visible(roi_visible_);
     return std::monostate{};
 }
 
-void ImageView::set_condition_display(const workflow::ConditionDisplay& display, std::optional<bool> ok, const QString& text, QPointF position)
+void ImageView::set_text_display(const workflow::TextDisplayItem* display, std::optional<bool> ok, const QString& text, QPointF position)
 {
-    if (!image_ || !display.text.visible || !ok.has_value()) {
-        delete condition_caption_;
-        condition_caption_ = nullptr;
+    if (!image_ || !display || !display->layer.visible || !ok.has_value()) {
+        delete text_caption_;
+        text_caption_ = nullptr;
         return;
     }
-    if (!condition_caption_) {
-        condition_caption_ = scene()->addSimpleText({});
-        condition_caption_->setZValue(5);
+    if (!text_caption_) {
+        text_caption_ = scene()->addSimpleText({});
+        text_caption_->setZValue(5);
     }
-    style_condition_caption(*condition_caption_, display, *ok, text, position);
+    style_caption(*text_caption_, *display, *ok, text, position);
 }
 
-void ImageView::append_text(const QString& text, const workflow::ConditionDisplay& display, bool ok, QPointF position)
+void ImageView::append_text(const QString& text, const workflow::TextDisplayItem& display, bool ok, QPointF position)
 {
-    if (!image_ || !display.text.visible) { return; }
+    if (!image_ || !display.layer.visible) { return; }
     auto* label = scene()->addSimpleText({});
     extra_captions_.push_back(label);
     label->setZValue(5);
-    style_condition_caption(*label, display, ok, text, position);
+    style_caption(*label, display, ok, text, position);
 }
 
-void ImageView::style_condition_caption(QGraphicsSimpleTextItem& label, const workflow::ConditionDisplay& display, bool ok,
+void ImageView::style_caption(QGraphicsSimpleTextItem& label, const workflow::TextDisplayItem& display, bool ok,
     const QString& text, QPointF position)
 {
     label.setText(text);
-    label.setBrush(overlay_color(display.text.style, "#FFFFFF", ok));
-    label.setOpacity(display.text.style.opacity / 100.0);
+    label.setBrush(overlay_color(display.layer.style, "#FFFFFF", ok));
+    label.setOpacity(display.layer.style.opacity / 100.0);
     auto font = this->font();
     font.setPixelSize(display.font_size);
     label.setFont(font);
@@ -382,10 +374,10 @@ void ImageView::style_condition_caption(QGraphicsSimpleTextItem& label, const wo
 core::Result<std::monostate> ImageView::set_overlays(
     const std::optional<core::RegionDefinition>& effective_region,
     const std::optional<core::RasterMask>& member_mask,
-    std::span<const BlobAnnotation> blobs, bool append, bool bounds, bool centers, const DisplayItemStyle& style, bool ok)
+    bool append, const DisplayItemStyle& style, bool ok)
 {
     if (!image_) {
-        if (!effective_region && !member_mask && blobs.empty()) { return std::monostate{}; }
+        if (!effective_region && !member_mask) { return std::monostate{}; }
         return error(ErrorCode::MissingRequiredValue, "Display an image before setting overlays.");
     }
 
@@ -416,21 +408,6 @@ core::Result<std::monostate> ImageView::set_overlays(
         }
     }
 
-    QPainterPath blob_bounds;
-    QPolygonF centroids;
-    if (blobs.size() > static_cast<std::size_t>((std::numeric_limits<int>::max)())) {
-        return error(ErrorCode::SizeOverflow, "Blob count exceeds the Qt display range.");
-    }
-    centroids.reserve(static_cast<qsizetype>(blobs.size()));
-    for (const auto& blob : blobs) {
-        const auto checked = validate_blob(*image_, blob);
-        if (const auto* invalid = std::get_if<Diagnostic>(&checked)) { return *invalid; }
-        const auto& b = blob.bounds;
-        // Blob origins are pixel indices. The outline encloses the entire pixel footprint.
-        if (bounds) { blob_bounds.addRect(b.x + pixel_edge, b.y + pixel_edge, b.width, b.height); }
-        if (centers) { centroids.append({blob.centroid.x, blob.centroid.y}); }
-    }
-
     QPixmap mask;
     if (member_mask) {
         const auto color = append ? overlay_color(style, "#10D3A6", ok).rgb() : overlay_color(display_.mask.style, "#10D3A6", display_ok_).rgb();
@@ -440,11 +417,6 @@ core::Result<std::monostate> ImageView::set_overlays(
     }
     if (append) {
         inclusion.addPath(exclusions);
-        inclusion.addPath(blob_bounds);
-        for (auto center : centroids) {
-            inclusion.moveTo(center - QPointF(2, 0)); inclusion.lineTo(center + QPointF(2, 0));
-            inclusion.moveTo(center - QPointF(0, 2)); inclusion.lineTo(center + QPointF(0, 2));
-        }
         append_path(inclusion, style, ok);
         if (!mask.isNull()) {
             auto* layer = scene()->addPixmap(mask);
@@ -463,9 +435,32 @@ core::Result<std::monostate> ImageView::set_overlays(
     }
     inclusion_item_->setPath(inclusion);
     exclusions_item_->setPath(exclusions);
-    blob_bounds_item_->setPath(blob_bounds);
-    blob_centroids_ = std::move(centroids);
     viewport()->update();
+    return std::monostate{};
+}
+
+Result<std::monostate> ImageView::append_blob_annotations(std::span<const BlobAnnotation> blobs,
+    BlobMarker marker, const DisplayItemStyle& style, bool ok)
+{
+    if (!image_) { return error(ErrorCode::MissingRequiredValue, "Display an image before adding Blob overlays."); }
+    if (blobs.size() > static_cast<std::size_t>((std::numeric_limits<int>::max)())) {
+        return error(ErrorCode::SizeOverflow, "Blob count exceeds the Qt display range.");
+    }
+    QPainterPath path;
+    for (const auto& blob : blobs) {
+        const auto checked = validate_blob(*image_, blob);
+        if (const auto* invalid = std::get_if<Diagnostic>(&checked)) { return *invalid; }
+        if (marker == BlobMarker::Bounds) {
+            const auto& b = blob.bounds;
+            // Blob origins are pixel indices. The outline encloses the entire pixel footprint.
+            path.addRect(b.x + pixel_edge, b.y + pixel_edge, b.width, b.height);
+        } else {
+            const QPointF center(blob.centroid.x, blob.centroid.y);
+            path.moveTo(center - QPointF(2, 0)); path.lineTo(center + QPointF(2, 0));
+            path.moveTo(center - QPointF(0, 2)); path.lineTo(center + QPointF(0, 2));
+        }
+    }
+    append_path(path, style, ok);
     return std::monostate{};
 }
 
@@ -714,12 +709,6 @@ void ImageView::drawForeground(QPainter* painter, const QRectF& rect)
 {
     QGraphicsView::drawForeground(painter, rect);
     painter->save();
-    if (!blob_centroids_.isEmpty()) {
-        auto pen = overlay_pen(QColor(123, 194, 255), 5);
-        pen.setCapStyle(Qt::RoundCap);
-        painter->setPen(pen);
-        painter->drawPoints(blob_centroids_);
-    }
     if (keyboard_sample_ && sampled_pixel_) {
         const auto center = mapFromScene(*sampled_pixel_);
         painter->resetTransform();
@@ -912,14 +901,12 @@ void ImageView::clear_overlays()
     extra_masks_.clear();
     mask_item_->setPixmap({});
     displayed_mask_.reset();
-    (void)set_threshold_display({}, true);
-    set_condition_display({}, {});
+    (void)set_region_display(module_display::region_overlay(), true);
+    set_text_display(nullptr, {});
     qDeleteAll(extra_captions_);
     extra_captions_.clear();
     inclusion_item_->setPath({});
     exclusions_item_->setPath({});
-    blob_bounds_item_->setPath({});
-    blob_centroids_.clear();
     clear_blob_layers();
     viewport()->update();
 }

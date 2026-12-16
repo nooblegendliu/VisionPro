@@ -464,7 +464,10 @@ Result<SolutionCopy> clone_solution(const Solution& solution, ExternalReferenceP
     for (auto& rule : result.communication_events) {
         rule.id = copier.identities.communication_events.at(rule.id);
         rule.device = copier.identities.resources.at(rule.device);
-        for (auto& target : rule.targets) { target.workflow = copier.identities.workflows.at(target.workflow); }
+        for (auto& target : rule.targets) {
+            target.workflow = copier.identities.workflows.at(target.workflow);
+            if (target.node) { target.node = copier.identities.nodes.at(*target.node); }
+        }
     }
     if (result.graph) {
         const auto& ids = copier.identities.workflows;

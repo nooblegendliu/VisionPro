@@ -337,6 +337,27 @@ void external_execution()
         "A candidate with a missing external file cannot replace the session.");
     check(session->inspect().active->same_capture(active), "The missing file leaves the active capture intact.");
     output_is(session->submit(request(active, '2')), 'n');
+
+    const ResourcePath missing{PathBase::Absolute, utf8(fixture.dynamic), {}};
+    const ResourcePath present{PathBase::Absolute, utf8(fixture.external), {}};
+    const ToolResourceBinding sequence{key<SchemaId>("sequence"), {id<ResourceId>('4'), ResourceKind::DirectorySequence, {}}};
+    auto catalog = model;
+    catalog.resources.push_back({sequence.resource.id, "Sequence", ResourceKind::DirectorySequence,
+        ImageSequenceResource{std::vector{missing, present, missing, present}, SequenceSort::ExplicitOrder,
+            SequenceAdvance::PerInvocation, SequenceRepeat::Loop, SequenceMissing::Skip, SequenceTrigger::Manual, 2}});
+    const auto sequences = take(FileResourceProvider::create(catalog, fixture.package, fixture.roots));
+    const auto acquire = [&] {
+        return std::dynamic_pointer_cast<const FileSequenceLease>(take(sequences->acquire(configuration, sequence)));
+    };
+    const auto sparse = acquire();
+    check(sparse && sparse->files().size() == 2 && sparse->configured_count() == 4 && sparse->initial_index() == 2
+        && sparse->configured_index(0) == 1 && sparse->configured_index(1) == 3
+        && fs::equivalent(sparse->files()[0], sparse->files()[1]),
+        "Skipping missing files must preserve duplicate occurrences, the start and original length.");
+    write(fixture.dynamic, "restored");
+    const auto full = acquire();
+    check(full && full->files().size() == 4 && full->configured_index(1) == 1 && sparse->configured_index(1) == 3,
+        "An updated sequence must not change an outstanding lease.");
 }
 
 void dynamic_resources()

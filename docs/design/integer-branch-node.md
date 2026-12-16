@@ -1,6 +1,8 @@
 # 分支模块 · 按值索引与按位索引
 
-在标准工具箱的「逻辑工具 → 分支模块」中添加节点。双击打开参数页，将「条件输入」绑定到整数常量、上游输出、公开输入或全局变量。对于列表或记录，先选择其中的整数元素或字段。常见用法是订阅条件检测的 `result_int`，以 1 和 0 分别连接合格后处理与不合格复核。
+在工具箱的「逻辑工具 → 分支模块」中添加节点。双击打开参数页，将「条件输入」绑定到整数常量、上游输出、公开输入或全局变量。对于列表或记录，先选择其中的整数元素或字段。常见用法是订阅条件检测的 `result_int`，以 1 和 0 分别连接合格后处理与不合格复核。
+
+工具 ID 为 `visionpro.logic.branch`，配置与工具 Schema 均为 v1，基础构建即可使用。输入端口 `value` 接受本轮 Int64。分支模式 `mode` 与分路 `routes` 在构建执行快照时固定，缺省模式为按值。
 
 ## 配置分路
 
@@ -17,7 +19,7 @@
 
 ## 执行与回看
 
-选中的出口会激活其连接的后继，其余出口关闭。多条命中路线连接同一模块时，该模块在本次汇合只执行一次。来自不同后处理的控制线再次汇合时，沿用 `AllActivated`，等待相关入边全部到达或关闭，再决定是否执行。
+选中的出口会激活其连接的后继，其余出口关闭。多条命中路线或不同后处理连接同一后继时，按 [AllActivated 执行规则](execution-model.md)汇合，该后继在同一作用域最多执行一次。仅检查设定的位序，未配置的置位不产生路线。
 
 | 当前调用 | 结果 |
 | --- | --- |
@@ -37,45 +39,8 @@
 
 实际选路按 `selected_control_outputs` 中的稳定出口标识执行。目标关系只保存在 `ControlLink` 中，从该节点引出的业务连线和公开控制映射必须指定有效的命名出口。锁定历史轮次后，工作台从该调用的结果和配置快照读取模式、路线名和目标，后续编辑不改变旧轮记录。
 
-## 运行随附样例
+## 验证入口和兼容性
 
-[整数分支方案](../../samples/integer-branch/solution.json) 包含两条可单独运行的流程。在工作台打开方案，选中流程后按 `F5`。也可以在仓库根目录使用启用 OpenCV 的 CLI 重放，Windows 环境需可找到 OpenCV DLL。
+旧方案未保存 `mode` 时仍按值索引；同一配置版本保存路线参数和控制连线。验证入口检查按值与按位选路、63 位和非法位序、目标去重、旧模式默认值及编辑与历史回看。K1–K8 的旧验收范围见历史索引。项目保持 Int64 位宽、设置值唯一和摘要分隔符约定；厂商客户端对负值、位宽和字符串编码的边界仍待精确对照。[工具测试](../../tests/tools/integer_branch_tests.cpp) · [CLI 流程测试](../../tests/app/integer_branch_tests.py) · [现行测试入口](../../tests/README.md) · [历史索引](../history/README.md)
 
-```powershell
-$cli = '.\out\build\s67-gui\source\app\visionpro_cli.exe'
-$solution = 'samples/integer-branch/solution.json'
-& $cli replay --solution $solution --sequence samples/integer-branch/bit-runs.json
-& $cli replay --solution $solution --sequence samples/integer-branch/runs.json
-```
-
-**按位选择复核项目。** 位 0 表示外观复核，位 2 表示尺寸复核。各支路用格式化节点输出复核内容，汇合节点只合并本轮到达的结果。可在运行摘要中核对出口及汇合节点的实际调用次数。[按位回放输入](../../samples/integer-branch/bit-runs.json)
-
-| 输入标志 | 命中路线 | 本轮合并次数 |
-| --- | --- | ---: |
-| 0 | 未匹配 | 0 |
-| 1 | 外观复核 | 1 |
-| 4 | 尺寸复核 | 1 |
-| 5 | 外观复核、尺寸复核 | 1 |
-
-**工件检验与复核。** 图像中三个目标面积依次为 30、20、12 px²。条件检测检查目标数和所选目标的面积，面积范围为 [25, 35] px²。流程以下标 0、1、99 连续执行三轮。[按值回放输入](../../samples/integer-branch/runs.json)
-
-| 下标 | 条件检测 | 分支后的结果 |
-| --- | --- | --- |
-| 0 | 30 px²，OK/1 | 仅复测最大目标的质心 X 坐标，实测 27.5 px |
-| 1 | 20 px²，NG/0 | 仅将标注 PNG 写入样例的 `results/review` |
-| 99 | `IndexOutOfRange` | 两个后处理均跳过。CLI 输出三轮记录，因为最后一轮预期失败而返回 1 |
-
-要在同一条视觉流程试验多路命中，可把分支的「条件输入」改为常量 5，选择「按位索引」，将合格和复核两行的位序分别设为 0、2，再按 `F5`。这一轮会同时执行位置复测和存图。
-
-## 验证范围
-
-[K1–K8 验收项](../plans/integer-branch-completion.md) 分别由[工具测试](../../tests/tools/integer_branch_tests.cpp)、[CLI 流程测试](../../tests/app/integer_branch_tests.py)、[属性编辑测试](../../tests/ui/inspector_tests.cpp)和[运行回看测试](../../tests/ui/editor_run_tests.cpp)覆盖。复现命令如下。
-
-```powershell
-cmake --build out/build/s67-gui --config Release
-ctest --test-dir out/build/s67-gui -C Release -R '^(tools\.integer_branch|app\.integer_branch|visionpro_inspector_tests|visionpro_editor_run_tests)$' --output-on-failure --no-tests=error
-```
-
-2026-12-02 在 Windows x64 Release 环境完成 K1–K8 验收。以上四个 CTest 目标全部通过（14.29 秒）。关闭 Qt 和 OpenCV 后，`tools.integer_branch` 也通过了独立验证（0.26 秒）。
-
-位宽、负数解释、设置值唯一和摘要分隔符是 VisionPro 的实现约定。厂商客户端的精确字符串编码及边界行为尚未逐项核对。
+[整数分支方案](../../samples/integer-branch/solution.json)包含两条流程。按位示例核对标志 0、1、4、5 和汇合次数；按值示例输入下标 0、1、99，分别验证工件合格后位置复测、不合格时存 PNG 和越界时关闭后续路径。[按位输入](../../samples/integer-branch/bit-runs.json) · [按值输入](../../samples/integer-branch/runs.json)

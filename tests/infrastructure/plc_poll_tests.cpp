@@ -203,32 +203,45 @@ void shared_polling()
     check(recv(manual.value, &byte, 1, 0) == 0 && !sample(*node, polled.id).value, "Solution close did not cancel and release the polling socket.");
 }
 
-void lazy_and_timeouts()
+void manual_connection_and_timeouts()
 {
     Listener peer;
-    auto device = peer.resource("visionpro.modbus.tcp");
+    auto device = peer.resource("visionpro.modbus.tcp", CommunicationSettings{false, false});
     auto polled = row(4, 30, true);
     polled.response_timeout_ms = 100;
+    auto legacy = peer.resource("visionpro.modbus.tcp", std::nullopt);
+    configure(legacy, {polled});
+    const auto unconfirmed = open_communication(legacy);
+    check(std::holds_alternative<Diagnostic>(unconfirmed) && std::get<Diagnostic>(unconfirmed).code == ErrorCode::InvalidResource,
+        "An unconfirmed legacy endpoint was opened without a connection policy.");
     configure(device, {polled});
     const auto lease = take(open_communication(device));
     lease->activate();
-    check(!peer.has_client(150ms), "Polling opened a legacy on-demand connection.");
+    const auto check_unavailable = [&] {
+        const auto result = lease->read_register(9, 1s);
+        check(std::holds_alternative<Diagnostic>(result) && std::get<Diagnostic>(result).code == ErrorCode::InputUnavailable &&
+            !peer.has_client(150ms), "Polling or foreground I/O connected without an explicit request.");
+    };
+    check_unavailable();
+    take(lease->connect());
     auto read = std::async(std::launch::async, [&] { return lease->read_register(9, 1s); });
     auto socket = peer.accept_client();
     answer(socket, request(socket, 3, 9), 40);
-    check(take(read.get()) == 40, "The first explicit I/O did not own the legacy connection.");
+    check(take(read.get()) == 40, "The first explicit read did not use the managed connection.");
     answer(socket, request(socket, 3, 4), 12);
     (void)request(socket, 3, 4); // Withhold the response to this poll.
     until([&] { return lease->status().phase == CommunicationPhase::Offline; }, "The address response timeout was ignored.");
     const auto expired = sample(*lease, polled.id);
     check(expired.error && expired.error->code == ErrorCode::SourceTimedOut && !expired.value &&
         expired.reads == 1 && !peer.has_client(150ms), "Invalid PLC timeout counts/diagnostic or unsolicited recovery.");
+    check_unavailable();
+    take(lease->connect());
     auto next = std::async(std::launch::async, [&] { return lease->read_register(9, 1s); });
     auto manual = peer.accept_client();
     answer(manual, request(manual, 3, 9), 41);
-    check(take(next.get()) == 41, "Explicit legacy read failed to reconnect.");
+    check(take(next.get()) == 41, "Explicit read after manual reconnect failed.");
     answer(manual, request(manual, 3, 4), 12);
-    until([&] { return sample(*lease, polled.id).reads == 2; }, "Polling did not resume on the new lazy connection.");
+    until([&] { return sample(*lease, polled.id).reads == 2; }, "Polling did not resume after manual reconnect.");
     check(sample(*lease, polled.id).updates == 2, "Deduplication incorrectly compared across two connections.");
     const auto retiring = request(manual, 3, 4);
     lease->configure_polling({});
@@ -319,11 +332,10 @@ void multiple_addresses()
         sample(*lease, b.id).reads == 2 && sample(*lease, b.id).updates == 2 && !peer.has_client(),
         "Address-local values, deduplication preferences or connection sharing were mixed.");
     lease->disconnect();
-    auto legacy = take(open_communication(peer.resource("visionpro.modbus.tcp")));
-    legacy->activate();
-    take(legacy->connect());
+    auto unpolled = take(open_communication(peer.resource("visionpro.modbus.tcp")));
+    unpolled->activate();
     auto idle = peer.accept_client();
-    check(legacy->poll_status().empty() && !readable(idle, 120), "A legacy endpoint began polling with no selected addresses.");
+    check(unpolled->poll_status().empty() && !readable(idle, 120), "An endpoint began polling with no selected addresses.");
 }
 } // namespace
 
@@ -336,7 +348,7 @@ int main()
         typed_addresses();
         contiguous_blocks();
         shared_polling();
-        lazy_and_timeouts();
+        manual_connection_and_timeouts();
         multiple_addresses();
         return 0;
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

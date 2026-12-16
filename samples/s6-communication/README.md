@@ -1,6 +1,11 @@
 # 通信设备发送与接收
 
-方案包含两个手动流程。「TCP 发送二进制正文」通过发送定义将公开输入 `packet` 原样发送，默认正文为 `41 00 42`。「PLC 写入保持寄存器」使用地址表中的 FC06 写入项，将寄存器 16 设为 4660。两个设备均使用回环地址，TCP 和 Modbus TCP 的默认端口分别为 16111 和 16112。
+两个手动流程可在桌面或 CLI 中单独执行。CLI 可使用基础构建，本机对端需要 Python 3。端点均为 `127.0.0.1`，TCP 使用 16111，Modbus TCP 使用 16112。两个设备配置为启用，方案启动后可能分别建立连接。手动发送才会执行对应节点的写入。
+
+| 流程 | 本机对端收到的内容 |
+| --- | --- |
+| TCP 发送二进制正文 | 公开输入 `packet` 原样送出，默认字节 `41 00 42`。 |
+| PLC 写入保持寄存器 | 选择地址表中的 FC06 写入项，将寄存器 16 设为 4660（`0x1234`）。 |
 
 ## 接收一条 TCP 心跳
 
@@ -22,10 +27,12 @@ with socket.socket() as server:
 '@ | python -B -
 ```
 
-在已配置运行环境的第二个窗口，从仓库根目录启动监听。
+在已配置运行环境的第二个窗口，从仓库根目录启动监听。命令中的构建目录按本机配置替换。[构建与运行环境](../../docs/development.md)
 
 ```powershell
-& ./out/build/s67-gui/source/app/visionpro_cli.exe listen --solution samples/s6-communication/solution.json --duration-ms 3000
+& ./out/build/desktop-release/source/app/visionpro_cli.exe listen --solution samples/s6-communication/solution.json --duration-ms 3000
 ```
 
-第一个窗口显示 `b'PONG\r\n'`。CLI 的 `received`、`matches` 和 `replies` 均为 1，`accepted` 为 0。监听期间未执行 PLC 写入流程。
+第一个窗口显示 `b'PONG\r\n'`。CLI 的 `received`、`matches` 和 `replies` 均为 1，`accepted` 为 0。PLC 写入需要显式运行对应流程。
+
+[发送数据契约](../../docs/design/send-data-node.md) · [本机回环测试入口](../../tests/README.md)

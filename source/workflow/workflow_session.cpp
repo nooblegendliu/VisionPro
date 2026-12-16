@@ -4,10 +4,13 @@
 #include <visionpro/core/runtime_id_factory.hpp>
 #include <visionpro/workflow/validation.hpp>
 #include "solution_run.hpp"
+#include "session_device_releases.hpp"
 
+#include <atomic>
 #include <limits>
 #include <mutex>
 #include <set>
+#include <thread>
 #include <utility>
 
 namespace visionpro::workflow {
@@ -23,6 +26,72 @@ Diagnostic error(ErrorCode code, std::string message, std::optional<SolutionId> 
     where.node = node;
     return {code, Severity::Error, std::move(where), std::move(message)};
 }
+
+// A synchronous source may decline delivery, but only the engine can grant it.
+// Keep the first commit even if the source throws or reports another result.
+template<class Gate, class Commit, class Warn>
+RunSubmission guarded_admission(const Gate& gate, SolutionId solution, WorkflowId workflow,
+    const Commit& commit, const Warn& warn)
+{
+    std::optional<RunSubmission> actual;
+    std::atomic_flag attempted;
+    try {
+        auto reported = gate([&](auto... args) -> RunSubmission {
+            if (attempted.test_and_set()) {
+                return RunRejected{error(ErrorCode::InvalidRunRequest, "Admission was already attempted.", solution, workflow)};
+            }
+            actual = commit(args...);
+            return *actual;
+        });
+        if (!actual) {
+            if (std::holds_alternative<RunRejected>(reported)) { return reported; }
+            return RunRejected{error(ErrorCode::InvalidRunRequest,
+                "The source reported a run without attempting admission.", solution, workflow)};
+        }
+        if (const auto* run = std::get_if<RunHandle>(&*actual)) {
+            const auto* supplied = std::get_if<RunHandle>(&reported);
+            if (!supplied || supplied->identity() != run->identity()) {
+                warn("The source reported an inconsistent result after run admission.");
+            }
+        }
+    } catch (...) {
+        if (!actual) {
+            return RunRejected{error(ErrorCode::ExecutionBoundaryFailure,
+                "The admission callback failed before committing a run.", solution, workflow)};
+        }
+        if (std::holds_alternative<RunHandle>(*actual)) { warn("The source callback failed after run admission."); }
+    }
+    return std::move(*actual);
+}
+
+struct DeviceInstallation {
+    enum Phase { Ready, Installing, ActivationFailed, ReleaseFailed } phase{Ready};
+    std::size_t failed_releases{};
+    std::thread::id installer{};
+
+    static DeviceInstallation begin() noexcept { return {Installing, 0, std::this_thread::get_id()}; }
+
+    // Keep the failing operation and count, never exception text from a provider.
+    std::optional<Diagnostic> failure(const ConfigSnapshot& snapshot, std::optional<WorkflowId> workflow = {}) const
+    {
+        if (phase == Installing) {
+            return error(ErrorCode::InvalidState, "Cannot run a capture from its own device installation callback.",
+                snapshot.solution().id, workflow);
+        }
+        if (phase == ReleaseFailed) {
+            return error(ErrorCode::ExecutionBoundaryFailure,
+                "Could not release devices for " + std::to_string(failed_releases) +
+                " previous session resource provider(s). The new capture was not installed.",
+                snapshot.solution().id, workflow);
+        }
+        if (phase == ActivationFailed) {
+            return error(ErrorCode::ExecutionBoundaryFailure,
+                "Device installation failed. Activate the solution or publish a new capture before running.",
+                snapshot.solution().id, workflow);
+        }
+        return {};
+    }
+};
 
 Result<std::monostate> validate_candidate(const Solution& candidate, const ToolRegistry& registry)
 {
@@ -59,7 +128,7 @@ struct WorkflowSession::Impl {
             auto begun = begin_operation(SessionOperationKind::Activate);
             if (auto* failure = std::get_if<Diagnostic>(&begun)) { return std::move(*failure); }
         }
-        const FinishOperation finish{*this};
+        FinishOperation finish{*this};
         auto validated = validate_candidate(candidate, registry);
         if (auto* failure = std::get_if<Diagnostic>(&validated)) { return std::move(*failure); }
         if (!provider) { provider = resources; }
@@ -86,14 +155,19 @@ struct WorkflowSession::Impl {
             const std::lock_guard lock(mutex);
             retired = std::exchange(engine, std::move(replacement));
             previous = std::exchange(active_provider, std::move(provider));
-            installing_devices = static_cast<bool>(incoming);
+            devices = DeviceInstallation::begin();
             last_snapshot = version;
             progress.active = snapshot;
             progress.status = WorkflowSessionStatus::Active;
             round_shutdown = std::stop_source{};
         }
-        if (previous && retired) { previous->release_devices(retired->session()); }
-        if (incoming) { incoming->activate_devices(snapshot); }
+        if (retired) {
+            if (const auto failed = device_releases.release(retired->session())) {
+                finish.outcome = {DeviceInstallation::ReleaseFailed, failed};
+                return *finish.outcome.failure(snapshot);
+            }
+        }
+        if (!finish.install(snapshot, incoming)) { return *finish.outcome.failure(snapshot); }
         return snapshot;
     }
 
@@ -102,7 +176,7 @@ struct WorkflowSession::Impl {
     {
         auto reserved = begin_publication(base, draft.id, {});
         if (auto* failure = std::get_if<Diagnostic>(&reserved)) { return std::move(*failure); }
-        const FinishOperation finish{*this};
+        FinishOperation finish{*this};
         auto validated = validate_candidate(draft, registry);
         if (auto* failure = std::get_if<Diagnostic>(&validated)) { return std::move(*failure); }
         auto captured = ConfigSnapshot::capture(draft, registry.descriptors(), std::get<SnapshotIdentity>(reserved));
@@ -114,10 +188,10 @@ struct WorkflowSession::Impl {
             auto published = engine->publish_shared(snapshot);
             if (auto* failure = std::get_if<Diagnostic>(&published)) { return std::move(*failure); }
             previous = std::exchange(active_provider, provider);
-            installing_devices = static_cast<bool>(provider);
+            devices = DeviceInstallation::begin();
             progress.active = snapshot;
         }
-        if (provider) { provider->activate_devices(snapshot); }
+        if (!finish.install(snapshot, provider)) { return *finish.outcome.failure(snapshot); }
         return captured;
     }
 
@@ -127,7 +201,7 @@ struct WorkflowSession::Impl {
         const auto workflow = std::visit([](const auto& target) { return target.workflow; }, arguments.target);
         auto reserved = begin_publication(base, draft.id, workflow);
         if (auto* failure = std::get_if<Diagnostic>(&reserved)) { return RunRejected{std::move(*failure)}; }
-        const FinishOperation finish{*this};
+        FinishOperation finish{*this};
 
         auto captured = ConfigSnapshot::capture(draft, registry.descriptors(), std::get<SnapshotIdentity>(reserved));
         if (auto* failure = std::get_if<Diagnostic>(&captured)) { return RunRejected{std::move(*failure)}; }
@@ -150,15 +224,14 @@ struct WorkflowSession::Impl {
             auto result = engine->admit(std::get<0>(prepared), static_cast<bool>(provider));
             if (std::holds_alternative<RunHandle>(result)) {
                 previous = std::exchange(active_provider, provider);
-                installing_devices = static_cast<bool>(provider);
+                devices = DeviceInstallation::begin();
                 progress.active = snapshot;
             }
             return result;
         }();
-        if (const auto* run = std::get_if<RunHandle>(&submitted); run && provider) {
-            try { provider->activate_devices(snapshot); }
-            catch (...) { (void)run->cancel(); }
-            engine->begin_published_run(run->identity());
+        if (const auto* run = std::get_if<RunHandle>(&submitted)) {
+            const bool installed = finish.install(snapshot, provider);
+            if (provider) { engine->begin_published_run(run->identity(), !installed); }
         }
         return submitted;
     }
@@ -169,7 +242,7 @@ struct WorkflowSession::Impl {
         std::shared_ptr<InvocationResourceProvider> provider;
         {
             std::unique_lock lock(mutex);
-            devices_ready.wait(lock, [&] { return !installing_devices; });
+            wait_for_devices(lock);
             if (auto refusal = check_capture(request.snapshot(), workflow)) { return std::move(*refusal); }
             selected = engine;
             provider = active_provider;
@@ -178,13 +251,21 @@ struct WorkflowSession::Impl {
         if (auto* failure = std::get_if<RunRejected>(&prepared)) { return std::move(*failure); }
         if (const auto* busy = std::get_if<RunBusy>(&prepared)) { return *busy; }
 
-        std::unique_lock lock(mutex);
-        devices_ready.wait(lock, [&] { return !installing_devices; });
-        // Preparation can overlap an intervening publication, replacement or
-        // close. Recheck the capture before the prepared work enters a slot.
-        if (auto refusal = check_capture(request.snapshot(), workflow)) { return std::move(*refusal); }
-        const auto admit = [&] { return selected->admit(std::get<0>(prepared)); };
-        return gate ? (*gate)(admit) : admit();
+        const auto& work = std::get<0>(prepared);
+        const auto admit = [&]() -> RunSubmission {
+            // A source can hold its revocation lock here. A new installation
+            // supersedes this capture, so reject it without waiting on devices.
+            const std::lock_guard lock(mutex);
+            if (auto refusal = check_capture(request.snapshot(), workflow, selected.get())) { return std::move(*refusal); }
+            return selected->admit(work);
+        };
+        if (!gate) { return admit(); }
+        {
+            const std::lock_guard lock(mutex);
+            if (auto refusal = check_capture(request.snapshot(), workflow, selected.get())) { return std::move(*refusal); }
+        }
+        return guarded_admission(*gate, request.snapshot().solution().id, workflow, admit,
+            [&](const char* issue) noexcept { WorkflowEngine::report_gate_failure(*work, issue); });
     }
 
     Result<SolutionRunReport> run_solution(const ConfigSnapshot& snapshot, std::span<const WorkflowRunInputs> inputs,
@@ -202,10 +283,11 @@ struct WorkflowSession::Impl {
         std::uint64_t sequence;
         {
             std::unique_lock lock(mutex);
-            devices_ready.wait(lock, [&] { return !installing_devices; });
+            wait_for_devices(lock);
             if (progress.status != WorkflowSessionStatus::Active || !snapshot.same_capture(*progress.active)) {
                 return error(ErrorCode::ResultIdentityMismatch, "Solution run requires the current active capture.", solution.id);
             }
+            if (auto failure = devices.failure(snapshot)) { return std::move(*failure); }
             if (coordinating == this || engine->on_worker_thread()) {
                 return error(ErrorCode::InvalidState, "A solution run cannot wait on its own coordinator or worker.", solution.id);
             }
@@ -272,7 +354,7 @@ struct WorkflowSession::Impl {
             progress.active.reset();
             progress.status = WorkflowSessionStatus::Closed;
         }
-        if (previous && retired) { previous->release_devices(retired->session()); }
+        if (retired) { return release_session_devices(retired->session()); }
         return std::monostate{};
     }
 
@@ -282,8 +364,16 @@ struct WorkflowSession::Impl {
     mutable std::mutex mutex;
     // An accepted capture can be inspected while its device service is installing.
     // Concurrent submitters must not run it against the preceding device rules.
-    bool installing_devices{};
+    DeviceInstallation devices;
     std::condition_variable devices_ready;
+    void wait_for_devices(std::unique_lock<std::mutex>& lock)
+    {
+        // The installer cannot wait for itself. Its submission will see
+        // Installing under the same lock and receive an InvalidState diagnostic.
+        devices_ready.wait(lock, [&] {
+            return devices.phase != DeviceInstallation::Installing || devices.installer == std::this_thread::get_id();
+        });
+    }
     using SenderKey = std::tuple<SnapshotIdentity, WorkflowId, InputId, SchemaId>;
     std::map<SenderKey, std::weak_ptr<TriggerControl>> sdk_senders;
     WorkflowSessionProgress progress;
@@ -291,13 +381,37 @@ struct WorkflowSession::Impl {
     std::shared_ptr<WorkflowEngine> engine;
 
 private:
+    detail::SessionDeviceReleases device_releases;
+
+    Result<std::monostate> release_session_devices(SolutionSessionId session)
+    {
+        const auto failed = device_releases.release(session);
+        if (failed) {
+            return error(ErrorCode::ExecutionBoundaryFailure,
+                "Could not release devices for " + std::to_string(failed) + " session resource provider(s).");
+        }
+        return std::monostate{};
+    }
+
     struct FinishOperation {
         Impl& owner;
+        DeviceInstallation outcome{DeviceInstallation::ActivationFailed};
+
+        bool install(const ConfigSnapshot& snapshot, const std::shared_ptr<InvocationResourceProvider>& provider) noexcept
+        {
+            try { if (provider) { owner.device_releases.activate(provider, snapshot); } }
+            catch (...) { return false; }
+            outcome = {DeviceInstallation::Ready};
+            return true;
+        }
+
         ~FinishOperation()
         {
             const std::lock_guard lock(owner.mutex);
             auto& current = owner.progress;
-            owner.installing_devices = false;
+            // Only a committed capture changes readiness. Failure while retiring
+            // its predecessor also leaves the new capture unavailable for runs.
+            if (owner.devices.phase == DeviceInstallation::Installing) { owner.devices = outcome; }
             owner.devices_ready.notify_all();
             current.operation.reset();
             if (current.status == WorkflowSessionStatus::Switching || current.status == WorkflowSessionStatus::Closing) {
@@ -341,15 +455,17 @@ private:
         return SnapshotIdentity{base.identity().session, *last_snapshot};
     }
 
-    std::optional<RunRejected> check_capture(const ConfigSnapshot& snapshot, WorkflowId workflow) const
+    std::optional<RunRejected> check_capture(const ConfigSnapshot& snapshot, WorkflowId workflow,
+        const WorkflowEngine* selected = nullptr) const
     {
         const auto solution = snapshot.solution().id;
         if (progress.status != WorkflowSessionStatus::Active) {
             return RunRejected{error(ErrorCode::InvalidRunRequest, "Run submission requires an active workflow session.", solution, workflow)};
         }
-        if (!snapshot.same_capture(*progress.active)) {
+        if ((selected && selected != engine.get()) || !snapshot.same_capture(*progress.active)) {
             return RunRejected{error(ErrorCode::ResultIdentityMismatch, "Run request does not belong to the active configuration capture.", solution, workflow)};
         }
+        if (auto failure = devices.failure(snapshot, workflow)) { return RunRejected{std::move(*failure)}; }
         return std::nullopt;
     }
 
@@ -468,14 +584,16 @@ RunSubmission WorkflowSession::submit_camera_candidates(const std::vector<RunReq
     std::shared_ptr<WorkflowEngine> selected;
     std::shared_ptr<InvocationResourceProvider> provider;
     auto check = [&]() -> std::optional<RunRejected> {
-        if (impl_->progress.status != WorkflowSessionStatus::Active || !base.same_capture(*impl_->progress.active)) {
+        if (impl_->progress.status != WorkflowSessionStatus::Active || (selected && selected != impl_->engine)
+            || !base.same_capture(*impl_->progress.active)) {
             return RunRejected{error(ErrorCode::ResultIdentityMismatch, "Camera route snapshot is no longer active.", base.solution().id, flow)};
         }
+        if (auto failure = impl_->devices.failure(base, flow)) { return RunRejected{std::move(*failure)}; }
         return {};
     };
     {
         std::unique_lock lock(impl_->mutex);
-        impl_->devices_ready.wait(lock, [&] { return !impl_->installing_devices; });
+        impl_->wait_for_devices(lock);
         if (auto refusal = check()) { return *refusal; }
         selected = impl_->engine;
         provider = impl_->active_provider;
@@ -487,10 +605,18 @@ RunSubmission WorkflowSession::submit_camera_candidates(const std::vector<RunReq
         if (auto* bad = std::get_if<RunRejected>(&prepared)) { return *bad; }
         candidates.push_back(std::get<0>(std::move(prepared)));
     }
-    std::unique_lock lock(impl_->mutex);
-    impl_->devices_ready.wait(lock, [&] { return !impl_->installing_devices; });
-    if (auto refusal = check()) { return *refusal; }
-    return gate([&](std::span<const std::uint8_t> armed) { return selected->admit_first_idle(candidates, armed); });
+    {
+        const std::lock_guard lock(impl_->mutex);
+        if (auto refusal = check()) { return *refusal; }
+    }
+    const auto admit = [&](std::span<const std::uint8_t> armed) -> RunSubmission {
+        const std::lock_guard lock(impl_->mutex);
+        if (auto refusal = check()) { return *refusal; }
+        return selected->admit_first_idle(candidates, armed);
+    };
+    return guarded_admission(gate, base.solution().id, flow, admit, [&](const char* issue) noexcept {
+        for (const auto& candidate : candidates) { WorkflowEngine::report_gate_failure(*candidate, issue); }
+    });
 }
 
 Result<std::monostate> WorkflowSession::register_sdk_sender(const SnapshotIdentity& target,
@@ -554,14 +680,24 @@ core::Result<std::monostate> WorkflowSession::reset_node_state(const NodeTarget&
 core::Result<std::monostate> WorkflowSession::reset_node_state(const NodeTarget& target, const ConfigSnapshot& capture,
     const std::function<bool(const std::function<void()>&)>& while_current)
 {
-    const std::lock_guard lock(impl_->mutex);
-    if(impl_->progress.status!=WorkflowSessionStatus::Active || !impl_->progress.active ||
-        !capture.same_capture(*impl_->progress.active))
-        return error(ErrorCode::ResourceVersionMismatch,"模块重置请求所属的方案已更换。",{},target.workflow,target.node);
-    core::Result<std::monostate> result=std::monostate{};
-    if(!while_current([&]{result=impl_->engine->reset_node_state(target);}))
-        return error(ErrorCode::SourceCancelled,"来源设备已停用或重连，已取消模块重置。",{},target.workflow,target.node);
-    return result;
+    // Match event submission's lock order: source, session, then engine.
+    std::optional<core::Result<std::monostate>> result;
+    try {
+        while_current([&] {
+            const std::lock_guard lock(impl_->mutex);
+            if (result) { return; }
+            if (impl_->progress.status != WorkflowSessionStatus::Active || !impl_->progress.active ||
+                !capture.same_capture(*impl_->progress.active)) {
+                result = error(ErrorCode::ResourceVersionMismatch, "模块重置请求所属的方案已更换。", {}, target.workflow, target.node);
+                return;
+            }
+            result = impl_->engine->reset_node_state(target);
+        });
+    } catch (...) {
+        if (!result) { return error(ErrorCode::ExecutionBoundaryFailure, "模块重置准入回调异常。", {}, target.workflow, target.node); }
+    }
+    if (result) { return std::move(*result); }
+    return error(ErrorCode::SourceCancelled, "来源设备已停用或重连，已取消模块重置。", {}, target.workflow, target.node);
 }
 
 core::Result<std::monostate> WorkflowSession::close()

@@ -24,11 +24,17 @@ def main():
         old.mkdir()
         new.mkdir()
         template = json.loads(sample.read_bytes())
+        # Keep both schemes offline except for the old scheme's temporary loopback listener.
+        for resource in template["resources"]:
+            fields = resource["location"]["configuration"]["value"]
+            next(f for f in fields if f["id"] == "enabled")["value"]["value"] = False
         target = dict(template, id=str(uuid4()), communication_events=[])
         (new / "solution.json").write_text(json.dumps(target), encoding="utf-8")
         device = next(d for d in template["resources"] if d["location"].get("adapter") == "visionpro.tcp")
-        fields = device["location"]["configuration"]["value"]
-        next(f for f in fields if f["id"] == "port")["value"]["value"] = str(listener.getsockname()[1])
+        fields = {f["id"]: f["value"] for f in device["location"]["configuration"]["value"]}
+        fields["enabled"]["value"] = True
+        fields["host"]["value"] = "127.0.0.1"
+        fields["port"]["value"] = str(listener.getsockname()[1])
         template["communication_events"] = [rule(device["id"], "bad", "../missing"),
                                              rule(device["id"], "good", "../new/solution.json")]
         manifest = old / "solution.json"

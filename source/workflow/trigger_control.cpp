@@ -7,6 +7,7 @@
 #include <visionpro/core/shared_data.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <limits>
 #include <mutex>
@@ -93,7 +94,9 @@ struct TriggerControl::Impl {
     bool tick_in_progress{};
     std::mutex mutex;
     std::condition_variable idle;
-    bool accepting{true};
+    // SDK sender registration already owns the session lock. Its read must
+    // not take this subscription's lock in the opposite order to admission.
+    std::atomic_bool accepting{true};
     std::size_t preparing{};
     std::int64_t last_frame{};
     std::optional<Clock::time_point> due;
@@ -378,8 +381,7 @@ TriggerReceipt TriggerControl::sdk_frame(std::int64_t delivery, const ImageFrame
 
 bool TriggerControl::accepting() const
 {
-    const std::lock_guard lock(impl_->mutex);
-    return impl_->accepting;
+    return impl_->accepting.load();
 }
 
 TriggerReceipt TriggerControl::sdk_frame(std::int64_t delivery, const ImageLayout& layout,
@@ -463,18 +465,22 @@ try
     }
     if (found != controls.size()) { return issue(ErrorCode::ResultIdentityMismatch, "Duplicate or foreign camera subscription."); }
     if (requests.empty()) { return issue(ErrorCode::SourceCancelled, "No enabled camera route candidate remains armed."); }
+    // A publication may reorder the same controls while an older source gate
+    // is pending. Lock by identity, but retain route order for selection.
+    auto lock_order = pending.entries;
+    std::ranges::sort(lock_order, {}, &Impl::workflow);
     std::size_t selected{};
     auto result = owner->submit_camera_candidates(requests, [&](const WorkflowSession::CameraCommit& commit) -> RunSubmission {
         const auto guarded = [&]() -> RunSubmission {
-            if (stream_stop.stop_requested()) { return RunRejected{issue(ErrorCode::SourceCancelled, "Camera stream stopped during preflight.")}; }
             std::vector<std::unique_lock<std::mutex>> locks;
             std::vector<std::uint8_t> armed;
             locks.reserve(requests.size()); armed.reserve(requests.size());
+            for (auto* e : lock_order) { locks.emplace_back(e->mutex); }
             for (auto* e : pending.entries) {
-                locks.emplace_back(e->mutex);
                 armed.push_back(e->accepting);
                 if (e->accepting) { e->reserve_receipt(); }
             }
+            if (stream_stop.stop_requested()) { return RunRejected{issue(ErrorCode::SourceCancelled, "Camera stream stopped during preflight.")}; }
             auto submission = commit(armed);
             if (const auto* handle = std::get_if<RunHandle>(&submission)) {
                 const auto it = std::ranges::find(pending.entries, handle->identity().workflow, &Impl::workflow);

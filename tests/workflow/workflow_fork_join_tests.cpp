@@ -9,6 +9,7 @@
 #include <condition_variable>
 #include <iostream>
 #include <mutex>
+#include <set>
 #include <stdexcept>
 #include <string_view>
 
@@ -301,9 +302,9 @@ struct Fixture {
         return engine->submit(request);
     }
 
-    void checkpoint()
+    void run_independent_probe()
     {
-        // Older ready work is handled before a newly admitted synchronous probe.
+        // A separate workflow can finish while this run is waiting for a backend.
         Workflow probe{uuid<WorkflowId>(2), "Independent probe", {key<SchemaId>("s34.probe"), 1},
             {condition(14, ConfigValue::integer(100))}, {}, {}, {uuid<NodeId>(14)}};
         const auto run = accepted(submit(std::move(probe)));
@@ -393,7 +394,21 @@ void fork_join()
             "Each lane holds the same immutable located image and frame identity.");
     }
 
+    const auto events = take(fixture.engine->observe());
+    const auto await_results = [&](std::set<NodeId> pending) {
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        while (!pending.empty()) {
+            const auto next = events.wait(deadline);
+            check(next.event && !next.dropped && next.event->run == run.identity() &&
+                next.event->kind == RunObservationKind::ResultPublished && next.event->result &&
+                next.event->status == ExecutionStatus::Succeeded,
+                "The expected branch results must be published by the five-lane run.");
+            pending.erase(next.event->result->invocation.node);
+        }
+    };
+    std::set<NodeId> conditions;
     for (const auto lane : finish_order) {
+        conditions.insert(uuid<NodeId>(7 + lane));
         const auto call = fixture.driver->await_call(uuid<NodeId>(2 + lane));
         const auto completion = measure(call, lane);
         take(call.token.complete(completion));
@@ -402,10 +417,15 @@ void fork_join()
         check(failure && failure->code == ErrorCode::InvalidState, "A duplicate completion is rejected.");
         take(call.token.mark_exited());
     }
+    // Wait for all four independent conditions while the final measurement is
+    // still pending. Its later publication gives a same-run checkpoint after
+    // the synchronous conditions have propagated their outgoing links.
+    await_results(std::move(conditions));
     const auto last = fixture.driver->await_call(uuid<NodeId>(2 + last_lane));
     const auto last_completion = measure(last, last_lane);
     take(last.token.complete(last_completion));
-    fixture.checkpoint();
+    await_results({uuid<NodeId>(2 + last_lane)});
+    fixture.run_independent_probe();
     auto progress = take(run.inspect());
     check(node_progress(progress, 2 + last_lane).status == ExecutionStatus::Succeeded,
         "The last lane has published success while its tool still awaits physical exit.");
@@ -458,7 +478,7 @@ void sibling_dependencies()
         {edge(1, 1, consumer), edge(2, 1, gate), edge(3, gate, producer)}, {uuid<NodeId>(), uuid<NodeId>(producer)}, true),
         {{key<InputId>("image"), fixture_image()}}));
     const auto blocked = fixture.driver->await_call(uuid<NodeId>(gate));
-    fixture.checkpoint();
+    fixture.run_independent_probe();
     const auto pending = take(run.inspect());
     expect_link(pending, 1, ControlLinkStatus::Arrived);
     expect_link(pending, 3, ControlLinkStatus::Pending);

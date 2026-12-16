@@ -4,6 +4,7 @@
 #include "collapsible_form.hpp"
 
 #include "image_view.hpp"
+#include "roi_gestures.hpp"
 
 #include <visionpro/core/id_factory.hpp>
 #include <visionpro/core/region_feature.hpp>
@@ -18,15 +19,20 @@
 #include <QDialogButtonBox>
 #include <QFormLayout>
 #include <QGroupBox>
+#include <QGuiApplication>
 #include <QHBoxLayout>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QScopedValueRollback>
 #include <QScrollArea>
 #include <QSignalBlocker>
+#include <QStackedWidget>
 #include <QTimer>
+#include <QToolButton>
 #include <QUndoStack>
 #include <QVBoxLayout>
 
@@ -393,24 +399,32 @@ std::vector<OutputDescriptor> outputs(const ToolRegistry& registry, const Node& 
         ? specialize_tool(*tool, node).outputs : std::vector<OutputDescriptor>{};
 }
 
-class EditRectangle final : public QUndoCommand {
+struct GeometryFields {
+    std::array<QString, 9> numbers;
+    QString vertices;
+    bool operator==(const GeometryFields&) const = default;
+};
+
+class EditGeometry final : public QUndoCommand {
 public:
-    EditRectangle(RotatedRect before, RotatedRect after, std::function<void(const RotatedRect&)> apply)
-        : before_(before), after_(after), apply_(std::move(apply)) {}
+    EditGeometry(GeometryFields before, GeometryFields after, std::function<void(const GeometryFields&)> apply)
+        : before_(std::move(before)), after_(std::move(after)), apply_(std::move(apply)) {}
     void undo() override { apply_(before_); }
     void redo() override { apply_(after_); }
 private:
-    RotatedRect before_, after_;
-    std::function<void(const RotatedRect&)> apply_;
+    GeometryFields before_, after_;
+    std::function<void(const GeometryFields&)> apply_;
 };
 
 class SourceForm final : public QWidget {
 public:
-    SourceForm(QWidget* owner, const RoiEditContext& context, const RegionSource* original, bool exclusion)
-        : QWidget(owner), context_(context), original_(original)
+    SourceForm(QWidget* owner, const RoiEditContext& context, const RegionSource* initial, bool exclusion)
+        : QWidget(owner), context_(context), original_(initial ? std::optional{*initial} : std::nullopt)
     {
+        const auto* original = original_ ? &*original_ : nullptr;
         layout_ = new QFormLayout(this);
         layout_->setContentsMargins(0, 0, 0, 0);
+        layout_->setRowWrapPolicy(QFormLayout::WrapLongRows);
         source_ = combo(this, "roiSource");
         frame_ = new FrameBox(this, "roiSourceFrame", context);
         inherited_ = combo(this, "roiInheritedOutput");
@@ -546,50 +560,76 @@ public:
         update_form();
     }
 
-    void monitor_drawing(QCheckBox& draw, ImageView& view)
+    void monitor_drawing(ImageView& view)
     {
-        draw_ = &draw;
         view_ = &view;
-        rectangle_history_ = new QUndoStack(this);
-        const auto shortcut = [&view](QAction* action, QKeySequence::StandardKey key) {
-            action->setShortcuts(key);
-            action->setShortcutContext(Qt::WidgetWithChildrenShortcut);
-            view.addAction(action);
+        history_ = new QUndoStack(this);
+        auto* row = new QHBoxLayout;
+        draw_ = new QCheckBox(this);
+        draw_->setObjectName(QStringLiteral("roiDrawRectangle"));
+        row->addWidget(draw_, 1);
+        const auto shortcut = [this, row](QAction* action, QKeySequence::StandardKey key) {
+            action->setToolTip(tr("%1 (%2)").arg(action->text(), QKeySequence(key).toString(QKeySequence::NativeText)));
+            auto* button = new QToolButton(this);
+            button->setDefaultAction(action);
+            row->addWidget(button);
         };
-        shortcut(rectangle_history_->createUndoAction(&view), QKeySequence::Undo);
-        shortcut(rectangle_history_->createRedoAction(&view), QKeySequence::Redo);
+        shortcut(history_->createUndoAction(this, tr("撤销")), QKeySequence::Undo);
+        shortcut(history_->createRedoAction(this, tr("重做")), QKeySequence::Redo);
+        layout_->insertRow(1, row);
+        gestures_ = new RoiGestures(*this, view, [this](const RegionShape& shape, bool finished) {
+            change_shape(shape, finished);
+        });
         connect(draw_, &QCheckBox::toggled, this, [this] { update_drawing(); });
         connect(view_, &ImageView::rectangle_drawn, this, [this](const QRectF& rectangle) {
-            rectangle_history_->clear();
-            const auto position = kind() == SourceKind::AxisAligned ? rectangle.topLeft() : rectangle.center();
-            x_->setText(number(position.x()));
-            y_->setText(number(position.y()));
-            if (kind() == SourceKind::Rotated || kind() == SourceKind::AxisAligned) {
-                width_->setText(number(rectangle.width()));
-                height_->setText(number(rectangle.height()));
-            } else { outer_->setText(number(std::min(rectangle.width(), rectangle.height()) / 2)); }
+            if (!active_) { return; }
+            if (kind() == SourceKind::AxisAligned) {
+                change_shape(AxisAlignedRect{rectangle.x(), rectangle.y(), rectangle.width(), rectangle.height()}, true);
+            } else if (kind() == SourceKind::Rotated) {
+                change_shape(RotatedRect{rectangle.center().x(), rectangle.center().y(),
+                    rectangle.width(), rectangle.height(), read_angle(angle_, shape_angle_)}, true);
+            }
         });
         connect(view_, &ImageView::vertex_picked, this, [this](const QPointF& point) {
-            vertices_->appendPlainText(number(point.x()) + QStringLiteral(", ") + number(point.y()));
+            if (!active_ || kind() != SourceKind::Polygon) { return; }
+            auto after = fields();
+            if (!after.vertices.isEmpty()) { after.vertices += QLatin1Char('\n'); }
+            after.vertices += number(point.x()) + QStringLiteral(", ") + number(point.y());
+            record(fields(), std::move(after));
         });
-        const auto set_box = [this](const RotatedRect& box) {
-            x_->setText(number(box.center_x));
-            y_->setText(number(box.center_y));
-            width_->setText(number(box.width));
-            height_->setText(number(box.height));
-            shape_angle_ = box.angle_radians;
-            angle_->setText(angle_text(shape_angle_));
+        connect(view_, &ImageView::rectangle_edited, this, [this](const RotatedRect& box) {
+            if (active_) { change_shape(box, true); }
+        });
+        const auto changed = [this] {
+            if (updating_) { return; }
+            history_->clear();
+            update_drawing();
         };
-        connect(view_, &ImageView::rectangle_edited, this, [this, set_box](const RotatedRect& box) {
-            const RotatedRect before{read_number(x_), read_number(y_), read_number(width_), read_number(height_),
-                read_angle(angle_, shape_angle_)};
-            rectangle_history_->push(new EditRectangle(before, box, set_box));
-        });
-        for (auto* field : {x_, y_, width_, height_, angle_}) {
-            connect(field, &QLineEdit::textEdited, rectangle_history_, &QUndoStack::clear);
-            connect(field, &QLineEdit::textChanged, this, [this] { update_drawing(); });
+        for (auto* field : number_fields()) { connect(field, &QLineEdit::textChanged, this, changed); }
+        connect(vertices_, &QPlainTextEdit::textChanged, this, changed);
+        set_editing(true);
+    }
+
+    void set_editing(bool active)
+    {
+        if (!view_ || active == active_) { return; }
+        active_ = active;
+        if (active) {
+            update_drawing();
+        } else {
+            if (gestures_) { gestures_->set_shape({}, false); }
+            view_->set_drawing_mode(ImageView::DrawingMode::Off);
+            view_->set_editable_rectangle({});
+            view_->setToolTip({});
+            before_.reset();
         }
-        update_drawing();
+    }
+
+    void step_history(bool undo)
+    {
+        if (!active_ || before_) { return; }
+        if (undo) { history_->undo(); }
+        else { history_->redo(); }
     }
 
     Result<RegionSource> value() const
@@ -622,6 +662,72 @@ private:
     static double read_angle(const QLineEdit* edit, double original)
     {
         return edit->text() == angle_text(original) ? original : read_number(edit) * radians_per_degree;
+    }
+
+    std::array<QLineEdit*, 9> number_fields() const
+    {
+        return {x_, y_, width_, height_, angle_, outer_, inner_, start_, sweep_};
+    }
+
+    GeometryFields fields() const
+    {
+        GeometryFields result;
+        const auto controls = number_fields();
+        for (std::size_t i = 0; i < controls.size(); ++i) { result.numbers[i] = controls[i]->text(); }
+        result.vertices = vertices_->toPlainText();
+        return result;
+    }
+
+    void record(GeometryFields before, GeometryFields after)
+    {
+        if (before == after) { return; }
+        history_->push(new EditGeometry(std::move(before), std::move(after), [this](const GeometryFields& value) {
+            QScopedValueRollback guard(updating_, true);
+            const auto controls = number_fields();
+            for (std::size_t i = 0; i < controls.size(); ++i) {
+                if (value.numbers[i] != controls[i]->text()) { controls[i]->setText(value.numbers[i]); }
+            }
+            if (value.vertices != vertices_->toPlainText()) { vertices_->setPlainText(value.vertices); }
+            update_drawing();
+        }));
+    }
+
+    void change_shape(const RegionShape& shape, bool finished)
+    {
+        if (!before_) { before_ = fields(); }
+        QScopedValueRollback guard(updating_, true);
+        std::visit([this](const auto& item) {
+            if constexpr (requires { item.center_x; }) {
+                x_->setText(number(item.center_x));
+                y_->setText(number(item.center_y));
+            } else if constexpr (requires { item.x; }) {
+                x_->setText(number(item.x));
+                y_->setText(number(item.y));
+            }
+            if constexpr (requires { item.width; item.height; item.x; } || requires { item.angle_radians; }) {
+                width_->setText(number(item.width));
+                height_->setText(number(item.height));
+                if constexpr (requires { item.angle_radians; }) { angle_->setText(angle_text(item.angle_radians)); }
+            } else if constexpr (requires { item.radius; }) {
+                outer_->setText(number(item.radius));
+            } else if constexpr (requires { item.outer_radius; }) {
+                outer_->setText(number(item.outer_radius));
+                inner_->setText(number(item.inner_radius));
+                if constexpr (requires { item.start_radians; }) {
+                    start_->setText(angle_text(item.start_radians));
+                    sweep_->setText(angle_text(item.sweep_radians));
+                }
+            } else if constexpr (requires { item.vertices; }) {
+                QStringList lines;
+                for (const auto& p : item.vertices) { lines.append(number(p.x) + QStringLiteral(", ") + number(p.y)); }
+                vertices_->setPlainText(lines.join(QLatin1Char('\n')));
+            }
+        }, shape);
+        update_drawing();
+        if (finished) {
+            record(std::move(*before_), fields());
+            before_.reset();
+        }
     }
 
     void add_outputs(bool exclusion, const InheritedRegion* previous)
@@ -698,7 +804,7 @@ private:
 
     void update_form()
     {
-        if (rectangle_history_) { rectangle_history_->clear(); }
+        if (history_) { history_->clear(); }
         const auto source = kind();
         const bool existing = source == SourceKind::Existing;
         const bool inherited = source == SourceKind::Inherited;
@@ -736,17 +842,23 @@ private:
 
     void update_drawing()
     {
-        if (!view_) { return; }
+        if (!view_ || !active_) { return; }
         const bool polygon = kind() == SourceKind::Polygon;
         const bool radial = kind() == SourceKind::Circle || kind() == SourceKind::Ring || kind() == SourceKind::SectorRing;
         const bool drawable = (kind() == SourceKind::AxisAligned || kind() == SourceKind::Rotated || radial || polygon)
             && target_ && context_.image && target_->unit == MeasurementUnit::Pixel
             && target_->id == context_.image->coordinate_frame() && !correction_->isChecked();
         draw_->setEnabled(drawable);
-        draw_->setText(polygon ? QStringLiteral("在图像上依次点击顶点")
-            : radial ? QStringLiteral("拖动矩形确定圆心和外半径") : QStringLiteral("在图像上绘制矩形"));
-        view_->set_drawing_mode(!drawable || !draw_->isChecked() ? ImageView::DrawingMode::Off
-            : polygon ? ImageView::DrawingMode::Vertex : ImageView::DrawingMode::Rectangle);
+        draw_->setText(polygon ? tr("点击添加顶点") : radial ? tr("从圆心拖动绘制") : tr("拖动绘制矩形"));
+        const bool drawing = drawable && draw_->isChecked();
+        view_->set_drawing_mode(!drawing ? ImageView::DrawingMode::Off
+            : polygon || radial ? ImageView::DrawingMode::Vertex : ImageView::DrawingMode::Rectangle);
+        std::optional<RegionShape> handles;
+        if (drawable && kind() != SourceKind::Rotated) {
+            auto shape = geometry(*target_);
+            if (auto* valid = std::get_if<RegionShape>(&shape)) { handles = std::move(*valid); }
+        }
+        if (gestures_) { gestures_->set_shape(std::move(handles), drawing); }
         std::optional<RotatedRect> editable;
         if (drawable && kind() == SourceKind::Rotated) {
             const RotatedRect box{read_number(x_), read_number(y_), read_number(width_), read_number(height_),
@@ -755,9 +867,12 @@ private:
                 && std::isfinite(box.width) && box.width > 0 && std::isfinite(box.height) && box.height > 0) {
                 editable = box;
             }
-            draw_->setText(QStringLiteral("拖动空白处绘制新矩形"));
             view_->setToolTip(tr("拖动框内平移，拖动边角调整尺寸，拖动圆形手柄旋转。按 %1 撤销拖动。")
                 .arg(QKeySequence(QKeySequence::Undo).toString(QKeySequence::NativeText)));
+        } else if (drawable && radial) {
+            view_->setToolTip(tr("拖动圆心平移，方形手柄调整半径，弧线两端的圆形手柄调整角度。"));
+        } else if (drawable && polygon) {
+            view_->setToolTip(tr("拖动顶点调整多边形，关闭添加顶点后可拖动内部平移。"));
         } else { view_->setToolTip({}); }
         view_->set_editable_rectangle(editable);
     }
@@ -798,7 +913,7 @@ private:
     }
 
     const RoiEditContext& context_;
-    const RegionSource* original_{};
+    std::optional<RegionSource> original_;
     std::optional<Frame> target_;
     bool advanced_{};
     std::vector<OutputChoice> outputs_;
@@ -827,8 +942,12 @@ private:
     TransformForm* transform_{};
     MaskForm* mask_{};
     QCheckBox* draw_{};
-    ImageView* view_{};
-    QUndoStack* rectangle_history_{};
+    QPointer<ImageView> view_;
+    QPointer<RoiGestures> gestures_;
+    QUndoStack* history_{};
+    std::optional<GeometryFields> before_;
+    bool active_{};
+    bool updating_{};
 };
 
 QString source_summary(const RegionSource& source)
@@ -880,18 +999,30 @@ QScrollArea* scroll_contents(QWidget& contents, QWidget* owner)
     return scroll;
 }
 
-class RoiDialog final : public QDialog {
+class RoiPanel final : public QWidget {
 public:
-    RoiDialog(QWidget* parent, const RoiEditContext& context, const RegionDefinition* current)
-        : QDialog(parent), context_(context), current_(current),
+    using Completion = std::function<void(std::optional<RegionDefinition>)>;
+    RoiPanel(QWidget* parent, ImageView* external, const RoiEditContext& input, const RegionDefinition* current,
+        Completion finished)
+        : QWidget(parent), solution_(input.solution), registry_(input.registry),
+          capabilities_(input.capabilities ? std::optional{*input.capabilities} : std::nullopt),
+          image_(input.image ? std::optional{*input.image} : std::nullopt),
+          context_{solution_, registry_, nullptr, nullptr, capabilities_ ? &*capabilities_ : nullptr, input.semantics,
+              image_ ? &*image_ : nullptr, input.shields_only, input.inherited_output},
+          current_(current ? std::optional{*current} : std::nullopt), finished_(std::move(finished)),
           exclusions_(current ? current->exclusions : std::vector<RegionSource>{}),
           id_(current ? Result<RegionId>{current->id} : IdFactory::generate<RegionId>())
     {
-        setObjectName(QStringLiteral("roiEditor"));
-        setWindowTitle(context.shields_only ? tr("编辑屏蔽区") : tr("编辑检测区域"));
+        if (input.workflow) { context_.workflow = workflow::find_workflow(solution_, input.workflow->id); }
+        if (context_.workflow && input.node) { context_.node = workflow::find_node(*context_.workflow, input.node->id); }
+        const auto& context = context_;
+        if (external) { setObjectName(QStringLiteral("roiInlineEditor")); }
         auto* layout = new QVBoxLayout(this);
+        layout->setContentsMargins(0, 0, 0, 0);
         auto* panels = new QHBoxLayout;
         layout->addLayout(panels, 1);
+        pages_ = new QStackedWidget(this);
+        panels->addWidget(pages_, 2);
         auto* editor = new QWidget;
         auto* editor_layout = new QVBoxLayout(editor);
         frame_ = new FrameBox(editor, "roiFrame", context, context.semantics.unit, context.semantics.coordinate_system);
@@ -945,35 +1076,96 @@ public:
         policies->addRow(QStringLiteral("空区域"), empty_);
         editor_layout->addStretch();
 
-        auto* scroll = scroll_contents(*editor, this);
-        scroll->setMinimumWidth(360);
-        panels->addWidget(scroll, 2);
-        if (context.image) { setup_preview(*panels); }
+        auto* scroll = scroll_contents(*editor, pages_);
+        if (!external) { scroll->setMinimumWidth(360); }
+        pages_->addWidget(scroll);
+        if (context.image) { setup_preview(*panels, external); }
+        else if (external) {
+            external->clear_image();
+            auto* hint = new QLabel(tr("暂无输入图像，可直接填写区域坐标。"), this);
+            hint->setWordWrap(true);
+            layout->addWidget(hint);
+        }
         connect(frame_, &QComboBox::currentIndexChanged, this, [this] { source_->set_target(frame_->frame()); });
         source_->set_target(frame_->frame());
         error_ = validation_label(this);
         layout->addWidget(error_);
-        auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
-        layout->addWidget(buttons);
-        connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
-        connect(buttons, &QDialogButtonBox::accepted, this, [this] {
+        buttons_ = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
+        buttons_->button(QDialogButtonBox::Ok)->setObjectName(QStringLiteral("roiApply"));
+        buttons_->button(QDialogButtonBox::Cancel)->setObjectName(QStringLiteral("roiCancel"));
+        buttons_->button(QDialogButtonBox::Ok)->setText(tr("确定"));
+        buttons_->button(QDialogButtonBox::Cancel)->setText(tr("取消"));
+        layout->addWidget(buttons_);
+        connect(buttons_, &QDialogButtonBox::rejected, this, [this] { cancel(); });
+        connect(buttons_, &QDialogButtonBox::accepted, this, [this] {
             guarded(error_, [this] {
+                if (shield_) { apply_exclusion(); return; }
                 auto value = candidate();
                 if (const auto* failure = std::get_if<Diagnostic>(&value)) {
                     show_error(error_, *failure);
                     return;
                 }
-                result_ = std::get<RegionDefinition>(std::move(value));
-                QDialog::accept();
+                finish(std::get<RegionDefinition>(std::move(value)));
             });
         });
         watch_preview(*editor);
-        resize(context.image ? 900 : 490, 610);
     }
 
-    std::optional<RegionDefinition> take_result() { return std::move(result_); }
+    ~RoiPanel() override { detach_preview(); }
 
 private:
+    void detach_preview()
+    {
+        if (!preview_) { return; }
+        if (shield_) { shield_->set_editing(false); }
+        source_->set_editing(false);
+        preview_->removeEventFilter(this);
+        preview_->setToolTip(previous_tooltip_);
+        preview_->clear_overlays();
+        preview_.clear();
+    }
+
+    void cancel()
+    {
+        if (shield_) { close_exclusion(); }
+        else { finish(std::nullopt); }
+    }
+
+    void finish(std::optional<RegionDefinition> result)
+    {
+        if (done_) { return; }
+        done_ = true;
+        detach_preview();
+        auto notify = std::move(finished_);
+        if (notify) { notify(std::move(result)); }
+    }
+
+    bool eventFilter(QObject* object, QEvent* event) override
+    {
+        if (object == preview_ && (event->type() == QEvent::KeyPress || event->type() == QEvent::ShortcutOverride)) {
+            auto* key = static_cast<QKeyEvent*>(event);
+            // Consume even an empty local undo so it cannot undo an unrelated workflow change.
+            const bool undo = key->matches(QKeySequence::Undo);
+            if (undo || key->matches(QKeySequence::Redo)) {
+                key->accept();
+                if (event->type() == QEvent::KeyPress) { (shield_ ? shield_ : source_)->step_history(undo); }
+                return true;
+            }
+            if (event->type() == QEvent::KeyPress && key->key() == Qt::Key_Escape
+                && QGuiApplication::mouseButtons() == Qt::NoButton) {
+                cancel();
+                return true;
+            }
+        }
+        return QWidget::eventFilter(object, event);
+    }
+
+    void keyPressEvent(QKeyEvent* event) override
+    {
+        if (event->key() == Qt::Key_Escape) { cancel(); return; }
+        QWidget::keyPressEvent(event);
+    }
+
     void add_boundary(RegionBoundaryPolicy value, QString name)
     {
         if (!context_.capabilities || contains(context_.capabilities->boundary_policies, value)
@@ -1055,103 +1247,87 @@ private:
             return;
         }
         const auto* original = index < 0 ? nullptr : &exclusions_[static_cast<std::size_t>(index)];
-        QDialog dialog(this);
-        dialog.setObjectName(QStringLiteral("roiExclusionEditor"));
-        dialog.setWindowTitle(index < 0 ? tr("添加屏蔽区") : tr("编辑屏蔽区"));
-        auto* layout = new QVBoxLayout(&dialog);
-        auto* source = new SourceForm(nullptr, context_, original, true);
-        source->set_target(target);
-        auto* panes = new QHBoxLayout;
-        layout->addLayout(panes, 1);
-        auto* fields = new QWidget(&dialog);
-        auto* fields_layout = new QVBoxLayout(fields);
-        fields_layout->addWidget(source);
+        error_->hide();
+        source_->set_editing(false);
+        shield_index_ = index;
+        auto* fields = new QWidget;
+        fields->setObjectName(QStringLiteral("roiExclusionEditor"));
+        auto* layout = new QVBoxLayout(fields);
+        layout->addWidget(new QLabel(index < 0 ? tr("添加屏蔽区") : tr("编辑屏蔽区"), fields));
+        shield_ = new SourceForm(fields, context_, original, true);
+        shield_->set_target(target);
+        layout->addWidget(shield_);
         auto* advanced = new QCheckBox(tr("高级区域设置"), fields);
-        fields_layout->addWidget(advanced);
-        connect(advanced, &QCheckBox::toggled, source, &SourceForm::set_advanced);
-        fields_layout->addStretch();
-        panes->addWidget(scroll_contents(*fields, &dialog));
-        if (context_.image) {
-            auto* preview = new QVBoxLayout;
-            panes->addLayout(preview, 1);
-            auto* view = new ImageView(&dialog);
-            preview->addWidget(view, 1);
-            if (std::holds_alternative<std::monostate>(view->set_image(*context_.image))) {
-                auto* draw = new QCheckBox(tr("在图像上绘制屏蔽区"), &dialog);
-                preview->addWidget(draw);
-                source->monitor_drawing(*draw, *view);
-                const auto redraw = [this, view, source, target] {
-                    auto edited = source->value();
-                    const auto* shape = std::get_if<RegionSource>(&edited);
-                    const auto* id = std::get_if<RegionId>(&id_);
-                    if (id && shape && std::holds_alternative<RegionPrimitive>(*shape)) {
-                        RegionDefinition outline{*id, target->id, target->unit,
-                            RegionPrimitive{target->id, target->unit, EmptyRegionShape{}}, {*shape},
-                            RegionBoundaryPolicy::Intersect, {}, EmptyRegionPolicy::ValidEmptyOutput};
-                        if (std::holds_alternative<std::monostate>(view->set_overlays(outline, {}))) { return; }
-                    }
-                    (void)view->set_overlays({}, {});
-                };
-                for (auto* input : source->findChildren<QLineEdit*>()) { connect(input, &QLineEdit::textChanged, view, redraw); }
-                for (auto* input : source->findChildren<QPlainTextEdit*>()) { connect(input, &QPlainTextEdit::textChanged, view, redraw); }
-                for (auto* input : source->findChildren<QComboBox*>()) { connect(input, &QComboBox::currentIndexChanged, view, redraw); }
-                for (auto* input : source->findChildren<QCheckBox*>()) { connect(input, &QCheckBox::toggled, view, redraw); }
-                redraw();
-                QTimer::singleShot(0, view, &ImageView::fit_image);
-            }
-        }
-        auto* notice = validation_label(&dialog);
-        layout->addWidget(notice);
-        auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
-        layout->addWidget(buttons);
-        connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
-        connect(buttons, &QDialogButtonBox::accepted, &dialog, [&] {
-            guarded(notice, [&] {
-                auto value = source->value();
-                if (const auto* failure = std::get_if<Diagnostic>(&value)) { show_error(notice, *failure); return; }
-                if (const auto* failure = std::get_if<Diagnostic>(&id_)) { show_error(notice, *failure); return; }
-                auto exclusion = std::get<RegionSource>(std::move(value));
-                const RegionDefinition probe{std::get<RegionId>(id_), target->id, target->unit, exclusion, {},
-                    RegionBoundaryPolicy::Reject, std::nullopt, EmptyRegionPolicy::ValidEmptyOutput};
-                if (auto checked = validate_region_frames(probe, context_.solution.coordinates);
-                    const auto* failure = std::get_if<Diagnostic>(&checked)) { show_error(notice, *failure); return; }
-                if (index < 0) {
-                    exclusions_.push_back(std::move(exclusion));
-                    list_->addItem(source_summary(exclusions_.back()));
-                    list_->setCurrentRow(list_->count() - 1);
-                } else {
-                    exclusions_[static_cast<std::size_t>(index)] = std::move(exclusion);
-                    list_->item(index)->setText(source_summary(exclusions_[static_cast<std::size_t>(index)]));
-                }
-                queue_preview();
-                dialog.accept();
-            });
-        });
-        dialog.resize(context_.image ? 850 : 445, 470);
-        dialog.exec();
+        layout->addWidget(advanced);
+        connect(advanced, &QCheckBox::toggled, shield_, &SourceForm::set_advanced);
+        layout->addStretch();
+        auto* page = scroll_contents(*fields, pages_);
+        pages_->addWidget(page);
+        pages_->setCurrentWidget(page);
+        if (preview_) { shield_->monitor_drawing(*preview_); }
+        buttons_->button(QDialogButtonBox::Ok)->setText(tr("确定屏蔽区"));
+        buttons_->button(QDialogButtonBox::Cancel)->setText(tr("返回"));
+        watch_preview(*fields);
     }
 
-    void setup_preview(QHBoxLayout& panels)
+    void close_exclusion()
     {
-        auto* panel = new QWidget(this);
-        panels.addWidget(panel, 3);
-        auto* layout = new QVBoxLayout(panel);
-        auto* view = new ImageView(panel);
-        view->setObjectName(QStringLiteral("roiImageView"));
-        layout->addWidget(view, 1);
+        shield_->set_editing(false);
+        auto* page = pages_->currentWidget();
+        pages_->setCurrentIndex(0);
+        pages_->removeWidget(page);
+        shield_ = nullptr;
+        delete page;
+        error_->hide();
+        buttons_->button(QDialogButtonBox::Ok)->setText(tr("确定"));
+        buttons_->button(QDialogButtonBox::Cancel)->setText(tr("取消"));
+        source_->set_editing(true);
+        queue_preview();
+    }
+
+    void apply_exclusion()
+    {
+        auto value = shield_->value();
+        if (const auto* failure = std::get_if<Diagnostic>(&value)) { show_error(error_, *failure); return; }
+        if (const auto* failure = std::get_if<Diagnostic>(&id_)) { show_error(error_, *failure); return; }
+        auto exclusion = std::get<RegionSource>(std::move(value));
+        const auto* target = frame_->frame();
+        const RegionDefinition probe{std::get<RegionId>(id_), target->id, target->unit, exclusion, {},
+            RegionBoundaryPolicy::Reject, std::nullopt, EmptyRegionPolicy::ValidEmptyOutput};
+        if (auto checked = validate_region_frames(probe, context_.solution.coordinates);
+            const auto* failure = std::get_if<Diagnostic>(&checked)) { show_error(error_, *failure); return; }
+        if (shield_index_ < 0) {
+            exclusions_.push_back(std::move(exclusion));
+            list_->addItem(source_summary(exclusions_.back()));
+            list_->setCurrentRow(list_->count() - 1);
+        } else {
+            auto& item = exclusions_[static_cast<std::size_t>(shield_index_)];
+            item = std::move(exclusion);
+            list_->item(shield_index_)->setText(source_summary(item));
+        }
+        close_exclusion();
+    }
+
+    void setup_preview(QHBoxLayout& panels, ImageView* external)
+    {
+        auto* view = external;
+        if (!view) {
+            view = new ImageView(this);
+            view->setObjectName(QStringLiteral("roiImageView"));
+            panels.addWidget(view, 3);
+        }
         if (auto loaded = view->set_image(*context_.image); const auto* failure = std::get_if<Diagnostic>(&loaded)) {
-            auto* notice = validation_label(panel);
-            layout->addWidget(notice);
+            auto* notice = validation_label(this);
+            layout()->addWidget(notice);
             show_error(notice, *failure);
             return;
         }
-        auto* draw = new QCheckBox(tr("在图像上绘制矩形"), panel);
-        draw->setObjectName(QStringLiteral("roiDrawRectangle"));
-        layout->addWidget(draw);
-        draw->setVisible(!context_.shields_only);
-        if (!context_.shields_only) { source_->monitor_drawing(*draw, *view); }
         preview_ = view;
-        QTimer::singleShot(0, view, &ImageView::fit_image);
+        previous_tooltip_ = view->toolTip();
+        view->set_roi_visible(true);
+        view->installEventFilter(this);
+        if (!context_.shields_only) { source_->monitor_drawing(*view); }
+        QTimer::singleShot(0, this, [this] { if (preview_) { preview_->fit_image(); } });
     }
 
     void watch_preview(const QWidget& editor)
@@ -1166,15 +1342,33 @@ private:
 
     void queue_preview()
     {
-        if (preview_pending_) { return; }
+        if (done_ || preview_pending_) { return; }
         preview_pending_ = true;
         QTimer::singleShot(0, this, [this] {
             preview_pending_ = false;
+            if (done_) { return; }
             guarded(error_, [this] {
+                if (preview_) { (void)preview_->set_overlays({}, {}); }
+                if (shield_) {
+                    if (!preview_) { return; }
+                    auto edited = shield_->value();
+                    const auto* shape = std::get_if<RegionSource>(&edited);
+                    const auto* id = std::get_if<RegionId>(&id_);
+                    const auto* target = frame_->frame();
+                    if (!shape || !id || !target) { return; }
+                    RegionDefinition outline{*id, target->id, target->unit,
+                        RegionPrimitive{target->id, target->unit, EmptyRegionShape{}}, exclusions_,
+                        RegionBoundaryPolicy::Intersect, {}, EmptyRegionPolicy::ValidEmptyOutput};
+                    if (shield_index_ < 0) { outline.exclusions.push_back(*shape); }
+                    else { outline.exclusions[static_cast<std::size_t>(shield_index_)] = *shape; }
+                    if (std::holds_alternative<std::monostate>(validate_region(outline))) {
+                        (void)preview_->set_overlays(outline, {});
+                    }
+                    return;
+                }
                 auto draft = candidate();
                 inherited_state_->hide();
                 auto* region = std::get_if<RegionDefinition>(&draft);
-                if (preview_) { (void)preview_->set_overlays({}, {}); }
                 if (!region) { return; }
                 if (context_.shields_only) {
                     region->source = RegionPrimitive{region->coordinate_frame, region->unit, EmptyRegionShape{}};
@@ -1211,12 +1405,21 @@ private:
         });
     }
 
-    const RoiEditContext& context_;
-    const RegionDefinition* current_{};
+    workflow::Solution solution_;
+    ToolRegistry registry_;
+    std::optional<RegionCapabilities> capabilities_;
+    std::optional<ImageHandle> image_;
+    RoiEditContext context_;
+    std::optional<RegionDefinition> current_;
+    Completion finished_;
+    bool done_{};
     bool advanced_{};
     std::vector<RegionSource> exclusions_;
     Result<RegionId> id_;
-    std::optional<RegionDefinition> result_;
+    QStackedWidget* pages_{};
+    QDialogButtonBox* buttons_{};
+    SourceForm* shield_{};
+    int shield_index_{-1};
     FrameBox* frame_{};
     SourceForm* source_{};
     QLabel* inherited_state_{};
@@ -1226,7 +1429,8 @@ private:
     QLineEdit* fill_value_{};
     QListWidget* list_{};
     QLabel* error_{};
-    ImageView* preview_{};
+    QPointer<ImageView> preview_;
+    QString previous_tooltip_;
     bool preview_pending_{false};
 };
 } // namespace
@@ -1234,9 +1438,24 @@ private:
 std::optional<core::RegionDefinition> edit_roi(QWidget* parent, const RoiEditContext& context,
     const core::RegionDefinition* current)
 {
-    RoiDialog editor(parent, context, current);
+    QDialog editor(parent);
+    editor.setObjectName(QStringLiteral("roiEditor"));
+    editor.setWindowTitle(context.shields_only ? QObject::tr("编辑屏蔽区") : QObject::tr("编辑检测区域"));
+    auto* layout = new QVBoxLayout(&editor);
+    std::optional<RegionDefinition> result;
+    layout->addWidget(new RoiPanel(&editor, nullptr, context, current, [&](auto value) {
+        result = std::move(value);
+        editor.done(result ? QDialog::Accepted : QDialog::Rejected);
+    }));
+    editor.resize(context.image ? 900 : 490, 610);
     if (editor.exec() != QDialog::Accepted) { return std::nullopt; }
-    return editor.take_result();
+    return result;
+}
+
+QWidget* make_roi_editor(QWidget* parent, ImageView& view, const RoiEditContext& context,
+    const core::RegionDefinition* current, std::function<void(std::optional<core::RegionDefinition>)> finished)
+{
+    return new RoiPanel(parent, &view, context, current, std::move(finished));
 }
 
 } // namespace visionpro::ui

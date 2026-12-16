@@ -162,13 +162,13 @@ std::optional<SourceFrame> local_frame(const Settings& settings, State& state, s
             files = sequence->files(); initial = sequence->initial_index(); count = files.size();
         } else { fail(ErrorCode::ResourceKindMismatch, "Local image source needs a file or sequence lease."); }
     }
-    if (!count) {
-        if (settings.flag("subscribe_folder")) {
-            state.seen = take(DataValue::list(DataType::string(), {}));
-            return {};
-        }
-        fail(ErrorCode::InputUnavailable, "The image sequence is empty.");
+    if (!count && settings.flag("subscribe_folder")) {
+        state.seen = take(DataValue::list(DataType::string(), {}));
+        return {};
     }
+    const auto configured_index = [sequence](std::size_t position) {
+        return sequence ? sequence->configured_index(position) : position;
+    };
     std::vector<std::size_t> active;
     if (settings.flag("selected_only") && settings.flag("subscribe_folder")) {
         std::set<std::string> selected;
@@ -181,23 +181,29 @@ std::optional<SourceFrame> local_frame(const Settings& settings, State& state, s
             fail(ErrorCode::InputUnavailable, "None of the selected image files are present in this directory.");
         }
     } else if (settings.flag("selected_only")) {
+        const auto configured_count = sequence ? sequence->configured_count() : count;
+        std::set<std::size_t> wanted;
         for (const auto& selected : *settings.fixed("selected_indices").elements()) {
             const auto index = *selected.as_int64();
-            if (index < 0 || static_cast<std::uint64_t>(index) >= count) {
+            if (index < 0 || static_cast<std::uint64_t>(index) >= configured_count) {
                 fail(ErrorCode::IndexOutOfRange, "Selected file index is outside the current image sequence.");
             }
-            active.push_back(static_cast<std::size_t>(index));
+            wanted.insert(static_cast<std::size_t>(index));
         }
-        std::ranges::sort(active);
-        active.erase(std::unique(active.begin(), active.end()), active.end());
-        if (active.empty()) { fail(ErrorCode::InputUnavailable, "Select at least one image to run."); }
+        for (std::size_t i = 0; i < count; ++i) {
+            if (wanted.contains(configured_index(i))) { active.push_back(i); }
+        }
+        if (active.empty()) { fail(ErrorCode::InputUnavailable, "No selected image is available to run."); }
     } else {
+        if (!count) { fail(ErrorCode::InputUnavailable, "The image sequence is empty."); }
         active.resize(count);
         std::iota(active.begin(), active.end(), std::size_t{0});
     }
-    auto start = std::ranges::lower_bound(active, initial);
+    // A new lease can omit a different set of files on every invocation.
+    if (sequence && state.cursor >= 0) { initial = static_cast<std::size_t>(state.cursor); }
+    auto start = std::ranges::lower_bound(active, initial, {}, configured_index);
     const auto first = start == active.end() ? 0 : static_cast<std::size_t>(start - active.begin());
-    auto cursor = state.cursor < 0 ? first : static_cast<std::size_t>(state.cursor);
+    auto cursor = sequence || state.cursor < 0 ? first : static_cast<std::size_t>(state.cursor);
     const bool folder_event = settings.flag("subscribe_folder") && settings.call.changed_image_files.has_value();
     if (folder_event) {
         std::set<fs::path> changed;
@@ -232,7 +238,11 @@ std::optional<SourceFrame> local_frame(const Settings& settings, State& state, s
     const bool advancing = settings.flag("auto_next") && !single;
     const bool final = !folder_event && settings.flag("auto_next") && settings.flag("stop_at_end") && (settings.flag("subscribe_folder")
         ? state.seen.elements()->size() == active.size() : position + 1 == active.size());
-    state.cursor = static_cast<std::int64_t>(advancing ? (position + 1) % active.size() : position);
+    const auto next_position = advancing ? position + 1 : position;
+    // Restart at the beginning of the configured list. An earlier missing
+    // file may be restored between the final frame and the next invocation.
+    state.cursor = next_position == active.size() ? 0
+        : static_cast<std::int64_t>(sequence ? configured_index(active[next_position]) : next_position);
     if (advancing && !folder_event) {
         const auto ahead = std::min(static_cast<std::size_t>(settings.number("cache_size")), active.size() - 1);
         for (std::size_t offset = 1; offset <= ahead && !stop.stop_requested(); ++offset) {
@@ -246,7 +256,7 @@ std::optional<SourceFrame> local_frame(const Settings& settings, State& state, s
             }
         }
     }
-    return SourceFrame{{std::move(image), {}, {}}, path, index, final};
+    return SourceFrame{{std::move(image), {}, {}}, path, configured_index(index), final};
 #endif
 }
 
@@ -399,7 +409,10 @@ void execute(const InvocationContextData& call, ToolCompletion& result, std::sto
     if (source->path) {
         put(result, "file_path", text(path_text(*source->path)));
         const auto& names = *settings.fixed("source_names").elements();
-        put(result, "file_name", source->file_index < names.size() ? text(*names[source->file_index].as_string()) : text(path_text(source->path->filename())));
+        // Imported names belong to the configured files, never to a live directory listing.
+        const bool named = !settings.flag("subscribe_folder") && source->file_index < names.size()
+            && !names[source->file_index].as_string()->empty();
+        put(result, "file_name", named ? text(*names[source->file_index].as_string()) : text(path_text(source->path->filename())));
     }
     if (type == "Camera") { camera_results(result, *source); }
     const auto* subscribed = type == "Local" ? settings.bound("sn_subscription").optional_value() : nullptr;

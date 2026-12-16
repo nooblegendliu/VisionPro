@@ -187,7 +187,6 @@ void CommunicationOutput::publish(SnapshotIdentity identity, const std::vector<R
             if (const auto* d = std::get_if<Diagnostic>(&resolved)) { preparation_issues.push_back(*d); continue; }
             dest = std::get<PlcAddressItem>(std::move(resolved));
         }
-        lease->prepare_output(); // Never acquire a device state lock under the output mutex.
         next[rule.device].emplace(rule.id, std::make_shared<Binding>(Binding{rule, lease, std::move(dest), lifetime}));
     }
     std::vector<std::unique_ptr<Channel>> retired;

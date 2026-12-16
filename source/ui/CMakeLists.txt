@@ -15,6 +15,8 @@ add_library(visionpro_ui STATIC
     send_data_editor.cpp send_data_editor.hpp
     formatting_editor.cpp formatting_editor.hpp formatting_text.cpp formatting_text.hpp
     condition_result_model.cpp condition_result_model.hpp
+    module_preview.cpp module_preview.hpp
+    module_config.cpp module_config.hpp module_display.cpp module_display.hpp
     module_display_settings.cpp module_display_settings.hpp
     control_graph_model.cpp control_graph_model.hpp
     control_scene.cpp control_scene.hpp
@@ -34,7 +36,7 @@ add_library(visionpro_ui STATIC
     image_view.cpp image_view.hpp
     module_history_panel.cpp module_history_panel.hpp
     workspace_results.cpp workspace_results.hpp data_type_text.hpp
-    roi_editor.cpp roi_editor.hpp
+    roi_editor.cpp roi_editor.hpp roi_gestures.cpp roi_gestures.hpp
     run_controller.cpp run_controller.hpp run_triggers.cpp run_camera_routes.cpp run_communication_events.cpp
     solution_resources.cpp device_reference_editor.cpp controller_editor.cpp global_trigger_editor.cpp communication_automation_editor.cpp communication_signal_editor.cpp
     device_migration_dialog.cpp

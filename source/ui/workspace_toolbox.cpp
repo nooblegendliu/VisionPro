@@ -23,7 +23,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <map>
 #include <optional>
+#include <utility>
 
 namespace visionpro::ui {
 namespace {
@@ -244,15 +246,29 @@ WorkspaceToolbox::WorkspaceToolbox(const core::ToolRegistry& registry, QWidget* 
     list->setContentsMargins(0, 0, 0, 0);
     list->setSpacing(2);
     tools->setWidget(content);
+    struct TileSpec {
+        QString id;
+        QString original;
+        QString status;
+        ToolboxEntry entry;
+    };
+    std::map<ToolboxCategory, std::vector<TileSpec>> groups;
+    const auto add = [&groups](std::string_view type, const QString& original, const QString& status) {
+        auto entry = toolbox_entry(type, original);
+        groups[entry.category].push_back({QString::fromUtf8(type), original, status, std::move(entry)});
+    };
+    for (const auto& tool : registry.descriptors()) {
+        add(tool.id.text(), QString::fromStdString(tool.display_name), tr("正式节点"));
+    }
+    add("@group", {}, tr("结构节点"));
+    add("@loop", {}, tr("结构节点"));
     const auto header_style = category_style();
-    for (int i = 0; i < static_cast<int>(ToolboxCategory::Count); ++i) {
-        const auto category = static_cast<ToolboxCategory>(i);
+    for (const auto& [category, tiles] : groups) {
         const auto title = toolbox_category_name(category);
         auto* header = new QToolButton(category_list);
         header->setText(title);
         header->setAccessibleName(title);
-        header->setToolTip(title);
-        header->setProperty("toolCategory", title);
+        header->setToolTip(tr("%1（%2 个节点）").arg(title).arg(tiles.size()));
         header->setIcon(workspace_category_icon(category));
         header->setIconSize({18, 18});
         header->setToolButtonStyle(Qt::ToolButtonTextUnderIcon);
@@ -273,9 +289,9 @@ WorkspaceToolbox::WorkspaceToolbox(const core::ToolRegistry& registry, QWidget* 
         grid->setSpacing(2);
         for (int column = 0; column < columns; ++column) { grid->setColumnStretch(column, 1); }
         list->addWidget(panel);
-        sections_.push_back({header, label, grid, {}});
-        connect(header, &QToolButton::clicked, this, [this, i] {
-            const auto index = static_cast<std::size_t>(i);
+        const auto index = sections_.size();
+        sections_.push_back({category, header, label, grid, {}});
+        connect(header, &QToolButton::clicked, this, [this, index] {
             const bool closing = category_ == index;
             category_ = closing ? std::nullopt : std::optional{index};
             browsing_all_ = false;
@@ -283,9 +299,26 @@ WorkspaceToolbox::WorkspaceToolbox(const core::ToolRegistry& registry, QWidget* 
             search_->clear();
             update_sections();
         });
+        for (const auto& [id, original, status, entry] : tiles) {
+            auto* tile = new ToolTile(panel);
+            tile->installEventFilter(this);
+            tile->setText(entry.name);
+            tile->setAccessibleName(entry.name);
+            tile->setAccessibleDescription(status);
+            tile->setIcon(entry.icon);
+            tile->setProperty("toolType", id);
+            QStringList tip{entry.name, status};
+            if (!original.isEmpty() && original != entry.name) { tip << original; }
+            tip << id;
+            tile->setToolTip(tip.join(u'\n'));
+            selection_->addButton(tile);
+            sections_.back().tiles.push_back(tile);
+            connect(tile, &ToolTile::activated, this, &WorkspaceToolbox::toolActivated);
+            connect(tile, &ToolTile::dropped, this, [this, tile](QPoint position) { emit toolDropped(tile, position); });
+        }
     }
     rail_buttons->addStretch();
-    empty_ = new QLabel(content);
+    empty_ = new QLabel(tr("没有匹配的节点"), content);
     list->addWidget(empty_);
     list->addStretch();
     connect(search_, &QLineEdit::textChanged, this, &WorkspaceToolbox::filter);
@@ -297,42 +330,15 @@ WorkspaceToolbox::WorkspaceToolbox(const core::ToolRegistry& registry, QWidget* 
         update_sections();
         if (browsing_all_) { search_->setFocus(Qt::ShortcutFocusReason); }
     });
-    const auto add = [this](std::string_view type, const QString& original, const QString& status) {
-        const auto entry = toolbox_entry(type, original);
-        auto& section = sections_.at(static_cast<size_t>(entry.category));
-        auto* tile = new ToolTile(section.grid->parentWidget());
-        tile->installEventFilter(this);
-        const auto id = QString::fromUtf8(type);
-        tile->setText(entry.name);
-        tile->setAccessibleName(entry.name);
-        tile->setAccessibleDescription(status);
-        tile->setIcon(entry.icon);
-        tile->setProperty("toolType", id);
-        QStringList tip{entry.name, status};
-        if (!original.isEmpty() && original != entry.name) { tip << original; }
-        tip << id;
-        tile->setToolTip(tip.join(u'\n'));
-        selection_->addButton(tile);
-        const int index = static_cast<int>(section.tiles.size());
-        section.grid->addWidget(tile, index / columns, index % columns);
-        section.tiles.push_back(tile);
-        connect(tile, &ToolTile::activated, this, &WorkspaceToolbox::toolActivated);
-        connect(tile, &ToolTile::dropped, this, [this, tile](QPoint position) { emit toolDropped(tile, position); });
-    };
-    for (const auto& tool : registry.descriptors()) {
-        add(tool.id.text(), QString::fromStdString(tool.display_name), tr("正式节点"));
-    }
-    add("@group", {}, tr("结构节点"));
-    add("@loop", {}, tr("结构节点"));
     update_sections();
     connect(selection_, &QButtonGroup::buttonToggled, this, [this](QAbstractButton*, bool checked) {
         if (checked) { emit selectionChanged(); }
     });
     connect(&WorkspaceAppearance::instance(), &WorkspaceAppearance::colorsChanged, this, [this] {
         const auto style = category_style();
-        for (std::size_t i = 0; i < sections_.size(); ++i) {
-            sections_[i].header->setStyleSheet(style);
-            sections_[i].header->setIcon(workspace_category_icon(static_cast<ToolboxCategory>(i)));
+        for (const auto& section : sections_) {
+            section.header->setStyleSheet(style);
+            section.header->setIcon(workspace_category_icon(section.category));
         }
         search_button_->setIcon(workspace_icon(WorkspaceIcon::Search));
         for (auto* tile : selection_->buttons()) {
@@ -442,15 +448,12 @@ void WorkspaceToolbox::update_sections()
                 ++shown;
             }
         }
-        section.header->setToolTip(tr("%1（%2 个节点）").arg(section.header->text()).arg(section.tiles.size()));
-        section.header->setVisible(!section.tiles.empty());
-        const bool show_section = !section.tiles.empty() && (searching || browsing_all_ ? shown > 0 : selected);
+        const bool show_section = shown > 0 && (searching || browsing_all_ || selected);
         section.label->setVisible(show_section);
-        section.grid->parentWidget()->setVisible(show_section && shown > 0);
-        found |= show_section && shown > 0;
+        section.grid->parentWidget()->setVisible(show_section);
+        found |= show_section;
     }
-    empty_->setText(searching ? tr("没有匹配的节点") : tr("此分类暂无可用节点"));
-    empty_->setVisible(!found);
+    empty_->setVisible(searching && !found);
     const bool was_open = !drawer_->isHidden();
     drawer_->setVisible(open);
     if (was_open != open) {

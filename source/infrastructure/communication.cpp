@@ -1131,7 +1131,7 @@ struct CommunicationLease::Connection {
     CommunicationStatus state;
     std::stop_source generation;
     bool activated{};
-    bool output_prepared{}, first_invalidated{};
+    bool first_invalidated{};
     // 0 offline, 1 first connection in flight, 2 its success, 3+ later online epochs.
     std::atomic<std::uint64_t> output_stamp{};
     static constexpr std::uint64_t peer_bit=std::uint64_t{1}<<63;
@@ -1697,7 +1697,6 @@ struct CommunicationLease::Connection {
     {
         std::lock_guard lock(state_mutex);
         if (activated) { return; }
-        activated = true;
         if (state.phase != CommunicationPhase::Disabled) {
             start_worker();
             next_attempt = Clock::now();
@@ -1705,6 +1704,7 @@ struct CommunicationLease::Connection {
             if (!link_epoch && !first_invalidated) { output_stamp.store(1); }
             changed.notify_all();
         }
+        activated = true;
     }
 
     Check connect(std::chrono::milliseconds timeout, std::stop_token stop)
@@ -1716,8 +1716,8 @@ struct CommunicationLease::Connection {
             std::lock_guard lock(state_mutex);
             if (state.phase == CommunicationPhase::Connected) { return std::monostate{}; }
             if (generation.stop_requested()) { generation = std::stop_source{}; }
-            activated = true;
             start_worker();
+            activated = true;
             deadline.connection = generation.get_token();
             next_attempt.reset();
             state.phase = CommunicationPhase::Connecting;
@@ -2031,9 +2031,7 @@ void CommunicationLease::prepare_output() const
 {
     auto& c = *connection_;
     const std::lock_guard gate(c.state_mutex);
-    if (c.output_prepared) { return; }
-    c.output_prepared = true;
-    if (c.state.phase == CommunicationPhase::Disabled) { return; }
+    if (c.worker.joinable() || c.state.phase == CommunicationPhase::Disabled) { return; }
     c.start_worker();
     c.changed.notify_all();
 }

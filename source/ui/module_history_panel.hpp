@@ -25,6 +25,7 @@ public:
     void browse_run(const workflow::RunHandle& run);
 
     [[nodiscard]] std::optional<workflow::RunHandle> selected_run() const { return selected_run_; }
+    [[nodiscard]] std::optional<workflow::RunHandle> run_for(const workflow::NodeTarget& target) const;
     [[nodiscard]] std::optional<core::InvocationKey> selected_invocation() const { return selected_call_; }
     [[nodiscard]] std::optional<core::ExecutionScopeId> selected_scope() const;
     [[nodiscard]] QString current_result() const;

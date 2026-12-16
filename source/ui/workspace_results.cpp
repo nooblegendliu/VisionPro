@@ -591,10 +591,10 @@ void WorkspaceResults::update(const Solution& draft, const Workflow* draft_flow,
     else if (comparison_) { comparison_->suspend(); }
     if (image_tabs_->currentIndex() == 1 && !comparing) {
         const auto& layout = run && !history_.following_latest() ? run->request().snapshot().solution() : draft;
-        update_flow_image(flow, registry, run, edit_generation, layout, condition ? call : std::nullopt);
+        update_flow_image(flow, registry, run, edit_generation, layout, condition || formatting ? call : std::nullopt);
         const auto same_scope = call && rendered_image_ && run && rendered_image_->run == run->identity()
             && rendered_image_->invocation.scope == call->scope;
-        flow_image_->set_condition_result(same_scope ? condition_model_->result() : std::nullopt, layout,
+        flow_image_->set_text_result(same_scope && (condition || formatting) ? detail_result : std::nullopt, layout,
             same_scope ? display_value_reader(*run, *call) : DisplayValueReader{});
     }
     else if (rendered_image_) { flow_image_->clear_frame(true); rendered_image_.reset(); }

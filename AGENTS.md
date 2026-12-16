@@ -23,16 +23,19 @@ VisionPro 是支持可视化流程编辑的桌面视觉算法软件。
 - 算法依赖：OpenCV。
 - 构建工具：CMake。
 
-桌面界面采用 Qt Widgets，流程画布采用 QtNodes 通用图层，已通过 S5.1 接入验收。
+桌面界面采用 Qt Widgets，流程画布采用 QtNodes 通用图层。
 QtNodes 通过适配层呈现领域模型；主连线表达执行编排，输入/参数绑定及 Group 包含关系分别编辑。
 
 文档职责：
 
-- [README.md](README.md)：项目定位、真实状态和文档入口。
-- [requirements.md](docs/requirements.md)：功能范围、开发阶段和验收标准。
+- [README.md](README.md) 提供项目定位和最短上手路径，[文档导航](docs/README.md) 提供按任务查阅的入口。
+- [status.md](docs/status.md) 记录当前能力、已知问题和验证边界。
+- [requirements.md](docs/requirements.md) 定义功能范围和验收原则。
 - [architecture.md](docs/architecture.md)：模块职责和依赖边界。
 - [data-model.md](docs/data-model.md)：核心概念、数据结构与接口契约。
-- [development.md](docs/development.md)：环境、构建和验证方法。
+- [执行模型](docs/design/execution-model.md)、[设备管理](docs/design/device-management.md)与[工作台](docs/design/workbench.md)分别说明对应契约和现行操作。
+- [development.md](docs/development.md) 说明环境、构建与启动，[测试指南](tests/README.md)维护当前验证入口。
+- [历史索引](docs/history/README.md) 保留阶段验收的范围、版本与证据位置。
 
 参考手册用于提炼需求，不自动构成完整实现或兼容要求。
 候选方案、设计约定和已验证实现必须明确区分。
@@ -72,7 +75,7 @@ QtNodes 通过适配层呈现领域模型；主连线表达执行编排，输入
 - 区分业务数据、显示配置和编辑布局。
 - 不将早期执行器的功能限制写成永久的数据模型限制。
 - 不为未来功能预先实现完整框架；扩展需求应记录边界和演进方式。
-- 第一阶段以基础模型与契约设计为主；后续先验证绑定和无 GUI 执行，再接入真实算法与界面。
+- 涉及核心契约的功能先验证绑定与无 GUI 执行，再验证算法和桌面入口。
 - 不使用无约束的字符串字典或任意类型容器代替核心领域模型。
 
 ## 5. 模块边界

@@ -256,9 +256,46 @@ void workflow_trigger_settings()
     check(ok(validate_model_shape(model)), "Other public inputs may declare explicit defaults.");
 }
 
+void module_display()
+{
+    auto model = grouped_solution();
+    const auto& flow = model.workflows.front();
+    auto& placement = model.layouts.front().nodes.back();
+    const IndexOutputReference group{flow.id, flow.nodes.front().id, key<OutputId>("value"), {}};
+    const IndexOutputReference own{flow.id, placement.node, key<OutputId>("caption"), {}};
+    ModuleDisplayConfig valid;
+    valid.graphics.push_back({key<SchemaId>("box"), {true, {{}, {}, 0, 64, "#aabbcc"}}});
+    valid.texts.push_back({key<SchemaId>("title"), {}, "结果", 512, 0, 0, group, group, own});
+    valid.upstream.push_back({group, key<SchemaId>("box")});
+    placement.display = valid;
+    check(ok(validate_model_shape(model)), "Display text may reference self and a peer. Local and upstream item IDs are independent.");
+    const auto reject = [&](auto edit, std::string_view message) {
+        placement.display = valid;
+        edit(placement.display);
+        const auto result = validate_model_shape(model);
+        const auto* issue = std::get_if<Diagnostic>(&result);
+        check(issue && issue->location.node == placement.node && issue->location.workflow == flow.id, message);
+    };
+    reject([](auto& d) { d.graphics.front().layer.style.color = "#F00"; }, "Graphic layer colors use six hexadecimal digits.");
+    reject([](auto& d) { d.texts.front().layer.style.opacity = 101; }, "Text layers validate opacity.");
+    reject([](auto& d) { d.texts.front().font_size = 0; }, "Font size must be positive.");
+    reject([](auto& d) { d.texts.front().text_y = -1; }, "Text coordinates cannot be negative.");
+    reject([](auto& d) { d.texts.front().caption = "\xff"; }, "Captions require UTF-8.");
+    reject([](auto& d) { d.texts.front().item = d.graphics.front().item; }, "Layer IDs cannot be reused across local layer kinds.");
+    reject([](auto& d) { d.texts.front().text_x_source->node = uuid<NodeId>(2); }, "An inner Group result needs a public export.");
+    reject([](auto& d) { d.texts.front().text_y_source->workflow = uuid<WorkflowId>(3); }, "Coordinates cannot reference another workflow.");
+    reject([](auto& d) { d.texts.front().caption_source->node = uuid<NodeId>(100); }, "A caption source node must exist.");
+    reject([](auto& d) { d.upstream.push_back(d.upstream.front()); }, "An upstream source layer cannot be duplicated.");
+    reject([&](auto& d) { d.upstream.front().source = own; }, "A local result cannot be selected as its own upstream layer.");
+    reject([](auto& d) { d.upstream.front().source.node = uuid<NodeId>(2); }, "Upstream layers cannot cross Group boundaries.");
+    reject([](auto& d) { d.upstream.front().source.selector.push_back(ElementSelection{0}); }, "Upstream layers require whole output ports.");
+    reject([](auto& d) { d.upstream.front().style = DisplayItemStyle{{}, {}, 100, 65}; }, "Overrides validate stroke width.");
+}
+
 void model_structure()
 {
     workflow_trigger_settings();
+    module_display();
     const auto original = grouped_solution();
     auto changed = original;
     changed.format_version = 0;

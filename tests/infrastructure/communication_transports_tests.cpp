@@ -9,11 +9,6 @@ using namespace visionpro::test::loopback;
 using namespace std::chrono_literals;
 using Bytes = std::vector<std::uint8_t>;
 
-std::uint16_t free_port()
-{
-    Listener temporary;
-    return ntohs(temporary.address.sin_port);
-}
 sockaddr_in local_address(std::uint16_t port)
 {
     sockaddr_in addr{};
@@ -21,6 +16,16 @@ sockaddr_in local_address(std::uint16_t port)
     addr.sin_port = htons(port);
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     return addr;
+}
+std::uint16_t free_port(int type)
+{
+    // A free TCP port may be reserved or in use by UDP on the same host.
+    Socket temporary{socket(AF_INET, type, 0)};
+    auto address = local_address(0);
+    int length = sizeof(address);
+    check(bind(temporary.value, reinterpret_cast<const sockaddr*>(&address), length) == 0, "bind fixture port");
+    check(getsockname(temporary.value, reinterpret_cast<sockaddr*>(&address), &length) == 0, "get fixture port");
+    return ntohs(address.sin_port);
 }
 void receive_timeout(SOCKET s)
 {
@@ -82,7 +87,7 @@ void serial_gap()
     check(input.append(Bytes{'C'}, t + 31ms, 4) && input.take(t + 41ms) == Bytes{'C'}, "serial reconnect replay");
 }
 
-void uploaded_lazy_endpoint()
+void uploaded_read_chunk()
 {
     Listener peer;
     auto device=peer.resource("visionpro.tcp");
@@ -90,17 +95,19 @@ void uploaded_lazy_endpoint()
     config.transport.upload=true;
     std::get<DeviceResource>(device.location).configuration=take(communication_config(config));
     auto lease=take(open_communication(device));
+    check(!peer.has_client(50ms), "An upload endpoint connected before activation.");
     lease->activate();
     auto socket=peer.accept_client();
     send_text(socket.value,std::string_view("\0\0\0\1A",5));
-    check(take(lease->receive_frame(2s))==Bytes{'A'},"Explicit upload on a legacy lazy endpoint never connected.");
+    check(take(lease->receive_frame(2s))==Bytes{0,0,0,1,'A'},
+          "ReadChunk upload stripped a length-like prefix from the raw payload.");
 }
 void server()
 {
-    const auto port = free_port();
+    const auto port = free_port(SOCK_STREAM);
     auto config = device("visionpro.tcp.server", CommunicationTransportKind::TcpServer, port, false);
     auto saved = take(communication_endpoint(config));
-    const auto source_port=free_port();
+    const auto source_port=free_port(SOCK_STREAM);
     saved.transport.server_target="127.0.0.1";
     saved.transport.server_target_port=source_port;
     std::get<DeviceResource>(config.location).configuration=take(communication_config(saved));
@@ -153,7 +160,7 @@ void server()
 }
 void udp()
 {
-    const auto port = free_port();
+    const auto port = free_port(SOCK_DGRAM);
     auto owner = take(open_communication(device("visionpro.udp", CommunicationTransportKind::Udp, port, true)));
     take(owner->connect());
     auto monitor = owner->monitor();
@@ -201,7 +208,7 @@ int main()
     try
     {
         serial_gap();
-        uploaded_lazy_endpoint();
+        uploaded_read_chunk();
         server();
         udp();
     }

@@ -39,6 +39,8 @@ private:
     friend core::Result<workflow::ConfigSnapshot> activate_solution(workflow::WorkflowSession&, const SolutionDocument&,
         std::shared_ptr<SolutionDevices>, std::stop_token);
 
+    [[nodiscard]] std::shared_ptr<FileResourceProvider> execution_resources() const;
+
     SolutionDocument(workflow::Solution solution, std::filesystem::path directory,
         std::vector<core::Diagnostic> diagnostics, bool complete, std::shared_ptr<FileResourceProvider> resources,
         std::string manifest, std::span<const NamedResourceRoot> roots, bool offline_devices)
@@ -121,8 +123,8 @@ struct SolutionSaveResult {
 // current manifest and retries cleanup under the same package lock.
 [[nodiscard]] core::Result<SolutionCleanupReport> cleanup_solution_resources(const SolutionDocument& previous);
 
-// Scoped execution of a decoded model. Submission still validates the selected
-// workflow/target and its physical resources before admitting any work.
+// Opening a scoped execution does not activate devices. The first accepted
+// submission activates them before any workflow activity or invocation.
 [[nodiscard]] core::Result<LoadedSolutionExecution> open_solution_execution(const SolutionDocument& document,
     const core::ToolRegistry& registry, workflow::WorkflowEngineOptions options = {});
 
