@@ -57,11 +57,14 @@ public:
 
     QSize measured_size(NodeId id) const
     {
-        const int ports = out_count(id);
-        const int port_width = widest_label(id);
+        return measured_size(_graphModel.nodeData<QString>(id, NodeRole::Caption), out_count(id), widest_label(id));
+    }
+
+    QSize measured_size(const QString& caption, int ports, int port_width) const
+    {
         const int width = vertical_ ? ports * slot_width(port_width) : port_width + 2 * padding;
         const int port_height = vertical_ ? (port_width ? port_metrics_.height() + 3 : 0) : std::max(1, ports) * row_height();
-        const int name_width = title_metrics_.horizontalAdvance(_graphModel.nodeData<QString>(id, NodeRole::Caption));
+        const int name_width = title_metrics_.horizontalAdvance(caption);
         const int title_width = std::clamp(name_width + 2 * padding + icon_space, 110, 134);
         return {std::max(width, title_width), header_height() + 2 * padding + port_height};
     }
@@ -126,12 +129,16 @@ public:
     {
         const auto& scene = static_cast<const ControlScene&>(*node.nodeScene());
         const bool show_ports = scene.show_available_ports(node);
+        const auto& colors = workspace_colors();
+        const auto id = node.nodeId();
+        const auto& geometry = static_cast<const ControlNodeGeometry&>(scene.nodeGeometry());
         drawNodeRect(painter, node);
+        if (node.isSelected()) {
+            painter->fillRect(QRect(1, 3, 3, geometry.size(id).height() - 6), colors.selection);
+        }
         if (show_ports) { drawConnectionPoints(painter, node); }
         drawFilledConnectionPoints(painter, node);
         const auto& model = node.graphModel();
-        const auto id = node.nodeId();
-        const auto& geometry = static_cast<const ControlNodeGeometry&>(scene.nodeGeometry());
         const NodeStyle style(QJsonDocument::fromVariant(model.nodeData(id, NodeRole::Style)).object());
         painter->setPen(style.FontColor);
         painter->setFont(geometry.title_font);
@@ -140,7 +147,13 @@ public:
         const auto type = model.nodeData<QString>(id, NodeRole::Type);
         if (dark_ != workspace_is_dark()) { icons_.clear(); dark_ = workspace_is_dark(); }
         auto icon = icons_.find(type);
-        if (icon == icons_.end()) { icon = icons_.insert(type, toolbox_entry(type.toStdString(), {}).icon); }
+        if (icon == icons_.end()) {
+            const auto tools = static_cast<const ControlGraphModel&>(model).tool_registry().descriptors();
+            const auto key = type.toStdString();
+            const auto tool = std::ranges::find(tools, key, [](const auto& item) { return item.id.text(); });
+            const auto entry = tool == tools.end() ? toolbox_entry(key, {}) : toolbox_entry(*tool);
+            icon = icons_.insert(type, entry.icon);
+        }
         const int side = workspace_size::toolbar_icon;
         icon->paint(painter, QRect(workspace_size::gap, int(caption.center().y()) - side / 2, side, side));
         painter->drawText(caption, title_flags, QFontMetrics(geometry.title_font).elidedText(name, Qt::ElideMiddle, int(caption.width())));
@@ -152,16 +165,21 @@ public:
         painter->setPen(style.FontColorFaded);
         painter->drawText(QRectF(2, status_box.top(), caption.left() - 4, status_box.height()),
             Qt::AlignCenter, ordinal);
-        const auto& colors = workspace_colors();
-        QColor ink = style.FontColorFaded;
-        if (badge.completion) { ink = *badge.completion == 1 ? colors.positive : colors.error; }
-        else if (badge.status == ExecutionStatus::Failed || badge.status == ExecutionStatus::TimedOut) { ink = colors.error; }
-        else if (badge.status == ExecutionStatus::Cancelled) { ink = colors.warning; }
-        else if (badge.judgement == Judgement::OK) { ink = colors.positive; }
-        else if (badge.judgement == Judgement::NG) { ink = colors.negative; }
-        painter->setPen(ink);
-        painter->drawText(status_box, title_flags, QFontMetrics(geometry.port_font).elidedText(badge.text, Qt::ElideRight, int(caption.width())));
-        node.setToolTip(Qt::convertFromPlainText(ordinal + QStringLiteral("  ") + name + u'\n' + badge.text + badge.elapsed));
+        const QFontMetrics metrics(geometry.port_font);
+        QString detail = badge.text;
+        if (badge.judgement != Judgement::NotEvaluated) {
+            const bool ng = badge.judgement == Judgement::NG;
+            const QString verdict = ng ? QStringLiteral("NG") : QStringLiteral("OK");
+            painter->setPen(ng ? colors.negative : colors.positive);
+            painter->drawText(status_box, Qt::AlignRight | Qt::AlignVCenter, verdict);
+            status_box.setRight(status_box.right() - metrics.horizontalAdvance(verdict) - workspace_size::small_gap);
+            detail += QStringLiteral(" · ") + verdict;
+        }
+        const bool failed = badge.status == ExecutionStatus::Failed || badge.status == ExecutionStatus::TimedOut;
+        painter->setPen(failed ? colors.error : badge.status == ExecutionStatus::Cancelled ? colors.warning : style.FontColor);
+        painter->drawText(status_box, title_flags, metrics.elidedText(badge.text, Qt::ElideRight, int(status_box.width())));
+        if (badge.completion) { detail += QObject::tr(" · 模块状态码 %1").arg(*badge.completion); }
+        node.setToolTip(Qt::convertFromPlainText(ordinal + QStringLiteral("  ") + name + u'\n' + detail + badge.elapsed));
         painter->setPen(style.FontColor);
         if (show_ports && badge.branch_ports.empty()) {
             drawEntryLabels(painter, node);
@@ -177,8 +195,8 @@ public:
                 if (recorded != badge.branch_ports.end()) {
                     font.setUnderline(recorded->second.selected);
                     painter->setPen(recorded->second.selected ? colors.accent : style.FontColorFaded);
-                    const QFontMetrics metrics(font);
-                    label = metrics.elidedText(recorded->second.name, Qt::ElideRight, metrics.horizontalAdvance(label));
+                    const QFontMetrics port_metrics(font);
+                    label = port_metrics.elidedText(recorded->second.name, Qt::ElideRight, port_metrics.horizontalAdvance(label));
                 }
                 painter->setFont(font);
                 painter->drawText(geometry.portTextPosition(id, PortType::Out, port), label);
@@ -413,7 +431,6 @@ void ControlScene::display_run(const std::optional<RunHandle>& run, std::optiona
                     || (is_condition_detection(definition) && call.status == ExecutionStatus::Succeeded) || (is_image_threshold(definition)
                         && source_enum(*definition, "method", "Hard") != "Legacy")) {
                     badge.completion = module_completion_code(call.status);
-                    if (badge.completion) { label += tr(" · 状态 %1").arg(*badge.completion); }
                 }
                 if (call.invocation && call.status == ExecutionStatus::Succeeded) {
                     const auto lookup = run->lookup(*call.invocation);
@@ -435,11 +452,6 @@ void ControlScene::display_run(const std::optional<RunHandle>& run, std::optiona
                         }
                         if (data.elapsed) {
                             badge.elapsed = tr(" · 耗时 %1 ms").arg(std::chrono::duration<double, std::milli>(*data.elapsed).count(), 0, 'f', 2);
-                        }
-                        switch (badge.judgement) {
-                        case Judgement::OK: label += QStringLiteral(" · OK"); break;
-                        case Judgement::NG: label += QStringLiteral(" · NG"); break;
-                        case Judgement::NotEvaluated: break;
                         }
                     }
                 }
@@ -560,7 +572,39 @@ bool ControlScene::remove_workflow(core::WorkflowId workflow)
     });
 }
 
-bool ControlScene::add_tool(core::ToolTypeId type, QPointF position)
+QPointF ControlScene::available_position(const Node& node, QPointF center)
+{
+    const auto& geometry = static_cast<const ControlNodeGeometry&>(nodeGeometry());
+    const auto ports = control_ports(node, model_.tool_registry());
+    const QFontMetrics metrics(geometry.port_font);
+    int width = 0;
+    for (const auto& port : ports) { width = std::max(width, metrics.horizontalAdvance(port.name)); }
+    const auto size = geometry.measured_size(QString::fromStdString(node.name), int(ports.size()), width);
+    // The node's scene bounds include the margin needed for wire handles.
+    QRectF cell(QPointF{}, size);
+    cell.moveCenter(center);
+    const auto bounds = cell.adjusted(-20, -20, 20, 20);
+    std::vector<QRectF> occupied;
+    for (auto id : model_.allNodeIds()) {
+        if (const auto* item = nodeGraphicsObject(id)) { occupied.push_back(item->sceneBoundingRect()); }
+    }
+    for (int radius = 0; ; ++radius) {
+        // Prefer the same column, keeping new tools away from the toolbox drawer.
+        for (int step = 0; step <= 2 * radius; ++step) {
+            const int x = step % 2 ? (step + 1) / 2 : -step / 2;
+            const int y = radius - std::abs(x);
+            for (const int offset : {y, -y}) {
+                const QPointF delta(x * bounds.width(), offset * bounds.height());
+                const auto target = bounds.translated(delta);
+                if (std::ranges::none_of(occupied, [&](const auto& box) { return box.intersects(target); })) {
+                    return cell.topLeft() + delta;
+                }
+            }
+        }
+    }
+}
+
+bool ControlScene::add_tool(core::ToolTypeId type, QPointF position, bool find_space)
 {
     std::optional<core::NodeId> added;
     const bool changed = edit_draft(tr("Add tool"), [&](workflow::Solution& draft) -> EditResult {
@@ -572,13 +616,14 @@ bool ControlScene::add_tool(core::ToolTypeId type, QPointF position)
         workflow::Node node{*added, tool->display_name, workflow::ToolConfiguration{type, tool->config_version}, {}, {}};
         const auto initialized = ModuleEditorRegistry::initialize(draft, node, *tool);
         if (const auto* failure = std::get_if<core::Diagnostic>(&initialized)) { return *failure; }
+        if (find_space) { position = available_position(node, position); }
         return append_node(draft, model_, std::move(node), position);
     });
     if (changed) { reveal_node(*added); }
     return changed;
 }
 
-bool ControlScene::add_group(std::string name, QPointF position, GroupKind kind)
+bool ControlScene::add_group(std::string name, QPointF position, GroupKind kind, bool find_space)
 {
     std::optional<core::NodeId> added;
     const bool changed = edit_draft(kind == GroupKind::Loop ? tr("Add Loop") : tr("Add Group"), [&](workflow::Solution& draft) -> EditResult {
@@ -602,7 +647,9 @@ bool ControlScene::add_group(std::string name, QPointF position, GroupKind kind)
             group.interface.inputs.push_back({index, "Iteration index", core::DataType::integer(), false,
                 core::ConfigValue::integer(0), {}, {}, {}});
         }
-        return append_node(draft, model_, {*added, std::move(name), std::move(group), std::move(bindings), {}}, position);
+        Node node{*added, std::move(name), std::move(group), std::move(bindings), {}};
+        if (find_space) { position = available_position(node, position); }
+        return append_node(draft, model_, std::move(node), position);
     });
     if (changed) { reveal_node(*added); }
     return changed;

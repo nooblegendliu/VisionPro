@@ -2,6 +2,7 @@
 #include "../workflow/solution_preflight.hpp"
 #include "production_tool_catalog.hpp"
 #include "trigger_command.hpp"
+#include "listen_command.hpp"
 
 #include <visionpro/core/id_factory.hpp>
 #include <visionpro/core/runtime_id_factory.hpp>
@@ -20,7 +21,6 @@
 #include <iostream>
 #include <set>
 #include <stdexcept>
-#include <thread>
 
 namespace visionpro::app {
 namespace {
@@ -418,51 +418,9 @@ int listen(const Arguments& args, SolutionDocument active, const ToolRegistry& r
     auto devices=std::make_shared<SolutionDevices>();
     auto installed=activate_solution(*session,active,devices);
     if(const auto* issue=std::get_if<Diagnostic>(&installed))return report_failure("load",*issue);
-    auto armed=CommunicationAutomation::start(session,devices,std::get<ConfigSnapshot>(installed));
-    if(const auto* issue=std::get_if<Diagnostic>(&armed))return report_failure("listen",*issue);
-    auto listener=std::get<std::shared_ptr<CommunicationAutomation>>(std::move(armed));
-    json switches=json::array();
-    std::uint64_t received{},matches{},runs{},replies{};
-    const auto finish_listener=[&]{
-        if(!listener)return;
-        listener->request_stop();
-        const auto stats=listener->status();
-        received+=stats.received;matches+=stats.matches;runs+=stats.accepted;replies+=stats.replies;
-        listener.reset();
-    };
-    const auto deadline=std::chrono::steady_clock::now()+*args.listen_duration;
-    while(listener && std::chrono::steady_clock::now()<deadline) {
-        auto request=listener->take_solution_switch();
-        if(!request){std::this_thread::sleep_for(std::chrono::milliseconds{10});continue;}
-        auto candidate=load_communication_switch(active.directory(),fs::u8path(request->path),registry,args.roots);
-        if(!request->current())continue;
-        json result{{"path",request->path},{"installed",false}};
-        if(auto* error=std::get_if<Diagnostic>(&candidate)) {
-            result["error"]=error->message;
-        } else {
-            auto next_devices=std::make_shared<SolutionDevices>();
-            auto& doc=std::get<SolutionDocument>(candidate);
-            auto next=activate_solution(*session,doc,next_devices);
-            if(auto* error=std::get_if<Diagnostic>(&next))result["error"]=error->message;
-            else {
-                finish_listener();
-                if(auto flushed=active.flush_image_archive();auto* error=std::get_if<Diagnostic>(&flushed))return report_failure("image_archive",*error);
-                active=std::move(doc);devices=std::move(next_devices);result["installed"]=true;
-                if(std::ranges::any_of(active.solution().communication_events,&CommunicationEventRule::enabled)){
-                    auto next_listener=CommunicationAutomation::start(session,devices,std::get<ConfigSnapshot>(next));
-                    if(auto* error=std::get_if<Diagnostic>(&next_listener))return report_failure("listen",*error);
-                    listener=std::get<std::shared_ptr<CommunicationAutomation>>(std::move(next_listener));
-                }
-            }
-        }
-        switches.push_back(std::move(result));
-    }
-    finish_listener();
-    if(auto closed=session->close();auto* error=std::get_if<Diagnostic>(&closed))return report_failure("close",*error);
-    if(auto flush=active.flush_image_archive();auto* issue=std::get_if<Diagnostic>(&flush))return report_failure("image_archive",*issue);
-    std::cout<<json{{"solution",active.solution().id.to_string()},{"received",received},{"matches",matches},
-        {"accepted",runs},{"replies",replies},{"switches",std::move(switches)}}.dump(2)<<'\n';
-    return finish_output();
+    const auto status = listen_for_events(session, std::move(devices), std::move(active),
+        std::get<ConfigSnapshot>(std::move(installed)), registry, *args.listen_duration);
+    return status ? status : finish_output();
 }
 
 int run_solution(const Arguments& args, const SolutionDocument& document, const ToolRegistry& registry)

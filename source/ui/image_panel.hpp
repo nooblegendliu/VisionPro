@@ -9,6 +9,7 @@
 #include <functional>
 
 class QLabel;
+class QHBoxLayout;
 class QToolButton;
 class QComboBox;
 class QListView;
@@ -34,6 +35,16 @@ class ImagePanel final : public QWidget {
 
 public:
     explicit ImagePanel(QWidget* parent = nullptr);
+    enum class Mode { Standard, Module, Configuration };
+    void set_mode(Mode mode);
+    void enable_narrow_preview();
+    QHBoxLayout* image_controls() const noexcept { return controls_; }
+    void set_navigation(int row, int count, bool locked);
+    void set_input_view(const std::optional<core::ImageHandle>& input);
+    void set_input_views(std::vector<std::pair<QString, core::ImageHandle>> inputs);
+    std::vector<int> overlay_rows() const;
+    void restore_overlay_rows(const std::vector<int>& rows);
+    void append_image_layer(const QImage& image) { view_->append_image_layer(image); }
 
     const std::optional<core::ImageHandle>& frame() const noexcept { return frame_; }
     [[nodiscard]] core::Result<std::monostate> set_frame(const core::ImageHandle& image,
@@ -69,9 +80,30 @@ public:
 signals:
     void frame_changed();
     void source_changed();
+    void layers_changed();
     void follow_requested();
+    void previous_requested();
+    void next_requested();
 
 private:
+    bool eventFilter(QObject*, QEvent*) override;
+    void position_overlays();
+    QLabel* zoom_caption(ImageView* view, const char* name);
+    void refresh_zoom_labels();
+    void update_input_view();
+    ImageView* active_view() const;
+    Mode mode_{Mode::Standard};
+    QHBoxLayout* controls_{};
+    QWidget* screens_{};
+    QToolButton* previous_{};
+    QToolButton* next_{};
+    ImageView* input_view_{};
+    QLabel* input_zoom_level_{};
+    QLabel* zoom_level_{};
+    QComboBox* input_sources_{};
+    std::vector<std::pair<QString, core::ImageHandle>> inputs_;
+    QToolButton* dual_{};
+    QToolButton* cross_{};
     void update_text_display(const workflow::Solution& layout);
     ImageView* view_;
     QLabel* image_info_;

@@ -35,66 +35,6 @@ bool supports_current_threshold(std::span<const ToolDescriptor> tools)
     });
 }
 
-bool uses_image_roi(const Node& node)
-{
-    const auto* tool = std::get_if<ToolConfiguration>(&node.configuration);
-    if (!tool) { return false; }
-    const bool threshold = tool->type.text() == tool_id && tool->config_version == threshold_config_version;
-    const bool blob = tool->type.text() == "visionpro.locate.blob_analysis" && tool->config_version == 1;
-    if (!threshold && !blob) { return false; }
-    const auto choice = [&](std::string_view id) -> std::string_view {
-        const auto found = std::ranges::find(node.bindings, BindingTarget{key<ParameterId>(id)}, &Binding::target);
-        if (found == node.bindings.end() || found->sources.size() != 1) { return {}; }
-        const auto* value = std::get_if<ConfigValue>(&found->sources.front());
-        return value && value->as_enum() ? value->as_enum()->text() : std::string_view{};
-    };
-    return choice("method") != "Legacy" && choice("roi_mode") == "Image";
-}
-
-Result<std::monostate> project_image_roi(Node& node)
-{
-    if (!uses_image_roi(node)) { return std::monostate{}; }
-    const auto roi = std::ranges::find(node.bindings, BindingTarget{key<ParameterId>("roi")}, &Binding::target);
-    bool uses_mask_file = false;
-    if (roi != node.bindings.end()) {
-        const auto* value = roi->sources.size() == 1 ? std::get_if<ConfigValue>(&roi->sources.front()) : nullptr;
-        if (value && value->type().kind() == TypeKind::Optional) { value = value->optional_value(); }
-        if (value && !value->as_region2d()) {
-            DiagnosticLocation where;
-            where.node = node.id;
-            where.parameter = key<ParameterId>("roi");
-            return Diagnostic{ErrorCode::TypeMismatch, Severity::Error, std::move(where),
-                "Image ROI shielding requires local Region2D geometry."};
-        }
-        if (value) {
-            auto local = *value->as_region2d();
-            local.source = RegionPrimitive{local.coordinate_frame, local.unit, FullImageRegion{}};
-            uses_mask_file = std::ranges::any_of(local.exclusions, [](const RegionSource& source) {
-                const auto* primitive = std::get_if<RegionPrimitive>(&source);
-                return primitive && std::holds_alternative<MaskConfig>(primitive->geometry);
-            });
-            auto checked = ConfigValue::region2d(std::move(local));
-            if (auto* failure = std::get_if<Diagnostic>(&checked)) { return std::move(*failure); }
-            *roi = Binding{roi->target, {ConfigValue::some(std::get<ConfigValue>(std::move(checked)))}};
-        } else {
-            // A subscribed geometric primary is inactive. A shield subscription has its own input.
-            node.bindings.erase(roi);
-        }
-    }
-    // A shield string can itself carry a file-mask exclusion.
-    const auto shields = std::ranges::find(node.bindings, BindingTarget{key<InputId>("shield_source")}, &Binding::target);
-    if (shields != node.bindings.end()) {
-        for (const auto& source : shields->sources) {
-            const auto* value = std::get_if<ConfigValue>(&source);
-            if (!value || !value->as_string() || !value->as_string()->empty()) { uses_mask_file = true; }
-        }
-    }
-    if (!uses_mask_file) {
-        std::erase_if(node.resources, [](const NodeResourceBinding& binding) { return binding.slot.text() == "mask"; });
-    }
-    return std::monostate{};
-}
-
 namespace {
 std::optional<Diagnostic> incompatible_binding(const Node& node)
 {
@@ -141,17 +81,6 @@ void upgrade(Node& node)
     tool.config_version = threshold_config_version;
 }
 } // namespace
-
-Result<std::monostate> project_image_rois(Solution& solution)
-{
-    for (auto& workflow : solution.workflows) {
-        for (auto& node : workflow.nodes) {
-            auto projected = project_image_roi(node);
-            if (auto* failure = std::get_if<Diagnostic>(&projected)) { return std::move(*failure); }
-        }
-    }
-    return std::monostate{};
-}
 
 Result<std::monostate> migrate_threshold(Node& node)
 {

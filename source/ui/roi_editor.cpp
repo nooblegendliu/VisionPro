@@ -1031,6 +1031,17 @@ public:
             frame_->find_frame(context.image->coordinate_frame());
             if (frame_->currentIndex() < 0 && frame_->count() > 0) { frame_->setCurrentIndex(0); }
         }
+        auto* origin = new QLabel(editor);
+        origin->setWordWrap(true);
+        origin->setTextFormat(Qt::PlainText);
+        const auto update_origin = [this, origin] {
+            const auto input = image_ ? tr("实际输入 %1 × %2 px").arg(image_->width()).arg(image_->height()) : tr("手动输入坐标");
+            origin->setText(tr("%1 · %2\n坐标系 · %3").arg(context_.shields_only ? tr("屏蔽区") : tr("检测区与屏蔽区"),
+                input, frame_->currentText().isEmpty() ? tr("请在高级设置中选择") : frame_->currentText()));
+        };
+        connect(frame_, &QComboBox::currentIndexChanged, origin, update_origin);
+        update_origin();
+        editor_layout->addWidget(origin);
         source_ = new SourceForm(editor, context, current ? &current->source : nullptr, false);
         editor_layout->addWidget(source_);
         inherited_state_ = new QLabel(editor);
@@ -1093,8 +1104,8 @@ public:
         buttons_ = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
         buttons_->button(QDialogButtonBox::Ok)->setObjectName(QStringLiteral("roiApply"));
         buttons_->button(QDialogButtonBox::Cancel)->setObjectName(QStringLiteral("roiCancel"));
-        buttons_->button(QDialogButtonBox::Ok)->setText(tr("确定"));
-        buttons_->button(QDialogButtonBox::Cancel)->setText(tr("取消"));
+        buttons_->button(QDialogButtonBox::Ok)->setText(tr("应用整个区域"));
+        buttons_->button(QDialogButtonBox::Cancel)->setText(tr("取消区域编辑"));
         layout->addWidget(buttons_);
         connect(buttons_, &QDialogButtonBox::rejected, this, [this] { cancel(); });
         connect(buttons_, &QDialogButtonBox::accepted, this, [this] {
@@ -1253,7 +1264,10 @@ private:
         auto* fields = new QWidget;
         fields->setObjectName(QStringLiteral("roiExclusionEditor"));
         auto* layout = new QVBoxLayout(fields);
-        layout->addWidget(new QLabel(index < 0 ? tr("添加屏蔽区") : tr("编辑屏蔽区"), fields));
+        auto* hint = new QLabel(tr("编辑屏蔽区 · %1\n确认子项后，需再应用整个区域。").arg(frame_->currentText()), fields);
+        hint->setWordWrap(true);
+        hint->setTextFormat(Qt::PlainText);
+        layout->addWidget(hint);
         shield_ = new SourceForm(fields, context_, original, true);
         shield_->set_target(target);
         layout->addWidget(shield_);
@@ -1265,8 +1279,8 @@ private:
         pages_->addWidget(page);
         pages_->setCurrentWidget(page);
         if (preview_) { shield_->monitor_drawing(*preview_); }
-        buttons_->button(QDialogButtonBox::Ok)->setText(tr("确定屏蔽区"));
-        buttons_->button(QDialogButtonBox::Cancel)->setText(tr("返回"));
+        buttons_->button(QDialogButtonBox::Ok)->setText(tr("确认子项"));
+        buttons_->button(QDialogButtonBox::Cancel)->setText(tr("取消子项"));
         watch_preview(*fields);
     }
 
@@ -1279,8 +1293,8 @@ private:
         shield_ = nullptr;
         delete page;
         error_->hide();
-        buttons_->button(QDialogButtonBox::Ok)->setText(tr("确定"));
-        buttons_->button(QDialogButtonBox::Cancel)->setText(tr("取消"));
+        buttons_->button(QDialogButtonBox::Ok)->setText(tr("应用整个区域"));
+        buttons_->button(QDialogButtonBox::Cancel)->setText(tr("取消区域编辑"));
         source_->set_editing(true);
         queue_preview();
     }

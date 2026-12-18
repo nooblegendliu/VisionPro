@@ -799,6 +799,15 @@ Json encode_placement(const NodePlacement& placement)
 {
     Json result{{"node", write_id(placement.node)}, {"x", placement.x}, {"y", placement.y}};
     if (!placement.display.empty()) { result["display"] = encode_module_display(placement.display); }
+    if (!placement.debug.parameters.empty() || !placement.debug.outputs.empty()) {
+        result["debug"] = {{"version", 1},
+            {"parameters", write_array(placement.debug.parameters, [](const DebugParameter& p) {
+                return Json{{"id", write_id(p.id)}, {"group", p.group}, {"label", p.label}};
+            })},
+            {"outputs", write_array(placement.debug.outputs, [](const DebugOutput& out) {
+                return Json{{"id", write_id(out.id)}, {"include_node_name", out.include_node_name}};
+            })}};
+    }
     if (!placement.class_palette.empty()) {
         auto entries = Json::array();
         for (const auto& [id, rgb] : placement.class_palette) {
@@ -816,9 +825,24 @@ NodePlacement decode_placement(const Reader& reader)
             reader.field(legacy).fail(ErrorCode::UnsupportedSolutionContent, "Legacy display settings are unsupported. Expected display version 2.");
         }
     }
-    reader.object({"node", "x", "y", "class_palette", "display"});
+    reader.object({"node", "x", "y", "class_palette", "display", "debug"});
     NodePlacement placement{read_id<NodeId>(reader.field("node")), reader.field("x").number(), reader.field("y").number()};
     if (reader.contains("display")) { placement.display = decode_module_display(reader.field("display")); }
+    if (reader.contains("debug")) {
+        const auto debug = reader.field("debug");
+        debug.object({"version", "parameters", "outputs"});
+        if (debug.field("version").u32() != 1) {
+            debug.fail(ErrorCode::UnsupportedSolutionContent, "Unsupported debug presentation version.");
+        }
+        placement.debug.parameters = read_array<DebugParameter>(debug.field("parameters"), [](const Reader& p) {
+            p.object({"id", "group", "label"});
+            return DebugParameter{read_id<ParameterId>(p.field("id")), std::string(p.field("group").text()), std::string(p.field("label").text())};
+        });
+        placement.debug.outputs = read_array<DebugOutput>(debug.field("outputs"), [](const Reader& item) {
+            item.object({"id", "include_node_name"});
+            return DebugOutput{read_id<OutputId>(item.field("id")), item.field("include_node_name").boolean()};
+        });
+    }
     if (reader.contains("class_palette")) {
         const auto entries = reader.field("class_palette");
         const auto byte = [](const Reader& field) {

@@ -7,6 +7,7 @@
 
 #include <QGraphicsView>
 #include <QImage>
+#include <QPixmap>
 
 #include <array>
 #include <cstdint>
@@ -15,6 +16,7 @@ class QGraphicsPathItem;
 class QGraphicsPixmapItem;
 class QGraphicsRectItem;
 class QGraphicsSimpleTextItem;
+class QLabel;
 
 namespace visionpro::ui {
 
@@ -44,6 +46,9 @@ public:
     enum class DrawingMode { Off, Rectangle, Vertex };
     enum class BlobMarker { Bounds, Centroids };
     explicit ImageView(QWidget* parent = nullptr);
+    void enable_image_readout();
+    void configure_crosshairs();
+    void append_image_layer(const QImage& image);
 
     [[nodiscard]] core::Result<std::monostate> set_image(const core::ImageHandle& image, bool same_source = false);
     [[nodiscard]] core::Result<std::monostate> set_overlays(
@@ -81,8 +86,10 @@ signals:
     void rectangle_drawn(const QRectF& rectangle);
     void rectangle_edited(const core::RotatedRect& rectangle);
     void vertex_picked(const QPointF& position);
+    void crosshair_changed(int index);
 
 protected:
+    void drawBackground(QPainter* painter, const QRectF& rect) override;
     void drawForeground(QPainter* painter, const QRectF& rect) override;
     void mousePressEvent(QMouseEvent* event) override;
     void mouseMoveEvent(QMouseEvent* event) override;
@@ -93,7 +100,17 @@ protected:
     bool viewportEvent(QEvent* event) override;
 
 private:
-    enum class Drag { None, Pan, Rectangle, EditRectangle };
+    enum class Drag { None, Pan, Rectangle, EditRectangle, Crosshair };
+    struct Crosshair {
+        QColor color;
+        QPointF center{-1,-1};
+        int width{1};
+        bool enabled{};
+        bool locked{};
+    };
+    std::array<Crosshair,2> crosshairs_{{{QColor(255,128,32)}, {QColor(231,219,28)}}};
+    int moving_crosshair_{};
+    std::vector<QGraphicsPixmapItem*> image_layers_;
     enum class RectangleAction { Move, Resize, Rotate };
     struct RectangleGesture {
         core::RotatedRect original;
@@ -110,6 +127,7 @@ private:
     void update_pixel(const QPoint& viewport_position);
     [[nodiscard]] std::optional<ImagePixel> read_pixel(const QPoint& local) const;
     void describe_pixel(const std::optional<ImagePixel>& pixel);
+    void update_readout(const std::optional<ImagePixel>& pixel);
     void style_caption(QGraphicsSimpleTextItem& label, const workflow::TextDisplayItem& display, bool ok,
         const QString& text, QPointF position);
     void zoom_at(double scale, const QPoint& viewport_position);
@@ -117,6 +135,8 @@ private:
     void update_cursor();
 
     std::optional<core::ImageHandle> image_;
+    QLabel* readout_{};
+    QPixmap checkerboard_;
     struct ViewGeometry {
         std::size_t width, height, origin_x, origin_y;
         core::CoordinateSystemId local, root;

@@ -171,6 +171,70 @@ void tool_registry()
     take(registry.validate(sync));
     take(registry.validate(async));
 
+    auto images = fixtures.registrations;
+    auto& filter = images.front().descriptor;
+    filter.inputs.front().type = DataType::image();
+    filter.inputs.front().binding.allowed_sources = {BindingSourceKind::RunOutput};
+    filter.outputs.front().type = DataType::image();
+    const auto pixels = filter.outputs.front().id;
+    const auto input = filter.inputs.front().id;
+    filter.image_geometry = ImageGeometry{input, {pixels}};
+    const auto catalog = take(ToolRegistry::create(images));
+    filter.image_geometry.reset();
+    rejects(catalog.validate(filter), ErrorCode::InvalidDescriptor, "Snapshots must retain declared image relations.");
+    filter.image_geometry = ImageGeometry{pixels, {pixels}};
+    rejects(validate_descriptor(filter), ErrorCode::InvalidDescriptor, "A source cannot derive its primary image from itself.");
+    filter.image_geometry = ImageGeometry{input, {pixels, pixels}};
+    rejects(validate_descriptor(filter), ErrorCode::InvalidDescriptor, "Image relations must be unique.");
+    filter.image_geometry = ImageGeometry{key<InputId>("missing"), {pixels}};
+    rejects(validate_descriptor(filter), ErrorCode::InvalidDescriptor, "Image references must resolve to a declared input.");
+    filter.image_geometry = ImageGeometry{input, {key<OutputId>("missing")}};
+    rejects(validate_descriptor(filter), ErrorCode::InvalidDescriptor, "Removed outputs cannot retain alignment metadata.");
+    filter.image_geometry = ImageGeometry{input, {pixels}, RegionProjection{filter.parameters.front().id, pixels}};
+    rejects(validate_descriptor(filter), ErrorCode::InvalidDescriptor, "Region projection must connect two region fields.");
+
+    filter.image_geometry.reset();
+    auto& area = filter.parameters.front();
+    area.type = DataType::optional(DataType::region2d());
+    area.role = ParameterRole::Region;
+    filter.region_inputs = RegionInputs{area.id, input};
+    const auto masked = take(ToolRegistry::create(images));
+    auto incompatible = images;
+    auto& projected = incompatible.front().descriptor.parameters.front();
+    projected.type = DataType::region2d();
+    rejects(validate_descriptor(incompatible.front().descriptor), ErrorCode::InvalidDescriptor,
+        "An always-active mask cannot project optional shields into a plain region.");
+    rejects(ToolRegistry::create(incompatible), ErrorCode::InvalidDescriptor,
+        "An invalid image ROI contract must fail before a tool can be added.");
+    projected = area;
+    projected.binding.allowed_conversions = {ConversionKind::WrapOptional};
+    rejects(validate_descriptor(incompatible.front().descriptor), ErrorCode::InvalidDescriptor,
+        "Projected shields are already optional and require Exact.");
+    projected = area;
+    projected.subscribable = true;
+    projected.binding.time = BindingTime::BeforeInvocation;
+    projected.binding.allowed_sources = {BindingSourceKind::RunOutput};
+    rejects(validate_descriptor(incompatible.front().descriptor), ErrorCode::InvalidDescriptor,
+        "Projected shields must accept local constants.");
+    projected.binding.allowed_sources = {BindingSourceKind::Constant};
+    projected.binding.required_absence = {{MissingReason::Disabled}};
+    rejects(validate_descriptor(incompatible.front().descriptor), ErrorCode::InvalidDescriptor,
+        "A local shield constant has no accepted missing producer.");
+    auto altered = filter;
+    altered.region_inputs->mask_image.reset();
+    rejects(masked.validate(altered), ErrorCode::InvalidDescriptor, "Snapshots must retain region input roles.");
+    altered = filter;
+    altered.parameters.front().role = ParameterRole::Unspecified;
+    rejects(masked.validate(altered), ErrorCode::InvalidDescriptor, "Parameter roles are part of the registered contract.");
+    area.role = ParameterRole::Algorithm;
+    rejects(validate_descriptor(filter), ErrorCode::InvalidDescriptor, "An ROI cannot be reset as an algorithm setting.");
+    area.role = ParameterRole::Region;
+    filter.region_inputs->shields = input;
+    rejects(validate_descriptor(filter), ErrorCode::InvalidDescriptor, "A shield input must accept text.");
+    filter.region_inputs->shields.reset();
+    filter.region_inputs->mask_resource = key<SchemaId>("missing");
+    rejects(validate_descriptor(filter), ErrorCode::InvalidDescriptor, "A mask resource must name a declared mask slot.");
+
     auto subscribable = fixtures.registrations;
     subscribable[0].descriptor.inputs.front().binding.allowed_sources.push_back(BindingSourceKind::RunOutput);
     const auto fixed_index_registry = take(ToolRegistry::create(subscribable));

@@ -47,6 +47,15 @@ CameraDebugPanel::CameraDebugPanel(QWidget* parent) : QWidget(parent)
     image_ = new QLabel(this); image_->setObjectName("cameraPreviewImage"); image_->setAlignment(Qt::AlignCenter);
     viewport_=new QScrollArea(this); viewport_->setAlignment(Qt::AlignCenter);
     viewport_->setMinimumSize(100,100); viewport_->setWidget(image_); layout->addWidget(viewport_,1);
+    frame_info_ = new QLabel(viewport_->viewport());
+    frame_info_->setObjectName("cameraFrameOrigin");
+    frame_info_->setTextFormat(Qt::PlainText);
+    frame_info_->setWordWrap(true);
+    frame_info_->setMargin(4);
+    frame_info_->setAutoFillBackground(true);
+    frame_info_->setBackgroundRole(QPalette::ToolTipBase);
+    frame_info_->setForegroundRole(QPalette::ToolTipText);
+    frame_info_->setAttribute(Qt::WA_TransparentForMouseEvents);
     viewport_->viewport()->installEventFilter(this);
     QScroller::grabGesture(viewport_->viewport(),QScroller::LeftMouseButtonGesture);
     timer_ = new QTimer(this); timer_->setInterval(80);
@@ -90,8 +99,25 @@ void CameraDebugPanel::set_device(std::shared_ptr<SolutionDevices> manager,std::
 }
 bool CameraDebugPanel::eventFilter(QObject* watched,QEvent* event)
 {
-    if (watched==viewport_->viewport() && event->type()==QEvent::Resize) render_frame();
+    if (watched==viewport_->viewport() && event->type()==QEvent::Resize) {
+        render_frame();
+        frame_info_->setMaximumWidth(viewport_->viewport()->width());
+        frame_info_->adjustSize();
+    }
     return QWidget::eventFilter(watched,event);
+}
+void CameraDebugPanel::show_frame_origin(bool previous)
+{
+    if (frame_origin_.isEmpty()) {
+        frame_info_->clear();
+        frame_info_->hide();
+        return;
+    }
+    frame_info_->setText(previous ? tr("上一帧 · %1").arg(frame_origin_) : frame_origin_);
+    frame_info_->setMaximumWidth(viewport_->viewport()->width());
+    frame_info_->adjustSize();
+    frame_info_->show();
+    frame_info_->raise();
 }
 void CameraDebugPanel::render_frame()
 {
@@ -145,6 +171,8 @@ void CameraDebugPanel::stop(const QString& message)
     ++generation_; stop_.request_stop(); timer_->stop();
     if (session_) { QThreadPool::globalInstance()->start([old=std::move(session_)]() mutable { old.reset(); }); }
     active_=pending_=false;
+    frame_origin_.clear();
+    show_frame_origin(false);
     original_={}; image_->clear(); status_->setText(message); shot_->setEnabled(manager_ && resource_);
     preview_->setEnabled(shot_->isEnabled()); halt_->setEnabled(false);
 }
@@ -209,18 +237,24 @@ void CameraDebugPanel::poll()
         pending_=false;
         if (!session_ || !session_->same_connection()) { stop(tr("相机已离线或连接已更换，预览已停止")); return; }
         if (const auto* e=std::get_if<core::Diagnostic>(&result)) {
-            if (continuous_ && e->code==core::ErrorCode::SourceTimedOut) { status_->setText(tr("等待新帧或外部触发")); return; }
+            if (continuous_ && e->code==core::ErrorCode::SourceTimedOut) {
+                show_frame_origin(true);
+                status_->setText(tr("取帧超时，等待新帧或外部触发"));
+                return;
+            }
             stop(QString::fromStdString(e->message)); return;
         }
         auto& d=std::get<Display>(result);
         if (d.image.isNull()) {
-            if (!image_->pixmap().isNull()) { return; } // Keep the recorded frame's time visible.
+            show_frame_origin(true);
             status_->setText(settings_.mode==core::CameraMode::Hardware ? tr("等候生产帧 · 等待外部触发") :
                 !session_->capabilities().independent_preview ? tr("设备未报告独立连续预览能力，可试拍或等候生产帧") :
                 tr("等候生产路径取得新帧")); return;
         }
         original_=std::move(d.image); render_frame();
-        status_->setText(tr("%1 · 帧 %2 · 采集时间 %3").arg(d.passive ? tr("生产帧") : tr("调试帧")).arg(d.sequence).arg(d.time)+QStringLiteral("\n")+d.statistics);
+        frame_origin_ = tr("%1 · 帧 %2 · 采集时间 %3").arg(d.passive ? tr("生产帧") : tr("调试帧")).arg(d.sequence).arg(d.time);
+        show_frame_origin(false);
+        status_->setText(d.statistics);
         if (!continuous_) { active_=false; shot_->setEnabled(true); preview_->setEnabled(true); }
     });
 }

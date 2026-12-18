@@ -33,6 +33,8 @@ private slots:
     void selects_each_iteration_of_the_same_node();
     void canvas_zoom_controls_stay_visible_when_scrolling();
     void toolbox_search_add_and_compact_view();
+    void toolbox_shortcuts_avoid_existing_cards();
+    void toolbox_uses_declared_visual_ports();
     void new_document_creates_empty_workflow();
     void browses_and_extracts_image_package();
     void configures_binarization_methods_and_default_roi();
@@ -55,6 +57,11 @@ private slots:
     void upstream_display_uses_selected_invocation();
     void browses_ten_thousand_blob_results();
     void displays_binarized_image_and_roi_mask_separately();
+    void shares_rgb_and_gray_origin_across_blob_preview();
+    void traces_declared_filter_ports();
+    void automatic_visual_configuration_and_history();
+    void geometry_value_summaries();
+    void automatic_geometry_layers();
     void panels_float_and_redock();
     void toolbar_icons_keep_transparent_margins();
     void remembers_and_resets_workspace_layout();

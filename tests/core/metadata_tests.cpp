@@ -6,6 +6,7 @@
 #include <iostream>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <utility>
 
@@ -50,6 +51,43 @@ ToolDescriptor tool()
         {id<SchemaId>("measure.schema"), 2, {}, true}, {parameter()}, {input()},
         {{id<OutputId>("result"), "Result", DataType::real()}},
         {{id<ControlOutputId>("result"), "Proceed"}}};
+}
+
+void display_items()
+{
+    auto descriptor = tool();
+    auto& output = descriptor.outputs.front();
+    output.type = DataType::circle2d();
+    output.display_items = {id<SchemaId>("circles"), id<SchemaId>("vendor.measurement")};
+    check(success(validate_descriptor(descriptor)), "explicit geometry may defer its unit and coexist with an extension");
+    output.display_items.push_back(id<SchemaId>("text"));
+    const auto rejected = validate_descriptor(descriptor);
+    const auto* failure = std::get_if<Diagnostic>(&rejected);
+    check(failure && failure->code == ErrorCode::InvalidDescriptor && failure->location.tool == descriptor.id
+        && failure->location.output == output.id && failure->message.find("text") != std::string::npos,
+        "a circle cannot bypass geometry checks as text, even after valid items");
+
+    output.display_items = {id<SchemaId>("points")};
+    expect_error(validate_output_descriptor(output), ErrorCode::InvalidDescriptor, "a circle cannot be drawn as a point");
+    output.display_items = {id<SchemaId>("text")};
+    output.type = DataType::string();
+    check(success(validate_output_descriptor(output)), "text accepts a String output");
+    output.display_items.push_back(id<SchemaId>("text"));
+    expect_error(validate_output_descriptor(output), ErrorCode::InvalidDescriptor, "duplicate display item is invalid");
+    for (const auto item : {"points", "lines", "circles", "regions", "masks"}) {
+        output.display_items = {id<SchemaId>(item)};
+        expect_error(validate_output_descriptor(output), ErrorCode::InvalidDescriptor, "geometry cannot use a String output");
+    }
+    output.type = DataType::line2d();
+    output.display_items = {id<SchemaId>("lines")};
+    output.semantics.unit = MeasurementUnit::Millimetre;
+    expect_error(validate_output_descriptor(output), ErrorCode::InvalidDescriptor, "a physical length is not a pixel overlay");
+    output.semantics = {};
+    output.type = DataType::list(DataType::point2d());
+    for (const auto item : {"bounds", "centroids", "blob_centroids", "blob_aabbs", "blob_boxes", "blob_contours"}) {
+        output.display_items = {id<SchemaId>(item)};
+        expect_error(validate_output_descriptor(output), ErrorCode::InvalidDescriptor, "Blob layers require lists of records");
+    }
 }
 
 void metadata()
@@ -335,7 +373,7 @@ int main(int argc, char** argv)
     if (argc != 2) { return 2; }
     const std::string_view group = argv[1];
     try {
-        if (group == "metadata") { metadata(); }
+        if (group == "metadata") { metadata(); display_items(); }
         else if (group == "constraints") { constraints(); }
         else if (group == "conversions") { conversions(); }
         else if (group == "compatibility") { compatibility(); }

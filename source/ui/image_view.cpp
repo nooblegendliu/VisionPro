@@ -1,4 +1,17 @@
 #include "image_view.hpp"
+#include "workspace_style.hpp"
+#include <QCheckBox>
+#include <QColorDialog>
+#include <QDialog>
+#include <QDoubleSpinBox>
+#include <QFormLayout>
+#include <QGroupBox>
+#include <QHBoxLayout>
+#include <QLabel>
+#include <QPushButton>
+#include <QSignalBlocker>
+#include <QSpinBox>
+#include <QVBoxLayout>
 
 #include <QEvent>
 #include <QGraphicsPathItem>
@@ -252,7 +265,7 @@ ImageView::ImageView(QWidget* parent)
         for (const auto& overlay : extra_blobs_) { overlay.draw(painter, rect, {}); }
     });
     own_blobs_ = new BlobLayerItem([this](QPainter& painter, const QRectF& rect) {
-        blob_graphics_.draw(painter, rect, palette().color(QPalette::Highlight));
+        blob_graphics_.draw(painter, rect, palette().color(QPalette::Accent));
     });
     for (auto* layer : {upstream_blobs_, own_blobs_}) { display_scene->addItem(layer); }
     upstream_blobs_->setZValue(0.75);
@@ -272,6 +285,58 @@ ImageView::ImageView(QWidget* parent)
     caption_item_->setZValue(4);
 }
 
+void ImageView::enable_image_readout()
+{
+    if (readout_) { return; }
+    setFrameShape(QFrame::NoFrame);
+    setViewportUpdateMode(QGraphicsView::FullViewportUpdate);
+    checkerboard_ = QPixmap(18, 18);
+    checkerboard_.fill(QColor(36, 37, 38));
+    QPainter tile(&checkerboard_);
+    tile.fillRect(0, 0, 9, 9, QColor(48, 49, 50));
+    tile.fillRect(9, 9, 9, 9, QColor(48, 49, 50));
+    readout_ = new QLabel(viewport());
+    readout_->setObjectName("viewportReadout");
+    readout_->setTextFormat(Qt::PlainText);
+    readout_->setFont(workspace_font(WorkspaceText::Secondary));
+    readout_->setAttribute(Qt::WA_TransparentForMouseEvents);
+    readout_->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    readout_->setStyleSheet("QLabel#viewportReadout { color:#ededed; background:rgba(17,18,19,172);"
+                            " padding:1px 5px; border:0; }");
+    update_readout({});
+}
+
+void ImageView::drawBackground(QPainter* painter, const QRectF& rect)
+{
+    if (!readout_) { QGraphicsView::drawBackground(painter, rect); return; }
+    // Use viewport pixels so the checks keep their size during pan and zoom.
+    painter->save();
+    painter->resetTransform();
+    painter->drawTiledPixmap(viewport()->rect(), checkerboard_);
+    painter->restore();
+}
+
+void ImageView::update_readout(const std::optional<ImagePixel>& pixel)
+{
+    if (!readout_) { return; }
+    if (!image_) { readout_->clear(); readout_->hide(); return; }
+    QString text = QStringLiteral("%1 × %2").arg(image_->width()).arg(image_->height());
+    if (pixel) {
+        const auto& channels = pixel->samples;
+        const auto rgb = pixel->order == ChannelOrder::RGB;
+        const auto values = pixel->order == ChannelOrder::Mono ? tr("灰度 %1").arg(int(channels[0]))
+            : QStringLiteral("R:%1  G:%2  B:%3").arg(int(channels[rgb ? 0 : 2])).arg(int(channels[1])).arg(int(channels[rgb ? 2 : 0]));
+        const auto position = QStringLiteral("X:%1  Y:%2").arg(pixel->x).arg(pixel->y);
+        const auto compact = values + "  |  " + position;
+        const auto full = text + "  |  " + compact;
+        text = readout_->fontMetrics().horizontalAdvance(full) + 12 > viewport()->width() ? compact : full;
+    }
+    readout_->setText(text);
+    const QSize size = readout_->sizeHint().boundedTo(viewport()->size());
+    readout_->setGeometry(QRect(QPoint(viewport()->width() - size.width(), viewport()->height() - size.height()), size));
+    readout_->show();
+}
+
 core::Result<std::monostate> ImageView::set_image(const core::ImageHandle& image, bool same_source)
 {
     auto displayed = to_display_image(image);
@@ -287,6 +352,13 @@ core::Result<std::monostate> ImageView::set_image(const core::ImageHandle& image
     editable_rectangle_.reset();
     rectangle_gesture_.reset();
     image_ = image;
+    for (int i=0; i<2; ++i) {
+        auto& line=crosshairs_[i];
+        if (!image_bounds().contains(line.center)) { line.center=image_bounds().center(); }
+        emit crosshair_changed(i);
+    }
+    for (auto* layer : image_layers_) { delete layer; }
+    image_layers_.clear();
     image_item_->setPixmap(pixmap);
     upstream_blobs_->setRect(image_bounds());
     own_blobs_->setRect(image_bounds());
@@ -542,6 +614,8 @@ void ImageView::clear_blob_layers()
 
 void ImageView::clear_image(bool retain_view)
 {
+    for (auto* layer : image_layers_) { delete layer; }
+    image_layers_.clear();
     editable_rectangle_.reset();
     rectangle_gesture_.reset();
     image_.reset();
@@ -555,6 +629,7 @@ void ImageView::clear_image(bool retain_view)
         setSceneRect({});
         resetTransform();
     }
+    update_readout({});
     emit pixel_changed({});
 }
 
@@ -705,9 +780,108 @@ std::optional<ImagePixel> ImageView::read_pixel(const QPoint& local) const
     return pixel;
 }
 
+void ImageView::append_image_layer(const QImage& image)
+{
+    if (!image_ || image.width()!=int(image_->width()) || image.height()!=int(image_->height())) { return; }
+    auto* layer=scene()->addPixmap(QPixmap::fromImage(image));
+    layer->setOffset(pixel_edge,pixel_edge);
+    layer->setZValue(0.25);
+    layer->setOpacity(0.5);
+    image_layers_.push_back(layer);
+}
+
+void ImageView::configure_crosshairs()
+{
+    if (!image_) { return; }
+    auto* dialog=findChild<QDialog*>("crosshairDialog");
+    if (dialog) { dialog->show(); dialog->raise(); dialog->activateWindow(); return; }
+    dialog=new QDialog(this);
+    dialog->setObjectName("crosshairDialog");
+    dialog->setWindowTitle(tr("十字辅助线"));
+    dialog->setWindowFlag(Qt::WindowContextHelpButtonHint,false);
+    auto* layout=new QHBoxLayout(dialog);
+    for (int i=0;i<2;++i) {
+        auto& line=crosshairs_[i];
+        auto* box=new QGroupBox(tr("十字辅助线 %1").arg(i+1),dialog);
+        box->setObjectName(QStringLiteral("crosshair%1").arg(i+1));
+        box->setCheckable(true);
+        box->setChecked(line.enabled);
+        auto* form=new QFormLayout(box);
+        layout->addWidget(box);
+        box->setMinimumWidth(180);
+        auto* x=new QDoubleSpinBox(box);
+        auto* y=new QDoubleSpinBox(box);
+        x->setObjectName("coordinateX");
+        y->setObjectName("coordinateY");
+        form->addRow(tr("坐标 X"),x);
+        form->addRow(tr("坐标 Y"),y);
+        auto* width=new QSpinBox(box);
+        width->setObjectName("lineThickness");
+        width->setRange(1,12);
+        width->setSuffix(" px");
+        width->setValue(line.width);
+        form->addRow(tr("粗细"),width);
+        auto* color=new QPushButton(line.color.name(),box);
+        color->setObjectName("lineColor");
+        const auto swatch = [color](const QColor& value) {
+            QPixmap tile(22, 14);
+            tile.fill(value);
+            color->setIcon(QIcon(tile));
+            color->setText(value.name());
+        };
+        swatch(line.color);
+        form->addRow(tr("颜色"),color);
+        auto* center=new QPushButton(tr("居中"),box);
+        center->setObjectName("centerCrosshair");
+        form->addRow(tr("显示"),center);
+        auto* locked=new QCheckBox(tr("锁定"),box);
+        locked->setObjectName("lockCrosshair");
+        locked->setChecked(line.locked);
+        form->addRow(locked);
+        const auto sync=[this,i,x,y](int changed) {
+            if (i!=changed || !image_) { return; }
+            const QSignalBlocker bx(x),by(y);
+            x->setRange(0,double(image_->width()-1));
+            y->setRange(0,double(image_->height()-1));
+            x->setValue(crosshairs_[i].center.x());
+            y->setValue(crosshairs_[i].center.y());
+        };
+        sync(i);
+        connect(this,&ImageView::crosshair_changed,box,sync);
+        connect(box,&QGroupBox::toggled,this,[this,i](bool on){crosshairs_[i].enabled=on; viewport()->update();});
+        connect(x,&QDoubleSpinBox::valueChanged,this,[this,i](double v){crosshairs_[i].center.setX(v); viewport()->update();});
+        connect(y,&QDoubleSpinBox::valueChanged,this,[this,i](double v){crosshairs_[i].center.setY(v); viewport()->update();});
+        connect(width,&QSpinBox::valueChanged,this,[this,i](int v){crosshairs_[i].width=v; viewport()->update();});
+        connect(color,&QPushButton::clicked,this,[this,i,color,swatch] {
+            auto* picker=new QColorDialog(crosshairs_[i].color,color);
+            picker->setAttribute(Qt::WA_DeleteOnClose);
+            connect(picker,&QColorDialog::colorSelected,color,[this,i,swatch](const QColor& v) {
+                crosshairs_[i].color=v; swatch(v); viewport()->update();
+            });
+            picker->open();
+        });
+        connect(center,&QPushButton::clicked,this,[this,i] {
+            if (image_) { crosshairs_[i].center=image_bounds().center(); emit crosshair_changed(i); viewport()->update(); }
+        });
+        connect(locked,&QCheckBox::toggled,this,[this,i](bool on){crosshairs_[i].locked=on;});
+    }
+    dialog->show();
+}
+
 void ImageView::drawForeground(QPainter* painter, const QRectF& rect)
 {
     QGraphicsView::drawForeground(painter, rect);
+    if (image_) {
+        const auto bounds=image_bounds();
+        painter->save();
+        for (const auto& line : crosshairs_) {
+            if (!line.enabled) { continue; }
+            painter->setPen(overlay_pen(line.color,line.width));
+            painter->drawLine(QLineF(line.center.x(),bounds.top(),line.center.x(),bounds.bottom()));
+            painter->drawLine(QLineF(bounds.left(),line.center.y(),bounds.right(),line.center.y()));
+        }
+        painter->restore();
+    }
     painter->save();
     if (keyboard_sample_ && sampled_pixel_) {
         const auto center = mapFromScene(*sampled_pixel_);
@@ -724,7 +898,7 @@ void ImageView::drawForeground(QPainter* painter, const QRectF& rect)
         const double scale = transform().m11();
         painter->save();
         painter->setTransform(rectangle_pose(box), true);
-        painter->setPen(overlay_pen(palette().color(QPalette::Highlight), 2));
+        painter->setPen(overlay_pen(palette().color(QPalette::Accent), 2));
         painter->setBrush(Qt::NoBrush);
         painter->drawRect(QRectF(-box.width / 2, -box.height / 2, box.width, box.height));
         const QPointF top(0, -box.height / 2), rotation = top - QPointF(0, rotation_handle_offset / scale);
@@ -744,6 +918,19 @@ void ImageView::mousePressEvent(QMouseEvent* event)
     const auto button = event->button();
     const auto position = event->position().toPoint();
     if (image_ && drag_ == Drag::None) {
+        if (button==Qt::LeftButton && drawing_mode_==DrawingMode::Off && !editable_rectangle_) {
+            for (int i=1;i>=0;--i) {
+                const auto& line=crosshairs_[i];
+                if (line.enabled && !line.locked && (mapFromScene(line.center)-position).manhattanLength()<=9) {
+                    moving_crosshair_=i;
+                    drag_=Drag::Crosshair;
+                    viewport()->setCursor(Qt::SizeAllCursor);
+                    drag_button_=button;
+                    event->accept();
+                    return;
+                }
+            }
+        }
         if (button == Qt::LeftButton && drawing_mode_ == DrawingMode::Vertex) {
             if (const auto point = image_coordinates(position)) { emit vertex_picked(*point); }
             event->accept();
@@ -776,7 +963,16 @@ void ImageView::mousePressEvent(QMouseEvent* event)
 void ImageView::mouseMoveEvent(QMouseEvent* event)
 {
     const auto position = event->position().toPoint();
-    if (drag_ == Drag::Pan) {
+    if (drag_ == Drag::Crosshair && image_) {
+        const auto point=mapToScene(position);
+        auto& line=crosshairs_[moving_crosshair_];
+        if (!line.locked) {
+            line.center={std::clamp(point.x(),0.,double(image_->width()-1)),std::clamp(point.y(),0.,double(image_->height()-1))};
+            emit crosshair_changed(moving_crosshair_);
+            viewport()->update();
+        }
+        event->accept();
+    } else if (drag_ == Drag::Pan) {
         const auto delta = position - pan_position_;
         horizontalScrollBar()->setValue(horizontalScrollBar()->value() - delta.x());
         verticalScrollBar()->setValue(verticalScrollBar()->value() - delta.y());
@@ -869,13 +1065,14 @@ void ImageView::resizeEvent(QResizeEvent* event)
 {
     QGraphicsView::resizeEvent(event);
     if (image_ && fit_on_resize_) { fit_image(); }
+    if (readout_) { update_readout(sampled_pixel_ ? read_pixel(*sampled_pixel_) : std::nullopt); }
 }
 
 bool ImageView::viewportEvent(QEvent* event)
 {
     if (event->type() == QEvent::Leave && !keyboard_sample_) {
         sampled_pixel_.reset();
-        emit pixel_changed({});
+        describe_pixel({});
     }
     if (event->type() == QEvent::UngrabMouse && drag_ != Drag::None) { finish_gesture(); }
     return QGraphicsView::viewportEvent(event);
@@ -922,6 +1119,7 @@ void ImageView::update_pixel(const QPoint& viewport_position)
 
 void ImageView::describe_pixel(const std::optional<ImagePixel>& pixel)
 {
+    update_readout(pixel);
     if (!pixel) {
         emit pixel_changed({});
         return;

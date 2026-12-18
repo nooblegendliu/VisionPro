@@ -91,11 +91,13 @@ void mat_to_image()
     const auto crop = take(root.crop({1, 1, 2, 2}, coordinates("matched.crop")));
     const auto resource = take(IdFactory::parse<ResourceId>("00112233-4455-4677-8899-aabbccddeeff"));
     const auto capture = std::chrono::sys_time<std::chrono::nanoseconds>{std::chrono::nanoseconds{1234}};
-    const ImageFrame prototype{crop, FrameId{resource, 2}, capture};
+    const ImageFrame prototype{crop, FrameId{resource, 2}, capture, ImageAcquisitionInfo{"test-camera", "device", 123}};
     const auto output = take(copy_from_cv_mat(view, bgr8, prototype));
     source.fill(255);
     check(output.image.copy_pixels() == expected && image.copy_pixels() == expected && !output.image.shares_storage_with(crop),
         "Published pixels survive source matrix edits and use independent storage.");
+    check(output.image.shares_origin_with(crop) && !output.image.shares_origin_with(image)
+        && output.acquisition == prototype.acquisition, "Only the prototype overload preserves source identity and camera facts.");
     check(output.image.coordinate_frame() == crop.coordinate_frame() && output.image.root_frame() == root.coordinate_frame()
         && output.image.origin_x() == 1 && output.image.origin_y() == 1 && output.frame == prototype.frame
         && output.captured_at == prototype.captured_at, "Derived images retain the crop mapping and acquisition metadata.");

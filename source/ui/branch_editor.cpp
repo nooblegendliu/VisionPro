@@ -148,9 +148,9 @@ void branch_route_editor(QVBoxLayout& page, const workflow::Workflow& flow, cons
     table->setAccessibleName(QObject::tr("分路与连接目标"));
     table->setRootIsDecorated(false);
     table->setAlternatingRowColors(true);
-    table->setHeaderLabels({QObject::tr("执行模块（名称 / ID）"), bit ? QObject::tr("位序") : QObject::tr("条件输入值"), QObject::tr("分路名称")});
+    table->setHeaderLabels({QObject::tr("执行模块"), bit ? QObject::tr("位序") : QObject::tr("条件输入值"), QObject::tr("分路名称")});
     table->header()->setSectionResizeMode(QHeaderView::Interactive);
-    table->setColumnWidth(0, table->fontMetrics().horizontalAdvance(QString::fromStdString(node.id.to_string())) + 32);
+    table->header()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
     table->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
     table->setWordWrap(true);
     layout->addWidget(table);
@@ -179,9 +179,19 @@ void branch_route_editor(QVBoxLayout& page, const workflow::Workflow& flow, cons
         }
     }
     for (const auto& route : routes) {
-        QStringList targets;
+        QStringList targets, identifiers;
         for (const auto& candidate : candidates) {
-            if (connections[route.id].contains(candidate.id)) { targets.append(candidate.name); }
+            if (!connections[route.id].contains(candidate.id)) { continue; }
+            const auto* target = workflow::find_node(flow, candidate.id);
+            const auto name = target ? QString::fromStdString(target->name) : QObject::tr("目标缺失");
+            const auto id = QString::fromStdString(candidate.id.to_string());
+            const bool duplicate = target && std::ranges::any_of(flow.nodes, [&](const auto& other) {
+                return other.id != target->id && other.name == target->name;
+            });
+            auto label = duplicate ? QStringLiteral("%1 [%2]").arg(name, id.right(8)) : name;
+            if (target && !candidate.available) { label += QObject::tr("（连线无效）"); }
+            targets.append(label);
+            identifiers.append(QStringLiteral("%1 · %2").arg(name, id));
         }
         auto* item = new QTreeWidgetItem(table, {targets.isEmpty() ? QObject::tr("未连接") : targets.join(u'\n'),
             QString::number(route.value), QString::fromStdString(route.name)});
@@ -191,7 +201,7 @@ void branch_route_editor(QVBoxLayout& page, const workflow::Workflow& flow, cons
         }
         const auto id = QString::fromUtf8(route.id.text());
         item->setData(0, Qt::UserRole, id);
-        item->setToolTip(0, targets.join(u'\n'));
+        item->setToolTip(0, identifiers.join(u'\n'));
         if (!selected.isEmpty() && id == selected) { table->setCurrentItem(item); }
     }
     if (!table->currentItem() && table->topLevelItemCount()) { table->setCurrentItem(table->topLevelItem(0)); }

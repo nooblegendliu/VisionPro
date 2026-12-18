@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <variant>
 #include <vector>
 
@@ -56,6 +57,10 @@ struct ValueConstraints {
 };
 
 
+// Group operations must opt in to algorithm settings. A page layout or field
+// spelling does not determine whether a parameter is part of that group.
+enum class ParameterRole { Unspecified, Algorithm, Region, Judgement };
+
 struct ParameterDescriptor {
     ParameterId id;
     std::string display_name;
@@ -69,6 +74,7 @@ struct ParameterDescriptor {
     bool structural{false};
     // Additional invariants of a typed configuration value, e.g. ordered bounds in a record.
     Result<std::monostate> (*validate_value)(const ConfigValue&){};
+    ParameterRole role{ParameterRole::Unspecified};
 };
 
 struct InputDescriptor {
@@ -159,6 +165,38 @@ struct ToolMessageFilter {
     ParameterId expected;
     bool operator==(const ToolMessageFilter&) const = default;
 };
+
+// A draft can reconstruct this region from its configuration without running the tool.
+struct RegionProjection {
+    ParameterId parameter;
+    OutputId output;
+    bool operator==(const RegionProjection&) const = default;
+};
+
+// Distinct from a previewable region output. After specialization a mask
+// input replaces the primary shape, retaining only local exclusions.
+struct RegionInputs {
+    ParameterId region;
+    std::optional<InputId> mask_image{};
+    std::optional<InputId> shields{};
+    std::optional<InputId> placement{};
+    std::optional<SchemaId> mask_resource{};
+    // Inspect constant shield text without making workflow depend on its codec.
+    // An opaque nonempty string may still require the mask slot.
+    Result<std::vector<ResourceReference>> (*shield_resources)(std::string_view){};
+    bool operator==(const RegionInputs&) const = default;
+};
+
+// The reference is a consumed image or the primary output of a source. Only
+// explicitly listed image/mask outputs share its pixel grid and acquisition.
+// Spatial results (e.g. detected features) refer to the same reference image.
+struct ImageGeometry {
+    std::variant<InputId, OutputId> reference;
+    std::vector<OutputId> aligned_outputs{};
+    std::optional<RegionProjection> region{};
+    bool operator==(const ImageGeometry&) const = default;
+};
+
 struct ToolDescriptor {
     ToolTypeId id;
     std::string display_name;
@@ -189,6 +227,8 @@ struct ToolDescriptor {
     bool named_success_only{};
     // Ordered one-to-one contracts for heterogeneous shared targets.
     std::vector<SharedTargetRequirement> shared_target_specs{};
+    std::optional<ImageGeometry> image_geometry{};
+    std::optional<RegionInputs> region_inputs{};
     [[nodiscard]] bool has_shared_targets() const noexcept
     { return shared_target.has_value() || !shared_target_specs.empty(); }
     [[nodiscard]] const SharedTargetRequirement& shared_requirement(std::size_t index) const

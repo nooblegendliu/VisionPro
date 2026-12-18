@@ -20,11 +20,13 @@
 #include "data_type_text.hpp"
 #include "editor_inspector.hpp"
 #include "editor_window.hpp"
+#include "workspace_style.hpp"
 #include "image_source_fields.hpp"
 #include "endpoint_editor.hpp"
 #include "run_controller.hpp"
 #include "run_image.hpp"
 #include "run_panel.hpp"
+#include "solution_device_status.hpp"
 
 #include <visionpro/core/shared_data.hpp>
 #include <visionpro/core/id_factory.hpp>
@@ -76,6 +78,7 @@ QString dialog_name(ResourceView view)
     if (view == ResourceView::Communication) { return QStringLiteral("communicationManagementDialog"); }
     return QStringLiteral("solutionResourcesDialog");
 }
+} // namespace
 
 QString device_state(const infrastructure::DeviceStatus& state)
 {
@@ -106,6 +109,7 @@ QString device_state(const infrastructure::DeviceStatus& state)
     return label;
 }
 
+namespace {
 std::optional<bool> configured_enabled(const ResourceDefinition& resource)
 {
     if (is_camera_device(resource)) {
@@ -232,7 +236,7 @@ public:
             split->addWidget(tree_);
             tree_->setColumnHidden(1, true);
             tree_->setColumnWidth(0, 120); tree_->setColumnWidth(2, 95);
-            auto* tabs = new QTabWidget(split);
+            auto* tabs = make_workspace_tab_widget(split);
             detail_tabs_ = tabs;
             details_ = new QTextEdit(tabs);
             details_->setReadOnly(true); details_->setAccessibleName(tr("所选设备完整参数"));
@@ -253,6 +257,16 @@ public:
             if (view == ResourceView::Cameras) {
                 camera_debug_ = new CameraDebugPanel(tabs);
                 tabs->addTab(camera_debug_, tr("试拍与画面"));
+                camera_split_ = split;
+                empty_camera_ = new QWidget(this);
+                auto* empty = new QVBoxLayout(empty_camera_);
+                empty->addStretch();
+                empty->addWidget(new QLabel(tr("此方案尚未添加相机"), empty_camera_), 0, Qt::AlignCenter);
+                add_first_camera_ = new QPushButton(tr("添加相机…"), empty_camera_);
+                add_first_camera_->setEnabled(editable_);
+                empty->addWidget(add_first_camera_, 0, Qt::AlignCenter);
+                empty->addStretch();
+                layout->addWidget(empty_camera_, 1);
             }
             split->addWidget(tabs); split->setSizes({390, 510});
             layout->addWidget(split, 1);
@@ -277,14 +291,24 @@ public:
         capability_ = new QLabel(this);
         capability_->setWordWrap(true);
         layout->addWidget(capability_);
+        feedback_ = new QLabel(this);
+        feedback_->setObjectName("deviceCommandFeedback");
+        feedback_->setTextFormat(Qt::PlainText);
+        feedback_->setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard);
+        feedback_->setWordWrap(true);
+        layout->addWidget(feedback_);
         if (view == ResourceView::Cameras) {
+            camera_controls_ = new QWidget(this);
+            auto* camera_layout = new QVBoxLayout(camera_controls_);
+            camera_layout->setContentsMargins(0, 0, 0, 0);
+            layout->addWidget(camera_controls_);
             auto* owners=new QHBoxLayout;
             camera_owners_=new QComboBox(this);camera_owners_->setObjectName("armedCameraWorkflows");
             camera_owners_->setPlaceholderText(tr("无已布防流程"));
             owners->addWidget(new QLabel(tr("本机已布防"),this));owners->addWidget(camera_owners_,1);
             locate_owner_=new QPushButton(tr("定位流程"),this);
             disarm_owner_=new QPushButton(tr("撤防此流程"),this);disarm_owner_->setObjectName("disarmCameraWorkflow");
-            owners->addWidget(locate_owner_);owners->addWidget(disarm_owner_);layout->addLayout(owners);
+            owners->addWidget(locate_owner_);owners->addWidget(disarm_owner_);camera_layout->addLayout(owners);
             const auto selected_owner=[this]() -> std::optional<WorkflowId> {
                 const auto* r=current_device();if(!r)return {};
                 const auto key=camera_owners_->currentData().toString();
@@ -317,17 +341,23 @@ public:
                     }
                 }
             });
-            actions->addWidget(camera_route_); actions->addStretch(); layout->addLayout(actions);
+            actions->addWidget(camera_route_); actions->addStretch(); camera_layout->addLayout(actions);
             connect(camera_route_, &QPushButton::clicked, this, [this] {
                 if (const auto* r = current_device(); r && is_camera_device(*r)) {
                     edit_camera_trigger_route(this, model_, scene_, r->id, editable_); rebuild();
                 }
             });
         }
+        auto* buttons = new QDialogButtonBox(QDialogButtonBox::Close, this);
+        QHBoxLayout* device_actions = nullptr;
         if (view == ResourceView::Communication) {
+            device_actions = new QHBoxLayout;
+            device_actions->addWidget(new QLabel(tr("当前设备"), this));
+            layout->addLayout(device_actions);
             auto* events = new QPushButton(tr("接收事件…"), this);
             events->setObjectName("manageCommunicationEvents");
             auto* controls = new QHBoxLayout;
+            controls->addWidget(new QLabel(tr("方案通信规则"), this));
             controls->addWidget(events);
             auto* triggers=new QPushButton(tr("全局触发…"),this);controls->addWidget(triggers);
             connect(triggers,&QPushButton::clicked,this,[this]{edit_global_triggers(this,model_,scene_,controller_,editable_);rebuild();});
@@ -338,7 +368,6 @@ public:
             });
             comm_debug_ = new QPushButton(tr("试收发与报文监视…"), this);
             comm_debug_->setObjectName("openCommunicationDebug");
-            controls->addWidget(comm_debug_);
             connect(comm_debug_, &QPushButton::clicked, this, [this] { open_debug(); });
             for (auto page : {SignalView::Notifications, SignalView::Heartbeats}) {
                 const bool heartbeat = page == SignalView::Heartbeats;
@@ -366,15 +395,16 @@ public:
                 rebuild();
             });
         }
-        auto* buttons = new QDialogButtonBox(QDialogButtonBox::Close, this);
         auto* refresh = buttons->addButton(tr("刷新"), QDialogButtonBox::ActionRole);
         refresh->setObjectName(QStringLiteral("refreshResources"));
         auto* create = buttons->addButton(tr("添加设备"), QDialogButtonBox::ActionRole);
         auto* menu = new QMenu(create);
         if (view == ResourceView::Cameras) {
+            add_camera_ = create;
             create->setText(tr("添加相机…"));
             create->setObjectName(QStringLiteral("addManagedCamera"));
             connect(create, &QPushButton::clicked, this, [this] { save_device(edit_camera_device(this,nullptr,&model_.draft(),nullptr,directory_)); });
+            connect(add_first_camera_, &QPushButton::clicked, create, &QPushButton::click);
         } else {
             if (view == ResourceView::All) { menu->addAction(tr("相机…"), this, [this] { save_device(edit_camera_device(this,nullptr,&model_.draft(),nullptr,directory_)); }); }
             menu->addAction(tr("TCP 连接…"), this, [this] { save_device(edit_endpoint(this, "visionpro.tcp", nullptr)); });
@@ -396,10 +426,20 @@ public:
             create->setMenu(menu);
         }
         create->setEnabled(editable_);
-        edit_ = buttons->addButton(tr("编辑定义…"), QDialogButtonBox::ActionRole);
+        const auto device_action = [&](const QString& name) {
+            if (!device_actions) { return buttons->addButton(name, QDialogButtonBox::ActionRole); }
+            auto* button = new QPushButton(name, this);
+            device_actions->addWidget(button);
+            return button;
+        };
+        edit_ = device_action(tr("编辑定义…"));
         edit_->setObjectName(QStringLiteral("editResourceDefinition"));
-        connect_ = buttons->addButton(tr("连接"), QDialogButtonBox::ActionRole);
-        disconnect_ = buttons->addButton(tr("断开"), QDialogButtonBox::ActionRole);
+        connect_ = device_action(tr("连接"));
+        disconnect_ = device_action(tr("断开"));
+        if (device_actions) {
+            device_actions->addWidget(comm_debug_);
+            device_actions->addStretch();
+        }
         connect_->setObjectName(QStringLiteral("connectSolutionDevice"));
         disconnect_->setObjectName(QStringLiteral("disconnectSolutionDevice"));
         connect(connect_, &QPushButton::clicked, this, [this] { device_command(true); });
@@ -649,6 +689,13 @@ private:
             return before==previous_devices.end() || now==device_rows.end() || before->location!=now->location;
         });
         device_rows_ = std::move(device_rows);
+        if (empty_camera_) {
+            const bool empty = device_rows_.empty();
+            empty_camera_->setVisible(empty);
+            for (auto* w : std::initializer_list<QWidget*>{camera_split_, camera_controls_, add_camera_, edit_, connect_, disconnect_}) {
+                w->setVisible(!empty);
+            }
+        }
         refresh_devices();
         for (const auto& variable : draft.variables) {
             append(variables, variable.id, text(variable.name), tr("初值 %1").arg(shared_value_text(variable.initial_value)));
@@ -757,7 +804,7 @@ private:
             },
             [this, manager, definition](Result<std::shared_ptr<const infrastructure::CommunicationLease>> result) {
                 if (controller_.existing_device_manager() != manager) return;
-                if (auto* d = std::get_if<Diagnostic>(&result)) { capability_->setText(run_diagnostic_text(*d)); return; }
+                if (auto* d = std::get_if<Diagnostic>(&result)) { report_device(definition, tr("试收发"), run_diagnostic_text(*d)); return; }
                 const auto* selected=current_device();
                 if (!selected || selected->id!=definition.id || selected->location!=definition.location || !matches_active_definition(selected)) return;
                 if(auto simulation=std::get<std::shared_ptr<const infrastructure::CommunicationLease>>(result)->simulated_controller()){
@@ -832,6 +879,7 @@ private:
     {
         const auto* row = dynamic_cast<ResourceRow*>(tree_->currentItem());
         const auto* device = current_device();
+        display_feedback(device);
         if(plc_address_ && (!device || !matches_endpoint(*device,"visionpro.modbus.tcp"))){
             plc_address_->hide();plc_master_->hide();
         }
@@ -912,19 +960,31 @@ private:
         else if (supported) { capability_->setText(tr("可编辑此流程的触发设置。启动和停止位于该流程的工具栏。")); }
         else { capability_->setText(tr("只读查看定义、会话值和引用。")); }
     }
+    void display_feedback(const ResourceDefinition* device)
+    {
+        const auto it = device ? receipts_.find(device->id) : receipts_.end();
+        feedback_->setText(it == receipts_.end() ? QString{} : it->second);
+        feedback_->setVisible(it != receipts_.end());
+    }
+    void report_device(const ResourceDefinition& device, const QString& operation, const QString& message)
+    {
+        receipts_[device.id] = tr("%1 · %2 · %3 · %4").arg(QTime::currentTime().toString("HH:mm:ss"), text(device.name), operation, message);
+        display_feedback(current_device());
+    }
     void device_command(bool connecting)
     {
         const auto* device = current_device();
         if (!device || device_busy_) { return; }
+        const auto operation = connecting ? tr("连接") : tr("断开");
         if(connecting) {
             const auto valid=infrastructure::validate_device_design(model_.draft());
-            if(const auto* issue=std::get_if<Diagnostic>(&valid)) {capability_->setText(text(issue->message));return;}
+            if(const auto* issue=std::get_if<Diagnostic>(&valid)) {report_device(*device, operation, text(issue->message));return;}
         }
         auto manager = controller_.device_manager();
-        if (!manager) { capability_->setText(tr("方案正在切换，暂时无法操作设备。")); return; }
+        if (!manager) { report_device(*device, operation, tr("方案正在切换，暂时无法操作设备。")); return; }
         device_busy_ = true;
         update_edit();
-        capability_->setText(connecting ? tr("正在连接设备…") : tr("正在断开设备…"));
+        report_device(*device, operation, tr("正在处理…"));
         const auto definition = *device;
         // Closing the dialog keeps a requested edit. Replacing the document
         // destroys the scene and invalidates delivery to the old draft.
@@ -934,7 +994,7 @@ private:
             const auto* failure = std::get_if<Diagnostic>(&result);
             return DeviceCommand{accepted, failure ? std::optional{*failure} : std::nullopt};
         }, [dialog = QPointer<ResourceDialog>(this), scene = &scene_, model = &model_,
-                controller = QPointer<RunController>(&controller_), manager, definition, connecting, editable = editable_](Result<DeviceCommand> result) {
+                controller = QPointer<RunController>(&controller_), manager, definition, connecting, operation, editable = editable_](Result<DeviceCommand> result) {
             const auto* command = std::get_if<DeviceCommand>(&result);
             const bool same_session = controller && controller->existing_device_manager() == manager;
             const auto enabled = configured_enabled(definition);
@@ -944,9 +1004,12 @@ private:
             dialog->device_busy_ = false;
             if (!dialog->isVisible() || !same_session) { return; }
             dialog->rebuild();
-            if (skipped) { dialog->capability_->setText(tr("本次设备操作结束。草稿已变更或暂不可编辑，未改写启用设置。")); }
-            else if (const auto* failure = std::get_if<Diagnostic>(&result)) { dialog->capability_->setText(run_diagnostic_text(*failure)); }
-            else if (command->failure) { dialog->capability_->setText(run_diagnostic_text(*command->failure)); }
+            QString message;
+            if (const auto* failure = std::get_if<Diagnostic>(&result)) { message = run_diagnostic_text(*failure); }
+            else if (command->failure) { message = run_diagnostic_text(*command->failure); }
+            else { message = command->accepted ? tr("命令已受理") : tr("命令未受理"); }
+            if (skipped) { message += tr(" · 草稿已变更或暂不可编辑，未改写启用设置。"); }
+            dialog->report_device(definition, operation, message);
         });
     }
     void edit_current()
@@ -1038,6 +1101,8 @@ private:
     std::filesystem::path directory_;
     QLabel* session_{};
     QLabel* capability_{};
+    QLabel* feedback_{};
+    std::map<ResourceId, QString> receipts_;
     QTreeWidget* tree_{};
     QTreeWidget* poll_results_{};
     DeviceViews device_views_;
@@ -1047,6 +1112,8 @@ private:
     QPushButton* plc_master_{};
     QTabWidget* detail_tabs_{};
     CameraDebugPanel* camera_debug_{};
+    QWidget *camera_split_{}, *camera_controls_{}, *empty_camera_{};
+    QPushButton *add_first_camera_{}, *add_camera_{};
     QPushButton* comm_debug_{};
     std::optional<ResourceId> debug_device_;
     bool reading_{};
@@ -1100,14 +1167,17 @@ void EditorWindow::map_source_variable(WorkflowId flow_id, NodeId source_id, Out
     if (!writable() || busy_) { return; }
     const auto* flow = find_workflow(draft(), flow_id);
     const auto* source = flow ? find_node(*flow, source_id) : nullptr;
-    if (!is_image_source(source) && !is_image_output(source) && !is_image_threshold(source) && !is_blob_analysis(source)) {
-        show_status(tr("当前草稿中没有对应的图像节点")); return;
+    if (!source) { show_status(tr("当前草稿中没有对应模块")); return; }
+    std::vector<OutputDescriptor> ports;
+    if (const auto* group = std::get_if<GroupConfiguration>(&source->configuration)) {
+        ports = group->interface.outputs;
+    } else {
+        const auto* descriptor = registry_.find_descriptor(std::get<ToolConfiguration>(source->configuration).type);
+        if (!descriptor) { show_status(tr("工具描述缺失")); return; }
+        ports = specialize_tool(*descriptor, *source).outputs;
     }
-    const auto* descriptor = registry_.find_descriptor(std::get<ToolConfiguration>(source->configuration).type);
-    if (!descriptor) { show_status(tr("图像工具描述缺失")); return; }
-    const auto projected = specialize_tool(*descriptor, *source);
-    const auto field = std::ranges::find(projected.outputs, port, &OutputDescriptor::id);
-    if (field == projected.outputs.end()) { show_status(tr("当前模块未声明此输出")); return; }
+    const auto field = std::ranges::find(ports, port, &OutputDescriptor::id);
+    if (field == ports.end()) { show_status(tr("当前模块未声明此输出")); return; }
 
     const auto mappings = source->result_variables;
     const auto existing = std::ranges::find(mappings, port, &ResultVariableBinding::output);
@@ -1179,11 +1249,11 @@ void EditorWindow::map_source_variable(WorkflowId flow_id, NodeId source_id, Out
     if ((choice.isEmpty() && existing == mappings.end()) || (existing != mappings.end()
         && variable_scope == existing->scope && choice == text(existing->variable.to_string()))) { return; }
 
-    scene_->edit_draft(tr("配置图像结果变量映射"), [&](Solution& candidate) -> Result<std::monostate> {
+    scene_->edit_draft(tr("配置模块结果变量映射"), [&](Solution& candidate) -> Result<std::monostate> {
         auto current_flow = std::ranges::find(candidate.workflows, flow_id, &Workflow::id);
         if (current_flow == candidate.workflows.end()) { return Diagnostic{ErrorCode::UnknownTarget, Severity::Error, {}, "流程不存在。"}; }
         auto current = std::ranges::find(current_flow->nodes, source_id, &Node::id);
-        if (current == current_flow->nodes.end()) { return Diagnostic{ErrorCode::UnknownTarget, Severity::Error, {}, "图像源不存在。"}; }
+        if (current == current_flow->nodes.end()) { return Diagnostic{ErrorCode::UnknownTarget, Severity::Error, {}, "模块不存在。"}; }
         std::erase_if(current->result_variables, [&](const auto& binding) { return binding.output == port; });
         if (choice.isEmpty()) { return std::monostate{}; }
         auto* definitions = &candidate.variables;

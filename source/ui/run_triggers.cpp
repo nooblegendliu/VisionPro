@@ -116,7 +116,8 @@ void RunController::disarm_triggers()
 
 bool RunController::can_arm_trigger(const Workflow& flow) const
 {
-    return !preparing_ && !retiring_ && flow.enabled && (flow.trigger || local_source(flow)) && !triggers_.contains(flow.id)
+    return station_phase_ == StationPhase::Idle && !preparing_ && !retiring_ && !continuous_
+        && flow.enabled && (flow.trigger || local_source(flow)) && !triggers_.contains(flow.id)
         && !route_for(flow.id) && (!flow.trigger || !flow.trigger->camera || !camera_routes_.contains(flow.trigger->camera->device));
 }
 
@@ -388,6 +389,7 @@ void RunController::dispatch_trigger(WorkflowId id, std::optional<std::int64_t> 
 void RunController::stop_trigger(WorkflowId id, TriggerStopMode mode)
 {
     if (!can_stop_trigger(id)) { return; }
+    ++stop_generation_;
     if (auto route=route_for(id)) { stop_route(route,id,mode); return; }
     auto& source = triggers_.at(id);
     source.stopping = true;

@@ -146,7 +146,7 @@ void upstream_display_settings(QVBoxLayout& page, const Solution& solution, cons
     layer_choices(page, solution, flow, node, registry, nullptr, actions);
 }
 
-void image_output_settings(QVBoxLayout& basic, QVBoxLayout& render, QVBoxLayout& layers,
+void image_output_settings(QVBoxLayout& basic, QVBoxLayout& render, QVBoxLayout& layers, QVBoxLayout& storage,
     const Solution& solution, const Workflow& flow, const Node& node,
     const ToolRegistry& registry, const ToolDescriptor& descriptor, const OutputEditorActions& edit)
 {
@@ -190,9 +190,10 @@ void image_output_settings(QVBoxLayout& basic, QVBoxLayout& render, QVBoxLayout&
     input("image", "输入源");
     param("output_enabled", "输出使能");
     param("pixel_mode", "像素格式");
+    form = section(storage, QObject::tr("存图设置"));
     param("save_enabled", "存图使能");
     if (flag("save_enabled")) {
-        form = section(basic, QObject::tr("存图条件"));
+        form = section(storage, QObject::tr("存图条件"));
         param("trigger_enabled", "触发保存");
         const bool triggered = flag("trigger_enabled");
         if (triggered) {
@@ -212,7 +213,7 @@ void image_output_settings(QVBoxLayout& basic, QVBoxLayout& render, QVBoxLayout&
         }
         for (bool original : {true,false}) {
             if (!flag(original ? "save_original" : "save_rendered")) { continue; }
-            form = section(basic, original ? QObject::tr("原图归档") : QObject::tr("渲染图归档"));
+            form = section(storage, original ? QObject::tr("原图归档") : QObject::tr("渲染图归档"));
             if (!solution.image_archive) {
                 if (triggered) {
                     directory(original ? "original_ok_path":"rendered_ok_path", "OK 路径");
@@ -226,7 +227,7 @@ void image_output_settings(QVBoxLayout& basic, QVBoxLayout& render, QVBoxLayout&
             param(original ? "original_suffix":"rendered_suffix", "文件名后缀");
             param(original ? "original_cache":"rendered_cache", "存图缓存（张）");
         }
-        form = section(basic, QObject::tr("存储策略"));
+        form = section(storage, QObject::tr("存储策略"));
         param("date_directory","按月份和日期生成目录");
         param("sync_storage","同步存储");
         param("file_format","保存格式");
@@ -236,7 +237,7 @@ void image_output_settings(QVBoxLayout& basic, QVBoxLayout& render, QVBoxLayout&
         param("min_free","磁盘剩余空间");
         param("space_unit","存储单位");
         param("retention_days","最大保存天数");
-        form = section(basic, QObject::tr("FTP"));
+        form = section(storage, QObject::tr("FTP"));
         param("ftp_enabled","启用 FTP");
         if (flag("ftp_enabled")) {
             param("ftp_host","服务器地址"); param("ftp_port","端口");

@@ -5,9 +5,23 @@
 
 namespace visionpro::infrastructure {
 
+// Resolved by the host for this snapshot only. Never serialized with a solution.
+struct MachineSwitchRule {
+    core::ResourceId device;
+    std::string command;
+    std::string path;
+    std::string id;
+};
+struct MachineSwitchPolicy {
+    std::vector<MachineSwitchRule> rules;
+    bool include_solution_events{true};
+};
+
 struct CommunicationSolutionSwitch {
     std::string path;
     std::function<bool()> current;
+    std::string machine_rule{};
+    std::string source{};
 };
 
 struct CommunicationAutomationStatus {
@@ -31,7 +45,7 @@ public:
     [[nodiscard]] static core::Result<std::monostate> validate_rules(const workflow::Solution& solution);
     [[nodiscard]] static core::Result<std::shared_ptr<CommunicationAutomation>> start(
         std::shared_ptr<workflow::WorkflowSession> session, std::shared_ptr<SolutionDevices> devices,
-        const workflow::ConfigSnapshot& snapshot, std::stop_token lifetime = {});
+        const workflow::ConfigSnapshot& snapshot, std::stop_token lifetime = {}, MachineSwitchPolicy policy = {});
     ~CommunicationAutomation();
     CommunicationAutomation(const CommunicationAutomation&) = delete;
     CommunicationAutomation& operator=(const CommunicationAutomation&) = delete;
@@ -42,6 +56,9 @@ public:
     void clear_observation(core::CommunicationEventId);
     [[nodiscard]] std::vector<workflow::RunHandle> take_runs();
     [[nodiscard]] std::optional<CommunicationSolutionSwitch> take_solution_switch();
+    // Overlay station commands on already-armed lanes without restarting them.
+    // Reject an incomplete match so no command silently loses a source.
+    [[nodiscard]] bool set_machine_switches(std::vector<MachineSwitchRule> rules);
 private:
     struct Impl;
     explicit CommunicationAutomation(std::unique_ptr<Impl>);

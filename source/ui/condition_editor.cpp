@@ -1,5 +1,7 @@
 #include "condition_editor.hpp"
 #include "workspace_icons.hpp"
+#include "image_source_fields.hpp"
+#include "run_panel.hpp"
 
 #include <visionpro/core/schema_id_factory.hpp>
 #include <QAbstractTableModel>
@@ -22,7 +24,7 @@
 namespace visionpro::ui {
 namespace {
 
-enum Column { Name, Comment, Source, Minimum, Maximum, ColumnCount };
+enum Column { Name, Comment, Source, Minimum, Maximum, Reading, ColumnCount };
 
 class TypeEditor final : public QStyledItemDelegate {
     using QStyledItemDelegate::QStyledItemDelegate;
@@ -63,7 +65,7 @@ public:
     QVariant headerData(int column, Qt::Orientation orientation, int role) const override
     {
         if (orientation != Qt::Horizontal || role != Qt::DisplayRole) { return QAbstractTableModel::headerData(column, orientation, role); }
-        static const QStringList labels{tr("名称 / 类型"), tr("注释"), tr("条件来源"), tr("最小有效值"), tr("最大有效值")};
+        static const QStringList labels{tr("名称 / 类型"), tr("注释"), tr("条件来源"), tr("最小有效值"), tr("最大有效值"), tr("实测与结论")};
         return labels.value(column);
     }
     QVariant data(const QModelIndex& index, int role) const override
@@ -82,6 +84,7 @@ public:
         }
         case Comment: return QString::fromStdString(row.comment);
         case Source: return sources_.value(index.row(), tr("选择来源…"));
+        case Reading: return readings_.value(QString::fromUtf8(row.id.text()), missing_);
         case Minimum:
         case Maximum:
             return std::visit([&](const auto& range) {
@@ -95,7 +98,7 @@ public:
     Qt::ItemFlags flags(const QModelIndex& index) const override
     {
         auto flags = QAbstractTableModel::flags(index);
-        if (index.isValid() && index.column() != Source) {
+        if (index.isValid() && index.column() != Source && index.column() != Reading) {
             flags |= Qt::ItemIsEditable;
         }
         return flags;
@@ -158,10 +161,42 @@ public:
         write_(next, id);
     }
     const core::InputId& input(int row) const { return rows_.at(row).id; }
+    void show_readings(const workflow::NodeResult* result, bool previous)
+    {
+        readings_.clear();
+        missing_ = result ? tr("无实测值") : tr("等待调用");
+        const auto* slot = result ? result->output(source_key<core::OutputId>("details")) : nullptr;
+        const auto* data = slot ? std::get_if<core::DataValue>(&slot->content) : nullptr;
+        if (data && data->elements()) {
+            for (const auto& row : *data->elements()) {
+                const auto* id = row.field(source_key<core::FieldId>("condition_id"));
+                const auto* verdict = row.field(source_key<core::FieldId>("result"));
+                if (!id || !id->as_string() || !verdict || !verdict->as_string()) { continue; }
+                for (const auto key : {"integer_values", "real_values"}) {
+                    const auto* values = row.field(source_key<core::FieldId>(key));
+                    if (!values || !values->optional_value()) { continue; }
+                    const auto field = [&](const char* name) { return values->optional_value()->field(source_key<core::FieldId>(name)); };
+                    const auto* measured = field("actual");
+                    const auto* low = field("minimum");
+                    const auto* high = field("maximum");
+                    if (!measured || !low || !high) { continue; }
+                    auto text = tr("%1 · %2").arg(shared_value_text(*measured), QString::fromUtf8(*verdict->as_string()));
+                    if (*verdict->as_string() == "NG" || previous) {
+                        text += tr(" · 范围 %1–%2").arg(shared_value_text(*low), shared_value_text(*high));
+                    }
+                    if (previous) { text.prepend(tr("此前配置 · ")); }
+                    readings_.insert(QString::fromUtf8(*id->as_string()), text);
+                }
+            }
+        }
+        if (rowCount()) { emit dataChanged(index(0, Reading), index(rowCount() - 1, Reading)); }
+    }
 
 private:
     std::vector<ConditionRow> rows_;
     QStringList sources_;
+    QHash<QString, QString> readings_;
+    QString missing_{tr("等待调用")};
     WriteConditions write_;
     QLabel* error_;
 };
@@ -208,7 +243,9 @@ void condition_settings(QVBoxLayout& page, std::vector<ConditionRow> rows, QStri
     table->setTabKeyNavigation(false);
     table->verticalHeader()->hide();
     table->horizontalHeader()->setSectionResizeMode(QHeaderView::Interactive);
-    table->setColumnWidth(Source, table->fontMetrics().horizontalAdvance(QObject::tr("上游模块名称 · 结果字段")) + 36);
+    table->horizontalHeader()->moveSection(Reading, 1);
+    table->horizontalHeader()->setSectionResizeMode(Reading, QHeaderView::ResizeToContents);
+    table->horizontalHeader()->setSectionResizeMode(Source, QHeaderView::ResizeToContents);
     table->setMinimumHeight(table->horizontalHeader()->sizeHint().height() + 3 * table->verticalHeader()->defaultSectionSize() + 4);
     if (model->rowCount()) {
         table->setCurrentIndex(model->index(0, 0));
@@ -246,6 +283,11 @@ void condition_settings(QVBoxLayout& page, std::vector<ConditionRow> rows, QStri
     QObject::connect(table, &QTableView::activated, table, [model, subscribe](const QModelIndex& index) {
         if (index.column() == Source) { subscribe(model->input(index.row())); }
     });
+}
+
+void show_condition_readings(QTableView& table, const workflow::NodeResult* result, bool previous)
+{
+    if (auto* conditions = dynamic_cast<ConditionTable*>(table.model())) { conditions->show_readings(result, previous); }
 }
 
 bool select_condition(QTableView& table, const QString& id, int column)

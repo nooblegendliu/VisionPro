@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <fstream>
 #include <iostream>
+#include <opencv2/core.hpp>
 #include <opencv2/imgcodecs.hpp>
 #include <stdexcept>
 #include <visionpro/core/id_factory.hpp>
@@ -93,15 +94,18 @@ class MarkSource final : public ToolInstance
         const auto judgement = code == 1   ? ToolJudgement::OK
                                : code == 0 ? ToolJudgement::NG
                                            : ToolJudgement::NotEvaluated;
-        const auto mark = take(
-            DataValue::point2d({key<CoordinateSystemId>("camera"), MeasurementUnit::Pixel, 20.0 + code * 20, 14.0}));
+        const auto frame = call->data().inputs.empty() ? key<CoordinateSystemId>("camera")
+            : call->data().inputs.front().value.as_image()->image.coordinate_frame();
+        const auto mark = take(DataValue::point2d({frame, MeasurementUnit::Pixel, 20.0 + code * 20, 14.0}));
         const OutputContent content =
             code < 0 ? OutputContent{NotProduced{OutputAbsenceReason::ConditionNotMet}} : OutputContent{mark};
         return InvocationStart{ToolCompletion{
             call->data().identity,
             ToolCompletionStatus::Succeeded,
             judgement,
-            {{key<OutputId>("mark"), content}, {key<OutputId>("caption"), take(DataValue::string("XYZ"))}},
+            {{key<OutputId>("mark"), content},
+             {key<OutputId>("caption"), take(DataValue::string("XYZ"))},
+             {key<OutputId>("ring"), take(DataValue::circle2d({*mark.as_point2d(), 6.0}))}},
             {}}};
     }
 };
@@ -127,8 +131,22 @@ ToolRegistry test_registry()
         {{key<ParameterId>("code"), "Code", DataType::integer(), false, ConfigValue::integer(1)}},
         {},
         {{key<OutputId>("mark"), "Mark", DataType::point2d(), {}, false, {OutputAbsenceReason::ConditionNotMet}},
-         {key<OutputId>("caption"), "Caption", DataType::string()}}};
+         {key<OutputId>("caption"), "Caption", DataType::string()},
+         {key<OutputId>("ring"), "Ring", DataType::circle2d(), {MeasurementUnit::Pixel}, true, {},
+          {key<SchemaId>("circles")}}}};
     tools.push_back({marks, {schema, 1, 1}, std::make_shared<MarkFactory>()});
+    marks.id = key<ToolTypeId>("test.ring_detector");
+    marks.schema.id = key<SchemaId>("test.ring_detector");
+    const auto pixels = key<InputId>("pixels");
+    marks.inputs.push_back({pixels, "Pixels", DataType::image()});
+    marks.inputs.front().binding.allowed_sources = {BindingSourceKind::PublicInput};
+    marks.image_formats = {{PixelDepth::UInt8, ChannelOrder::BGR}};
+    marks.image_geometry = ImageGeometry{pixels};
+    tools.push_back({marks, {marks.schema.id, 1, 1}, std::make_shared<MarkFactory>()});
+    marks.id = key<ToolTypeId>("test.untraced_ring_detector");
+    marks.schema.id = key<SchemaId>("test.untraced_ring_detector");
+    marks.image_geometry.reset();
+    tools.push_back({marks, {marks.schema.id, 1, 1}, std::make_shared<MarkFactory>()});
     return take(ToolRegistry::create(tools));
 }
 
@@ -229,6 +247,14 @@ struct Fixture
                                                                   : progress.diagnostics.front().message);
         }
         return *take(handle.lookup(*output->invocation));
+    }
+    void expect_archive_failure(ErrorCode code, std::string_view message, const Solution* loaded = nullptr)
+    {
+        provider->archive->files.clear();
+        const auto result = execute({}, loaded);
+        check(result.data().status == ExecutionStatus::Failed && provider->archive->files.empty() &&
+                  std::ranges::any_of(result.data().diagnostics, [code](const auto& issue) { return issue.code == code; }),
+              message);
     }
     void storage(std::string_view verdict)
     {
@@ -559,6 +585,141 @@ void line_styles_and_placement()
           "Antialiased diagonal creates partial coverage pixels.");
 }
 
+void independent_circle_archive()
+{
+    Fixture f;
+    const Node producer{id<NodeId>(), "Ring source", ToolConfiguration{key<ToolTypeId>("test.mark_source"), 1}};
+    f.upstream.push_back(producer);
+    f.flow.entries = {producer.id};
+    f.flow.control_links.push_back({id<ControlLinkId>(), producer.id, {}, f.node.id});
+    const OutputReference ring{f.flow_id, producer.id, key<OutputId>("ring"), {}};
+    const auto circles = key<InputId>("circles");
+    f.node.bindings.push_back({circles, {ring}, BindingCardinality::MultipleSources});
+    f.node.display_styles.push_back({circles, ring, {"#FF8000", "#FF0000", 100, 1, "#00FF00"}});
+    f.storage("OK");
+    auto solution = f.configuration();
+    NodePlacement placement{producer.id, 0, 0};
+    placement.display.graphics.push_back({key<SchemaId>("circles"), {false, {{}, {}, 50, 3, "#0000FF"}}});
+    solution.layouts.push_back({f.flow_id, {placement}});
+
+    const auto hidden = value(f.execute({}, &solution), "image").as_image()->image;
+    const auto row = take(hidden.row(14));
+    check(row[46 * 3] == std::byte{255} && row[46 * 3 + 1] == std::byte{128} && row[46 * 3 + 2] == std::byte{} &&
+              !marked(hidden, 40, 14),
+          "The hidden source ring still reaches the rendered RGB image with its own archive style.");
+    const auto& files = f.provider->archive->files;
+    check(files.size() == 2 && files[0].kind == ArchiveKind::Original && files[1].kind == ArchiveKind::Rendered,
+          "The writer receives separate original and rendered images.");
+    const auto raw = cv::imdecode(files[0].bytes, cv::IMREAD_COLOR);
+    const auto annotated = cv::imdecode(files[1].bytes, cv::IMREAD_COLOR);
+    check(!raw.empty() && !annotated.empty() && raw.at<cv::Vec3b>(14, 46) == cv::Vec3b(0, 0, 0) &&
+              annotated.at<cv::Vec3b>(14, 46) == cv::Vec3b(0, 128, 255),
+          "Only the rendered PNG contains the orange circle.");
+
+    solution.layouts.front().nodes.front().display.graphics.front().layer.visible = true;
+    f.provider->archive->files.clear();
+    const auto shown = value(f.execute({}, &solution), "image").as_image()->image;
+    check(shown.copy_pixels() == hidden.copy_pixels() && files.size() == 2 &&
+              cv::norm(raw, cv::imdecode(files[0].bytes, cv::IMREAD_COLOR), cv::NORM_INF) == 0 &&
+              cv::norm(annotated, cv::imdecode(files[1].bytes, cv::IMREAD_COLOR), cv::NORM_INF) == 0,
+          "Showing a blue source ring does not alter downstream output pixels or archive styling.");
+
+    auto other = solution.coordinates.front();
+    other.id = key<CoordinateSystemId>("other_camera");
+    solution.coordinates.push_back(other);
+    const auto& image = f.original.image;
+    const ImageLayout layout{image.width(), image.height(), image.row_stride(), image.format()};
+    const auto foreign = take(ImageHandle::copy(layout, image.copy_pixels(), other.id));
+    f.values.front().value = take(DataValue::image(ImageFrame{foreign}));
+    f.expect_archive_failure(ErrorCode::CoordinateMismatch,
+        "A circle in unrelated coordinates stops rendering before the writer receives any images.", &solution);
+}
+
+void bind_ring_detector(Fixture& f, std::string_view type)
+{
+    f.storage("OK");
+    const auto pixels = key<InputId>("detector_input");
+    f.flow.interface.inputs.push_back({pixels, "Detector input", DataType::image()});
+    Node detector{id<NodeId>(), "Ring detector", ToolConfiguration{key<ToolTypeId>(type), 1}};
+    detector.bindings.push_back({key<InputId>("pixels"), {ScopedInputReference{f.flow_id, {}, pixels, {}}}});
+    f.upstream.push_back(detector);
+    f.flow.entries = {detector.id};
+    f.flow.control_links.push_back({id<ControlLinkId>(), detector.id, {}, f.node.id});
+    f.bind("circles", "guide", take(DataValue::circle2d({{f.frame, MeasurementUnit::Pixel, 80, 14}, 6})), true);
+    f.node.bindings.back().sources.push_back(OutputReference{f.flow_id, detector.id, key<OutputId>("ring"), {}});
+    f.values.push_back({pixels, take(DataValue::image(f.original))});
+}
+
+void traced_circle_archive()
+{
+    Fixture f;
+    bind_ring_detector(f, "test.ring_detector");
+    const auto image = value(f.execute(), "image").as_image()->image;
+    check(marked(image, 86, 14) && marked(image, 46, 14) && f.provider->archive->files.size() == 2,
+          "A static guide and a detection from the same unnumbered image can be archived together.");
+
+    f.values.back().value = take(DataValue::image(ImageFrame{take(f.original.image.clone())}));
+    f.expect_archive_failure(ErrorCode::ResultIdentityMismatch,
+        "A second ring from an unrelated unnumbered image blocks both archive writes.");
+    f.set("output_enabled", ConfigValue::boolean(false));
+    f.expect_archive_failure(ErrorCode::ResultIdentityMismatch,
+        "Saving rendered files still checks the detection origin when image publication is disabled.");
+    f.set("save_rendered", ConfigValue::boolean(false));
+    const auto original_only = f.execute();
+    check(original_only.data().status == ExecutionStatus::Succeeded && f.provider->archive->files.size() == 1 &&
+              f.provider->archive->files.front().kind == ArchiveKind::Original,
+          "Saving only the original does not consume unused annotation inputs.");
+}
+
+void cropped_circle_archive()
+{
+    Fixture f;
+    bind_ring_detector(f, "test.ring_detector");
+    auto solution = f.configuration();
+    auto crop = solution.coordinates.front();
+    crop.id = key<CoordinateSystemId>("crop");
+    solution.coordinates.push_back(crop);
+    const FrameId frame{id<ResourceId>(), 20};
+    const auto view = [&](PixelRect rect) {
+        return take(DataValue::image(ImageFrame{take(f.original.image.crop(rect, crop.id)), frame}));
+    };
+    f.values.front().value = view({10, 4, 100, 24});
+    f.values.back().value = view({10, 4, 100, 24});
+    const auto result = f.execute({}, &solution);
+    const auto& files = f.provider->archive->files;
+    check(result.data().status == ExecutionStatus::Succeeded && files.size() == 2,
+          "Independently created views of the same pixel grid permit both archive writes.");
+    const auto annotated = cv::imdecode(files.back().bytes, cv::IMREAD_COLOR);
+    check(annotated.cols == 100 && annotated.rows == 24 &&
+              annotated.at<cv::Vec3b>(14, 46) == cv::Vec3b(0, 255, 0) &&
+              annotated.at<cv::Vec3b>(10, 76) == cv::Vec3b(0, 255, 0),
+          "The rendered PNG uses local detection coordinates and translates the static root-frame guide.");
+
+    for (const auto rect : {PixelRect{20, 4, 100, 24}, PixelRect{10, 5, 100, 24}, PixelRect{10, 4, 99, 24}}) {
+        f.values.back().value = view(rect);
+        f.expect_archive_failure(ErrorCode::CoordinateMismatch,
+            "Local marks from a different crop offset or extent cannot reuse the same named pixel grid.", &solution);
+    }
+}
+
+void untraced_circle_archive()
+{
+    Fixture f;
+    bind_ring_detector(f, "test.untraced_ring_detector");
+    const auto camera = id<ResourceId>();
+    f.values.front().value = take(DataValue::image(ImageFrame{f.original.image, FrameId{camera, 20}}));
+    f.values.back().value = take(DataValue::image(ImageFrame{f.original.image, FrameId{camera, 21}}));
+    f.expect_archive_failure(ErrorCode::ResultIdentityMismatch,
+        "Omitting the detector reference cannot bypass frame checks or turn the detection into a static guide.");
+    f.values.back().value = f.values.front().value;
+    f.expect_archive_failure(ErrorCode::ResultIdentityMismatch,
+        "Even matching input frames do not establish which image an undeclared detector used.");
+    f.values.front().value = take(DataValue::image(f.original));
+    f.values.back().value = take(DataValue::image(ImageFrame{take(f.original.image.clone())}));
+    f.expect_archive_failure(ErrorCode::ResultIdentityMismatch,
+        "An undeclared detection from a different unnumbered image cannot annotate the original.");
+}
+
 void selectable_blob_items()
 {
     Fixture f;
@@ -622,7 +783,8 @@ void analysis_blob_layers()
         }
     }
     for (int i = 0; i < 12; ++i) { members[(8+i) * 1000 + 60+i] = std::byte{255}; }
-    ImageFrame binary{take(ImageHandle::copy({1000, 32, 1000, {PixelDepth::UInt8, ChannelOrder::Mono}}, members, f.frame))};
+    const ImageLayout layout{1000, 32, 1000, {PixelDepth::UInt8, ChannelOrder::Mono}};
+    ImageFrame binary{take(f.original.image.copy_with_pixels(layout, members))};
     f.values.push_back({input, take(DataValue::image(binary))});
     producer.bindings.push_back({key<InputId>("image"), {ScopedInputReference{f.flow_id, {}, input, {}}}});
     setting("threshold_method", choice("threshold_method", "None"));
@@ -666,10 +828,50 @@ void analysis_blob_layers()
     const auto absent = value(f.execute(), "image").as_image()->image;
     check(!marked(absent, 29, 11) && !marked(absent, 25, 8), "Disabled contours draw nothing.");
 
-    select("blob_centroids");
+    select("blob_aabbs");
     f.storage("OK");
+    auto& features = std::ranges::find(f.values, input, &RunInput::id)->value;
+    features = take(DataValue::image(ImageFrame{take(ImageHandle::copy(layout, members, f.frame))}));
+    f.expect_archive_failure(ErrorCode::ResultIdentityMismatch,
+        "An independent Blob input with the same coordinates and dimensions cannot annotate the base image.");
+
+    const auto camera = id<ResourceId>();
+    f.original.frame = FrameId{camera, 20};
+    f.values.front().value = take(DataValue::image(f.original));
+    binary.frame = FrameId{camera, 21};
+    features = take(DataValue::image(binary));
+    f.expect_archive_failure(ErrorCode::ResultIdentityMismatch,
+        "Blob marks from a different sequence cannot be archived even with the same origin and pixel grid.");
+
+    // A selected value must keep the identity of the list that produced it.
+    auto selected = f.configuration();
+    auto& output = selected.workflows.front().nodes.back();
+    auto& boxes = *std::ranges::find(output.bindings, BindingTarget{key<InputId>("blob_aabbs")}, &Binding::target);
+    boxes.target = key<InputId>("points");
+    std::get<OutputReference>(boxes.sources.front()).selector =
+        {ElementSelection{0}, FieldSelection{key<FieldId>("centroid")}};
+    output.display_styles.clear();
+    f.expect_archive_failure(ErrorCode::ResultIdentityMismatch,
+        "A point selected from a Blob record still identifies the originating frame.", &selected);
+
+    binary.frame = f.original.frame;
+    features = take(DataValue::image(binary));
+    check(marked(value(f.execute({}, &selected), "image").as_image()->image, 29, 12),
+          "A selected Blob centroid on its own frame is renderable.");
+    const auto same_frame = f.execute();
+    const auto& archives = f.provider->archive->files;
+    check(same_frame.data().status == ExecutionStatus::Succeeded && archives.size() == 2 &&
+              cv::imdecode(archives[0].bytes, cv::IMREAD_COLOR).at<cv::Vec3b>(8, 25) == cv::Vec3b(0, 0, 0) &&
+              cv::imdecode(archives[1].bytes, cv::IMREAD_COLOR).at<cv::Vec3b>(8, 25) == cv::Vec3b(0, 255, 0),
+          "A same-frame detection draws the box edge in the rendered PNG only.");
+
+    select("blob_centroids");
     const auto original = f.original.image.copy_pixels();
-    const auto centers = value(f.execute(), "image").as_image()->image;
+    const auto rendered = f.execute();
+    const auto& output_frame = *value(rendered, "image").as_image();
+    check(output_frame.frame == f.original.frame && f.provider->archive->files.size() == 2,
+          "A derived Blob input from the same frame permits both archives and preserves frame identity.");
+    const auto& centers = output_frame.image;
     check(marked(centers, 29, 12) && take(centers.row(14))[66*3] == std::byte{255} && !marked(centers, 25, 8),
           "Single-item OK and NG colors are independent of the overall NG judgement.");
     const auto& files = f.provider->archive->files;
@@ -684,7 +886,7 @@ void analysis_blob_layers()
 
     const auto crop_frame = key<CoordinateSystemId>("crop");
     const auto cropped = take(f.original.image.crop({10, 4, 100, 24}, crop_frame));
-    f.values.front().value = take(DataValue::image(ImageFrame{cropped}));
+    f.values.front().value = take(DataValue::image(ImageFrame{cropped, f.original.frame}));
     auto solution = f.configuration();
     auto crop_definition = solution.coordinates.front();
     crop_definition.id = crop_frame;
@@ -774,6 +976,33 @@ void region_and_mask()
     const auto mask_row = take(value(combined, "image").as_image()->image.row(12));
     check(mask_row[18 * 3 + 1] == std::byte{89} && mask_row[17 * 3 + 1] == std::byte{},
           "An unstyled mask blends exactly 35 percent and leaves the adjacent pixel unchanged.");
+}
+
+void cropped_mask_archive()
+{
+    Fixture f;
+    f.storage("OK");
+    const auto crop = key<CoordinateSystemId>("crop");
+    const auto base = take(f.original.image.crop({10, 4, 100, 24}, crop));
+    f.values.front().value = take(DataValue::image(ImageFrame{base}));
+    std::vector<std::byte> bytes(100 * 24);
+    bytes[12 * 100 + 18] = std::byte{255};
+    const auto mask = [&](const ImageHandle& view) {
+        const auto pixels = take(view.copy_with_pixels({100, 24, 100, {PixelDepth::UInt8, ChannelOrder::Mono}}, bytes));
+        return take(DataValue::raster_mask({pixels, {crop, 100, 24, {}, MaskSampling::None}, {}}));
+    };
+    f.bind("masks", "selection", mask(base), true);
+    auto solution = f.configuration();
+    auto coordinates = solution.coordinates.front();
+    coordinates.id = crop;
+    solution.coordinates.push_back(coordinates);
+    const auto image = value(f.execute({}, &solution), "image").as_image()->image;
+    check(marked(image, 18, 12) && !marked(image, 17, 12) && f.provider->archive->files.size() == 2,
+          "An aligned mask shares the crop's pixel origin and marks the expected pixel.");
+
+    f.values.back().value = mask(take(f.original.image.crop({11, 4, 100, 24}, crop)));
+    f.expect_archive_failure(ErrorCode::CoordinateMismatch,
+        "A mask from a sibling crop shifted one column cannot be archived on the same named grid.", &solution);
 }
 
 void jpeg_and_naming()
@@ -885,9 +1114,14 @@ int main(int argc, char** argv)
         }
         render_and_publish();
         line_styles_and_placement();
+        independent_circle_archive();
+        traced_circle_archive();
+        cropped_circle_archive();
+        untraced_circle_archive();
         selectable_blob_items();
         font_scale_and_position();
         region_and_mask();
+        cropped_mask_archive();
         jpeg_and_naming();
         storage_modes();
         source_style_roundtrip();

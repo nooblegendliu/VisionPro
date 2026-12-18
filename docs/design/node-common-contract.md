@@ -12,9 +12,33 @@ GUI 和 CLI 使用 `make_production_tool_registry()` 装配正式节点。Group 
 
 `Transform2D` 将 `from/from_unit` 的点映射到 `to/to_unit`，齐次矩阵按行存储，左乘列向量。先旋转再平移对应 `T × R × p`。例如矩阵 `[0,-1,10; 1,0,20; 0,0,1]` 将源点 (2,3) 映射到目标点 (7,22)。变换链要逐段核对坐标系、单位和有效域。需要反向映射时使用显式求逆接口；有标定资源或受限有效域的逆变换需要专门的后端策略。[变换实现](../../source/core/geometry.cpp)
 
+<a id="image-geometry"></a>
+## 图像来源与对齐
+
+对保持像素位置的单输入处理节点，在 `ToolDescriptor::image_geometry` 声明参考输入和对齐输出。端口名由节点定义。下面用 [`descriptor_fields::key`](../../source/tools/vision/descriptor_fields.hpp) 声明输入为 `pixels`、输出为 `negative` 的节点。
+
+```cpp
+tool.image_geometry = ImageGeometry{key<InputId>("pixels"), {key<OutputId>("negative")}};
+```
+
+- 输入作为参考时，节点的空间检测结果也以该输入为基准。图像源以主图的 `OutputId` 为参考，附加灰度图与主图对齐。分时频闪各通道独立处理。
+- `aligned_outputs` 只列出可直接叠加的 Image 和 RasterMask。配置特化时同步移除停用端口。若可用固定 ROI 重建有效区域，用 `RegionProjection` 声明区域参数及对应输出。参考[分割节点](../../source/tools/vision/segmentation_fields.hpp)。
+- 用 `copy_with_pixels()` 或 [`copy_from_cv_mat(matrix, format, prototype)`](../../source/tools/vision/opencv_image.cpp) 发布同位置派生图。后者保留基础图像的坐标、来源、帧标识、采集时间和设备信息。裁剪、旋转、缩放或多图合成不得按原图直接对齐，即使输出尺寸凑巧相同。
+- 注册时检查端口和类型。成功发布时逐个检查实际产出的对齐图像、掩膜与参考图的来源和像素网格，保留参考图已有的帧标识。需要重采样的掩膜不能声明直接对齐。条件缺失的派生端口无需提供像素。
+
+工作台使用本次调用的参考图检查空间图层，草稿预览沿有效描述符和单一绑定追溯到同一本地图像源。图像拼接、来源不明、依赖实测特征或动态参数的情况需使用匹配的运行结果。[跨节点回归](../../tests/ui/visual_tests.cpp)使用仅在测试中注册的反色节点验证独立端口名称和多级派生。
+
+带有 `Image` 输入、参数或输出的工具若要发布可归档或可继承的空间结果，须声明 `image_geometry`。可选值、列表和记录中的图像也计入。成功发布时，从本次调用的参考输入或主输出提取根来源、可选的 `FrameId` 和像素网格。该信息随运行值、列表元素、记录字段及继承区域传递，不保留参考图的像素，也不写入方案。漏声明或声明的参考图未产出时，结果保留来源无法核实的状态。单输入的预览回退和用户手选均不能代替参考图声明。
+
+输出图像渲染时逐项检查来源。来源无法核实、根来源不同、双方帧标识已知且不同时，渲染返回 `ResultIdentityMismatch`。引用局部坐标的标注须与底图的尺寸、局部坐标系、根坐标系和根图偏移一致。同名裁剪窗口错位时返回 `CoordinateMismatch`。两类错误均在本次原图和渲染图提交写入前报告。仅保存原图且不发布渲染图时无需图形检查。无图像端口的静态标记和独立辅助线仍按坐标和单位校验。
+
+同帧根坐标的几何结果可按底图裁剪偏移平移。直接叠加同源 `RasterMask` 时，实际掩膜与底图还须具有相同尺寸、局部坐标系、根坐标系和根图偏移。错位返回 `CoordinateMismatch`，掩膜仍可单独查看。独立静态掩膜按声明的映射校验。显式变换须指定采样规则，只适用于支持重采样的处理路径。
+
 ## ROI、掩膜与几何结果
 
 ROI 可继承本轮的目标框或有效区域。前者随目标移动和转动，后者继承上游的搜索范围。无目标或索引越界时，消费方按必需区域的绑定规则处理。图像交互见[工作台](workbench.md)。
+
+图像节点继承 ROI 时须以输入端口声明消费方的参考图。运行层在调用算法前按绑定位置检查继承来源，预览使用相同规则。无显式变换时，参考图须同源、已知帧号一致且像素网格相同。继承引用上的显式变换可映射不同网格，不能跨来源或跨已知帧。该规则也适用于支持继承排除项的工具。纯几何工具仍按运行身份和坐标契约解析区域。
 
 `RegionDefinition` 保存主区域、屏蔽区、边界和空区域策略。运行时按本次调用解析继承来源，`evaluate_roi` 使用冻结的区域值、变换及资源租约，求出成员掩膜及可发布的有效区域。形状上已有的变换、继承引用上的修正和当前放置变换按由内到外的顺序各作用一次。下游直接继承已发布的有效区域时，保留其中的形状和变换；显示也只使用所选调用的有效区域。ROI 的当前算法后端接受无标定、无有效域限制的相似或仿射修正。[区域声明](../../include/visionpro/core/geometry.hpp) · [区域求值](../../source/tools/vision/roi.cpp)
 
@@ -47,12 +71,48 @@ ROI 可继承本轮的目标框或有效区域。前者随目标移动和转动�
 auto cutoff = subscribable_parameter("cutoff", DataType::integer());
 cutoff.display_name = "阈值";
 cutoff.required = false;
+cutoff.role = ParameterRole::Algorithm;
 cutoff.default_value = ConfigValue::integer(128);
 cutoff.constraints.integer_range = IntegerRange{0, 255};
 tool.parameters.push_back(std::move(cutoff));
 ```
 
-示例使用 [descriptor_fields](../../source/tools/vision/descriptor_fields.hpp) 的帮助函数。需要专门的页面顺序、折叠分组或复合表格时，在 [模块配置注册表](../../source/ui/module_config.cpp) 添加工具类型与版本对应的声明。图层默认值和文字模板由 [显示定义](../../source/ui/module_display.cpp) 提供。新增配置应覆盖默认值、切换后恢复、订阅、撤销、重开以及无 GUI 执行。
+示例使用 [descriptor_fields](../../source/tools/vision/descriptor_fields.hpp) 的帮助函数。单项恢复按当前模式的必填规则和默认值移除绑定。批量恢复只处理有默认值的非必填 `Algorithm` 参数。当前有效的字段以特化后的声明为准，隐藏的算法选项按完整描述符处理。`Region`、`Judgement` 和未分类的 `Unspecified` 保留原绑定。
+
+恢复模式参数时，编辑器重新计算恢复后的有效字段，保留届时必填或不再属于批量恢复范围的绑定。若新启用的必填参数没有来源，整次修改不生效。订阅解除前仍需确认，一次批量恢复可整体撤销。
+
+在 [模块配置注册表](../../source/ui/module_config.cpp) 按工具类型和配置版本声明专用页面与字段编辑规则。属性窗口和综合配置共享同一查询入口。例如二值化的 `gaussian_kernel` 需要奇数，其他工具的同名字段仍按各自声明编辑。运行时由工具校验实际订阅值。
+
+未配置专用页面时，公共编辑器从特化后的描述符建立表单。图像输入、普通输入、资源和区域放在基本参数页，`Judgement` 字段归入判定规则，其他字段归入运行参数。隐藏字段仍遵守完整描述符的重置规则。
+
+有普通 `Image` 或 `Optional<Image>` 输入时，属性窗口自动启用预览。声明为 `region_inputs.mask_image` 的辅助图像仍在 ROI 设置中编辑，不参与单路图像推断。图像或栅格掩膜输出也可启用预览，包括一层 `Optional` 包装。输入格式提示使用 `image_formats`。工具箱按完整描述符识别此类工具，未指定分类时归入「图像处理」。专用分类、名称和图标由 [工具箱目录](../../source/ui/toolbox_catalog.cpp) 提供。
+
+属性窗口、流程设置和综合配置的参数预览按所选调用读取图像。图像源优先显示声明的主输出，普通处理节点优先显示本节点已发布的图像，带检测图层的节点可直接显示参考输入及图层。没有图像输出时，按 `image_geometry.reference` 选择参考输入。未声明参考图时，唯一图像输入可直接查看，多路输入须手选。绑定顺序和上游节点的输出顺序均不决定参考图。
+
+输入选择使用消费节点及 `InputId`，图像输出使用生产节点及 `OutputId`。即使两路输入来自同一上游端口，也可分别选择。切换轮次后，预览沿当次调用的绑定记录重新读图。按有效端口声明判断单路或多路，按本次调用的实际值过滤候选。`Some(image)` 与通过 `WrapOptional` 绑定的图像都可查看。`None` 没有可显示的像素，不会导致另一路自动成为参考图。
+
+可选值只在[读取预览像素](../../source/ui/preview_image.hpp)时解包一层。绑定、选择器及几何契约保持原类型。`image_geometry.reference` 仍须声明直接 `Image` 端口。手选或推断出的输入只用于查看，叠加和区域继承仍须验证来源、帧和像素网格。详细实现见[运行图像](../../source/ui/run_image.cpp)。
+
+声明 `image_geometry` 后，通用配置窗口提供「结果显示」页。用 `descriptor_fields::output("fit", DataType::circle2d(), pixels)` 声明像素圆，编辑器即可在参考图上绘制圆，在历史摘要中显示圆心和半径。仅发布几何值时不需要额外生成一幅带标记的图像。
+
+| `OutputDescriptor::display_items` | 直接输出类型 | 自动声明条件 |
+| --- | --- | --- |
+| `points`、`lines`、`circles` | 分别为 `Point2D`、`Line2D`、`Circle2D` | 端口单位为 `Pixel` |
+| `regions`、`masks` | 分别为 `Region2D`、`RasterMask` | 端口单位为 `Pixel` 或未指定 |
+| `text` | `String` | 由工具显式声明 |
+
+注册时检查已知显示项与输出类型。手动声明的空间显示项允许端口单位未指定，绘制时仍要求实际值使用可对齐的像素坐标。掩膜像素须保留参考图的来源，声明为对齐输出后还会在发布时校验。只有实际的字符串文字图层可以跳过底图对齐检查。Blob 逐体结果保留专用图层与选择交互。未知扩展 ID 可以保留，通用绘制器不会猜测它的含义。
+
+复用分割区域时，在完整描述符声明 `ToolDescriptor::region_inputs`，并在 `specialize` 中同步更新有效的区域参数、掩膜图像、屏蔽区、变换和掩膜资源槽。
+
+- 将主区域标为 `ParameterRole::Region`。新建节点时，框架按初始模式检查尚未绑定的必填像素区域。没有默认值或自定义校验器时，才尝试以 `Exact` 常量绑定全图。若限定了坐标系，方案须已有对应的像素图像坐标系。候选值须同时通过区域能力校验（包括全图形状与默认边界策略 `Reject`）和 `validate_parameter_value`。例如 `allowed_values` 只允许指定矩形时，保留待配置状态，用户可手动选择合法区域。已有绑定和声明的默认值保持不变。
+- 特化后保留 `mask_image` 表示掩膜替代主区域。局部屏蔽以全图为底，区域参数须接受 `Optional<Region2D>` 类型的单个 `Constant` 来源和 `Exact` 转换，不能要求非空的缺失原因列表。若声明了区域能力，须支持 `FullImage`。无特化回调的工具在注册时检查，具有多种模式的工具按当前生效的描述符[校验投影条件](../../include/visionpro/core/region_inputs.hpp)。不兼容时报告 `InvalidDescriptor`，指出工具、区域参数和掩膜端口。
+- 局部校验、方案校验与执行快照在[副本](../../source/workflow/image_roi.cpp)上保留屏蔽区及其资源，停用原主区域依赖。保存仍使用原始绑定，切回几何模式后重新校验。`RegionProjection` 单独描述可由配置重建的区域输出。
+- 图像模式的区域参数未绑定时使用当前模式的默认值。显式 `None` 保留在执行快照中，覆盖默认局部屏蔽，仍受 `allow_bound_none` 约束。必填的 `Optional<Region2D>` 必须提供绑定。空来源列表不能表示 `None`。
+- 草稿预览按当前模式读取屏蔽区和放置变换的默认值。显式空字符串或允许的 `None` 可分别清除默认屏蔽或变换。已订阅但没有本轮值时，预览返回 `InputUnavailable`。
+- 主区域、本地屏蔽区与外部屏蔽共用 `mask_resource`。预览和执行按该字段声明的槽标识查找掩膜。内置分割工具使用 `mask`，其他工具可声明不同的槽名。用 `RegionInputs::shield_resources` 从常量屏蔽文本提取文件引用。各处必须指向同一资源且版本兼容。动态订阅或暂时无法解析的来源保留已有绑定，执行时按本轮屏蔽内容使用文件。确认没有使用者时解除绑定。
+
+图层默认值和文字模板由 [显示定义](../../source/ui/module_display.cpp) 提供。新增配置应覆盖默认值、切换后恢复、订阅、撤销、重开以及无 GUI 执行。
 
 ## 节点开发检查
 

@@ -75,14 +75,21 @@ struct FieldSchema { FieldId id; DataType type; };
 enum class ValueDomain { Config, Data };
 template <ValueDomain Domain> struct BasicFieldValue;
 
+namespace detail {
+template<ValueDomain> struct ValueContext {};
+template<> struct ValueContext<ValueDomain::Data> {
+    std::shared_ptr<const ImageProvenance> provenance;
+};
+} // namespace detail
+
 // There is no null/invalid sentinel. None is an explicitly typed Optional value.
 template <ValueDomain Domain>
-class BasicValue final {
+class BasicValue final : private detail::ValueContext<Domain> {
 public:
     BasicValue(const BasicValue&) noexcept = default;
     BasicValue& operator=(const BasicValue&) noexcept = default;
-    BasicValue(BasicValue&& other) noexcept : node_(other.node_) {}
-    BasicValue& operator=(BasicValue&& other) noexcept { node_ = other.node_; return *this; }
+    BasicValue(BasicValue&& other) noexcept : BasicValue(other) {}
+    BasicValue& operator=(BasicValue&& other) noexcept { return *this = other; }
 
     [[nodiscard]] static BasicValue boolean(bool value);
     [[nodiscard]] static BasicValue integer(std::int64_t value);
@@ -126,6 +133,17 @@ public:
     [[nodiscard]] const BasicValue* field(const FieldId& id) const noexcept;
     [[nodiscard]] std::optional<BasicValue> select_field(const FieldId& id) const;
     [[nodiscard]] const BasicValue* optional_value() const noexcept;
+    // Runtime context follows a value through bindings, groups and collections.
+    // It is independent of value equality and never part of a ConfigValue.
+    [[nodiscard]] const std::shared_ptr<const ImageProvenance>& image_provenance() const noexcept
+        requires (Domain == ValueDomain::Data) { return this->provenance; }
+    [[nodiscard]] BasicValue with_image_provenance(std::shared_ptr<const ImageProvenance> source) const noexcept
+        requires (Domain == ValueDomain::Data)
+    {
+        auto copy = *this;
+        copy.provenance = std::move(source);
+        return copy;
+    }
     [[nodiscard]] bool operator==(const BasicValue& other) const;
 
 private:

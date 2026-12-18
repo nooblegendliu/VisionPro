@@ -39,9 +39,10 @@ QString category_style()
     return QStringLiteral(
         "QToolButton { padding: 0; color: %1; background: transparent; border: 2px solid transparent; }"
         "QToolButton:hover { background: %2; }"
-        "QToolButton:checked { background: %2; border-left-color: %3; }"
+        "QToolButton:checked { background: %4; color: %5; border-left-color: %3; }"
         "QToolButton:focus { border: 2px solid %3; }")
-        .arg(colors.text.name(), colors.button.name(), colors.accent.name());
+        .arg(colors.text.name(), colors.button.name(), colors.selection.name(),
+            colors.highlight.name(), colors.highlightedText.name());
 }
 
 class ToolTile final : public QToolButton {
@@ -75,7 +76,7 @@ protected:
         painter.drawComplexControl(QStyle::CC_ToolButton, option);
         if (isChecked()) {
             painter.setRenderHint(QPainter::Antialiasing);
-            painter.setPen(Qt::NoPen);
+            painter.setPen(QPen(option.palette.accent(), hasFocus() ? 2 : 1));
             painter.setBrush(option.palette.highlight());
             painter.drawRoundedRect(rect().adjusted(2, 2, -2, -2), workspace_size::radius, workspace_size::radius);
         }
@@ -253,15 +254,15 @@ WorkspaceToolbox::WorkspaceToolbox(const core::ToolRegistry& registry, QWidget* 
         ToolboxEntry entry;
     };
     std::map<ToolboxCategory, std::vector<TileSpec>> groups;
-    const auto add = [&groups](std::string_view type, const QString& original, const QString& status) {
-        auto entry = toolbox_entry(type, original);
-        groups[entry.category].push_back({QString::fromUtf8(type), original, status, std::move(entry)});
-    };
     for (const auto& tool : registry.descriptors()) {
-        add(tool.id.text(), QString::fromStdString(tool.display_name), tr("正式节点"));
+        auto entry = toolbox_entry(tool);
+        groups[entry.category].push_back({QString::fromUtf8(tool.id.text()), QString::fromStdString(tool.display_name),
+            tr("正式节点"), std::move(entry)});
     }
-    add("@group", {}, tr("结构节点"));
-    add("@loop", {}, tr("结构节点"));
+    for (const auto* type : {"@group", "@loop"}) {
+        auto entry = toolbox_entry(type, {});
+        groups[entry.category].push_back({QString::fromUtf8(type), {}, tr("结构节点"), std::move(entry)});
+    }
     const auto header_style = category_style();
     for (const auto& [category, tiles] : groups) {
         const auto title = toolbox_category_name(category);
@@ -304,7 +305,7 @@ WorkspaceToolbox::WorkspaceToolbox(const core::ToolRegistry& registry, QWidget* 
             tile->installEventFilter(this);
             tile->setText(entry.name);
             tile->setAccessibleName(entry.name);
-            tile->setAccessibleDescription(status);
+            tile->setAccessibleDescription(status + tr("。双击或 Enter 添加，拖动定位。"));
             tile->setIcon(entry.icon);
             tile->setProperty("toolType", id);
             QStringList tip{entry.name, status};
@@ -321,6 +322,10 @@ WorkspaceToolbox::WorkspaceToolbox(const core::ToolRegistry& registry, QWidget* 
     empty_ = new QLabel(tr("没有匹配的节点"), content);
     list->addWidget(empty_);
     list->addStretch();
+    auto* hint = new QLabel(tr("双击或 Enter 添加，拖动定位"), drawer_);
+    hint->setWordWrap(true);
+    hint->setFont(workspace_font(WorkspaceText::Secondary));
+    drawer_layout->addWidget(hint);
     connect(search_, &QLineEdit::textChanged, this, &WorkspaceToolbox::filter);
     connect(search_button_, &QToolButton::clicked, this, [this] {
         browsing_all_ = !browsing_all_;
@@ -339,12 +344,12 @@ WorkspaceToolbox::WorkspaceToolbox(const core::ToolRegistry& registry, QWidget* 
         for (const auto& section : sections_) {
             section.header->setStyleSheet(style);
             section.header->setIcon(workspace_category_icon(section.category));
+            for (auto* tile : section.tiles) {
+                const auto type = tile->property("toolType").toString().toStdString();
+                tile->setIcon(toolbox_entry(type, tile->text(), section.category).icon);
+            }
         }
         search_button_->setIcon(workspace_icon(WorkspaceIcon::Search));
-        for (auto* tile : selection_->buttons()) {
-            const auto type = tile->property("toolType").toString().toStdString();
-            tile->setIcon(toolbox_entry(type, tile->text()).icon);
-        }
     });
 }
 

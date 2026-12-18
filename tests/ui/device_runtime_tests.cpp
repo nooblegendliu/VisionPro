@@ -4,7 +4,9 @@
 #include "controller_editor.hpp"
 #include "editor_window.hpp"
 #include "run_controller.hpp"
+#include "workspace_results.hpp"
 #include "run_summary.hpp"
+#include "send_data.hpp"
 #include "production_tool_catalog.hpp"
 #include "empty_solution.hpp"
 #include "editor_inspector.hpp"
@@ -454,6 +456,8 @@ private slots:
     void configures_and_acquires_saved_camera();
     void configures_and_arms_saved_camera();
     void displays_background_plc_polling_without_extra_reads();
+    void keeps_plc_receipt_with_original_address();
+    void tracks_queue_message_across_eviction();
     void reopens_controller_console_with_io4_high();
     void starts_and_stops_plc_event_replies_from_management();
     void sends_load_notice_only_for_installed_documents();
@@ -566,16 +570,29 @@ void DeviceRuntimeTests::configures_and_acquires_saved_camera()
             QVERIFY(output(named(report->at("nodes"), "id", node_id.to_string()), "serial") == "SIM-001");
         }
         QVERIFY(scene(window).reveal_node(node_id));
-        window.findChild<QTabBar*>("workspaceOutputTabs")->setCurrentIndex(2);
+        window.findChild<QTabBar*>("workspaceOutputTabs")->setCurrentIndex(1);
         auto* results = window.findChild<QTreeWidget*>("moduleOutputTree");
         const auto rows = [&](const QString& name) { return results->findItems(name, Qt::MatchExactly | Qt::MatchRecursive); };
         QTRY_COMPARE(rows(QStringLiteral("帧号")).size(), 1);
         auto* frame_row = rows(QStringLiteral("帧号")).front();
         QCOMPARE(frame_row->data(0, Qt::UserRole).toString(), QStringLiteral("camera_frame_number"));
-        QCOMPARE(frame_row->text(2), QStringLiteral("1"));
-        QCOMPARE(rows(QStringLiteral("丢包数")).front()->text(2), QStringLiteral("设备未提供"));
-        QCOMPARE(rows(QStringLiteral("相机获取失败次数")).front()->text(2), QStringLiteral("0"));
+        QCOMPARE(frame_row->text(1), QStringLiteral("1"));
+        QCOMPARE(rows(QStringLiteral("丢包数")).front()->text(1), QStringLiteral("设备未提供"));
+        QCOMPARE(rows(QStringLiteral("相机获取失败次数")).front()->text(1), QStringLiteral("0"));
         QVERIFY(rows(QStringLiteral("设备原始帧号")).empty());
+        auto* workspace = window.findChild<WorkspaceResults*>();
+        QVERIFY(workspace);
+        workspace->set_resource(window.findChild<RunController*>(), resource);
+        auto* result_tabs = window.findChild<QTabBar*>("workspaceResultTabs");
+        QTRY_COMPARE(result_tabs->tabText(0), QStringLiteral("常用参数"));
+        QCOMPARE(window.findChild<QTabBar*>("workspaceOutputTabs")->tabText(0),QStringLiteral("全局图像"));
+        auto* camera = window.findChild<QTreeWidget*>("resourceResultTable");
+        QTRY_VERIFY(camera->topLevelItemCount() >= 3);
+        QCOMPARE(camera->topLevelItem(0)->text(1), QStringLiteral("1000"));
+        auto* frames = window.findChild<QTreeWidget*>("resourceHistoryTable");
+        QCOMPARE(frames->topLevelItemCount(), 1);
+        QCOMPARE(frames->topLevelItem(0)->text(1), QStringLiteral("1"));
+        workspace->set_resource(nullptr);
         auto* run_dock = window.findChild<QDockWidget*>("runDock");
         run_dock->show();
         const auto* details = window.findChild<QPlainTextEdit*>("runDetails");
@@ -614,20 +631,24 @@ void DeviceRuntimeTests::configures_and_acquires_saved_camera()
         auto* shot=device_dialog->findChild<QPushButton*>("cameraTestShot");
         auto* view=device_dialog->findChild<QLabel*>("cameraPreviewImage");
         auto* note=device_dialog->findChild<QLabel*>("cameraPreviewStatus");
-        QVERIFY(shot && view && note);
+        auto* origin=device_dialog->findChild<QLabel*>("cameraFrameOrigin");
+        QVERIFY(shot && view && note && origin);
         for (auto* book : device_dialog->findChildren<QTabWidget*>()) {
             for (int i=0;i<book->count();++i) { if (book->tabText(i)==QStringLiteral("试拍与画面")) { book->setCurrentIndex(i); } }
         }
         QTRY_VERIFY(shot->isVisible() && shot->isEnabled()); shot->click();
-        QTRY_VERIFY(!view->pixmap().isNull() && note->text().contains(QStringLiteral("采集时间")));
+        QTRY_VERIFY(!view->pixmap().isNull() && origin->text().contains(QStringLiteral("采集时间")));
+        const auto captured_origin = origin->text();
         const auto captured_status=note->text();
         QVERIFY(captured_status.contains(QStringLiteral("本次取流 1 张")));
         auto* zoom=device_dialog->findChild<QComboBox*>("cameraPreviewZoom");
         QVERIFY(zoom); zoom->setCurrentIndex(1);
         QCOMPARE(view->pixmap().size(),QSize(2,2));
+        QCOMPARE(origin->text(), captured_origin);
         QCOMPARE(note->text(),captured_status);
         zoom->setCurrentIndex(0);
         QVERIFY(view->pixmap().height()>180);
+        QCOMPARE(origin->text(), captured_origin);
         QCOMPARE(note->text(),captured_status);
         auto* preview=device_dialog->findChild<QPushButton*>("cameraStartPreview");
         auto* stop=device_dialog->findChild<QPushButton*>("cameraStopPreview");
@@ -636,8 +657,16 @@ void DeviceRuntimeTests::configures_and_acquires_saved_camera()
         QTRY_VERIFY(camera_list->currentItem()->text(2).startsWith(QStringLiteral("已连接")));
         const auto simulated=simulated_camera();
         auto recover=qScopeGuard([&]{simulated->set_connected(true);});
+        simulated->fail_next(1002); // One timeout while the connection remains valid.
+        QVERIFY(QTest::qWaitFor([&] { return origin->text().startsWith(QStringLiteral("上一帧")); }));
+        QVERIFY(!view->pixmap().isNull() && origin->text().contains(QStringLiteral("采集时间")) &&
+            note->text().contains(QStringLiteral("超时")));
+        const auto held = origin->text();
+        QTRY_VERIFY(!origin->text().isEmpty() && !origin->text().startsWith(QStringLiteral("上一帧")) &&
+            !held.endsWith(origin->text()) && !view->pixmap().isNull());
         simulated->set_connected(false);
         QTRY_VERIFY(view->pixmap().isNull() && !stop->isEnabled());
+        QVERIFY(origin->text().isEmpty());
         QTRY_VERIFY(camera_list->currentItem()->text(2).startsWith(QStringLiteral("正在重连")) ||
             camera_list->currentItem()->text(2).startsWith(QStringLiteral("未连接")));
         simulated->set_connected(true);
@@ -890,6 +919,160 @@ void DeviceRuntimeTests::displays_background_plc_polling_without_extra_reads()
         QVERIFY(peer.counts() == json::array({1,2}));
     } catch (const std::exception& e) { QFAIL(e.what()); }
 #endif
+}
+
+void DeviceRuntimeTests::keeps_plc_receipt_with_original_address()
+{
+#ifndef VISIONPRO_TEST_PYTHON
+    QSKIP("This loopback acceptance test needs Python 3.");
+#else
+    try {
+        LoopbackPeer peer(true, false, false);
+        auto draft = plc_fixture();
+        const std::vector<PlcAddressItem> addresses{
+            {take(IdFactory::generate<PlcAddressId>()), "入口", PlcFunction::ReadHolding, 16},
+            {take(IdFactory::generate<PlcAddressId>()), "出口", PlcFunction::ReadHolding, 17}};
+        std::get<DeviceResource>(draft.resources.back().location).configuration = take(communication_config(
+            "127.0.0.1", peer.port, 7, CommunicationSettings{false, false}, addresses));
+        QTemporaryDir scratch;
+        QVERIFY(scratch.isValid());
+        const auto package = fs::path(scratch.path().toStdU16String());
+        take(write_new_solution(package, draft));
+        EditorWindow window(draft, take(app::make_production_tool_registry()));
+        window.show();
+        window.open_document(package);
+        wait_for_file(window);
+        action(window, "communicationManagement").trigger();
+        auto* panel = window.findChild<QDialog*>("communicationManagementDialog");
+        QVERIFY(panel);
+        auto* open = panel->findChild<QPushButton*>("openCommunicationDebug");
+        auto* connect = panel->findChild<QPushButton*>("connectSolutionDevice");
+        auto* feedback = panel->findChild<QLabel*>("deviceCommandFeedback");
+        QVERIFY(open && connect && feedback);
+        QTRY_VERIFY(connect->isEnabled());
+        connect->click();
+        QTRY_VERIFY(open->isEnabled() && feedback->text().contains(QStringLiteral("已受理")));
+        open->click();
+        QTRY_VERIFY(panel->findChild<QComboBox*>("debugPlcAddress"));
+        auto* address = panel->findChild<QComboBox*>("debugPlcAddress");
+        auto* result = panel->findChild<QLabel*>("debugCommandResult");
+        auto* execute = panel->findChild<QPushButton*>("debugExecute");
+        QVERIFY(result && execute && execute->isEnabled());
+        execute->click();
+        QTRY_VERIFY(result->text().contains(QStringLiteral("本次读到")));
+        const auto receipt = result->text();
+        QVERIFY(receipt.contains("PLC") && receipt.contains(QStringLiteral("入口")) && receipt.contains(QStringLiteral("读一次")));
+        address->setCurrentIndex(1);
+        QVERIFY(result->text().startsWith(QStringLiteral("上一操作")) && result->text().contains(receipt));
+        auto* refresh = panel->findChild<QPushButton*>("refreshResources");
+        QVERIFY(refresh);
+        refresh->click();
+        QVERIFY(feedback->text().contains("PLC") && feedback->text().contains(QStringLiteral("已受理")));
+        QVERIFY(peer.counts() == json::array({1,1}));
+    } catch (const std::exception& e) { QFAIL(e.what()); }
+#endif
+}
+
+void DeviceRuntimeTests::tracks_queue_message_across_eviction()
+{
+    try {
+        namespace sd = tools::send_data;
+        auto draft = take(make_empty_solution("队列预览"));
+        const auto queue = take(IdFactory::generate<QueueId>());
+        const auto field = key<FieldId>("count");
+        const auto schema = take(DataType::record(key<SchemaId>("test.measurement"), 1, {{field, DataType::integer()}}));
+        draft.queues.push_back({queue, "检测值", schema, 2, QueueOverflowPolicy::DropOldest,
+            {EmptyQueuePolicy::Fail, 1, QueueConsumerPolicy::SingleConsumer, QueueBatchPolicy::UpToLimit}});
+        sd::Configuration config;
+        config.destination = sd::Destination::Queue;
+        config.queue_schema = schema;
+        config.rows = {{key<InputId>("data.count"), DataType::integer(), field}};
+        auto& flow = draft.workflows.front();
+        const auto input = key<InputId>("threshold");
+        flow.interface.inputs.push_back({input, "检测值", DataType::integer(), false, ConfigValue::integer(0)});
+        Node sender{take(IdFactory::generate<NodeId>()), "发送", ToolConfiguration{key<ToolTypeId>(sd::tool_id), 1, {queue}},
+            {{key<ParameterId>(sd::settings_id), {take(sd::encode(config))}},
+             {config.rows[0].id, {ScopedInputReference{flow.id, {}, input, {}}}, BindingCardinality::SingleSource,
+                ConversionKind::WrapOptional, {sd::accepted_absence(config.ignore_invalid)}}}};
+        flow.nodes = {sender};
+        flow.entries = {sender.id};
+        EditorWindow window(draft, take(app::make_production_tool_registry()));
+        window.show();
+        complete_editor_run(window, "runWorkflow", 11);
+        complete_editor_run(window, "runWorkflow", 22);
+        auto* controller = window.findChild<RunController*>();
+        auto* results = window.findChild<WorkspaceResults*>();
+        QVERIFY(controller && results);
+        results->set_resource(controller, queue);
+        results->image_tabs()->setCurrentIndex(1);
+        auto* current = window.findChild<QTreeWidget*>("resourceResultTable");
+        auto* history = window.findChild<QTreeWidget*>("resourceHistoryTable");
+        auto* summary = window.findChild<QTreeWidget*>("moduleOutputTree");
+        auto* origin = window.findChild<QLabel*>("moduleOutputOrigin");
+        QVERIFY(current && history && summary && origin);
+        const auto detail = [summary](const QString& name) {
+            const auto* item = summary->findItems(name, Qt::MatchExactly).value(0);
+            return item ? item->text(1) : QString{};
+        };
+        QTRY_COMPARE(current->topLevelItemCount(), 2);
+        QCOMPARE(history->topLevelItemCount(), 2);
+        current->setCurrentItem(current->topLevelItem(1));
+        const auto second = current->currentItem()->text(0);
+        QVERIFY(origin->isVisible() && origin->text().contains("当前待取"));
+        QCOMPARE(detail("消息序号"), second);
+        QCOMPARE(detail("count"), QStringLiteral("22"));
+        QCOMPARE(detail("队列位置"), QStringLiteral("2"));
+        const auto shared = take(controller->shared_preview());
+        QVERIFY(shared);
+        QCOMPARE(second, QString::number(take(shared->data->preview(queue)).messages.at(1).sequence));
+        for (int column = 0; column < 3; ++column) {
+            QCOMPARE(current->currentItem()->text(column), history->topLevelItem(0)->text(column));
+        }
+        results->result_tabs()->setCurrentIndex(1);
+        history->setCurrentItem(history->topLevelItem(1));
+        QCOMPARE(detail("消息序号"), QStringLiteral("1"));
+        QVERIFY(detail("消息").contains("count=11"));
+        complete_editor_run(window, "runWorkflow", 33);
+        QTRY_COMPARE(history->topLevelItemCount(), 3);
+        QCOMPARE(history->currentItem(), history->topLevelItem(2));
+        QVERIFY(origin->text().contains("历史观察"));
+        QCOMPARE(detail("消息序号"), QStringLiteral("1"));
+        QVERIFY(detail("消息").contains("count=11"));
+        results->result_tabs()->setCurrentIndex(0);
+        QCOMPARE(current->currentItem(), current->topLevelItem(0));
+        QCOMPARE(current->currentItem()->text(0), second);
+        QCOMPARE(detail("消息序号"), second);
+        QCOMPARE(detail("队列位置"), QStringLiteral("1"));
+        QCOMPARE(history->topLevelItem(1)->text(0), second);
+        current->setCurrentItem(current->topLevelItem(1));
+        QCOMPARE(detail("消息序号"), QStringLiteral("3"));
+        QCOMPARE(detail("count"), QStringLiteral("33"));
+        results->result_tabs()->setCurrentIndex(1);
+        QCOMPARE(detail("消息序号"), QStringLiteral("1"));
+        QVERIFY(detail("消息").contains("count=11"));
+        results->result_tabs()->setCurrentIndex(0);
+        QCOMPARE(detail("count"), QStringLiteral("33"));
+        const auto preview = take(shared->data->preview(queue));
+        QCOMPARE(preview.received, std::uint64_t{0});
+        QCOMPARE(preview.dropped_oldest, std::uint64_t{1});
+        current->setCurrentItem(current->topLevelItem(0));
+        complete_editor_run(window, "runWorkflow", 44);
+        QTRY_COMPARE(history->topLevelItemCount(), 4);
+        QVERIFY(current->selectedItems().isEmpty());
+        QCOMPARE(summary->topLevelItemCount(), 0);
+        QVERIFY(origin->text().contains("消息 2 已移出队列"));
+        results->result_tabs()->setCurrentIndex(1);
+        QCOMPARE(detail("消息序号"), QStringLiteral("1"));
+        results->result_tabs()->setCurrentIndex(0);
+        QVERIFY(origin->text().contains("消息 2 已移出队列"));
+        current->setCurrentItem(current->topLevelItem(0));
+        QCOMPARE(detail("count"), QStringLiteral("33"));
+        QVERIFY(!origin->text().contains("已移出"));
+        results->result_tabs()->setCurrentIndex(1);
+        results->clear_records();
+        QCOMPARE(summary->topLevelItemCount(), 0);
+        QCOMPARE(take(shared->data->preview(queue)).messages.size(), std::size_t{2});
+    } catch (const std::exception& e) { QFAIL(e.what()); }
 }
 
 void DeviceRuntimeTests::reopens_controller_console_with_io4_high()

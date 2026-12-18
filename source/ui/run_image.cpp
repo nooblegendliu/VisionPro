@@ -1,12 +1,15 @@
 #include "run_image.hpp"
 
 #include "image_panel.hpp"
+#include "module_config.hpp"
+#include "preview_image.hpp"
 #include "module_display.hpp"
 #include "image_output_settings.hpp"
 #include "image_source_fields.hpp"
 #include "toolbox_catalog.hpp"
 
 #include <visionpro/core/schema_id_factory.hpp>
+#include <visionpro/core/tool_execution.hpp>
 #include <visionpro/workflow/run_handle.hpp>
 
 #include <algorithm>
@@ -34,7 +37,10 @@ Result<DataValue> available_output(const OutputSlot* slot)
 {
     if (!slot) { return issue(ErrorCode::UnknownTarget, "The selected result has no such output."); }
     if (const auto* invalid = std::get_if<InvalidOutput>(&slot->content)) { return invalid->diagnostic; }
-    if (const auto* value = std::get_if<DataValue>(&slot->content)) { return *value; }
+    if (const auto* value = std::get_if<DataValue>(&slot->content)) {
+        if (const auto* data = preview_value(*value)) { return *data; }
+        return issue(ErrorCode::InputUnavailable, "本次调用没有该端口的输出图像");
+    }
     return issue(ErrorCode::InputUnavailable, "The selected output was not produced by this invocation.");
 }
 
@@ -230,14 +236,72 @@ Result<TracedValue> traced_input_value(const RunHandle& run, const RunProgress& 
     return issue(ErrorCode::InvalidContainment, "The recorded image scope path contains a cycle.");
 }
 
-Result<TracedImage> traced_input_image(const RunHandle& run, InvocationKey call, std::string_view port)
+const ToolDescriptor* run_descriptor(const RunHandle& run, NodeId id)
+{
+    const auto& snapshot = run.request().snapshot();
+    const auto* flow = find_workflow(snapshot.solution(), run.identity().workflow);
+    const auto* node = flow ? find_node(*flow, id) : nullptr;
+    return node ? snapshot.find_tool(*node) : nullptr;
+}
+
+const InputId* display_input(const RunHandle& run, NodeId id)
+{
+    const auto* tool = run_descriptor(run, id);
+    return tool ? preview_image_input(*tool) : nullptr;
+}
+
+// A single viewable port may be inferred. Alignment always requires the
+// descriptor's explicit reference, even when WrapOptional traced a plain Image.
+const InputId* geometry_input(const RunHandle& run, NodeId id)
+{
+    const auto* tool = run_descriptor(run, id);
+    return tool && tool->image_geometry ? std::get_if<InputId>(&tool->image_geometry->reference) : nullptr;
+}
+
+QString input_name(const ToolDescriptor& tool, const InputDescriptor& port)
+{
+    auto name = QString::fromStdString(port.display_name);
+    if (std::ranges::any_of(tool.inputs, [&](const auto& other) {
+            return other.id != port.id && is_preview_channel(other.type) && other.display_name == port.display_name;
+        })) { name += QStringLiteral(" (%1)").arg(QString::fromUtf8(port.id.text())); }
+    return name;
+}
+
+Result<ImageHandle> consumed_pixels(const RunHandle& run, const RunProgress& progress, const InvocationKey& call, InputId port)
+{
+    const auto read = traced_input_value(run, progress, call, port);
+    if (const auto* failure = std::get_if<Diagnostic>(&read)) { return *failure; }
+    if (const auto* pixels = preview_pixels(std::get<TracedValue>(read).value)) { return *pixels; }
+    return issue(ErrorCode::InputUnavailable, "本次调用没有该端口的输入图像");
+}
+
+Result<ImageHandle> consumed_pixels(const RunHandle& run, const WorkspaceImageSource& source)
 {
     const auto inspected = run.inspect();
     if (const auto* failure = std::get_if<Diagnostic>(&inspected)) { return *failure; }
-    const auto traced = traced_input_value(run, std::get<RunProgress>(inspected), call, source_key<InputId>(port));
+    return consumed_pixels(run, std::get<RunProgress>(inspected), source.result.invocation, *source.input);
+}
+
+const ToolDescriptor* graphic_tool(const RunHandle& run, NodeId id)
+{
+    const auto* config = run_tool(run, id);
+    if (is_blob_analysis(config) || is_image_threshold(config)) { return nullptr; }
+    const auto* descriptor = run_descriptor(run, id);
+    return descriptor && module_display::has_output_graphics(*descriptor) ? descriptor : nullptr;
+}
+
+Result<TracedImage> traced_input_image(const RunHandle& run, InvocationKey call)
+{
+    const auto* port = display_input(run, call.node);
+    if (!port) { return issue(ErrorCode::InputUnavailable, "The tool has no reference image input."); }
+    const auto inspected = run.inspect();
+    if (const auto* failure = std::get_if<Diagnostic>(&inspected)) { return *failure; }
+    const auto traced = traced_input_value(run, std::get<RunProgress>(inspected), call, *port);
     if (const auto* failure = std::get_if<Diagnostic>(&traced)) { return *failure; }
     const auto& value = std::get<TracedValue>(traced);
-    const auto* frame = value.value.as_image();
+    const auto* pixels = preview_value(value.value);
+    if (!pixels) { return issue(ErrorCode::InputUnavailable, "本次调用没有该端口的输入图像"); }
+    const auto* frame = pixels->as_image();
     if (!frame) { return issue(ErrorCode::TypeMismatch, "The recorded input does not select an Image."); }
     return TracedImage{frame->image, value.source};
 }
@@ -247,7 +311,7 @@ const OutputSlot* display_output(const NodeResult& result)
     const auto& outputs = result.data().outputs;
     const auto found = std::ranges::find_if(outputs, [](const OutputSlot& output) {
         const auto* value = std::get_if<DataValue>(&output.content);
-        return value && (value->as_image() || value->as_raster_mask());
+        return value && preview_pixels(*value);
     });
     return found != outputs.end() ? &*found : nullptr;
 }
@@ -308,23 +372,57 @@ Result<QImage> sample_thumbnail(const ImageHandle& image, const RasterMask* mask
     }
     return preview;
 }
-// Pixel-preserving tools may publish different buffers for the same acquisition.
-// Follow their recorded input identities to distinguish two cameras using the same frame name.
-std::optional<ImageHandle> display_image_origin(const RunHandle& run, const RunProgress& progress, InvocationKey call,
-    std::optional<ImageHandle> image = {})
+
+struct LayerPixels {
+    ImageHandle image;
+    std::optional<FrameId> frame;
+};
+
+std::optional<LayerPixels> input_pixels(const RunHandle& run, const RunProgress& progress, const InvocationKey& call, InputId port)
 {
-    std::set<InvocationKey> visited;
-    while (visited.insert(call).second) {
-        const auto* tool = run_tool(run, call.node);
-        if (!is_image_threshold(tool) && !is_blob_analysis(tool)) { break; }
-        auto traced = traced_input_value(run, progress, call, source_key<InputId>("image"));
-        const auto* value = std::get_if<TracedValue>(&traced);
-        if (!value || !value->value.as_image()) { return {}; }
-        image = value->value.as_image()->image;
-        if (!value->producer) { break; }
-        call = *value->producer;
+    const auto traced = traced_input_value(run, progress, call, port);
+    const auto* value = std::get_if<TracedValue>(&traced);
+    if (!value || !value->value.as_image()) { return {}; }
+    const auto& input = *value->value.as_image();
+    return LayerPixels{input.image, input.frame};
+}
+
+// Derived pixels retain their origin. For a feature or a region, get its
+// reference image from the selected invocation, never from a later call.
+std::optional<LayerPixels> reference_pixels(const RunHandle& run, const RunProgress& progress, const InvocationKey& call)
+{
+    const auto* tool = run_descriptor(run, call.node);
+    if (!tool || !tool->image_geometry) { return {}; }
+    const auto& reference = tool->image_geometry->reference;
+    if (const auto* port = std::get_if<InputId>(&reference)) { return input_pixels(run, progress, call, *port); }
+    const auto found = run.lookup(call);
+    const auto* record = std::get_if<std::optional<NodeResult>>(&found);
+    if (!record || !*record) { return {}; }
+    const auto* slot = (*record)->output(std::get<OutputId>(reference));
+    const auto* data = slot ? std::get_if<DataValue>(&slot->content) : nullptr;
+    if (!data || !data->as_image()) { return {}; }
+    return LayerPixels{data->as_image()->image, data->as_image()->frame};
+}
+
+Result<std::monostate> aligned_layers(const LayerPixels& base, const LayerPixels& layer)
+{
+    if (!base.image.shares_origin_with(layer.image) || (base.frame && layer.frame && base.frame != layer.frame)) {
+        return issue(ErrorCode::ResultIdentityMismatch, "底图和叠加图来自不同图像，无法确认同帧。");
     }
-    return image;
+    if (!base.image.same_geometry_as(layer.image)) {
+        return issue(ErrorCode::CoordinateMismatch, "图像尺寸、坐标系或根图偏移不同，请使用双画面对照。");
+    }
+    return std::monostate{};
+}
+
+std::set<NodeId> reached_predecessors(const Workflow& flow, const RunProgress& progress, const InvocationKey& call)
+{
+    std::set<ControlLinkId> arrived;
+    for (const auto& link : progress.control_links) {
+        const bool same_scope = link.scope ? *link.scope == call.scope : call.scope.value() == 0;
+        if (same_scope && link.status == ControlLinkStatus::Arrived) { arrived.insert(link.link); }
+    }
+    return preceding_nodes(flow, call.node, &arrived);
 }
 
 const RunNodeProgress* display_call(const RunProgress& progress, const NodeId& node, const ExecutionScopeId& scope)
@@ -348,12 +446,7 @@ std::optional<DataValue> display_value(const RunHandle& run, const InvocationKey
         const auto inspected = run.inspect();
         const auto* progress = std::get_if<RunProgress>(&inspected);
         if (!flow || !progress) { return {}; }
-        std::set<ControlLinkId> arrived;
-        for (const auto& link : progress->control_links) {
-            const bool same_scope = link.scope ? *link.scope == selected.scope : selected.scope.value() == 0;
-            if (same_scope && link.status == ControlLinkStatus::Arrived) { arrived.insert(link.link); }
-        }
-        if (!preceding_nodes(*flow, selected.node, &arrived).contains(source.node)) { return {}; }
+        if (!reached_predecessors(*flow, *progress, selected).contains(source.node)) { return {}; }
         const auto* producer = display_call(*progress, source.node, selected.scope);
         if (!producer) { return {}; }
         call = *producer->invocation;
@@ -377,9 +470,45 @@ DisplayValueReader display_value_reader(const RunHandle& run, const InvocationKe
 
 std::optional<ImageHandle> invocation_input_image(const RunHandle& run, const InvocationKey& invocation)
 {
-    const auto traced = traced_input_image(run, invocation, "image");
+    const auto traced = traced_input_image(run, invocation);
     const auto* input = std::get_if<TracedImage>(&traced);
     return input ? std::optional{input->image} : std::nullopt;
+}
+
+std::vector<PreviewInput> preview_inputs(const ToolDescriptor& tool)
+{
+    if (const auto* reference = preview_image_input(tool)) {
+        return {{*reference, QObject::tr("实际输入")}};
+    }
+    std::vector<PreviewInput> ports;
+    for (const auto& port : tool.inputs) {
+        if (!is_preview_image_input(tool, port) && preview_kind(port.type) != TypeKind::RasterMask) { continue; }
+        ports.push_back({port.id, QObject::tr("输入 · %1").arg(input_name(tool, port))});
+    }
+    return ports;
+}
+
+std::vector<std::pair<QString, ImageHandle>> invocation_image_inputs(const RunHandle& run, const InvocationKey& invocation)
+{
+    std::vector<std::pair<QString, ImageHandle>> images;
+    if (invocation.workflow_run != run.identity().run) { return images; }
+    const auto& snapshot = run.request().snapshot();
+    const auto* flow = find_workflow(snapshot.solution(), run.identity().workflow);
+    const auto* node = flow ? find_node(*flow, invocation.node) : nullptr;
+    const auto* tool = node ? snapshot.find_tool(*node) : nullptr;
+    const auto status = run.inspect();
+    const auto* progress = std::get_if<RunProgress>(&status);
+    if (!tool || !progress) { return images; }
+    // Use only consumed ports from this invocation. Predecessors in the right
+    // pane may include other images, even on the same camera or canvas branch.
+    for (const auto& port : tool->inputs) {
+        if (!is_preview_channel(port.type)) { continue; }
+        const auto read = consumed_pixels(run, *progress, invocation, port.id);
+        const auto* pixels = std::get_if<ImageHandle>(&read);
+        if (!pixels) { continue; }
+        images.emplace_back(QString::fromStdString(node->name) + "." + input_name(*tool, port), *pixels);
+    }
+    return images;
 }
 
 std::optional<DataValue> inherited_preview_output(const RunHandle& run, const InvocationKey& consumer,
@@ -408,16 +537,18 @@ std::optional<DataValue> inherited_preview_output(const RunHandle& run, const In
         }
     }
     if (!producer) { return {}; }
-    if (!source.transform) {
-        const auto source_image = display_image_origin(run, *progress, *producer);
-        if (source_image && source_image != display_image_origin(run, *progress, consumer)) { return {}; }
-    }
     const auto found = run.lookup(*producer);
     const auto* result = std::get_if<std::optional<NodeResult>>(&found);
     if (!result || !*result || (recorded && (**result).data().identity != *recorded)) { return {}; }
     const auto* slot = (**result).output(source.output);
     const auto* value = slot ? std::get_if<DataValue>(&slot->content) : nullptr;
-    return value ? std::optional{*value} : std::nullopt;
+    const auto* input = geometry_input(run, consumer.node);
+    if (!value || !input) { return {}; }
+    const auto traced = traced_input_value(run, *progress, consumer, *input);
+    const auto* target = std::get_if<TracedValue>(&traced);
+    if (!target || std::holds_alternative<Diagnostic>(validate_region_reference(
+            source, value->image_provenance().get(), target->value.as_image()))) { return {}; }
+    return *value;
 }
 
 std::vector<FixedToolInput> formatting_preview_inputs(const RunHandle& run, const InvocationKey& invocation, const Node& draft_node)
@@ -457,21 +588,31 @@ std::vector<FixedToolInput> formatting_preview_inputs(const RunHandle& run, cons
     return inputs;
 }
 
-std::vector<WorkspaceImageSource> workspace_image_sources(const RunHandle& run, const NodeResult& selected)
+namespace {
+enum class SourceList { Results, Workspace, Module };
+
+std::vector<WorkspaceImageSource> image_sources(const RunHandle& run, const NodeResult& selected, SourceList list)
 {
+    const bool include_preceding = list == SourceList::Workspace;
     std::vector<WorkspaceImageSource> sources;
     const auto& identity = selected.data().identity;
     const auto* flow = find_workflow(run.request().snapshot().solution(), run.identity().workflow);
-    if (!flow || selected.data().status != ExecutionStatus::Succeeded) { return sources; }
-    const auto append = [&](const NodeResult& record, const OutputSlot* referenced, bool upstream) {
+    if (!flow || identity.run != run.identity() || (!include_preceding && selected.data().status != ExecutionStatus::Succeeded)) { return sources; }
+    const auto* graphics = graphic_tool(run, identity.invocation.node);
+    const auto append = [&](const NodeResult& record, const OutputSlot* referenced, bool upstream, bool input = false) {
         const auto& result = record.data();
         const auto* node = find_node(*flow, result.identity.invocation.node);
         if (!node || result.status != ExecutionStatus::Succeeded) { return; }
         auto name = QString::fromStdString(node->name);
         if (upstream) { name.prepend(QStringLiteral("来源图 · ")); }
         const auto* tool = std::get_if<ToolConfiguration>(&node->configuration);
+        const auto add_reference = [&] {
+            if (const auto* port = display_input(run, node->id)) {
+                sources.push_back({result.identity, {}, name + QObject::tr(" · 实际输入"), upstream, !upstream, {}, *port});
+            }
+        };
         if (is_blob_analysis(node) && !referenced) {
-            sources.push_back({result.identity, {}, name + QObject::tr(" · 实际输入"), upstream});
+            add_reference();
             for (const auto& [id, label] : {std::pair{"binary_image", "二值图"}, {"blob_image", "Blob 图"}, {"mask_image", "区域掩膜"}}) {
                 const auto port = source_key<OutputId>(id);
                 const auto* slot = record.output(port);
@@ -481,37 +622,80 @@ std::vector<WorkspaceImageSource> workspace_image_sources(const RunHandle& run, 
             }
             return;
         }
+        if (!upstream && graphics && std::holds_alternative<InputId>(graphics->image_geometry->reference)) {
+            add_reference();
+        }
         for (const auto& slot : result.outputs) {
             if (referenced && &slot != referenced) { continue; }
             const auto* value = std::get_if<DataValue>(&slot.content);
-            if (value && (value->as_image() || value->as_raster_mask())) {
+            if (value && preview_pixels(*value)) {
                 auto channel = QString::fromUtf8(slot.id.text());
+                QString local_path;
                 if (is_image_threshold(tool)) {
                     // The image and geometry ports share the same ROI membership pixels.
                     if (!referenced && slot.id.text() == "roi_mask" && record.output(source_key<OutputId>("mask_image"))) { continue; }
                     channel = display_field(channel);
                 } else if (is_image_source(node)) {
-                    channel = display_field(channel);
+                    channel = slot.id.text() == "image" ? QObject::tr("输出图像") : display_field(channel);
+                    const auto* path = record.output(source_key<OutputId>("file_path"));
+                    const auto* path_value = path ? std::get_if<DataValue>(&path->content) : nullptr;
+                    if (path_value && path_value->as_string()) { local_path = QString::fromUtf8(*path_value->as_string()); }
                     const auto* filename = record.output(source_key<OutputId>("file_name"));
                     const auto* file_value = filename ? std::get_if<DataValue>(&filename->content) : nullptr;
                     if (source_flag(*node, "show_name", true) && file_value && file_value->as_string()) {
                         channel += QStringLiteral(" · ") + QString::fromUtf8(*file_value->as_string());
                     }
+                } else if (const auto* descriptor = run.request().snapshot().find_tool(*node)) {
+                    const auto port = std::ranges::find(descriptor->outputs, slot.id, &OutputDescriptor::id);
+                    if (port != descriptor->outputs.end()) { channel = QString::fromStdString(port->display_name); }
                 }
-                sources.push_back({result.identity, slot.id, name + QStringLiteral(" · ") + channel, upstream});
+                sources.push_back({result.identity, slot.id, name + QStringLiteral(" · ") + channel, upstream, input, local_path});
             }
         }
     };
     append(selected, nullptr, false);
     const auto* consumer = find_node(*flow, identity.invocation.node);
-    if (is_image_output(consumer)) { return sources; }
-    if (!sources.empty()) { return sources; }
+    const auto* tool = run_descriptor(run, identity.invocation.node);
+    if (tool && tool->image_geometry) {
+        if (const auto* primary = std::get_if<OutputId>(&tool->image_geometry->reference)) {
+            const auto it = std::ranges::find(sources, std::optional{*primary}, &WorkspaceImageSource::output);
+            if (it != sources.end()) { std::rotate(sources.begin(), it, std::next(it)); }
+        }
+    }
+    if (list == SourceList::Results && (is_image_output(consumer) || !sources.empty())) { return sources; }
     const auto inspected = run.inspect();
     const auto* progress = std::get_if<RunProgress>(&inspected);
     if (!progress) { return sources; }
+    // The module preview can also switch from a published result to the actual input.
+    // For a measurement without pictures, resolve the consumer's ports before considering predecessors.
+    if (tool && consumer && selected.data().status == ExecutionStatus::Succeeded
+        && (list == SourceList::Module || (!is_image_output(consumer) && (sources.empty() || !preview_image_input(*tool))))
+        && std::ranges::none_of(sources, [](const auto& source) { return source.input.has_value(); })) {
+        for (const auto& port : preview_inputs(*tool)) {
+            const auto actual = consumed_pixels(run, *progress, identity.invocation, port.port);
+            if (!std::holds_alternative<ImageHandle>(actual)) { continue; }
+            sources.push_back({identity, {}, QString::fromStdString(consumer->name) + QStringLiteral(" · ") + port.label,
+                false, true, {}, port.port});
+        }
+    }
+    if (list == SourceList::Module || (!include_preceding && (!sources.empty() || (tool && has_image_preview(*tool))))) {
+        return sources;
+    }
     const auto call = std::ranges::find(progress->nodes, std::optional{identity.invocation}, &RunNodeProgress::invocation);
     if (call == progress->nodes.end()) { return sources; }
+    const auto* reference = display_input(run, identity.invocation.node);
     for (const auto& binding : call->bindings) {
+        const auto* port = std::get_if<InputId>(&binding.target);
+        if (include_preceding && port && reference && *port == *reference && consumer) {
+            // A public, independent or projected image may have no addressable
+            // output slot. Its exact call is still a valid source in its own right.
+            const auto traced = traced_input_value(run, *progress, identity.invocation, *port);
+            const auto* input = std::get_if<TracedValue>(&traced);
+            if (input && preview_pixels(input->value) && (!input->producer || std::visit(
+                    [](const auto& ref) { return !ref.selector.empty(); }, input->source))) {
+                sources.push_back({identity, {}, QString::fromStdString(consumer->name) + QObject::tr(" · 实际输入"), false, true, {}, *port});
+            }
+        }
         for (const auto& source : binding.sources) {
             const auto* trace = std::get_if<ResultTrace>(&source.origin);
             if (source.selector_step || source.accepted_absence || !trace || trace->run != run.identity()
@@ -524,43 +708,147 @@ std::vector<WorkspaceImageSource> workspace_image_sources(const RunHandle& run, 
             const auto* slot = (*found)->output(*output);
             if (slot && std::holds_alternative<DataValue>(slot->content)) {
                 // A subscribed scalar can identify an image from the exact producing invocation.
-                append(**found, module_display::result_text(consumer) ? nullptr : slot, true);
+                append(**found, module_display::result_text(consumer) ? nullptr : slot, true,
+                    port && trace->reference.selector.empty());
             }
+        }
+    }
+    if (include_preceding && selected.data().status == ExecutionStatus::Succeeded) {
+        const auto preceding = reached_predecessors(*flow, *progress, identity.invocation);
+        for (const auto& producer : progress->nodes) {
+            if (!producer.invocation || producer.status != ExecutionStatus::Succeeded
+                || producer.invocation->scope != identity.invocation.scope || !preceding.contains(producer.node)) { continue; }
+            const auto queried = run.lookup(*producer.invocation);
+            const auto* record = std::get_if<std::optional<NodeResult>>(&queried);
+            if (!record || !*record) { continue; }
+            append(**record, nullptr, true);
         }
     }
     // A producer can supply several measured scalars to the same judgement.
     std::vector<WorkspaceImageSource> unique;
     for (auto& source : sources) {
-        if (std::ranges::none_of(unique, [&](const auto& prior) {
-                return prior.result == source.result && prior.output == source.output;
-            })) { unique.push_back(std::move(source)); }
+        const auto match = std::ranges::find_if(unique, [&](const auto& prior) {
+                return prior.result == source.result && prior.same_channel(source);
+            });
+        if (match == unique.end()) { unique.push_back(std::move(source)); }
+        else { match->subscribed_input |= source.subscribed_input; }
     }
     return unique;
 }
+} // namespace
 
-Result<QImage> workspace_thumbnail(const RunHandle& run, const WorkspaceImageSource& source, const Solution& display_config)
+std::vector<WorkspaceImageSource> workspace_image_sources(const RunHandle& run, const NodeResult& selected, bool include_preceding)
 {
+    return image_sources(run, selected, include_preceding ? SourceList::Workspace : SourceList::Results);
+}
+
+std::vector<WorkspaceImageSource> module_image_sources(const RunHandle& run, const NodeResult& selected)
+{
+    return image_sources(run, selected, SourceList::Module);
+}
+
+int preferred_image_source(const RunHandle& run, std::span<const WorkspaceImageSource> sources)
+{
+    if (sources.empty()) { return -1; }
+    const auto& first = sources.front();
+    if (first.input && !display_input(run, first.result.invocation.node)) { return -1; }
+    return 0;
+}
+
+namespace {
+Result<NodeResult> image_record(const RunHandle& run, const WorkspaceImageSource& source)
+{
+    if (source.result.run != run.identity()) {
+        return issue(ErrorCode::ResultIdentityMismatch, "图像来源与浏览轮次不一致。");
+    }
     const auto queried = run.lookup(source.result.invocation);
     if (const auto* error = std::get_if<Diagnostic>(&queried)) { return *error; }
     const auto& record = std::get<std::optional<NodeResult>>(queried);
     if (!record || record->data().identity != source.result) {
-        return issue(ErrorCode::ResultIdentityMismatch, "The image preview has no matching result.");
+        return issue(ErrorCode::ResultIdentityMismatch, "图像来源的调用或尝试不匹配。");
+    }
+    return *record;
+}
+
+Result<LayerPixels> resolve_layer(const RunHandle& run, const RunProgress& progress, const WorkspaceImageSource& source)
+{
+    const auto& invocation = source.result.invocation;
+    const auto result = image_record(run, source);
+    if (const auto* error = std::get_if<Diagnostic>(&result)) { return *error; }
+    if (!source.output) {
+        const auto* port = geometry_input(run, invocation.node);
+        const auto image = port && (!source.input || *port == *source.input)
+            ? input_pixels(run, progress, invocation, *port) : std::nullopt;
+        if (!image) { return issue(ErrorCode::InputUnavailable, "无法确定所选调用的参考图像。"); }
+        return *image;
+    }
+    const auto value = available_output(std::get<NodeResult>(result).output(*source.output));
+    if (const auto* error = std::get_if<Diagnostic>(&value)) { return *error; }
+    const auto& data = std::get<DataValue>(value);
+    if (const auto* image = data.as_image()) { return LayerPixels{image->image, image->frame}; }
+    if (const auto* mask = data.as_raster_mask()) {
+        if (mask->mapping.transform) { return issue(ErrorCode::CoordinateMismatch, "掩膜需要坐标变换，无法直接叠加。"); }
+        const auto reference = reference_pixels(run, progress, invocation);
+        if (!reference || !reference->image.shares_origin_with(mask->pixels)) {
+            return issue(ErrorCode::ResultIdentityMismatch, "无法确认掩膜的图像来源。");
+        }
+        return LayerPixels{mask->pixels, reference->frame};
+    }
+    return issue(ErrorCode::TypeMismatch, "所选图层不是图像或掩膜。");
+}
+
+} // namespace
+
+Result<ImageHandle> aligned_workspace_pixels(const RunHandle& run, const WorkspaceImageSource& base, const WorkspaceImageSource& layer)
+{
+    if (base.result.invocation.scope != layer.result.invocation.scope) {
+        return issue(ErrorCode::ResultIdentityMismatch, "不同执行作用域的图像不能直接叠加。");
+    }
+    const auto inspected = run.inspect();
+    if (const auto* failure = std::get_if<Diagnostic>(&inspected)) { return *failure; }
+    const auto& progress = std::get<RunProgress>(inspected);
+    const auto background = resolve_layer(run, progress, base);
+    if (const auto* failure = std::get_if<Diagnostic>(&background)) { return *failure; }
+    const auto foreground = resolve_layer(run, progress, layer);
+    if (const auto* failure = std::get_if<Diagnostic>(&foreground)) { return *failure; }
+    const auto& pixels = std::get<LayerPixels>(foreground);
+    const auto aligned = aligned_layers(std::get<LayerPixels>(background), pixels);
+    if (const auto* failure = std::get_if<Diagnostic>(&aligned)) { return *failure; }
+    return pixels.image;
+}
+
+Result<QImage> workspace_layer(const RunHandle& run, const WorkspaceImageSource& base, const WorkspaceImageSource& layer)
+{
+    const auto aligned = aligned_workspace_pixels(run, base, layer);
+    if (const auto* failure = std::get_if<Diagnostic>(&aligned)) { return *failure; }
+    return to_display_image(std::get<ImageHandle>(aligned));
+}
+
+Result<QImage> workspace_thumbnail(const RunHandle& run, const WorkspaceImageSource& source, const Solution& display_config)
+{
+    const auto result = image_record(run, source);
+    if (const auto* error = std::get_if<Diagnostic>(&result)) { return *error; }
+    const auto& record = std::get<NodeResult>(result);
+    if (source.input) {
+        const auto image = consumed_pixels(run, source);
+        if (const auto* error = std::get_if<Diagnostic>(&image)) { return *error; }
+        return sample_thumbnail(std::get<ImageHandle>(image), nullptr);
     }
     if (!source.output) {
-        auto traced = traced_input_image(run, source.result.invocation, "image");
+        auto traced = traced_input_image(run, source.result.invocation);
         if (const auto* error = std::get_if<Diagnostic>(&traced)) { return *error; }
         return sample_thumbnail(std::get<TracedImage>(traced).image, nullptr);
     }
-    const auto available = available_output(record->output(*source.output));
+    const auto available = available_output(record.output(*source.output));
     if (const auto* error = std::get_if<Diagnostic>(&available)) { return *error; }
     const auto& value = std::get<DataValue>(available);
     if (const auto* image = value.as_image()) {
         if (source.output->text() == "binary" && is_image_threshold(run_tool(run, source.result.invocation.node))) {
             const auto* placement = find_placement(display_config, source.result.run.workflow, source.result.invocation.node);
             const auto layer = module_display::layer(module_display::config(placement), module_display::mask);
-            auto tint = overlay_color(layer.style, "#10D3A6", record->data().status == ExecutionStatus::Succeeded);
+            auto tint = overlay_color(layer.style, "#10D3A6", record.data().status == ExecutionStatus::Succeeded);
             tint.setAlphaF(layer.style.opacity / 100.0F);
-            const auto* slot = layer.visible ? record->output(source_key<OutputId>("roi_mask")) : nullptr;
+            const auto* slot = layer.visible ? record.output(source_key<OutputId>("roi_mask")) : nullptr;
             const auto* mask = slot ? std::get_if<DataValue>(&slot->content) : nullptr;
             return sample_thumbnail(image->image, mask ? mask->as_raster_mask() : nullptr, tint.rgba());
         }
@@ -571,7 +859,7 @@ Result<QImage> workspace_thumbnail(const RunHandle& run, const WorkspaceImageSou
 }
 
 static Result<std::monostate> show_image_channel(ImagePanel& panel, const RunHandle& run, const InvocationKey& invocation,
-    const std::optional<OutputId>& output, const Solution* display_config, bool exact_port, bool background)
+    std::optional<OutputId>& output, const Solution* display_config, bool exact_port, bool background)
 {
     const auto queried = run.lookup(invocation);
     if (const auto* failure = std::get_if<Diagnostic>(&queried)) { return *failure; }
@@ -580,7 +868,7 @@ static Result<std::monostate> show_image_channel(ImagePanel& panel, const RunHan
     const auto* tool = run_tool(run, invocation.node);
     if (background) {
         if (!output) {
-            const auto input = traced_input_image(run, invocation, "image");
+            const auto input = traced_input_image(run, invocation);
             if (const auto* failure = std::get_if<Diagnostic>(&input)) { return *failure; }
             const auto& traced = std::get<TracedImage>(input);
             return panel.set_frame(traced.image, RunImageSource{run.identity().snapshot.session, run.identity().workflow, invocation.node, traced.source});
@@ -595,7 +883,7 @@ static Result<std::monostate> show_image_channel(ImagePanel& panel, const RunHan
     if (is_blob_analysis(tool) && (!exact_port || output)) {
         Result<std::monostate> shown;
         if (!output) {
-            const auto input = traced_input_image(run, invocation, "image");
+            const auto input = traced_input_image(run, invocation);
             if (const auto* failure = std::get_if<Diagnostic>(&input)) { return *failure; }
             const auto& traced = std::get<TracedImage>(input);
             shown = panel.present_image(traced.image,
@@ -617,6 +905,7 @@ static Result<std::monostate> show_image_channel(ImagePanel& panel, const RunHan
     if (!slot && !output) { return issue(ErrorCode::InputUnavailable, "The selected result has no published image or raster mask."); }
     const auto value = available_output(slot);
     if (const auto* failure = std::get_if<Diagnostic>(&value)) { return *failure; }
+    output = slot->id;
     const auto& data = std::get<DataValue>(value);
     if (data.as_image()) {
         const bool threshold = is_image_threshold(tool) && slot->id.text() == "binary";
@@ -632,63 +921,152 @@ static Result<std::monostate> show_image_channel(ImagePanel& panel, const RunHan
     return issue(ErrorCode::TypeMismatch, "The selected output is not an Image or RasterMask.");
 }
 
+QStringList append_run_graphics(ImagePanel& panel, const RunHandle& run, const RunProgress& progress,
+    const WorkspaceImageSource& background, std::span<const RunGraphic> graphics, const Solution& layout)
+{
+    QStringList unavailable;
+    const auto& snapshot = run.request().snapshot();
+    const auto* flow = find_workflow(snapshot.solution(), run.identity().workflow);
+    if (!flow || graphics.empty()) { return unavailable; }
+    const auto resolved = resolve_layer(run, progress, background);
+    const auto* base = std::get_if<LayerPixels>(&resolved);
+    std::map<InvocationKey, std::optional<LayerPixels>> source_images;
+    for (const auto& entry : graphics) {
+        const auto* producer = find_node(*flow, entry.invocation.node);
+        const auto* description = producer ? snapshot.find_tool(*producer) : nullptr;
+        const auto* group = producer ? std::get_if<GroupConfiguration>(&producer->configuration) : nullptr;
+        const auto* ports = description ? &description->outputs : group ? &group->interface.outputs : nullptr;
+        if (!ports || entry.invocation.scope != background.result.invocation.scope) { continue; }
+        const auto declared = std::ranges::find(*ports, entry.port, &OutputDescriptor::id);
+        if (declared == ports->end() || std::ranges::find(declared->display_items, entry.item) == declared->display_items.end()) { continue; }
+        const auto result = run.lookup(entry.invocation);
+        const auto* record = std::get_if<std::optional<NodeResult>>(&result);
+        if (!record || !*record || (*record)->data().status != ExecutionStatus::Succeeded) { continue; }
+        const auto* slot = (*record)->output(entry.port);
+        const auto* value = slot ? std::get_if<DataValue>(&slot->content) : nullptr;
+        const auto name = QString::fromStdString(producer->name);
+        if (!value) {
+            if (background.result.invocation != entry.invocation) { unavailable << QObject::tr("%1 本轮未产出图层").arg(name); }
+            continue;
+        }
+        if (entry.item.text() != "text" || !value->as_string()) {
+            auto [origin, inserted] = source_images.try_emplace(entry.invocation);
+            if (inserted) { origin->second = reference_pixels(run, progress, entry.invocation); }
+            if (!origin->second || !base || panel.frame() != base->image
+                || std::holds_alternative<Diagnostic>(aligned_layers(*base, *origin->second))
+                || (value->as_raster_mask() && !value->as_raster_mask()->pixels.shares_origin_with(base->image))) {
+                unavailable << QObject::tr("%1 的图形与底图来自不同图像").arg(name);
+                continue;
+            }
+        }
+        const auto overlay = panel.append_graphic(**record, entry.port, entry.item, layout, entry.style,
+            display_value_reader(run, entry.invocation));
+        if (const auto* error = std::get_if<Diagnostic>(&overlay)) {
+            unavailable << name + QStringLiteral(" · ") + QString::fromStdString(error->message);
+        }
+    }
+    unavailable.removeDuplicates();
+    return unavailable;
+}
+
+Result<std::monostate> show_image_source(ImagePanel& panel, const RunHandle& run, const WorkspaceImageSource& source,
+    const InvocationKey& consumer, const Solution* layout, bool exact_output)
+{
+    const auto& call = source.result.invocation;
+    const auto result = image_record(run, source);
+    if (const auto* error = std::get_if<Diagnostic>(&result)) { return *error; }
+    if (source.input) {
+        const auto* reference = geometry_input(run, call.node);
+        if (!reference || *reference != *source.input) {
+            // A manually selected input is view-only and grants no overlay alignment.
+            const auto pixels = consumed_pixels(run, source);
+            if (const auto* error = std::get_if<Diagnostic>(&pixels)) { return *error; }
+            return panel.set_frame(std::get<ImageHandle>(pixels));
+        }
+    }
+    return show_run_image(panel, run, call, source.output, layout, exact_output && source.output.has_value(), consumer);
+}
+
 Result<std::monostate> show_run_image(ImagePanel& panel, const RunHandle& run, const InvocationKey& invocation,
     const std::optional<OutputId>& output, const Solution* display_config, bool exact_port,
     const std::optional<InvocationKey>& display_consumer)
 {
-    auto shown = show_image_channel(panel, run, invocation, output, display_config, exact_port, display_consumer && *display_consumer != invocation);
-    if (exact_port || std::holds_alternative<Diagnostic>(shown)) { return shown; }
     const auto& consumer = display_consumer.value_or(invocation);
     const auto& snapshot = run.request().snapshot();
     const auto& layout = display_config ? *display_config : snapshot.solution();
+    const auto* graphics = exact_port ? nullptr : graphic_tool(run, consumer.node);
+    const bool reference_input = graphics && std::holds_alternative<InputId>(graphics->image_geometry->reference);
+    const bool input = !output && (display_consumer || reference_input) && !is_blob_analysis(run_tool(run, invocation.node));
+    auto displayed_output = output;
+    if (!displayed_output && !display_consumer && graphics && !reference_input) {
+        displayed_output = std::get<OutputId>(graphics->image_geometry->reference);
+    }
+    QStringList unavailable;
+    const auto show = [&]() -> Result<std::monostate> {
+        if (!exact_port && consumer != invocation && consumer.scope == invocation.scope && output
+            && is_blob_analysis(run_tool(run, consumer.node))) {
+            // The displayed background may be an earlier grey image. Only apply
+            // this Blob invocation's geometry when both paths reach one frame.
+            const auto selected = run.lookup(consumer);
+            const auto source = run.lookup(invocation);
+            const auto* record = std::get_if<std::optional<NodeResult>>(&selected);
+            const auto* original = std::get_if<std::optional<NodeResult>>(&source);
+            const auto inspected = run.inspect();
+            const auto* progress = std::get_if<RunProgress>(&inspected);
+            if (progress && record && *record && (*record)->data().status == ExecutionStatus::Succeeded && original && *original) {
+                const auto background = resolve_layer(run, *progress, {(*original)->data().identity, output, {}});
+                const auto actual = resolve_layer(run, *progress, {(*record)->data().identity, {}, {}});
+                const auto* pixels = std::get_if<LayerPixels>(&background);
+                const auto* traced = std::get_if<LayerPixels>(&actual);
+                if (pixels && traced && std::holds_alternative<std::monostate>(aligned_layers(*pixels, *traced))) {
+                    auto shown = panel.present_image(pixels->image, {run.identity().snapshot.session,
+                        run.identity().workflow, consumer.node, *output}, &**record);
+                    if (std::holds_alternative<Diagnostic>(shown)) { return shown; }
+                    return panel.set_blob_display(layout, **record, display_value_reader(run, consumer));
+                }
+                unavailable << QObject::tr("底图与 Blob 输入无法确认同帧，未绘制检测图形");
+            }
+        }
+        return show_image_channel(panel, run, invocation, displayed_output, display_config, exact_port, consumer != invocation || input);
+    };
+    auto shown = show();
+    if (exact_port || std::holds_alternative<Diagnostic>(shown)) { return shown; }
+    if (!unavailable.isEmpty()) { panel.set_overlay_notice(unavailable.front()); }
     const auto* placement = find_placement(layout, run.identity().workflow, consumer.node);
     const auto* flow = find_workflow(snapshot.solution(), run.identity().workflow);
-    if (!flow || !placement || placement->display.upstream.empty() || consumer.workflow_run != invocation.workflow_run || consumer.scope != invocation.scope) {
+    if (!flow || (!graphics && (!placement || placement->display.upstream.empty()))
+        || consumer.workflow_run != invocation.workflow_run || consumer.scope != invocation.scope) {
         return shown;
     }
     const auto inspected = run.inspect();
     const auto* progress = std::get_if<RunProgress>(&inspected);
     if (!progress) { return shown; }
-    std::set<ControlLinkId> arrived;
-    for (const auto& link : progress->control_links) {
-        const bool same_scope = link.scope ? *link.scope == consumer.scope : consumer.scope.value() == 0;
-        if (same_scope && link.status == ControlLinkStatus::Arrived) { arrived.insert(link.link); }
+    const auto selected = run.lookup(invocation);
+    const auto* record = std::get_if<std::optional<NodeResult>>(&selected);
+    if (!record || !*record) { return shown; }
+    const auto& display = module_display::config(placement);
+    std::vector<RunGraphic> layers;
+    if (graphics) {
+        for (const auto& port : graphics->outputs) {
+            for (const auto& item : port.display_items) {
+                const auto* spec = module_display::output_graphic(item);
+                if (!spec) { continue; }
+                const auto layer = module_display::layer(display, *spec);
+                if (layer.visible) { layers.push_back({consumer, port.id, item, layer.style}); }
+            }
+        }
     }
-    const auto upstream = preceding_nodes(*flow, consumer.node, &arrived);
-    const auto base_origin = display_image_origin(run, *progress, invocation, panel.frame());
-    std::map<InvocationKey, std::optional<ImageHandle>> source_images;
+    const auto upstream = display.upstream.empty() ? std::set<NodeId>{} : reached_predecessors(*flow, *progress, consumer);
     std::set<std::tuple<NodeId, OutputId, SchemaId>> drawn;
-    QStringList unavailable;
-    for (const auto& entry : placement->display.upstream) {
+    for (const auto& entry : display.upstream) {
         const auto* port = std::get_if<OutputId>(&entry.source.output);
         if (!entry.visible || !port || entry.source.workflow != flow->id || !entry.source.selector.empty()
             || !upstream.contains(entry.source.node) || !drawn.emplace(entry.source.node, *port, entry.item).second) { continue; }
-        const auto* producer = find_node(*flow, entry.source.node);
-        const auto* description = producer ? snapshot.find_tool(*producer) : nullptr;
-        const auto* group = producer ? std::get_if<GroupConfiguration>(&producer->configuration) : nullptr;
-        const auto* ports = description ? &description->outputs : group ? &group->interface.outputs : nullptr;
-        if (!ports) { continue; }
-        const auto declared = std::ranges::find(*ports, *port, &OutputDescriptor::id);
-        if (declared == ports->end() || std::ranges::find(declared->display_items, entry.item) == declared->display_items.end()) { continue; }
         const auto* call = display_call(*progress, entry.source.node, consumer.scope);
         if (!call || call->status != ExecutionStatus::Succeeded) { continue; }
-        if (entry.item.text() != "text") {
-            auto [origin, inserted] = source_images.try_emplace(*call->invocation);
-            if (inserted) { origin->second = display_image_origin(run, *progress, *call->invocation); }
-            if (origin->second && (!base_origin || *origin->second != *base_origin)) {
-                unavailable << QObject::tr("%1 的图形与底图来自不同图像").arg(QString::fromStdString(producer->name));
-                continue;
-            }
-        }
-        const auto result = run.lookup(*call->invocation);
-        const auto* value = std::get_if<std::optional<NodeResult>>(&result);
-        if (!value || !*value) { continue; }
-        const auto overlay = panel.append_graphic(**value, *port, entry.item, layout, entry.style,
-            display_value_reader(run, *call->invocation));
-        if (const auto* error = std::get_if<Diagnostic>(&overlay)) {
-            unavailable << QString::fromStdString(producer->name) + QStringLiteral(" · ") + QString::fromStdString(error->message);
-        }
+        layers.push_back({*call->invocation, *port, entry.item, entry.style});
     }
+    unavailable.append(append_run_graphics(panel, run, *progress, {(*record)->data().identity, displayed_output, {}}, layers, layout));
     unavailable.removeDuplicates();
     panel.set_overlay_notice(unavailable.join(QStringLiteral(" / ")));
     return shown;

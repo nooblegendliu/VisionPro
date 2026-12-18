@@ -1,5 +1,6 @@
 #include "formatting_editor.hpp"
 #include "formatting_text.hpp"
+#include "run_panel.hpp"
 
 #include <visionpro/core/schema_id_factory.hpp>
 #include <QCheckBox>
@@ -366,7 +367,7 @@ FormattingEditor::FormattingEditor(Configuration config, std::map<core::InputId,
     rows_->setRootIsDecorated(false);
     rows_->setAlternatingRowColors(true);
     rows_->setHeaderLabels({tr("序号"), tr("类型"), tr("规范"), tr("数据来源"), tr("下标 / 内容")});
-    for (int column = 0; column < 3; ++column) { rows_->header()->setSectionResizeMode(column, QHeaderView::ResizeToContents); }
+    for (int column = 0; column < 4; ++column) { rows_->header()->setSectionResizeMode(column, QHeaderView::ResizeToContents); }
     rules_layout->addWidget(rows_);
     auto* row_actions = new QHBoxLayout;
     button(*row_actions, tr("添加输入…"), "formatRuleAdd", [this] { edit_rule(false); });
@@ -415,7 +416,17 @@ FormattingEditor::FormattingEditor(Configuration config, std::map<core::InputId,
     preview_state_->setWordWrap(true);
     preview_text_ = new FormattingTextView(preview_box);
     preview_layout->addWidget(preview_state_);
-    preview_layout->addWidget(preview_text_);
+    auto* comparison = new QHBoxLayout;
+    sample_ = new QLabel(preview_box);
+    sample_->setObjectName("formatSampleInputs");
+    sample_->setTextFormat(Qt::PlainText);
+    sample_->setAlignment(Qt::AlignTop | Qt::AlignLeft);
+    sample_->setTextInteractionFlags(Qt::TextSelectableByKeyboard | Qt::TextSelectableByMouse);
+    sample_->setWordWrap(true);
+    sample_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    comparison->addWidget(sample_, 2);
+    comparison->addWidget(preview_text_, 3);
+    preview_layout->addLayout(comparison);
     layout->addWidget(preview_box);
     connect(groups_, &QComboBox::currentIndexChanged, this, [this] { selection_.rule.clear(); show_group(); });
     connect(rows_, &QTreeWidget::currentItemChanged, this, [this] {
@@ -560,6 +571,18 @@ void FormattingEditor::set_preview_inputs(std::vector<core::FixedToolInput> inpu
 
 void FormattingEditor::preview()
 {
+    QStringList samples;
+    for (const auto& group : config_.groups) {
+        for (const auto& rule : group.rules) {
+            const auto input = std::ranges::find(inputs_, rule.id, &core::FixedToolInput::id);
+            const auto value = rule.constant ? shared_value_text(*rule.constant)
+                : input == inputs_.end() ? tr("待输入") : shared_value_text(input->value);
+            const auto source = sources_.find(rule.id);
+            const auto name = rule.constant ? tr("常量") : source != sources_.end() ? source->second : tr("待订阅");
+            samples << tr("%1 · %2").arg(name, value);
+        }
+    }
+    sample_->setText(tr("输入样本\n%1").arg(samples.isEmpty() ? tr("暂无规则") : samples.join(u'\n')));
     const auto pending = [this](const QString& message) {
         preview_text_->set_text(std::nullopt);
         preview_state_->setText(message);

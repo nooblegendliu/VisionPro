@@ -171,15 +171,20 @@ void ImageComparison::render(int side)
     auto shown = image->present_result(*result,slot->channel.port,nullptr);
     if (const auto* error = std::get_if<Diagnostic>(&shown)) { clear(origin + " · " + QString::fromStdString(error->message)); return; }
     QStringList details{origin,slot->text,tr("调用 %1").arg(slot->call->invocation.value())};
+    std::vector<RunGraphic> layers;
     for (const auto& selected : selection.graphics) {
         const auto item = std::ranges::find(graphics_,selected,&Choice::channel);
         if (item == graphics_.end()) { details << tr("图形源在本轮不可用"); continue; }
-        const auto source = record(*item);
-        if (!source) { details << tr("%1 本轮未产出").arg(item->text); continue; }
-        auto overlay = image->append_graphic(*source, item->channel.port, *item->channel.item, run_->request().snapshot().solution(), {},
-            display_value_reader(*run_, source->data().identity.invocation));
-        if (const auto* error = std::get_if<Diagnostic>(&overlay)) { details << item->text + " · " + QString::fromStdString(error->message); }
-        else { details << item->text; }
+        if (!item->call || item->status != ExecutionStatus::Succeeded) { details << tr("%1 本轮未产出").arg(item->text); continue; }
+        layers.push_back({*item->call, item->channel.port, *item->channel.item, {}});
+        details << item->text;
+    }
+    if (!layers.empty()) {
+        const auto inspected = run_->inspect();
+        if (const auto* progress = std::get_if<RunProgress>(&inspected)) {
+            details.append(append_run_graphics(*image, *run_, *progress, {result->data().identity, slot->channel.port, {}},
+                layers, run_->request().snapshot().solution()));
+        } else { details << tr("无法确认所选图层的来源"); }
     }
     image->set_provenance(details.join(QStringLiteral(" · ")));
 }

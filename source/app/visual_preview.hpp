@@ -1,5 +1,6 @@
 #pragma once
 
+#include <visionpro/core/tool_registry.hpp>
 #include <visionpro/infrastructure/file_resources.hpp>
 #include <visionpro/workflow/model.hpp>
 
@@ -19,11 +20,10 @@ struct RoiPreview {
     std::optional<core::Diagnostic> outline_issue;
 };
 
-// Sample a draft against the given image. Known threshold ROI declarations can
-// supply inherited geometry from the same configured image chain and scope.
+// Resolve declared region projections along a shared, aligned file-image chain.
 // A detected feature requires the raw port value matched to this image and call.
 [[nodiscard]] core::Result<RoiPreview> preview_roi(const core::ImageHandle& image, const workflow::Solution& solution,
-    const core::WorkflowId& workflow, const core::NodeId& node, const core::ToolValueTarget& target,
+    const core::WorkflowId& workflow, const core::ToolRegistry& registry, const core::NodeId& node, const core::ToolValueTarget& target,
     const core::RegionDefinition& region, const std::optional<std::filesystem::path>& solution_directory,
     std::span<const infrastructure::NamedResourceRoot> roots = {}, std::optional<core::DataValue> inherited_output = {});
 

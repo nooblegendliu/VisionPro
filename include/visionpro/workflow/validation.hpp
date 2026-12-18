@@ -23,6 +23,14 @@ struct ScopeDependencies {
 // Detached, derived IDs only. This is not a schedule or proof of runtime availability.
 struct ValidationIndex { std::vector<ScopeDependencies> scopes; };
 
+// The primary ROI, local exclusions and shield input share one mask slot.
+// Unresolved sources may still consume an existing binding at invocation time.
+struct RegionMaskUsage {
+    std::optional<core::ResourceReference> resource;
+    bool unresolved{};
+};
+[[nodiscard]] core::Result<RegionMaskUsage> region_mask_usage(const Node& node, const core::ToolDescriptor& tool);
+
 // Producer candidates for an editable target, including branches and public Group outputs.
 // Unrelated incomplete targets in the draft are allowed.
 [[nodiscard]] std::set<core::NodeId> binding_producers(const Solution& solution, const Workflow& flow,

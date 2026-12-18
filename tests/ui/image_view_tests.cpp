@@ -1,10 +1,19 @@
 #include "image_view.hpp"
+#include "image_panel.hpp"
 
 #include <visionpro/core/id_factory.hpp>
 #include <visionpro/core/schema_id_factory.hpp>
 
 #include <QGraphicsPathItem>
 #include <QGraphicsScene>
+#include <QCheckBox>
+#include <QComboBox>
+#include <QDialog>
+#include <QDoubleSpinBox>
+#include <QGroupBox>
+#include <QLabel>
+#include <QListView>
+#include <QToolButton>
 #include <QMouseEvent>
 #include <QSignalSpy>
 #include <QTest>
@@ -93,7 +102,94 @@ private slots:
     void preserves_business_coordinates_through_zoom_pan_and_draw();
     void edits_rotated_rectangle_with_one_commit_per_gesture();
     void keyboard_pixel_inspection_and_compatible_frames();
+    void panel_sources_navigation_and_pixel_overlay();
+    void crosshair_drag_and_lock();
 };
+
+void ImageViewTests::panel_sources_navigation_and_pixel_overlay()
+{
+    ui::ImagePanel panel;
+    panel.set_mode(ui::ImagePanel::Mode::Module);
+    panel.resize(620, 360);
+    panel.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&panel));
+    panel.set_sources({"output", "predecessor"}, 0);
+    take(panel.set_frame(cropped_bgr()));
+    auto* view = panel.findChild<ui::ImageView*>("imageView");
+    auto* readout = view->viewport()->findChild<QLabel*>("viewportReadout");
+    QVERIFY(readout && readout->isVisible() && readout->testAttribute(Qt::WA_TransparentForMouseEvents));
+    move_pointer(view->viewport(), view->mapFromScene(QPointF(1, 1)));
+    QVERIFY(readout->text().contains("R:142") && readout->text().contains("B:22"));
+    QVERIFY(readout->text().contains("X:1") && readout->text().contains("Y:1"));
+    QCOMPARE(readout->geometry().bottomRight(), view->viewport()->rect().bottomRight());
+
+    auto* picker = panel.findChild<QComboBox*>("workspaceImageSource");
+    QSignalSpy layers(&panel, &ui::ImagePanel::layers_changed);
+    picker->showPopup();
+    auto* list = picker->view();
+    const auto item = picker->model()->index(1, 0);
+    list->setCurrentIndex(item);
+    QTest::keyClick(list, Qt::Key_Space);
+    QCOMPARE(layers.count(), 1);
+    QCOMPARE(panel.overlay_rows(), std::vector<int>{1});
+    QCOMPARE(panel.selected_source(), 0);
+    picker->hidePopup();
+    panel.set_navigation(0, 2, false);
+    auto* back = panel.findChild<QToolButton*>("viewportPreviousImage");
+    auto* next = panel.findChild<QToolButton*>("viewportNextImage");
+    QVERIFY(back && next && !back->isEnabled() && next->isVisible());
+    QSignalSpy advance(&panel, &ui::ImagePanel::next_requested);
+    next->click();
+    QCOMPARE(advance.count(), 1);
+    panel.set_navigation(0, 2, true);
+    QVERIFY(back->isVisible() && next->isVisible() && !back->isEnabled() && !next->isEnabled());
+    panel.set_navigation(0, 1, false);
+    QVERIFY(back->isVisible() && next->isVisible() && !back->isEnabled() && !next->isEnabled());
+    panel.set_navigation(-1, 0, false);
+    QVERIFY(!back->isVisible() && !next->isVisible());
+
+    panel.set_input_views({{"first", cropped_bgr()}, {"second", cropped_mono({0,0,30,20})}});
+    panel.findChild<QToolButton*>("imageDual")->click();
+    auto* inputs = panel.findChild<QComboBox*>("subscribedInputs");
+    auto* left = panel.findChild<ui::ImageView*>("subscribedInputImage");
+    QVERIFY(inputs && inputs->isVisible() && left && left->isVisible());
+    QCOMPARE(inputs->count(), 2);
+    inputs->setCurrentIndex(1);
+    const auto pixel = left->pixel_at(left->mapFromScene(QPointF(1,1)));
+    QVERIFY(pixel && pixel->order == core::ChannelOrder::Mono);
+    QCOMPARE(panel.selected_source(), 0);
+    panel.clear_frame();
+    QVERIFY(!left->isVisible() && !readout->isVisible() && inputs->count() == 0);
+}
+
+void ImageViewTests::crosshair_drag_and_lock()
+{
+    ui::ImageView view;
+    view.resize(500, 340);
+    view.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&view));
+    take(view.set_image(cropped_mono({0,0,90,70})));
+    view.configure_crosshairs();
+    auto* box = view.findChild<QGroupBox*>("crosshair1");
+    QVERIFY(box);
+    box->setChecked(true);
+    auto* x = box->findChild<QDoubleSpinBox*>("coordinateX");
+    auto* y = box->findChild<QDoubleSpinBox*>("coordinateY");
+    const auto drag = [&](QPointF target) {
+        auto* viewport = view.viewport();
+        const auto start = view.mapFromScene(QPointF(x->value(), y->value()));
+        const auto end = view.mapFromScene(target);
+        QTest::mousePress(viewport, Qt::LeftButton, Qt::NoModifier, start);
+        move_pointer(viewport, end, Qt::LeftButton);
+        QTest::mouseRelease(viewport, Qt::LeftButton, Qt::NoModifier, end);
+    };
+    drag({10, 12});
+    QVERIFY(std::abs(x->value() - 10) < 0.2 && std::abs(y->value() - 12) < 0.2);
+    const QPointF recorded(x->value(), y->value());
+    box->findChild<QCheckBox*>("lockCrosshair")->setChecked(true);
+    drag({26, 36});
+    QCOMPARE(QPointF(x->value(), y->value()), recorded);
+}
 
 void ImageViewTests::edits_rotated_rectangle_with_one_commit_per_gesture()
 {

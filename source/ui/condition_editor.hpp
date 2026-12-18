@@ -2,6 +2,7 @@
 
 #include <condition_detection.hpp>
 #include <visionpro/workflow/model.hpp>
+#include <visionpro/workflow/run.hpp>
 
 #include <QStringList>
 #include <functional>
@@ -18,5 +19,6 @@ void condition_settings(QVBoxLayout& page, std::vector<ConditionRow> rows, QStri
     bool any, const std::function<void(bool)>& set_mode, const WriteConditions& write,
     const std::function<void(core::InputId)>& subscribe);
 bool select_condition(QTableView& table, const QString& id, int column = 0);
+void show_condition_readings(QTableView& table, const workflow::NodeResult* result, bool previous);
 
 } // namespace visionpro::ui

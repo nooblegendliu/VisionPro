@@ -39,6 +39,7 @@ Result<DataValue> selected(DataValue value, const Selector& selector, const Valu
 {
     DiagnosticLocation where;
     for (const auto& step : selector) {
+        const auto provenance = value.image_provenance();
         if (const auto* field = std::get_if<FieldSelection>(&step)) {
             where.path.emplace_back(field->field);
             if (value.type().kind() != TypeKind::Record && value.type().kind() != TypeKind::Point2D) {
@@ -62,6 +63,7 @@ Result<DataValue> selected(DataValue value, const Selector& selector, const Valu
             if (index >= elements->size()) { auto failure = error(ErrorCode::IndexOutOfRange, "Index exceeds the actual current List length."); failure.location = where; return failure; }
             value = (*elements)[index];
         }
+        if (provenance) { value = value.with_image_provenance(provenance); }
     }
     return value;
 }
@@ -454,7 +456,8 @@ Evaluation Resolution::inherited(const DataValue& value, std::size_t index)
                     if (!checked.failure) {
                         classify(resolved.source);
                         for (const auto& exclusion : resolved.exclusions) { classify(exclusion); }
-                        regions_.push_back({*inherited_region, std::move(resolved), *checked.identity, index, path});
+                        regions_.push_back({*inherited_region, std::move(resolved), *checked.identity, index, path,
+                            checked.value->image_provenance()});
                     }
                 }
             }

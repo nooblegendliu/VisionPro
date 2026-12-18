@@ -9,7 +9,7 @@ using namespace core;
 
 struct Column { const char* field; const char* label; };
 constexpr Column columns[]{
-    {"ordinal","序号"}, {"item_judgement","判断"}, {"area","面积 (px²)"}, {"perimeter","周长 (px)"},
+    {"ordinal","序号"}, {"item_judgement","单体判定"}, {"area","面积 (px²)"}, {"perimeter","周长 (px)"},
     {"centroid","质心 X"}, {"centroid","质心 Y"}, {"major_axis_angle_deg","方向 (°)"}, {"long_axis","长轴 (px)"},
     {"short_axis","短轴 (px)"}, {"rectangularity","矩形度"}, {"circularity","圆形度"}, {"centroid_offset","质心偏移"},
     {"axis_ratio","轴比"}, {"gray_min","最小灰度"}, {"gray_max","最大灰度"}, {"gray_mean","平均灰度"},
@@ -37,6 +37,45 @@ std::optional<workflow::ResultIdentity> BlobResultModel::identity() const
     return result_ ? std::optional{result_->data().identity} : std::nullopt;
 }
 
+static QString blob_statistics(const workflow::NodeResult& result)
+{
+    const auto integer = [&](std::string_view key) { return *output(result, key)->as_int64(); };
+    const bool cut = *output(result, "truncated")->as_bool();
+    return QObject::tr("候选 %1　筛选通过 %2　输出 %3%4　总面积 %5 px²")
+        .arg(integer("candidate_count")).arg(integer("eligible_count")).arg(integer("count"))
+        .arg(cut ? QObject::tr("（已截断）") : QString{}).arg(*output(result, "total_area")->as_float64());
+}
+
+QStringList blob_history_fields(const workflow::NodeResult& result)
+{
+    using tools::vision::blob_field;
+    QStringList fields;
+    const auto* value = output(result, "items");
+    if (const auto* items = value ? value->elements() : nullptr) {
+        fields.reserve(static_cast<qsizetype>(items->size()) + 1);
+        for (const auto& item : *items) {
+            const auto& center = tools::vision::BlobOverlay{item}.centroid();
+            const auto* angle = blob_field(item, "major_axis_angle_deg").optional_value();
+            fields << QObject::tr("Blob信息%1：面积%2 px²，周长%3 px，质心X%4，质心Y%5，角度%6")
+                .arg(*blob_field(item, "ordinal").as_int64())
+                .arg(*blob_field(item, "area").as_float64(), 0, 'g', 9)
+                .arg(*blob_field(item, "perimeter").as_float64(), 0, 'g', 9)
+                .arg(center.x, 0, 'g', 9).arg(center.y, 0, 'g', 9)
+                .arg(angle ? QString::number(*angle->as_float64(), 'g', 8) + u'°' : QStringLiteral("—"));
+        }
+    }
+    fields << blob_statistics(result);
+    return fields;
+}
+
+QString blob_history_summary(const workflow::NodeResult& result)
+{
+    return QObject::tr("%1　筛选通过 %2　输出 %3　总面积 %4 px²")
+        .arg(*output(result, "truncated")->as_bool() ? QObject::tr("已截断") : QObject::tr("未截断"))
+        .arg(*output(result, "eligible_count")->as_int64()).arg(*output(result, "count")->as_int64())
+        .arg(*output(result, "total_area")->as_float64());
+}
+
 QString BlobResultModel::summary() const
 {
     if (!result_) { return tr("尚无所选调用的结果"); }
@@ -44,13 +83,8 @@ QString BlobResultModel::summary() const
     auto state = execution_status_text(call.status);
     if (call.elapsed) { state += tr(" · %1 ms").arg(std::chrono::duration<double, std::milli>(*call.elapsed).count(), 0, 'f', 2); }
     if (!items_) { return state; }
-    const auto integer = [&](std::string_view key) { return *output(*result_, key)->as_int64(); };
-    const bool cut = *output(*result_, "truncated")->as_bool();
     const auto judged = QString::fromStdString(*output(*result_, "judgement_text")->as_string());
-    return tr("%1 · %2\n候选 %3　筛选通过 %4　输出 %5%6　总面积 %7 px²")
-        .arg(state, judged == "NotEvaluated" ? tr("未评价") : judged)
-        .arg(integer("candidate_count")).arg(integer("eligible_count")).arg(rowCount())
-        .arg(cut ? tr("（已截断）") : QString{}).arg(*output(*result_, "total_area")->as_float64());
+    return tr("执行%1 · 模块判定 %2\n%3").arg(state, judged == "NotEvaluated" ? tr("未判定") : judged, blob_statistics(*result_));
 }
 
 int BlobResultModel::rowCount(const QModelIndex& parent) const

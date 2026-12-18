@@ -69,6 +69,7 @@ struct ResolvedRegionReference {
     ResultIdentity identity;
     std::size_t source_index{0};
     std::vector<core::DiagnosticPathStep> path;
+    std::shared_ptr<const core::ImageProvenance> provenance{};
 };
 struct ResolvedBinding {
     core::DataValue value;

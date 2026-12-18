@@ -254,9 +254,9 @@ void NodeUiTests::runs_and_debugs_selected_group_with_public_inputs()
         QTRY_COMPARE(tree.topLevelItemCount(), 2);
         tree.setCurrentItem(tree.topLevelItem(1));
         QVERIFY(tree.currentItem()->text(2).contains(QStringLiteral("Measurement")));
-        QVERIFY(panel.selected_invocation()->node == child && details.toPlainText().contains(QStringLiteral("Group call")));
+        QVERIFY(panel.selected_invocation()->node == child && details.toPlainText().contains(QStringLiteral("工具组调用")));
         tree.setCurrentItem(tree.topLevelItem(0));
-        QVERIFY(details.toPlainText().contains(QStringLiteral("Selected control outlets: done")));
+        QVERIFY(details.toPlainText().contains(QStringLiteral("选中的控制出口 · done")));
     }
 }
 
@@ -621,7 +621,7 @@ void NodeUiTests::replays_integer_branch_choices_by_run()
     submit(window.draft(), {DataValue::integer(5)});
     QTRY_VERIFY(controller.can_start() && history.current_result().contains(QStringLiteral("选中「合格、复核」 · 传输标志 5 · 按位索引")));
     const auto first = controller.runs().front();
-    const auto first_summary = table->currentItem()->text(3);
+    const auto first_summary = table->currentItem()->text(2);
     for (const auto& [name, node] : std::vector<std::pair<QString, NodeId>>{{"Accept", accept}, {"Inspect", inspect}, {"Shared", shared}}) {
         QCOMPARE(first_summary.count(QStringLiteral("%1（%2）").arg(name, QString::fromStdString(node.to_string()))), 1);
         QCOMPARE(badge(node).status, ExecutionStatus::Succeeded);
@@ -666,7 +666,7 @@ void NodeUiTests::replays_integer_branch_choices_by_run()
     QCOMPARE(badge(accept).text, QStringLiteral("已跳过（分路未选中）"));
 
     history.browse_run(first);
-    QTRY_COMPARE(table->currentItem()->text(3), first_summary);
+    QTRY_COMPARE(table->currentItem()->text(2), first_summary);
     QVERIFY(history.current_result().contains(first_summary));
     QCOMPARE(badge(choose).branch_ports.at(pass).name, QStringLiteral("合格"));
     QCOMPARE(badge(choose).branch_ports.at(review).name, QStringLiteral("复核"));
@@ -715,7 +715,8 @@ void NodeUiTests::replays_formatting_text_and_previews_current_rules()
     QVERIFY(scene(window).reveal_node(node));
     auto& history = *window.findChild<ModuleHistoryPanel*>();
     auto& controller = *window.findChild<RunController*>();
-    window.findChild<QTabBar*>("workspaceResultTabs")->setCurrentIndex(0);
+    QCOMPARE(window.findChild<QTabBar*>("workspaceResultTabs")->count(), 2);
+    window.findChild<QTabBar*>("workspaceOutputTabs")->setCurrentIndex(1);
     auto* view = window.findChild<QWidget*>("formattingRunText");
     auto* shown = view->findChild<QPlainTextEdit*>("formatTextOutput");
     auto* mode = view->findChild<QComboBox*>("formatTextMode");
@@ -816,7 +817,7 @@ void NodeUiTests::selects_each_iteration_of_the_same_node()
     QVERIFY(!panel.selected_iteration_index());
     for (int i = 0; i < 2; ++i) {
         auto* row = tree.topLevelItem(i + 1);
-        QVERIFY(row->text(2).startsWith(QString::number(i) + QStringLiteral(" · Scope ")));
+        QVERIFY(row->text(2).startsWith(QString::number(i) + QStringLiteral(" · 作用域 ")));
         tree.setCurrentItem(row);
         const auto selected = panel.selected_invocation();
         QVERIFY(selected && selected->node == child && selected->scope == progress.iterations[i].scope);

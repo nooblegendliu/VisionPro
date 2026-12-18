@@ -57,7 +57,7 @@ private:
         const auto& image = *invocation.inputs.front().value.as_image();
         const auto& roi = invocation.parameters.front();
         auto evaluated = vision::evaluate_roi(image.image, *roi.value.as_region2d(), ToolValueTarget{roi.id},
-            invocation.regions, invocation.resources);
+            invocation.regions);
         if (const auto* diagnostic = std::get_if<Diagnostic>(&evaluated)) { return *diagnostic; }
         auto& result = std::get<vision::RoiEvaluation>(evaluated);
         if (const auto* diagnostic = std::get_if<Diagnostic>(&result.effective_region)) { return *diagnostic; }
@@ -84,7 +84,7 @@ InputDescriptor public_image(std::string_view name)
     return input;
 }
 
-ToolRegistry fixture_registry()
+ToolRegistry fixture_registry(bool declare_reference = true)
 {
     const auto threshold = vision::threshold_descriptor();
     const auto roi = std::ranges::find(threshold.parameters, key<ParameterId>("roi"), &ParameterDescriptor::id);
@@ -95,6 +95,7 @@ ToolRegistry fixture_registry()
             {key<OutputId>("roi_mask"), "ROI mask", DataType::raster_mask(), {pixels, camera()}}}};
     tool.region_capabilities = threshold.region_capabilities;
     tool.image_formats = threshold.image_formats;
+    if (declare_reference) { tool.image_geometry = ImageGeometry{key<InputId>("image"), {key<OutputId>("roi_mask")}}; }
     const std::array registrations{ToolRegistration{std::move(tool), {schema, 1, 1, {}}, std::make_shared<EvaluationFactory>()}};
     return take(ToolRegistry::create(registrations));
 }
@@ -139,13 +140,16 @@ DataValue fixture_image(std::size_t width)
 }
 
 RunHandle submit(WorkflowEngine& engine, const ToolRegistry& registry, bool exclude_source_pixel,
-    std::size_t producer_width, std::uint64_t revision)
+    std::size_t producer_width, std::uint64_t revision, bool separate_origins = false)
 {
     const auto solution = fixture_solution(exclude_source_pixel);
     const auto snapshot = take(ConfigSnapshot::capture(solution, registry.descriptors(),
         {engine.session(), take(RuntimeIdFactory::from_value<ConfigSnapshotId>(revision))}));
+    const auto wide = fixture_image(target_width);
+    const auto narrow = separate_origins ? fixture_image(producer_width)
+        : take(DataValue::image({take(wide.as_image()->image.crop({0, 0, producer_width, height}, camera()))}));
     const auto request = take(RunRequest::create(snapshot, WorkflowTarget{uuid<WorkflowId>()},
-        {{key<InputId>("narrow"), fixture_image(producer_width)}, {key<InputId>("wide"), fixture_image(target_width)}},
+        {{key<InputId>("narrow"), narrow}, {key<InputId>("wide"), wide}},
         {TriggerKind::Manual, key<SchemaId>("s43.test")}));
     auto submitted = engine.submit(request);
     if (const auto* rejection = std::get_if<RunRejected>(&submitted)) { throw std::runtime_error(rejection->diagnostic.message); }
@@ -244,6 +248,21 @@ void runtime_inheritance()
     const auto second_source = verify(second, second_progress, target_width, excluded_source, excluded_members, 1);
     check(first_source != second_source && first_source.run == first.identity() && second_source.run == second.identity(),
         "Each consumer resolves only its own run's producer result.");
+
+    const auto expect_rejection = [](const RunHandle& run, std::string_view message) {
+        const auto waited = take(run.wait(RunWaitTarget::Quiescence, std::chrono::steady_clock::now() + std::chrono::seconds(10)));
+        check(waited.outcome == RunWaitOutcome::Satisfied && waited.progress.status == ExecutionStatus::Failed
+            && std::ranges::any_of(waited.progress.diagnostics, [](const Diagnostic& issue) {
+                return issue.code == ErrorCode::ResultIdentityMismatch && issue.location.node == uuid<NodeId>('2')
+                    && issue.location.parameter == key<ParameterId>("roi");
+            }), message);
+    };
+    expect_rejection(submit(*engine, registry, false, 5, 3, true),
+        "An explicit shift cannot authorize independent images with the same coordinate name.");
+    const auto undeclared = fixture_registry(false);
+    const auto unverified = take(WorkflowEngine::create(undeclared));
+    expect_rejection(submit(*unverified, undeclared, false, 5, 1),
+        "Even same-origin views require a declared reference for ROI inheritance.");
 }
 }
 

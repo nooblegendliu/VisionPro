@@ -19,7 +19,7 @@ using DisplaySourcePicker = std::function<std::optional<workflow::IndexOutputRef
     QWidget*, const std::optional<workflow::IndexOutputReference>&, bool string)>;
 using DisplaySourceLabel = std::function<QString(const workflow::IndexOutputReference&)>;
 void module_display_settings(QVBoxLayout& page, const workflow::ModuleDisplayConfig& display, const workflow::Node& node,
-    const DisplaySourcePicker& pick, const DisplaySourceLabel& label,
+    const core::ToolDescriptor& tool, const DisplaySourcePicker& pick, const DisplaySourceLabel& label,
     const std::function<void(const ModuleDisplayChange&)>& edit, DisplaySectionState& sections);
 
 } // namespace visionpro::ui

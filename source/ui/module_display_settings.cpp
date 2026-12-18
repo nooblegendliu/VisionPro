@@ -125,10 +125,10 @@ void text_settings(QFormLayout& text, const TextDisplayItem& display, const modu
 } // namespace
 
 void module_display_settings(QVBoxLayout& page, const ModuleDisplayConfig& display, const workflow::Node& node,
-    const DisplaySourcePicker& pick, const DisplaySourceLabel& source_label,
+    const core::ToolDescriptor& tool, const DisplaySourcePicker& pick, const DisplaySourceLabel& source_label,
     const std::function<void(const ModuleDisplayChange&)>& edit, DisplaySectionState& sections)
 {
-    const auto definition = module_display::definition(node);
+    const auto definition = module_display::definition(node, tool);
     const auto section = [&](const QString& title) {
         auto* group = new QGroupBox(title, page.parentWidget());
         auto* form = new QFormLayout(group);

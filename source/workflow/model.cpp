@@ -822,12 +822,32 @@ Check detail::validate_layouts(const Solution& solution)
             return result;
         }
         std::set<core::NodeId> placements;
+        std::set<std::string> parameter_groups;
         for (const auto& placement : layout.nodes) {
             if (!find_node(*workflow, placement.node) || !placements.insert(placement.node).second
                 || !std::isfinite(placement.x) || !std::isfinite(placement.y)) {
                 auto result = error(core::ErrorCode::InvalidModel, "Placements require unique existing nodes and finite coordinates.");
                 result.location.solution = solution.id; result.location.workflow = layout.workflow; result.location.node = placement.node;
                 return result;
+            }
+            std::set<core::ParameterId> parameters;
+            std::set<core::OutputId> outputs;
+            const auto invalid = [&](const char* message) {
+                auto result = error(core::ErrorCode::InvalidModel, message);
+                result.location.solution = solution.id;
+                result.location.workflow = layout.workflow;
+                result.location.node = placement.node;
+                return result;
+            };
+            for (const auto& field : placement.debug.parameters) {
+                parameter_groups.insert(field.group);
+                if (field.group.find_first_not_of(" \t\r\n") == std::string::npos || parameter_groups.size() > 32
+                    || !parameters.insert(field.id).second) {
+                    return invalid("Debug parameters require unique IDs per node and up to 32 named groups per workflow.");
+                }
+            }
+            for (const auto& output : placement.debug.outputs) {
+                if (!outputs.insert(output.id).second) { return invalid("Duplicate display output on a node."); }
             }
         }
     }

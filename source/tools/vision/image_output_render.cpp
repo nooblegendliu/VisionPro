@@ -59,13 +59,23 @@ Result<cv::Scalar> color_value(std::string_view text, bool mono)
     return cv::Scalar(b, g, r);
 }
 
-Result<cv::Point> point(const Point2D& value, const ImageHandle& base, int fractional_bits = 0)
+struct AnnotationTarget {
+    const ImageHandle& image;
+    bool same_grid;
+};
+
+Result<cv::Point> point(const Point2D& value, const AnnotationTarget& target, int fractional_bits = 0)
 {
+    const auto& base = target.image;
     double x = value.x, y = value.y;
     if (value.unit != MeasurementUnit::Pixel) {
         return invalid("An annotation must use pixel units.", ErrorCode::CoordinateMismatch);
     }
-    if (value.coordinate_frame != base.coordinate_frame()) {
+    if (value.coordinate_frame == base.coordinate_frame()) {
+        if (!target.same_grid) {
+            return invalid("Local annotations require the same reference pixel grid.", ErrorCode::CoordinateMismatch);
+        }
+    } else {
         if (value.coordinate_frame != base.root_frame()) {
             return invalid("Annotation and image coordinate frames differ.", ErrorCode::CoordinateMismatch);
         }
@@ -112,9 +122,9 @@ Check draw_mask(cv::Mat& canvas, const ImageHandle& base, const RasterMask& mask
     return std::monostate{};
 }
 
-Check draw_point(cv::Mat& canvas, const ImageHandle& base, const Point2D& value, const Stroke& stroke)
+Check draw_point(cv::Mat& canvas, const AnnotationTarget& target, const Point2D& value, const Stroke& stroke)
 {
-    auto selected = point(value, base);
+    auto selected = point(value, target);
     if (const auto* error = std::get_if<Diagnostic>(&selected)) {
         return *error;
     }
@@ -123,9 +133,9 @@ Check draw_point(cv::Mat& canvas, const ImageHandle& base, const Point2D& value,
     return std::monostate{};
 }
 
-Check draw_box(cv::Mat& canvas, const ImageHandle& base, const DataValue& bounds, const Stroke& stroke)
+Check draw_box(cv::Mat& canvas, const AnnotationTarget& target, const DataValue& bounds, const Stroke& stroke)
 {
-    auto start = point(*member(bounds, "origin").as_point2d(), base);
+    auto start = point(*member(bounds, "origin").as_point2d(), target);
     if (const auto* error = std::get_if<Diagnostic>(&start)) {
         return *error;
     }
@@ -181,28 +191,31 @@ Check draw_region(cv::Mat& canvas, const ImageHandle& base, const RegionDefiniti
     return std::monostate{};
 }
 
-Check draw_item(cv::Mat& canvas, const ImageHandle& base, std::string_view item, const DataValue& value,
+Check draw_item(cv::Mat& canvas, const AnnotationTarget& target, std::string_view item, const DataValue& value,
                 const Stroke& stroke)
 {
+    if (!target.same_grid && (value.as_raster_mask() || value.as_region2d())) {
+        return invalid("Direct region and mask overlays require the same reference pixel grid.", ErrorCode::CoordinateMismatch);
+    }
     if (const auto* mask = value.as_raster_mask()) {
-        return draw_mask(canvas, base, *mask, stroke);
+        return draw_mask(canvas, target.image, *mask, stroke);
     }
     if (const auto* region = value.as_region2d()) {
-        return draw_region(canvas, base, *region, stroke);
+        return draw_region(canvas, target.image, *region, stroke);
     }
     if (const auto* components = value.elements()) {
         for (const auto& component : *components) {
             auto drawn = item == "bounds"
-                             ? draw_box(canvas, base, member(component, "bounds"), stroke)
-                             : draw_point(canvas, base, *member(component, "centroid").as_point2d(), stroke);
+                             ? draw_box(canvas, target, member(component, "bounds"), stroke)
+                             : draw_point(canvas, target, *member(component, "centroid").as_point2d(), stroke);
             if (const auto* error = std::get_if<Diagnostic>(&drawn)) {
                 return *error;
             }
         }
     }
     else if (const auto* line = value.as_line2d()) {
-        auto start = point(line->start, base);
-        auto end = point(line->end, base);
+        auto start = point(line->start, target);
+        auto end = point(line->end, target);
         if (const auto* error = std::get_if<Diagnostic>(&start)) {
             return *error;
         }
@@ -213,7 +226,7 @@ Check draw_item(cv::Mat& canvas, const ImageHandle& base, std::string_view item,
                  stroke.line_type);
     }
     else if (const auto* circle = value.as_circle2d()) {
-        auto center = point(circle->center, base);
+        auto center = point(circle->center, target);
         if (const auto* error = std::get_if<Diagnostic>(&center)) {
             return *error;
         }
@@ -224,7 +237,7 @@ Check draw_item(cv::Mat& canvas, const ImageHandle& base, std::string_view item,
                    stroke.line_type);
     }
     else if (const auto* position = value.as_point2d()) {
-        return draw_point(canvas, base, *position, stroke);
+        return draw_point(canvas, target, *position, stroke);
     }
     else {
         return invalid("Unsupported annotation input type.", ErrorCode::TypeMismatch);
@@ -253,14 +266,14 @@ Result<cv::Scalar> item_color(const InvocationContextData& call, const DisplayIt
 }
 
 template<class Points, class Position>
-Check draw_path(cv::Mat& canvas, const ImageHandle& base, const Points& points, Position position,
+Check draw_path(cv::Mat& canvas, const AnnotationTarget& target, const Points& points, Position position,
                 bool connected, bool closed, const Stroke& stroke)
 {
     constexpr int fractional_bits = 4;
     std::vector<cv::Point> vertices;
     if (connected) { vertices.reserve(points.size()); }
     for (const auto& entry : points) {
-        auto projected = point(position(entry), base, fractional_bits);
+        auto projected = point(position(entry), target, fractional_bits);
         if (auto* error = std::get_if<Diagnostic>(&projected)) { return std::move(*error); }
         const auto p = std::get<cv::Point>(projected);
         if (connected) { vertices.push_back(p); }
@@ -272,7 +285,7 @@ Check draw_path(cv::Mat& canvas, const ImageHandle& base, const Points& points, 
     return std::monostate{};
 }
 
-Check draw_blob_layer(cv::Mat& canvas, const ImageHandle& base, std::string_view layer, const DataValue& list,
+Check draw_blob_layer(cv::Mat& canvas, const AnnotationTarget& target, std::string_view layer, const DataValue& list,
                       const InvocationContextData& call, const DisplayItemStyle& style, int thickness, int line_type)
 {
     static const auto expected = DataType::list(blob_analysis_item_type());
@@ -284,14 +297,14 @@ Check draw_blob_layer(cv::Mat& canvas, const ImageHandle& base, std::string_view
         const Stroke stroke{std::get<cv::Scalar>(color), thickness, line_type};
         Check drawn;
         if (layer == "blob_centroids") {
-            drawn = draw_point(canvas, base, geometry.centroid(), stroke);
+            drawn = draw_point(canvas, target, geometry.centroid(), stroke);
         } else if (layer == "blob_aabbs") {
-            drawn = draw_box(canvas, base, geometry.bounds(), stroke);
+            drawn = draw_box(canvas, target, geometry.bounds(), stroke);
         } else if (layer == "blob_boxes") {
-            drawn = draw_path(canvas, base, geometry.corners(), std::identity{}, true, true, stroke);
+            drawn = draw_path(canvas, target, geometry.corners(), std::identity{}, true, true, stroke);
         } else {
             drawn = visit_blob_contours(geometry.contours(), [&](const auto& points, bool connected, bool closed) {
-                return draw_path(canvas, base, points, [](const DataValue& value) -> const Point2D& { return *value.as_point2d(); },
+                return draw_path(canvas, target, points, [](const DataValue& value) -> const Point2D& { return *value.as_point2d(); },
                                  connected, closed, stroke);
             });
         }
@@ -300,24 +313,36 @@ Check draw_blob_layer(cv::Mat& canvas, const ImageHandle& base, std::string_view
     return std::monostate{};
 }
 
-Check draw_shapes(cv::Mat& canvas, const ImageHandle& base, const InvocationContextData& call, double line_ratio,
+Check draw_shapes(cv::Mat& canvas, const ImageFrame& frame, const InvocationContextData& call, double line_ratio,
                   int line_type)
 {
+    const auto& base = frame.image;
     for (const auto& port : call.inputs) {
         const auto* sources = port.value.elements();
         if (!sources) {
             continue;
         }
         for (std::size_t index = 0; index < sources->size(); ++index) {
+            const auto& value = (*sources)[index];
+            const auto* mask = value.as_raster_mask();
+            const auto& origin = value.image_provenance();
+            if (origin && (!origin->matches(frame) || (mask && !mask->pixels.shares_origin_with(base)))) {
+                auto failure = invalid("The annotation and base image must share the same image origin and acquisition frame.",
+                                       ErrorCode::ResultIdentityMismatch);
+                failure.location.input = port.id;
+                failure.location.path.emplace_back(DiagnosticElementIndex{index});
+                return failure;
+            }
+            // Root-coordinate vertices can still be projected onto a different crop.
+            const AnnotationTarget target{base, !origin || origin->same_geometry_as(base)};
             const auto* source = source_style(call, port.id, index);
             const DisplayItemStyle defaults{{}, {}, port.id.text() == "masks" ? 35 : 100, 1};
             const auto& style = source && source->style ? *source->style : defaults;
             const int thickness = std::clamp(cvRound(line_ratio * style.thickness), 1, 255);
             cv::Mat layer = style.opacity == 100 ? canvas : canvas.clone();
-            const auto& value = (*sources)[index];
             Check drawn;
             if (port.id.text().starts_with("blob_")) {
-                drawn = draw_blob_layer(layer, base, port.id.text(), value, call, style, thickness, line_type);
+                drawn = draw_blob_layer(layer, target, port.id.text(), value, call, style, thickness, line_type);
             } else {
                 auto color = item_color(call, style, source ? source->judgement : ToolJudgement::NotEvaluated,
                                         canvas.channels() == 1);
@@ -325,10 +350,12 @@ Check draw_shapes(cv::Mat& canvas, const ImageHandle& base, const InvocationCont
                 // Legacy masks use the original mask boundary at every global line scale.
                 const Stroke stroke{std::get<cv::Scalar>(color),
                                     port.id.text() == "masks" && style.thickness == 1 ? 1 : thickness, line_type};
-                drawn = draw_item(layer, base, port.id.text(), value, stroke);
+                drawn = draw_item(layer, target, port.id.text(), value, stroke);
             }
-            if (const auto* error = std::get_if<Diagnostic>(&drawn)) {
-                return *error;
+            if (auto* error = std::get_if<Diagnostic>(&drawn)) {
+                error->location.input = port.id;
+                error->location.path.insert(error->location.path.begin(), DiagnosticElementIndex{index});
+                return std::move(*error);
             }
             if (style.opacity != 100) {
                 const auto alpha = style.opacity / 100.0;
@@ -463,7 +490,7 @@ core::Result<core::ImageFrame> render(const core::InvocationContextData& call, c
         return *error;
     }
     auto& canvas = std::get<cv::Mat>(result);
-    auto drawn = draw_shapes(canvas, source.image, call, line_ratio, line_type);
+    auto drawn = draw_shapes(canvas, source, call, line_ratio, line_type);
     if (auto* error = std::get_if<Diagnostic>(&drawn)) {
         return *error;
     }
@@ -484,7 +511,6 @@ core::Result<core::ImageFrame> render(const core::InvocationContextData& call, c
         }
         frame.image = std::get<ImageHandle>(std::move(rgb));
     }
-    frame.acquisition = source.acquisition;
     return frame;
 }
 

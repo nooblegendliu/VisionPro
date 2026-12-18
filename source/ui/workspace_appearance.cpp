@@ -11,22 +11,24 @@
 namespace visionpro::ui {
 namespace {
 
+// Text, solid markers and selected surfaces need different orange tones.
+// The workflow canvas stays dark in both modes, like the image workspace.
 const WorkspaceColors light{
-    .window = 0xf3f4f5, .surface = 0xffffff, .text = 0x172634, .secondary = 0x506370,
-    .button = 0xeff2f4, .border = 0xc2cbd1, .highlight = 0xc4e4ea, .highlightedText = 0x143b44,
-    .accent = 0x006d75, .canvas = 0x32393e, .grid = 0x3b4247, .node = 0xe9edf1,
-    .nodeText = 0x172634, .nodeBorder = 0xa7b3bb, .nodePortFilled = 0x006d75, .selection = 0x009c9b,
-    .connection = 0x7bd3cf, .connectionSelected = 0xb9fff8, .positive = 0x167045, .negative = 0xaa3028,
-    .disabled = 0x697984, .warning = 0x855307, .error = 0xb32c30,
+    .window = 0xf3f3f4, .surface = 0xffffff, .text = 0x242527, .secondary = 0x575a5e,
+    .button = 0xeeeeef, .border = 0xc8c9cb, .highlight = 0xf9dbc7, .highlightedText = 0x392313,
+    .accent = 0xa34200, .canvas = 0x343537, .grid = 0x404143, .node = 0xeeeeef,
+    .nodeText = 0x242527, .nodeBorder = 0xadafb1, .nodePortFilled = 0xc85400, .selection = 0xd45b00,
+    .connection = 0xff9749, .connectionSelected = 0xffe4c5, .positive = 0x167045, .negative = 0xaa3028,
+    .disabled = 0x737579, .warning = 0x855307, .error = 0xb32c30,
 };
 
 const WorkspaceColors dark{
-    .window = 0x20252b, .surface = 0x292f36, .text = 0xe6ebef, .secondary = 0xb4bfc8,
-    .button = 0x343c45, .border = 0x49535e, .highlight = 0x284952, .highlightedText = 0xedf6f8,
-    .accent = 0x80d4d0, .canvas = 0x1c2228, .grid = 0x2b343d, .node = 0x34414b,
-    .nodeText = 0xe6ebef, .nodeBorder = 0x768794, .nodePortFilled = 0x80d4d0, .selection = 0x80d4d0,
-    .connection = 0x80d4d0, .connectionSelected = 0xbefff5, .positive = 0x89d5a7, .negative = 0xff9d93,
-    .disabled = 0x88949e, .warning = 0xf1c779, .error = 0xffaaa5,
+    .window = 0x242527, .surface = 0x2d2e30, .text = 0xeeeeee, .secondary = 0xbfc1c4,
+    .button = 0x393b3d, .border = 0x525457, .highlight = 0x70401e, .highlightedText = 0xfff6ee,
+    .accent = 0xffae6b, .canvas = 0x1e1f21, .grid = 0x2e2f31, .node = 0x3c3d3f,
+    .nodeText = 0xeeeeee, .nodeBorder = 0x818387, .nodePortFilled = 0xffa45c, .selection = 0xff913b,
+    .connection = 0xff9749, .connectionSelected = 0xffe4c5, .positive = 0x89d5a7, .negative = 0xff9d93,
+    .disabled = 0x929498, .warning = 0xf1c779, .error = 0xffaaa5,
 };
 
 QSettings user_settings()
@@ -55,9 +57,9 @@ QPalette widget_palette(const WorkspaceColors& c, bool isDark)
     palette.setColor(QPalette::Highlight, c.highlight);
     palette.setColor(QPalette::HighlightedText, c.highlightedText);
     palette.setColor(QPalette::BrightText, Qt::white);
-    palette.setColor(QPalette::Accent, c.accent);
+    palette.setColor(QPalette::Accent, c.selection);
     palette.setColor(QPalette::Link, c.accent);
-    palette.setColor(QPalette::LinkVisited, isDark ? QColor(0xcfb4e5) : QColor(0x704881));
+    palette.setColor(QPalette::LinkVisited, isDark ? QColor(0xeab78d) : QColor(0x834421));
     palette.setColor(QPalette::ToolTipBase, c.surface);
     palette.setColor(QPalette::ToolTipText, c.text);
     return palette;

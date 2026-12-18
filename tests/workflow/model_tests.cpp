@@ -131,6 +131,19 @@ void model_graph()
     flow.nodes[1].name = "改名后的测量节点";
     model.layouts = {{flow.id, {{flow.nodes[1].id, 5, 10}}}};
     model.layouts.front().nodes.front().x = 900;
+    auto& debug = model.layouts.front().nodes.front().debug;
+    debug.parameters.push_back({key<ParameterId>("threshold"), "Inspection", "Threshold"});
+    debug.outputs.push_back({key<OutputId>("measurements"), false});
+    check(ok(validate_model_shape(model)), "display subscriptions do not require adding public ports");
+    debug.outputs.push_back(debug.outputs.front());
+    check(!ok(validate_model_shape(model)), "reject a duplicate display output on the same node");
+    debug.outputs.pop_back();
+    debug.parameters.push_back({key<ParameterId>("threshold"), "Other", "Another threshold"});
+    check(!ok(validate_model_shape(model)), "reject a duplicate parameter even in a different group");
+    debug.parameters.pop_back();
+    debug.parameters.front().group = "   ";
+    check(!ok(validate_model_shape(model)), "reject a blank debug group");
+    debug.parameters.front().group = "Inspection";
     check(std::get<OutputReference>(flow.nodes[6].bindings.front().sources.front()) == old_reference,
         "renaming and layout edits do not rewrite data references");
     check(flow.control_links.front().target == uuid<NodeId>(2), "renaming preserves control references");

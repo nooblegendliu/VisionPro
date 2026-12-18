@@ -1,6 +1,8 @@
 #include "run_controller.hpp"
 #include "../workflow/solution_preflight.hpp"
 #include "background_result.hpp"
+#include <visionpro/core/id_factory.hpp>
+#include <visionpro/core/runtime_id_factory.hpp>
 #include <visionpro/core/schema_id_factory.hpp>
 #include <visionpro/infrastructure/device_migration.hpp>
 
@@ -103,8 +105,168 @@ Admission prepare_run(WorkflowSession& session, const Solution& draft, const Run
         std::move(observation)};
 }
 
-Result<SolutionRunReport> execute_solution(WorkflowSession& session, const Solution& draft, const RunDocument& document,
-    std::vector<SolutionEntryInputs>& entries, std::stop_token stop)
+bool same_series_variable(const GlobalVariableDefinition& a, const GlobalVariableDefinition& b)
+{
+    return a.id == b.id && a.type == b.type && a.initial_value == b.initial_value;
+}
+
+bool same_series_input(const InputDescriptor& a, const InputDescriptor& b)
+{
+    const auto same_range = [](const auto& x, const auto& y) {
+        return x && y ? x->minimum == y->minimum && x->maximum == y->maximum : !x && !y;
+    };
+    const auto& x = a.binding;
+    const auto& y = b.binding;
+    return a.id == b.id && a.type == b.type && a.required == b.required && a.default_value == b.default_value
+        && a.semantics == b.semantics && same_range(a.constraints.integer_range, b.constraints.integer_range)
+        && same_range(a.constraints.real_range, b.constraints.real_range)
+        && a.constraints.allowed_values == b.constraints.allowed_values && a.constraints.max_length == b.constraints.max_length
+        && x.allowed_sources == y.allowed_sources && x.cardinality == y.cardinality && x.time == y.time
+        && x.allowed_conversions == y.allowed_conversions && x.allow_dynamic_index == y.allow_dynamic_index
+        && x.allow_bound_none == y.allow_bound_none && x.required_absence == y.required_absence;
+}
+
+// Both workflow and group boundaries retain their public contracts and mappings.
+template<class Scope>
+bool same_series_scope(const Scope& a, const Scope& b)
+{
+    const auto& x = a.interface;
+    const auto& y = b.interface;
+    return x.id == y.id && x.version == y.version && a.entries == b.entries
+        && std::ranges::equal(x.inputs, y.inputs, same_series_input)
+        && std::ranges::equal(x.outputs, y.outputs, [](const OutputDescriptor& p, const OutputDescriptor& q) {
+            return p.id == q.id && p.type == q.type && p.required == q.required && p.semantics == q.semantics
+                && p.allowed_absence == q.allowed_absence && p.display_items == q.display_items;
+        })
+        && std::ranges::equal(x.control_outputs, y.control_outputs, std::ranges::equal_to{},
+            &ControlOutputDescriptor::id, &ControlOutputDescriptor::id)
+        && std::ranges::equal(a.outputs, b.outputs, [](const OutputMapping& p, const OutputMapping& q) {
+            return p.output == q.output && p.source == q.source;
+        })
+        && std::ranges::equal(a.control_exports, b.control_exports, [](const ControlOutputMapping& p, const ControlOutputMapping& q) {
+            return p.output == q.output && p.source == q.source && p.source_output == q.source_output;
+        })
+        && std::ranges::equal(a.local_variables, b.local_variables, same_series_variable);
+}
+
+// ROI geometry is tunable, but its upstream producers and mask resources are dependencies.
+void series_region_references(const ConfigValue& value, std::vector<BindingSource>& references)
+{
+    const auto* region = value.optional_value() ? value.optional_value()->as_region2d() : value.as_region2d();
+    if (!region) { return; }
+    const auto collect = [&](const RegionSource& source) {
+        if (const auto* inherited = std::get_if<InheritedRegion>(&source)) {
+            references.emplace_back(region_output_reference(*inherited));
+        } else if (const auto* mask = std::get_if<MaskConfig>(&std::get<RegionPrimitive>(source).geometry)) {
+            references.emplace_back(mask->resource);
+        }
+    };
+    collect(region->source);
+    for (const auto& exclusion : region->exclusions) { collect(exclusion); }
+}
+
+bool same_series_node(const Node& a, const Node& b, const ToolRegistry& registry)
+{
+    if (a.id != b.id || a.enabled != b.enabled || a.join != b.join || a.execution_policy != b.execution_policy
+        || a.result_variables != b.result_variables || a.configuration.index() != b.configuration.index()
+        || !std::ranges::equal(a.resources, b.resources, [](const NodeResourceBinding& x, const NodeResourceBinding& y) {
+            return x.slot == y.slot && x.resource == y.resource;
+        })) { return false; }
+    const ToolDescriptor* descriptor = nullptr;
+    if (const auto* tool = std::get_if<ToolConfiguration>(&a.configuration)) {
+        const auto& next = std::get<ToolConfiguration>(b.configuration);
+        if (tool->type != next.type || tool->config_version != next.config_version
+            || tool->shared_targets != next.shared_targets || tool->send_definition != next.send_definition) { return false; }
+        descriptor = registry.find_descriptor(tool->type);
+    } else {
+        const auto& x = std::get<GroupConfiguration>(a.configuration);
+        const auto& y = std::get<GroupConfiguration>(b.configuration);
+        if (!same_series_scope(x, y) || x.loop.has_value() != y.loop.has_value()) { return false; }
+        if (x.loop && (x.loop->step != y.loop->step || x.loop->inclusive_end != y.loop->inclusive_end
+            || x.loop->interval_ms != y.loop->interval_ms || x.loop->break_source != y.loop->break_source
+            || !std::ranges::equal(x.loop->exports, y.loop->exports, [](const LoopExport& p, const LoopExport& q) {
+                return p.output == q.output && p.mode == q.mode && p.initial == q.initial;
+            }))) { return false; }
+    }
+
+    // A draft may add or remove an explicit tuning value in place of a default.
+    // Keep subscriptions, structural parameters and external operations fixed.
+    const auto fixed_bindings = [descriptor](const Node& node) {
+        std::vector<const Binding*> fixed;
+        std::vector<BindingSource> references;
+        for (const auto& binding : node.bindings) {
+            const auto* id = std::get_if<ParameterId>(&binding.target);
+            if (descriptor && descriptor->execution.effects != ToolEffects::External && id && binding.sources.size() == 1
+                && std::holds_alternative<ConfigValue>(binding.sources.front())) {
+                const auto& parameters = descriptor->parameters;
+                const auto field = std::ranges::find(parameters, *id, &ParameterDescriptor::id);
+                if (field != parameters.end() && !field->structural && field->type.kind() != TypeKind::ResourceReference) {
+                    series_region_references(std::get<ConfigValue>(binding.sources.front()), references);
+                    continue;
+                }
+            }
+            fixed.push_back(&binding);
+        }
+        return std::pair{std::move(fixed), std::move(references)};
+    };
+    const auto [left, left_refs] = fixed_bindings(a);
+    const auto [right, right_refs] = fixed_bindings(b);
+    return left_refs == right_refs && std::ranges::equal(left, right, [](const Binding* x, const Binding* y) {
+        return x->target == y->target && x->sources == y->sources && x->cardinality == y->cardinality
+            && x->conversion == y->conversion && x->availability.accepted_absence == y->availability.accepted_absence;
+    });
+}
+
+bool compatible_series(const Solution& old, const Solution& updated, const ToolRegistry& registry)
+{
+    if (old.id != updated.id || old.format_version != updated.format_version || old.graph != updated.graph
+        || old.image_archive != updated.image_archive || old.coordinates != updated.coordinates
+        || old.camera_trigger_routes != updated.camera_trigger_routes || old.communication_events != updated.communication_events
+        || old.communication_signals != updated.communication_signals || old.pending_tcp_send_review != updated.pending_tcp_send_review
+        || !std::ranges::equal(old.variables, updated.variables, same_series_variable)) { return false; }
+    if (!std::ranges::equal(old.queues, updated.queues, [](const DataQueueDefinition& a, const DataQueueDefinition& b) {
+            return a.id == b.id && a.message_schema == b.message_schema && a.capacity == b.capacity && a.overflow == b.overflow
+                && a.receive.empty == b.receive.empty && a.receive.maximum_batch_size == b.receive.maximum_batch_size
+                && a.receive.consumers == b.receive.consumers && a.receive.batch == b.receive.batch;
+        })) { return false; }
+    if (!std::ranges::equal(old.send_definitions, updated.send_definitions, [](const SendDefinition& a, const SendDefinition& b) {
+            return a.id == b.id && a.device == b.device && a.address == b.address && a.pattern == b.pattern
+                && a.direct_separator == b.direct_separator && a.timeout_ms == b.timeout_ms;
+        })) { return false; }
+    if (!std::ranges::equal(old.resources, updated.resources, [](const ResourceDefinition& a, const ResourceDefinition& b) {
+            return a.id == b.id && a.kind == b.kind && a.location == b.location;
+        })) { return false; }
+    return std::ranges::equal(old.workflows, updated.workflows, [&](const Workflow& a, const Workflow& b) {
+        return a.id == b.id && a.trigger == b.trigger && a.enabled == b.enabled && a.admission == b.admission
+            && same_series_scope(a, b)
+            && std::ranges::equal(a.control_links, b.control_links, [](const ControlLink& x, const ControlLink& y) {
+                return x.id == y.id && x.source == y.source && x.output == y.output && x.target == y.target;
+            })
+            && std::ranges::equal(a.containment, b.containment, [](const Containment& x, const Containment& y) {
+                return x.parent == y.parent && x.child == y.child;
+            })
+            && std::ranges::equal(a.nodes, b.nodes, [&](const Node& x, const Node& y) {
+                return same_series_node(x, y, registry);
+            });
+    });
+}
+} // namespace
+
+// One owner for the series. Only the worker reads its input files and publishes a
+// snapshot. The host may replace the draft only after every child has quiesced.
+struct RunController::SolutionSeries {
+    Solution draft;
+    RunDocument document;
+    std::vector<SolutionEntryInputs> entries;
+    bool repeat;
+    std::optional<ConfigSnapshot> capture{};
+    std::chrono::steady_clock::time_point started{};
+
+    Result<SolutionRunReport> execute(WorkflowSession& session, const ToolRegistry& registry, std::stop_token stop);
+};
+
+Result<SolutionRunReport> RunController::SolutionSeries::execute(
+    WorkflowSession& session, const ToolRegistry& registry, std::stop_token stop)
 {
     if (!supports_solution_format(draft.format_version) || (document.source && !document.source->can_save())) {
         return issue(ErrorCode::UnsupportedSolutionContent, "The editor cannot run this solution format or its unknown fields.");
@@ -113,34 +275,67 @@ Result<SolutionRunReport> execute_solution(WorkflowSession& session, const Solut
         return issue(ErrorCode::ResultIdentityMismatch, "The draft and source document belong to different solutions.");
     }
     std::vector<WorkflowRunInputs> inputs;
-    for (auto& [workflow, entered] : entries) {
-        if (auto decoded = read_inputs(entered.values, entered.images); auto* failure = std::get_if<Diagnostic>(&decoded)) {
+    for (const auto& [workflow, entered] : entries) {
+        auto values = entered.values;
+        if (auto decoded = read_inputs(values, entered.images); auto* failure = std::get_if<Diagnostic>(&decoded)) {
             failure->location.workflow = workflow;
             return *failure;
         }
-        inputs.push_back({workflow, std::move(entered.values)});
+        inputs.push_back({workflow, std::move(values)});
     }
+    const RunTrigger trigger{TriggerKind::Manual, std::get<SchemaId>(SchemaIdFactory::parse<SchemaId>(
+        repeat ? "visionpro.editor.series" : "visionpro.editor.solution"))};
+    if (capture) { return session.run_solution(*capture, inputs, trigger, stop); }
+    const auto base = session.inspect().active;
+    const auto owner = base ? Result<SolutionSessionId>{base->identity().session} : IdFactory::generate<SolutionSessionId>();
+    if (const auto* failure = std::get_if<Diagnostic>(&owner)) { return *failure; }
+    const auto identity = base ? base->identity() : SnapshotIdentity{std::get<SolutionSessionId>(owner),
+        std::get<ConfigSnapshotId>(RuntimeIdFactory::from_value<ConfigSnapshotId>(1))};
+    if (auto failure = workflow::detail::preflight_solution_inputs(draft, registry.descriptors(), identity, inputs, trigger)) {
+        return std::move(failure->diagnostic);
+    }
+    if (stop.stop_requested()) { return issue(ErrorCode::SourceCancelled, "方案启动已取消。"); }
     auto provider = document.source ? FileResourceProvider::create(draft, document.source->directory(), document.source->resource_roots(), document.archives, document.devices)
                                     : FileResourceProvider::create(draft, document.directory, document.roots, document.archives, document.devices);
     if (auto* failure = std::get_if<Diagnostic>(&provider)) { return std::move(*failure); }
-    const auto base = session.inspect().active;
-    const RunTrigger trigger{TriggerKind::Manual, std::get<SchemaId>(SchemaIdFactory::parse<SchemaId>("visionpro.editor.solution"))};
-    if (base) {
-        if (auto failure = workflow::detail::preflight_solution_inputs(draft, base->tools(), base->identity(), inputs, trigger)) {
-            return std::move(failure->diagnostic);
-        }
-    }
     auto resources = std::get<std::shared_ptr<FileResourceProvider>>(std::move(provider));
-    auto capture = base ? session.publish(*base, draft, resources) : session.activate(draft, resources);
-    if (auto* failure = std::get_if<Diagnostic>(&capture)) { return std::move(*failure); }
-    return session.run_solution(std::get<ConfigSnapshot>(capture), inputs, trigger, stop);
+    auto published = base ? session.publish(*base, draft, resources) : session.activate(draft, resources);
+    if (auto* failure = std::get_if<Diagnostic>(&published)) { return std::move(*failure); }
+    capture = std::get<ConfigSnapshot>(std::move(published));
+    return session.run_solution(*capture, inputs, trigger, stop);
 }
-} // namespace
 
 RunController::RunController(ToolRegistry registry, QObject* parent)
     : QObject(parent), registry_(std::move(registry))
 {
     setObjectName(QStringLiteral("runController"));
+    solution_timer_.setSingleShot(true);
+    solution_timer_.setTimerType(Qt::PreciseTimer);
+    connect(&solution_timer_, &QTimer::timeout, this, [this] {
+        auto series = continuous_;
+        if (!series || retiring_) { return; }
+        if (preparing_ || !active_.empty() || !triggers_.empty() || !camera_routes_.empty()) {
+            stop_continuous_solution();
+            emit operation_failed(issue(ErrorCode::InvalidState, "运行状态已改变，停止连续方案。"));
+            return;
+        }
+        if (current_solution_) {
+            if (auto updated = current_solution_(series->document.edit_generation)) {
+                auto& [draft, document] = *updated;
+                if (!compatible_series(series->draft, draft, registry_)) {
+                    stop_continuous_solution();
+                    emit operation_failed(issue(ErrorCode::InvalidState, "方案结构、触发或设备资源已改变，请重新确认后运行。"));
+                    return;
+                }
+                document.archives = archives_;
+                document.devices = devices_;
+                series->draft = std::move(draft);
+                series->document = std::move(document);
+                series->capture.reset();
+            }
+        }
+        submit_solution_round(series);
+    });
     refresh_.setInterval(50);
     connect(&refresh_, &QTimer::timeout, this, &RunController::refresh_progress);
     connect(&communication_refresh_, &QTimer::timeout, this, [this] {
@@ -170,7 +365,8 @@ bool RunController::workflow_active(WorkflowId workflow) const noexcept
 bool RunController::can_submit(const Workflow& flow) const noexcept
 {
     // Reserve publications one at a time. Accepted work continues independently.
-    return !preparing_ && !retiring_ && (flow.admission != WorkflowAdmission{} || !workflow_active(flow.id));
+    return station_phase_ == StationPhase::Idle && !preparing_ && !retiring_ && !continuous_
+        && (flow.admission != WorkflowAdmission{} || !workflow_active(flow.id));
 }
 
 bool RunController::can_cancel(const RunHandle& run) const noexcept
@@ -200,13 +396,14 @@ SolutionActivity RunController::solution_activity() const noexcept
     const bool cleaning = std::ranges::any_of(active_, [](const auto& entry) {
         return entry.second.origin == RunOrigin::Solution;
     });
-    return cleaning ? SolutionActivity::CleaningUp : SolutionActivity::Idle;
+    if (cleaning) { return SolutionActivity::CleaningUp; }
+    return continuous_ ? SolutionActivity::Running : SolutionActivity::Idle;
 }
 
 bool RunController::ensure_session()
 {
     if (!session_) {
-        // Completed runs are owned by the window's configurable handle history.
+        // The window owns current results and bounded history separately.
         auto created = WorkflowSession::create(registry_, {}, {0});
         if (auto* failure = std::get_if<Diagnostic>(&created)) {
             emit operation_failed(*failure);
@@ -237,7 +434,7 @@ std::shared_ptr<SolutionDevices> RunController::device_manager()
 
 void RunController::start(Solution draft, RunDocument document, RunArguments arguments, std::vector<RunImageInput> images)
 {
-    if (preparing_ || retiring_ || !ensure_session()) { return; }
+    if (station_phase_ != StationPhase::Idle || preparing_ || retiring_ || continuous_ || !ensure_session()) { return; }
     if (arguments.debug_state && arguments.debug_state != DebugStatePolicy::Active) {
         if (!camera_routes_compatible(draft)) {
             emit operation_failed(issue(ErrorCode::InvalidState,"请先撤防，再调试会变更当前相机路由的草稿。"));
@@ -298,30 +495,52 @@ void RunController::start(Solution draft, RunDocument document, RunArguments arg
     worker->start();
 }
 
-void RunController::start_solution(Solution draft, RunDocument document, std::vector<SolutionEntryInputs> inputs)
+void RunController::start_solution(Solution draft, RunDocument document, std::vector<SolutionEntryInputs> inputs, bool continuous)
 {
     if (!can_start() || !ensure_session()) { return; }
+    if (continuous && (!triggers_.empty() || !camera_routes_.empty())) {
+        emit operation_failed(issue(ErrorCode::InvalidState, "请先停止流程触发，再连续运行方案。"));
+        return;
+    }
     document.archives = archives_;
     document.devices = devices_;
     solution_report_.reset();
+    displayed_workflows_.clear();
+    displayed_debug_.clear();
+    emit solution_started(draft.id);
+    auto series = std::make_shared<SolutionSeries>(std::move(draft), std::move(document), std::move(inputs), continuous);
+    if (continuous) { continuous_ = series; }
+    submit_solution_round(series);
+}
+
+void RunController::submit_solution_round(const std::shared_ptr<SolutionSeries>& series)
+{
+    series->started = std::chrono::steady_clock::now();
     solution_stop_.emplace();
     auto outcome = std::make_shared<std::optional<Result<SolutionRunReport>>>();
-    const auto edit_generation = document.edit_generation;
-    auto* worker = QThread::create([outcome, session = session_, draft = std::move(draft), document = std::move(document),
-            inputs = std::move(inputs), stop = solution_stop_->get_token()]() mutable {
-        try { *outcome = execute_solution(*session, draft, document, inputs, stop); }
+    const auto edit_generation = series->document.edit_generation;
+    auto* worker = QThread::create([outcome, session = session_, series, registry = registry_, stop = solution_stop_->get_token()] {
+        try { *outcome = series->execute(*session, registry, stop); }
         catch (...) { *outcome = issue(ErrorCode::ExecutionBoundaryFailure, "Unable to execute the solution round."); }
     });
     connect(worker, &QThread::finished, this, [this, outcome, edit_generation] {
         preparing_ = false;
         solution_stop_.reset();
         if (retiring_) { close_session(); return; }
+        // Replace the complete set at a round boundary, including skipped or failed flows.
+        displayed_workflows_.clear();
+        displayed_debug_.clear();
         if (auto* failure = std::get_if<Diagnostic>(&outcome->value())) {
+            solution_report_.reset();
+            continuous_.reset();
             emit operation_failed(*failure);
         } else {
             solution_report_ = std::get<SolutionRunReport>(std::move(outcome->value()));
-            emit snapshot_published(solution_report_->snapshot, edit_generation);
+            if (solution_report_->status != ExecutionStatus::Succeeded || solution_report_->runs.empty()) {
+                continuous_.reset();
+            }
             for (const auto& child : solution_report_->runs) { record_submission(child, RunOrigin::Solution); }
+            emit snapshot_published(solution_report_->snapshot, edit_generation);
             for (const auto& diagnostic : solution_report_->diagnostics) { emit operation_failed(diagnostic); }
             if (solution_report_->diagnostics.empty()) {
                 emit trigger_notice(tr("已收到整方案第 %1 轮报告。").arg(solution_report_->sequence));
@@ -335,13 +554,90 @@ void RunController::start_solution(Solution draft, RunDocument document, std::ve
     connect(worker, &QThread::finished, worker, &QObject::deleteLater);
     preparing_ = true;
     emit changed();
-    emit trigger_notice(tr("整方案正在运行…"));
+    if (!solution_report_) { emit trigger_notice(tr("整方案正在运行…")); }
     worker->start();
 }
 
 void RunController::cancel_solution()
 {
-    if (solution_stop_ && solution_stop_->request_stop()) { emit changed(); }
+    ++stop_generation_;
+    const bool repeating = solution_continuous();
+    continuous_.reset();
+    solution_timer_.stop();
+    if ((solution_stop_ && solution_stop_->request_stop()) || repeating) { emit changed(); }
+}
+
+void RunController::stop_continuous_solution()
+{
+    ++stop_generation_;
+    if (!continuous_) { return; }
+    continuous_.reset();
+    solution_timer_.stop();
+    emit trigger_notice(solution_stop_ || !active_.empty() ? tr("已停止发起新轮，等待当前轮结束。") : tr("已停止连续运行。"));
+    emit changed();
+}
+
+void RunController::schedule_solution_round()
+{
+    if (!continuous_ || solution_stop_ || retiring_ || !active_.empty() || solution_timer_.isActive()) { return; }
+    using namespace std::chrono;
+    const auto elapsed = duration_cast<milliseconds>(steady_clock::now() - continuous_->started);
+    solution_timer_.start(std::max(milliseconds{0}, milliseconds{100} - elapsed));
+}
+
+std::optional<RunHandle> RunController::displayed_workflow(WorkflowId id) const
+{
+    const auto current = displayed_workflows_.find(id);
+    if (current == displayed_workflows_.end()) { return {}; }
+    return current->second;
+}
+
+std::optional<RunHandle> RunController::displayed_module(WorkflowId flow, std::optional<NodeId> node) const
+{
+    if (node) {
+        const auto debug = displayed_debug_.find({flow, *node});
+        if (debug != displayed_debug_.end()) { return debug->second; }
+    }
+    return displayed_workflow(flow);
+}
+
+std::vector<RunHandle> RunController::displayed_runs() const
+{
+    std::vector<RunHandle> result;
+    result.reserve(displayed_workflows_.size() + displayed_debug_.size());
+    for (const auto& entry : displayed_workflows_) { result.push_back(entry.second); }
+    for (const auto& entry : displayed_debug_) { result.push_back(entry.second); }
+    std::ranges::sort(result, {}, [](const auto& run) { return run.identity().run.value(); });
+    return result;
+}
+
+bool RunController::displaying_snapshot(const SnapshotIdentity& snapshot) const
+{
+    const auto matches = [&](const auto& entry) { return entry.second.identity().snapshot == snapshot; };
+    return std::ranges::any_of(displayed_workflows_, matches) || std::ranges::any_of(displayed_debug_, matches);
+}
+
+void RunController::prune_display(const Solution& draft)
+{
+    const auto removed = std::erase_if(displayed_workflows_, [&](const auto& entry) {
+        return !find_workflow(draft, entry.first);
+    });
+    const auto debug = std::erase_if(displayed_debug_, [&](const auto& entry) {
+        const auto* flow = find_workflow(draft, entry.first.first);
+        return !flow || !find_node(*flow, entry.first.second);
+    });
+    if (removed || debug) { emit changed(); }
+}
+
+bool RunController::clear_retained_results()
+{
+    if (!can_design_runtime() || !can_start_communication_events()) { return false; }
+    runs_.clear();
+    displayed_workflows_.clear();
+    displayed_debug_.clear();
+    solution_report_.reset();
+    emit changed();
+    return true;
 }
 
 void RunController::record_submission(const RunSubmission& submission, RunOrigin origin, std::string description)
@@ -349,6 +645,13 @@ void RunController::record_submission(const RunSubmission& submission, RunOrigin
     if (const auto* handle = std::get_if<RunHandle>(&submission)) {
         active_.emplace(handle->identity(), ActiveRun{*handle, origin});
         runs_.push_back(*handle);
+        const auto flow = handle->identity().workflow;
+        if (const auto* debug = std::get_if<NodeTarget>(&handle->request().target())) {
+            displayed_debug_.insert_or_assign({flow, debug->node}, *handle);
+        } else {
+            std::erase_if(displayed_debug_, [flow](const auto& entry) { return entry.first.first == flow; });
+            displayed_workflows_.insert_or_assign(flow, *handle);
+        }
         refresh_.start();
     } else if (const auto* rejected = std::get_if<RunRejected>(&submission)) {
         auto failure = rejected->diagnostic;
@@ -436,14 +739,60 @@ void RunController::flush_archive()
     });
 }
 
-void RunController::document_installed(const SolutionDocument& document, std::uint64_t edit_generation)
+bool RunController::can_retry_station() const noexcept
+{
+    return station_phase_ == StationPhase::Faulted && !preparing_ && !retiring_ && active_.empty()
+        && !communication_attaching_ && !communication_stopping_ && !communication_events_;
+}
+
+void RunController::station_failed(QString reason)
+{
+    pending_install_.reset();
+    station_phase_ = StationPhase::Faulted;
+    station_fault_ = std::move(reason);
+    stop_communication_events();
+    emit trigger_notice(station_fault_);
+    emit changed();
+}
+
+void RunController::station_ready()
+{
+    station_phase_ = StationPhase::Idle;
+    station_fault_.clear();
+    emit changed();
+}
+
+void RunController::retry_station(const SolutionDocument& document, std::uint64_t edit_generation)
+{
+    if (!can_retry_station()) { return; }
+    station_fault_.clear();
+    // A listener failure must not replay the document-loaded notification.
+    const auto active = session_ ? session_->inspect().active : std::nullopt;
+    if (active && active->solution().id == document.solution().id &&
+        active->solution().revision == document.solution().revision) {
+        reconnect_station_ = true;
+        station_phase_ = StationPhase::Listening;
+        emit changed();
+    } else {
+        if (active) { reset_document(); }
+        document_installed(document, edit_generation, true);
+    }
+}
+
+void RunController::document_installed(const SolutionDocument& document, std::uint64_t edit_generation, bool station_switch)
 {
     if (!document.can_save() || document.offline_device_draft()) return;
     const auto& solution=document.solution();
     if (!has_solution_devices(solution) &&
         std::ranges::none_of(solution.communication_signals,&CommunicationSignalRule::enabled)) return;
+    if (station_switch) {
+        station_phase_ = retiring_ ? StationPhase::Releasing : StationPhase::Installing;
+        station_fault_.clear();
+        reconnect_station_ = false;
+    }
     pending_install_.emplace(document,edit_generation);
     if (!retiring_) { activate_installed_document(); }
+    else if (station_switch) { emit changed(); }
 }
 
 void RunController::activate_installed_document()
@@ -451,7 +800,11 @@ void RunController::activate_installed_document()
     if (!pending_install_ || retiring_) { return; }
     auto [document, generation] = std::move(*pending_install_);
     pending_install_.reset();
-    if (!ensure_session()) { return; }
+    if (station_phase_ == StationPhase::Releasing) { station_phase_ = StationPhase::Installing; }
+    if (!ensure_session()) {
+        if (station_phase_ == StationPhase::Installing) { station_failed(tr("无法为目标方案创建会话。")); }
+        return;
+    }
     preparing_ = true;
     const auto token = install_lifetime_->get_token();
     emit changed();
@@ -460,8 +813,19 @@ void RunController::activate_installed_document()
     }, [this,generation,token](Result<ConfigSnapshot> outcome) {
         preparing_ = false;
         if (!token.stop_requested() && !retiring_) {
-            if (const auto* failure = std::get_if<Diagnostic>(&outcome)) { emit operation_failed(*failure); }
-            else { emit snapshot_published(std::get<ConfigSnapshot>(outcome).identity(),generation); }
+            if (const auto* failure = std::get_if<Diagnostic>(&outcome)) {
+                if (station_phase_ == StationPhase::Installing || station_phase_ == StationPhase::Faulted) {
+                    // activate() can commit the capture before its device installation
+                    // fails. Do not reuse that capture on a listener-only retry.
+                    cancel_installed_document();
+                    retiring_ = true;
+                    station_failed(tr("目标设备安装失败　%1").arg(QString::fromStdString(failure->message)));
+                }
+                emit operation_failed(*failure);
+            } else {
+                if (station_phase_ == StationPhase::Installing) { station_phase_ = StationPhase::Listening; }
+                emit snapshot_published(std::get<ConfigSnapshot>(outcome).identity(),generation);
+            }
         }
         if (retiring_) { close_session(); }
         emit changed();
@@ -477,7 +841,13 @@ void RunController::cancel_installed_document()
 void RunController::reset_document()
 {
     cancel_installed_document();
+    station_phase_ = StationPhase::Idle;
+    station_fault_.clear();
+    reconnect_station_ = false;
+    ++stop_generation_;
     if (retiring_) { return; }
+    continuous_.reset();
+    solution_timer_.stop();
     if (solution_stop_) { solution_stop_->request_stop(); }
     solution_report_.reset();
     ++document_generation_;
@@ -488,6 +858,8 @@ void RunController::reset_document()
     refresh_.stop();
     active_.clear();
     runs_.clear();
+    displayed_workflows_.clear();
+    displayed_debug_.clear();
     retiring_ = session_ || preparing_;
     if (retiring_ && !preparing_) { close_session(); }
     emit changed();
@@ -533,7 +905,12 @@ void RunController::close_session()
     });
     connect(worker, &QThread::finished, this, [this, failure] {
         retiring_ = false;
-        if (*failure) { emit operation_failed(**failure); }
+        if (*failure) {
+            if (station_phase_ == StationPhase::Releasing) {
+                station_failed(tr("旧方案清理失败　%1").arg(QString::fromStdString((*failure)->message)));
+            }
+            emit operation_failed(**failure);
+        }
         activate_installed_document();
         emit changed();
     });
@@ -603,18 +980,21 @@ void RunController::refresh_progress()
         if (const auto* progress = std::get_if<RunProgress>(&inspected)) {
             tracked.inspection_failed = false;
             tracked.status = progress->status;
+            if (tracked.origin == RunOrigin::Solution && progress->end_continuous) { continuous_.reset(); }
             if (progress->quiescent) {
                 finished.emplace_back(tracked.handle, tracked.status);
                 it = active_.erase(it);
                 continue;
             }
         } else if (!std::exchange(tracked.inspection_failed, true)) {
+            if (tracked.origin == RunOrigin::Solution) { continuous_.reset(); }
             failures.push_back(std::get<Diagnostic>(std::move(inspected)));
         }
         ++it;
     }
     trim_history();
     if (active_.empty()) { refresh_.stop(); }
+    schedule_solution_round();
     // A single refresh covers the buffered notifications. Inspecting the
     // admitted handles also recovers exact progress after overflow or
     // while the panel is detached.

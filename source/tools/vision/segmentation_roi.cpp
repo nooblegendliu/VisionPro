@@ -1,7 +1,6 @@
 #include "segmentation_roi.hpp"
 
 #include <visionpro/core/id_factory.hpp>
-#include <visionpro/core/schema_id_factory.hpp>
 #include <visionpro/infrastructure/region_text.hpp>
 
 #include <algorithm>
@@ -9,18 +8,17 @@
 namespace visionpro::tools::vision {
 namespace {
 using namespace core;
-template<SchemaIdentity Id> Id key(std::string_view name)
-{ return std::get<Id>(SchemaIdFactory::parse<Id>(name)); }
 
 // The geometric raster already accounts for every shield. The source image supplies
 // membership for this invocation only and may use any nonzero Mono8 value.
-Result<std::monostate> apply_image_roi(const ImageHandle& source, RoiEvaluation& region, EmptyRegionPolicy empty)
+Result<std::monostate> apply_image_roi(const FixedToolInput& input, RoiEvaluation& region, EmptyRegionPolicy empty)
 {
+    const auto& source = input.value.as_image()->image;
     const auto& shields = region.mask;
     const auto& target = shields.pixels;
-    const auto fail = [](ErrorCode code, std::string message) {
+    const auto fail = [&input](ErrorCode code, std::string message) {
         DiagnosticLocation where;
-        where.input = key<InputId>("mask_source");
+        where.input = input.id;
         return Diagnostic{code, Severity::Error, std::move(where), std::move(message)};
     };
     if (source.format() != PixelFormat{PixelDepth::UInt8, ChannelOrder::Mono}) {
@@ -55,46 +53,63 @@ Result<std::monostate> apply_image_roi(const ImageHandle& source, RoiEvaluation&
 
 Result<RoiEvaluation> segmentation_roi(const ImageFrame& image, const InvocationContextData& invocation)
 {
-    const auto mask_source = std::ranges::find(invocation.inputs, key<InputId>("mask_source"), &FixedToolInput::id);
-    const bool image_roi = mask_source != invocation.inputs.end();
-    const auto& field = std::ranges::find(invocation.parameters, key<ParameterId>("roi"), &FixedInvocationParameter::id)->value;
+    const auto& inputs = invocation.configuration.data().tool.region_inputs;
+    if (!inputs) {
+        return Diagnostic{ErrorCode::InvalidDescriptor, Severity::Error, {}, "Segmentation requires declared region inputs."};
+    }
+    // The invocation contains every active port, including materialized defaults.
+    const auto input = [&](const std::optional<InputId>& id) -> const FixedToolInput* {
+        return id ? &*std::ranges::find(invocation.inputs, *id, &FixedToolInput::id) : nullptr;
+    };
+    const auto* mask_source = input(inputs->mask_image);
+    const auto& field = std::ranges::find(invocation.parameters, inputs->region, &FixedInvocationParameter::id)->value;
     const auto* local = field.type().kind() == TypeKind::Optional ? field.optional_value() : &field;
     const auto& coordinates = image.image.coordinate_frame();
     auto configured = local ? *local->as_region2d() : RegionDefinition{
         std::get<RegionId>(IdFactory::parse<RegionId>(invocation.identity.invocation.node.to_string())),
         coordinates, MeasurementUnit::Pixel, RegionPrimitive{coordinates, MeasurementUnit::Pixel, FullImageRegion{}}, {}};
-    if (image_roi) {
+    if (mask_source) {
         if (configured.exclusions.empty()) {
             configured.coordinate_frame = coordinates;
             configured.unit = MeasurementUnit::Pixel;
         }
         configured.source = RegionPrimitive{configured.coordinate_frame, configured.unit, FullImageRegion{}};
     }
-    const auto shields = std::ranges::find(invocation.inputs, key<InputId>("shield_source"), &FixedToolInput::id);
-    if (shields != invocation.inputs.end() && !shields->value.as_string()->empty()) {
+    const auto* shields = input(inputs->shields);
+    if (shields && !shields->value.as_string()->empty()) {
         auto decoded = infrastructure::append_shield_regions(*shields->value.as_string(), configured);
         if (auto* failure = std::get_if<Diagnostic>(&decoded)) {
             failure->location.input = shields->id;
             return std::move(*failure);
         }
     }
-    std::span<const InvocationResourceLease> resources = invocation.resources;
-    if (image_roi && std::ranges::none_of(configured.exclusions, [](const RegionSource& source) {
+    // A subscription can alternate between file masks, geometry and no exclusions.
+    // Include the actual inherited regions frozen for this invocation.
+    const auto file_mask = [](const RegionSource& source) {
         const auto* primitive = std::get_if<RegionPrimitive>(&source);
         return primitive && std::holds_alternative<MaskConfig>(primitive->geometry);
-    })) { resources = {}; }
-    const auto placement_input = std::ranges::find(invocation.inputs, key<InputId>("placement"), &FixedToolInput::id);
+    };
+    const auto uses_file = [&](const RegionDefinition& region) {
+        return file_mask(region.source) || std::ranges::any_of(region.exclusions, file_mask);
+    };
+    RoiMaskResource masks;
+    if (inputs->mask_resource && ((!mask_source && !shields) || uses_file(configured)
+        || std::ranges::any_of(invocation.regions, uses_file, &ResolvedRegionInput::value))) {
+        const auto& slot = *inputs->mask_resource;
+        const auto lease = std::ranges::find(invocation.resources, slot, &InvocationResourceLease::slot);
+        if (lease != invocation.resources.end()) { masks = RoiMaskResource{slot, std::span{&*lease, 1}}; }
+    }
     std::optional<Transform2D> placement;
-    if (placement_input != invocation.inputs.end()) {
+    if (const auto* placement_input = input(inputs->placement)) {
         if (const auto* bound = placement_input->value.optional_value()) { placement = *bound->as_transform2d(); }
     }
-    auto evaluated = evaluate_roi(image.image, configured, ToolValueTarget{key<ParameterId>("roi")},
-        invocation.regions, resources, placement);
+    auto evaluated = evaluate_roi(image.image, configured, ToolValueTarget{inputs->region},
+        invocation.regions, std::move(masks), placement);
     if (auto* failure = std::get_if<Diagnostic>(&evaluated)) { return std::move(*failure); }
     auto& region = std::get<RoiEvaluation>(evaluated);
     if (auto* failure = std::get_if<Diagnostic>(&region.effective_region)) { return std::move(*failure); }
-    if (image_roi) {
-        auto combined = apply_image_roi(mask_source->value.as_image()->image, region, configured.empty_policy);
+    if (mask_source) {
+        auto combined = apply_image_roi(*mask_source, region, configured.empty_policy);
         if (auto* failure = std::get_if<Diagnostic>(&combined)) { return std::move(*failure); }
     }
     return std::move(region);

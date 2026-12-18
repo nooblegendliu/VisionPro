@@ -16,7 +16,7 @@ add_library(visionpro_ui STATIC
     formatting_editor.cpp formatting_editor.hpp formatting_text.cpp formatting_text.hpp
     condition_result_model.cpp condition_result_model.hpp
     module_preview.cpp module_preview.hpp
-    module_config.cpp module_config.hpp module_display.cpp module_display.hpp
+    module_config.cpp module_config.hpp module_display.cpp module_display.hpp preview_image.hpp
     module_display_settings.cpp module_display_settings.hpp
     control_graph_model.cpp control_graph_model.hpp
     control_scene.cpp control_scene.hpp
@@ -42,6 +42,8 @@ add_library(visionpro_ui STATIC
     device_migration_dialog.cpp
     plc_address_fields.cpp
     solution_run_actions.cpp solution_run_actions.hpp
+    debug_configuration.cpp debug_configuration_widgets.hpp runtime_graph.cpp runtime_view.cpp
+    runtime_layout.cpp runtime_layout.hpp solution_device_status.hpp switch_settings.cpp switch_settings.hpp
     solution_overview.cpp
     run_image.cpp run_image.hpp
     run_inputs.cpp run_inputs.hpp

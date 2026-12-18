@@ -5,6 +5,7 @@
 #include <visionpro/core/schema_id_factory.hpp>
 #include <visionpro/core/region_feature.hpp>
 #include "model_shape.hpp"
+#include "image_roi.hpp"
 #include "runtime_values.hpp"
 #include "validation_scope.hpp"
 #include "validation_values.hpp"
@@ -1056,6 +1057,28 @@ Check Validator::node(const Node& value)
                 return error(ErrorCode::MissingRequiredValue, "Required resource slot has no binding.");
             }
         }
+        if (const auto& inputs = tool->region_inputs; !injected && inputs && inputs->mask_resource) {
+            auto where = location(value.id);
+            const auto inspected = region_mask_usage(value, *tool);
+            if (const auto* failure = std::get_if<Diagnostic>(&inspected)) { return contextualize(*failure, where); }
+            const auto& usage = std::get<RegionMaskUsage>(inspected);
+            const auto slot = std::ranges::find(value.resources, *inputs->mask_resource, &NodeResourceBinding::slot);
+            if (usage.resource) {
+                where.resource = usage.resource->id;
+                if (slot == value.resources.end()) {
+                    return error(ErrorCode::MissingRequiredValue, "The ROI or its shields require a mask slot binding.", where);
+                }
+                if (slot->resource.id != usage.resource->id) {
+                    return error(ErrorCode::InvalidResource, "The bound mask does not match the ROI or its shields.", where);
+                }
+                // An unpinned slot takes the definition's revision when preparing the invocation.
+                return contextualize(validate_resource_reference(*usage.resource, solution_.resources), where);
+            }
+            if (!usage.resource && slot != value.resources.end() && inputs->shields && inputs->shield_resources && !usage.unresolved) {
+                where.resource = slot->resource.id;
+                return error(ErrorCode::InvalidResource, "The bound mask is unused by the ROI and its shields.", where);
+            }
+        }
     }
     return std::monostate{};
 }
@@ -1254,7 +1277,7 @@ auto validate_current_model(const Solution& solution, std::span<const core::Tool
     const bool image_output = supports_current_image_output(tools);
     const auto needs_projection = [&](const Workflow& flow) { return std::ranges::any_of(flow.nodes, [&](const Node& node) {
         const auto* t = std::get_if<ToolConfiguration>(&node.configuration);
-        return (t && t->send_definition) || (threshold && is_legacy_threshold(node)) || uses_image_roi(node) ||
+        return (t && t->send_definition) || (threshold && is_legacy_threshold(node)) || detail::image_roi_tool(node, tools) ||
                (image_output && needs_image_output_migration(node));
     }); };
     if (!std::ranges::any_of(solution.workflows, needs_projection)) {
@@ -1271,7 +1294,7 @@ auto validate_current_model(const Solution& solution, std::span<const core::Tool
     }
     auto sends = project_named_sends(candidate);
     if (auto* e = std::get_if<core::Diagnostic>(&sends)) return *e;
-    auto projected = project_image_rois(candidate);
+    auto projected = detail::project_image_rois(candidate, tools);
     if (auto* failure = std::get_if<core::Diagnostic>(&projected)) { return std::move(*failure); }
     return validate(candidate);
 }
@@ -1369,13 +1392,15 @@ core::Result<std::monostate> validate_public_catalog(const Solution& solution, s
 // Apply only the selected node's projection. A draft can contain unrelated,
 // incomplete nodes that must not prevent editing another binding.
 namespace {
-Check project_binding_node(const Solution& solution, const Node& node, std::optional<Node>& copy)
+Check project_binding_node(const Solution& solution, const Node& node, std::span<const ToolDescriptor> tools,
+    std::optional<Node>& copy)
 {
     const auto* tool = std::get_if<ToolConfiguration>(&node.configuration);
-    if (!tool || (!tool->send_definition && !uses_image_roi(node))) { return std::monostate{}; }
-    copy = node;
-    if (tool->send_definition) { return project_named_send(*copy, solution); }
-    return project_image_roi(*copy);
+    if (!tool) { return std::monostate{}; }
+    if (tool->send_definition) { return project_named_send(copy.emplace(node), solution); }
+    const auto active = detail::image_roi_tool(node, tools);
+    if (!active) { return std::monostate{}; }
+    return detail::project_image_roi(copy.emplace(node), *active);
 }
 } // namespace
 
@@ -1401,7 +1426,7 @@ void Validator::prepare_binding_scope(const Workflow& flow, const Node& consumer
     for (const auto& original : flow.nodes) {
         if (original.id == consumer.id || parent(original.id) != owner) { continue; }
         std::optional<Node> projected;
-        if (failed(project_binding_node(solution_, original, projected))) { continue; }
+        if (failed(project_binding_node(solution_, original, tools_, projected))) { continue; }
         const auto& node = projected ? copies.emplace_back(std::move(*projected)) : original;
         if (projected) { (void)descriptor(node); }
         siblings.push_back(&node);
@@ -1480,7 +1505,7 @@ Check validate_edited_binding(const Solution& solution, const Workflow& flow, co
         }
     }
     std::optional<Node> projected;
-    if (auto checked = project_binding_node(solution, consumer, projected); failed(checked)) { return checked; }
+    if (auto checked = project_binding_node(solution, consumer, tools, projected); failed(checked)) { return checked; }
     const auto& active = projected ? *projected : consumer;
     Validator validator(solution, tools, {});
     validator.prepare_binding_scope(flow, active);

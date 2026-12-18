@@ -15,8 +15,8 @@ namespace {
 class WorkspaceIconEngine final : public QIconEngine {
 public:
     using Glyph = std::variant<WorkspaceIcon, ToolboxCategory>;
-    explicit WorkspaceIconEngine(Glyph glyph) : glyph_(glyph) {}
-    QIconEngine* clone() const override { return new WorkspaceIconEngine(glyph_); }
+    explicit WorkspaceIconEngine(Glyph glyph, QColor foreground = {}) : glyph_(glyph), foreground_(foreground) {}
+    QIconEngine* clone() const override { return new WorkspaceIconEngine(glyph_, foreground_); }
 
     QPixmap pixmap(const QSize& size, QIcon::Mode mode, QIcon::State state) override
     {
@@ -37,14 +37,23 @@ public:
     {
         const auto group = mode == QIcon::Disabled ? QPalette::Disabled : QPalette::Active;
         const auto role = mode == QIcon::Selected ? QPalette::HighlightedText : QPalette::ButtonText;
-        const auto ink = QApplication::palette().color(group, role);
+        const auto* glyph = std::get_if<WorkspaceIcon>(&glyph_);
+        const bool image_tool = glyph && (*glyph == WorkspaceIcon::Crosshair || *glyph == WorkspaceIcon::Compare
+            || *glyph == WorkspaceIcon::Fit || *glyph == WorkspaceIcon::Fullscreen
+            || *glyph == WorkspaceIcon::ZoomIn || *glyph == WorkspaceIcon::ZoomOut);
+        auto ink = image_tool ? QColor(mode == QIcon::Disabled ? "#797d80" : "#c4c7ca")
+                              : QApplication::palette().color(group, role);
+        if (foreground_.isValid()) {
+            ink = foreground_;
+            if (mode == QIcon::Disabled) { ink.setAlpha(125); }
+        }
         const int side = qMin(rect.width(), rect.height());
         painter->save();
         painter->setRenderHint(QPainter::Antialiasing);
         painter->translate(rect.x() + (rect.width() - side) / 2.0, rect.y() + (rect.height() - side) / 2.0);
         painter->scale(side / 20.0, side / 20.0);
         painter->setBrush(Qt::NoBrush);
-        painter->setPen(QPen(ink, 1.6, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        painter->setPen(QPen(ink, image_tool ? 1.3 : 1.6, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
         if (const auto* category = std::get_if<ToolboxCategory>(&glyph_)) { draw_category(*painter, *category); }
         else { draw_glyph(*painter, std::get<WorkspaceIcon>(glyph_)); }
         painter->restore();
@@ -103,6 +112,36 @@ private:
     {
         switch (glyph) {
         case WorkspaceIcon::Camera: draw_category(p, ToolboxCategory::Acquisition); break;
+        case WorkspaceIcon::Clear:
+            p.drawLine(2, 5, 18, 5); p.drawLine(7, 2, 13, 2); p.drawRect(5, 5, 10, 13);
+            p.drawLine(8, 8, 8, 15); p.drawLine(12, 8, 12, 15); break;
+        case WorkspaceIcon::Configure:
+            p.drawRect(1, 3, 18, 14); p.drawLine(4, 8, 16, 8); p.drawLine(4, 12, 16, 12);
+            p.drawLine(7, 6, 7, 9); p.drawLine(13, 11, 13, 14); break;
+        case WorkspaceIcon::Design:
+            p.drawPolyline(QPolygonF{{8,17},{2,17},{2,2},{16,2},{16,6}});
+            p.drawPolygon(QPolygonF{{9,18},{10,14},{17,7},{19,9},{12,17}}); p.drawLine(6,6,12,6); break;
+        case WorkspaceIcon::Runtime:
+            p.drawRect(1, 2, 18, 13); p.drawLine(6,18,14,18);
+            p.drawPolygon(QPolygonF{{8,5},{13,8.5},{8,12}}); break;
+        case WorkspaceIcon::Crosshair:
+            p.drawRect(1,3,18,14); p.drawLine(1,10,19,10); p.drawLine(10,3,10,17); break;
+        case WorkspaceIcon::Compare:
+            p.drawRect(1,3,18,14); p.drawLine(10,3,10,17); break;
+        case WorkspaceIcon::Fit:
+            p.drawRect(1,3,18,14); p.drawLine(6,7,6,13); p.drawLine(14,7,14,13);
+            p.drawPoint(10,8); p.drawPoint(10,12); break;
+        case WorkspaceIcon::Fullscreen:
+            p.drawRect(1,3,18,14);
+            p.drawPolyline(QPolygonF{{4,11},{4,14},{8,14}}); p.drawPolyline(QPolygonF{{12,6},{16,6},{16,9}});
+            p.drawLine(4,14,16,6); break;
+        case WorkspaceIcon::ZoomIn:
+        case WorkspaceIcon::ZoomOut:
+            p.drawEllipse(QPointF(8,8),6,6); p.drawLine(13,13,18,18); p.drawLine(5,8,11,8);
+            if (glyph == WorkspaceIcon::ZoomIn) { p.drawLine(8,5,8,11); }
+            break;
+        case WorkspaceIcon::Filter:
+            p.drawPolygon(QPolygonF{{2,3},{18,3},{12,10},{12,17},{8,15},{8,10}}); break;
         case WorkspaceIcon::Link:
             p.translate(10, 10); p.rotate(-45);
             p.drawRoundedRect(QRectF(-9, -3, 8, 6), 3, 3);
@@ -159,6 +198,10 @@ private:
             p.drawLine(3, 14, 11, 14); p.drawLine(15, 14, 17, 14);
             p.drawEllipse(QPointF(9, 6), 2, 2); p.drawEllipse(QPointF(13, 14), 2, 2);
             break;
+        case WorkspaceIcon::Copy:
+            p.drawRoundedRect(QRectF(7, 7, 10, 10), 1, 1);
+            p.drawPolyline(QPolygon{{4,13},{3,13},{3,3},{13,3},{13,4}});
+            break;
         case WorkspaceIcon::Details:
             p.drawRoundedRect(QRectF(3, 3, 14, 14), 1, 1);
             p.drawLine(6, 7, 14, 7); p.drawLine(6, 10, 14, 10); p.drawLine(6, 13, 11, 13);
@@ -166,11 +209,12 @@ private:
         }
     }
     Glyph glyph_;
+    QColor foreground_;
 };
 
 } // namespace
 
-QIcon workspace_icon(WorkspaceIcon glyph) { return QIcon(new WorkspaceIconEngine(glyph)); }
+QIcon workspace_icon(WorkspaceIcon glyph, QColor foreground) { return QIcon(new WorkspaceIconEngine(glyph, foreground)); }
 QIcon workspace_category_icon(ToolboxCategory category) { return QIcon(new WorkspaceIconEngine(category)); }
 
 } // namespace visionpro::ui

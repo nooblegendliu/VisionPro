@@ -1,0 +1,56 @@
+{
+  "version": 1,
+  "pages": 1,
+  "items": [
+    {
+      "kind": 4, "title": "三件托盘检测", "commands": 0,
+      "page": 0, "x": 0, "y": 0, "width": 2, "height": 1,
+      "source": {}
+    },
+    {
+      "kind": 1, "title": "工件号", "commands": 0,
+      "page": 0, "x": 2, "y": 0, "width": 2, "height": 1,
+      "source": {"workflow": "e75934d2-063a-4377-82b7-9a6c4a84aab8", "output": "part_id"}
+    },
+    {
+      "kind": 6, "title": "整件判定", "commands": 0,
+      "page": 0, "x": 4, "y": 0, "width": 2, "height": 1,
+      "source": {"workflow": "e75934d2-063a-4377-82b7-9a6c4a84aab8", "output": "product"}
+    },
+    {
+      "kind": 0, "title": "检测标注图", "commands": 0,
+      "page": 1, "x": 0, "y": 0, "width": 4, "height": 6,
+      "source": {"workflow": "e75934d2-063a-4377-82b7-9a6c4a84aab8", "node": "fbb49d76-ccf0-49b7-80dc-23b29756ad49", "output": "image"}
+    },
+    {
+      "kind": 2, "title": "有效数量", "commands": 0,
+      "page": 1, "x": 4, "y": 0, "width": 2, "height": 1,
+      "source": {"workflow": "e75934d2-063a-4377-82b7-9a6c4a84aab8", "output": "count"}
+    },
+    {
+      "kind": 2, "title": "总面积", "commands": 0,
+      "page": 1, "x": 4, "y": 1, "width": 2, "height": 1,
+      "source": {"workflow": "e75934d2-063a-4377-82b7-9a6c4a84aab8", "output": "area"}
+    },
+    {
+      "kind": 5, "title": "图像采集", "commands": 0,
+      "page": 1, "x": 4, "y": 2, "width": 2, "height": 1,
+      "source": {"workflow": "e75934d2-063a-4377-82b7-9a6c4a84aab8", "node": "ca0d15b6-c32a-4aac-8339-00b8124c44de"}
+    },
+    {
+      "kind": 5, "title": "标注存图", "commands": 0,
+      "page": 1, "x": 4, "y": 3, "width": 2, "height": 1,
+      "source": {"workflow": "e75934d2-063a-4377-82b7-9a6c4a84aab8", "node": "fbb49d76-ccf0-49b7-80dc-23b29756ad49"}
+    },
+    {
+      "kind": 5, "title": "TCP 发送", "commands": 0,
+      "page": 1, "x": 4, "y": 4, "width": 2, "height": 1,
+      "source": {"workflow": "e75934d2-063a-4377-82b7-9a6c4a84aab8", "node": "0b9bfcc7-fa8d-4054-9019-7189fff8ee2b"}
+    },
+    {
+      "kind": 1, "title": "已保存文件", "commands": 0,
+      "page": 1, "x": 4, "y": 5, "width": 2, "height": 1,
+      "source": {"workflow": "e75934d2-063a-4377-82b7-9a6c4a84aab8", "node": "fbb49d76-ccf0-49b7-80dc-23b29756ad49", "output": "rendered_name"}
+    }
+  ]
+}

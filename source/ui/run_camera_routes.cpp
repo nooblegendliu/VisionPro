@@ -59,11 +59,14 @@ void RunController::show_route_status(const ArmedCameraRoute& route,const QStrin
 {
     const auto counts=route.stream->statistics();
     QStringList names;
+    QStringList armed;
     for (const auto id : route.members) {
         auto label=flow_name(route.snapshot.solution(),id);
         const auto* flow=find_workflow(route.snapshot.solution(),id);
         if (flow && !flow->enabled) { label+=tr("（未启用）"); }
+        else if (route.draining.contains(id)) { label+=tr("（正在撤防）"); }
         else if (!route.armed.contains(id)) { label+=tr("（已撤防）"); }
+        else { armed << label; }
         names << label;
     }
     const auto summary=tr("顺序 · %1\n收到 %2 · 已受理 %3 · 全忙未检 %4 · 未受理合计 %5 · 缺帧 %6 · 重复 %7")
@@ -73,7 +76,9 @@ void RunController::show_route_status(const ArmedCameraRoute& route,const QStrin
         const auto* flow=find_workflow(route.snapshot.solution(),id);
         const auto state=!ended.isEmpty() ? ended : flow && !flow->enabled ? tr("未启用") : route.draining.contains(id) ? tr("正在撤防")
             : route.armed.contains(id) ? tr("已布防") : tr("本流程已撤防");
-        camera_status_[id]=state+QStringLiteral(" · ")+summary+route.last_accepted+route.last_frame;
+        const auto remaining = ended.isEmpty() && !route.armed.contains(id) && !armed.isEmpty()
+            ? tr(" · %1 仍布防").arg(armed.join(QStringLiteral(" → "))) : QString{};
+        camera_status_[id]=state+remaining+QStringLiteral(" · ")+summary+route.last_accepted+route.last_frame;
     }
 }
 
@@ -141,6 +146,16 @@ void RunController::stop_route(const std::shared_ptr<ArmedCameraRoute>& route,st
     if (last) { route->closing=true; route->stream->request_stop(); }
     if (!fault.isEmpty()) { route->fault=tr("相机故障 · %1 · 请手动重新布防").arg(fault); }
     show_route_status(*route,route->fault);
+    if (candidate && route->fault.isEmpty()) {
+        QStringList armed;
+        for (const auto id : route->members) {
+            if (route->armed.contains(id)) { armed << flow_name(route->snapshot.solution(), id); }
+        }
+        auto notice = tr("正在撤防 %1").arg(flow_name(route->snapshot.solution(), *candidate));
+        notice += mode == TriggerStopMode::Drain ? tr(" · 等待在途运行完成") : tr(" · 已请求取消在途运行");
+        if (!armed.isEmpty()) { notice += tr(" · %1 仍布防").arg(armed.join(QStringLiteral(" → "))); }
+        emit trigger_notice(notice);
+    }
     emit changed();
     on_worker(this,[stream=route->stream,candidate,mode,last,archives=archives_]() -> Result<RunWaitOutcome> {
         const auto closed=last ? stream->close() : Result<std::monostate>{std::monostate{}};

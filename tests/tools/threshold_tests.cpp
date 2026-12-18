@@ -5,6 +5,8 @@
 #include <visionpro/core/runtime_id_factory.hpp>
 #include <visionpro/core/schema_id_factory.hpp>
 #include <visionpro/infrastructure/file_resources.hpp>
+#include <visionpro/infrastructure/region_text.hpp>
+#include <visionpro/infrastructure/solution_file.hpp>
 #include <visionpro/workflow/threshold_migration.hpp>
 #include <visionpro/workflow/validation.hpp>
 #include <visionpro/workflow/workflow_engine.hpp>
@@ -104,13 +106,15 @@ struct Fixture {
     }
 
     RunSubmission execute(const Solution& model, const ImageFrame& input,
-        std::shared_ptr<InvocationResourceProvider> files = {}, const ImageFrame* mask = nullptr) const
+        std::shared_ptr<InvocationResourceProvider> files = {}, const ImageFrame* mask = nullptr,
+        std::optional<std::string_view> shields = {}) const
     {
         const auto engine = take(WorkflowEngine::create(registry, std::move(files)));
         const auto snapshot_id = take(RuntimeIdFactory::from_value<ConfigSnapshotId>(1));
         const auto snapshot = take(ConfigSnapshot::capture(model, registry.descriptors(), {engine->session(), snapshot_id}));
         std::vector<RunInput> inputs{{key<InputId>("image"), take(DataValue::image(input))}};
         if (mask) { inputs.push_back({key<InputId>("mask_source"), take(DataValue::image(*mask))}); }
+        if (shields) { inputs.push_back({key<InputId>("shield_source"), take(DataValue::string(*shields))}); }
         const auto request = take(RunRequest::create(snapshot, WorkflowTarget{id<WorkflowId>()},
             inputs, {TriggerKind::Manual, key<SchemaId>("s44.test")}));
         auto submission = engine->submit(request);
@@ -401,6 +405,69 @@ void fixed_mask(const Fixture& fixture)
     constexpr unsigned char members[]{0, 0, 255, 255};
     const auto result = result_of(run, call);
     check(verify_outputs(result, input, roi.id, binary, members) == roi, "The effective ROI retains the fixed mask configuration.");
+
+    // The descriptor owns the external slot name. The same PNG must reach the ROI evaluator in either case.
+    for (const auto name : {"mask", "stencil"}) {
+        const auto declared = key<SchemaId>(name);
+        auto tool = visionpro::tools::vision::threshold_descriptor();
+        tool.id = key<ToolTypeId>("test.file_segmenter");
+        const auto image_id = key<InputId>("image");
+        const auto roi_id = key<ParameterId>("roi");
+        Node segmenter{id<NodeId>(), "File ROI", ToolConfiguration{tool.id, tool.config_version},
+            {{image_id, {ScopedInputReference{id<WorkflowId>(), {}, image_id, {}}}},
+             {roi_id, {take(ConfigValue::region2d(roi))}}}, {{declared, reference}}};
+        auto requirement = std::ranges::find(tool.resources, *tool.region_inputs->mask_resource, &ResourceRequirement::slot);
+        check(requirement != tool.resources.end(), "The temporary segmenter declares a file mask.");
+        requirement->slot = declared;
+        tool.region_inputs->mask_resource = declared;
+        const std::array registrations{visionpro::tools::vision::threshold_registration(tool)};
+        const Fixture custom{take(ToolRegistry::create(registrations)), tool.id};
+        auto draft = custom.solution(input, {segmenter});
+        draft.resources = model.resources;
+        const auto& flow = draft.workflows.front();
+        take(validate_edited_binding(draft, flow, flow.nodes.front(), roi_id, custom.registry.descriptors()));
+        take(validate_solution(draft, custom.registry.descriptors()));
+        const auto invoked = accepted(custom.execute(draft, input, take(FileResourceProvider::create(draft, file.directory))));
+        const auto completed = take(invoked.inspect());
+        const auto& recorded = progress_of(completed, '1');
+        check(completed.status == ExecutionStatus::Succeeded && recorded.resources.size() == 1
+            && recorded.resources.front().slot == declared && recorded.resources.front().reference == reference,
+            "A file ROI must execute and trace the resource under its declared slot.");
+        expect_pixels(produced(result_of(invoked, recorded), "roi_mask").as_raster_mask()->pixels, members);
+    }
+
+    // A retained mask slot must work for each value of a subscribed shield input.
+    const auto shield = key<InputId>("shield_source");
+    const auto port = key<InputId>("image");
+    auto full = region(camera(), FullImageRegion{});
+    const auto producer = fixture.node(full, 128, "Binary", '2');
+    const RegionDefinition inherited{id<RegionId>('2'), camera(), pixels,
+        InheritedRegion{id<WorkflowId>(), producer.id, key<OutputId>("effective_roi"), camera(), pixels}, {}};
+    Node consumer{id<NodeId>(), "Shield consumer", ToolConfiguration{fixture.type, threshold_config_version},
+        {{port, {ScopedInputReference{id<WorkflowId>(), {}, port, {}}}},
+         {key<ParameterId>("roi"), {take(ConfigValue::region2d(inherited))}},
+         {shield, {ScopedInputReference{id<WorkflowId>(), {}, shield, {}}}}}};
+    consumer.resources.push_back({slot, reference});
+    auto dynamic = fixture.solution(input, {producer, consumer}, {{id<ControlLinkId>(), producer.id, {}, consumer.id}});
+    dynamic.resources = model.resources;
+    auto& ports = dynamic.workflows.front().interface.inputs;
+    ports.push_back({shield, "Shields", DataType::string()});
+    ports.back().binding.allowed_sources = {BindingSourceKind::PublicInput};
+    const auto provider = take(FileResourceProvider::create(dynamic, file.directory));
+    const auto verify_shield = [&](const RegionDefinition& definition, std::span<const unsigned char> expected) {
+        const auto text = take(encode_shield_regions(definition));
+        const auto invocation = accepted(fixture.execute(dynamic, input, provider, nullptr, text));
+        const auto completed = take(invocation.inspect());
+        check(completed.status == ExecutionStatus::Succeeded, "The shield subscription consumes a file only when needed.");
+        const auto output = result_of(invocation, progress_of(completed, '1'));
+        expect_pixels(produced(output, "roi_mask").as_raster_mask()->pixels, expected);
+    };
+    constexpr unsigned char none[]{255, 255, 255, 255}, geometry[]{0, 255, 255, 255}, file_members[]{255, 255, 0, 0};
+    verify_shield(full, none);
+    full.exclusions.push_back(RegionPrimitive{camera(), pixels, AxisAlignedRect{0, 0, 1, 1}});
+    verify_shield(full, geometry);
+    full.exclusions.front() = roi.source;
+    verify_shield(full, file_members);
 }
 
 Binding integer(std::string_view name, int value)
@@ -571,6 +638,10 @@ void dynamic_mask(const Fixture& fixture)
         MaskConfig{file, camera(), 5, 1, mono8, {camera(), 5, 1, {}, MaskSampling::None}, {}}};
     const auto missing_file = binarize(fixture, input, stale, "Hard", settings, &mask);
     expect_pixels(produced(missing_file, "binary").as_image()->image, output);
+    auto geometric_shields = settings;
+    geometric_shields.push_back({key<InputId>("shield_source"), {take(ConfigValue::string(take(encode_shield_regions(roi))))}});
+    const auto dormant_file = binarize(fixture, input, stale, "Hard", geometric_shields, &mask);
+    expect_pixels(produced(dormant_file, "binary").as_image()->image, output);
 
     const auto rejects_mask = [&](const ImageFrame& invalid, ErrorCode expected) {
         const auto run = run_binarization(fixture, input, roi, "Hard", {}, &invalid, threshold_config_version);
@@ -599,6 +670,170 @@ void dynamic_mask(const Fixture& fixture)
     roi.empty_policy = EmptyRegionPolicy::ValidEmptyOutput;
     const auto permitted = binarize(fixture, input, roi, "Hard", settings, &blank);
     expect_pixels(produced(permitted, "binary").as_image()->image, gray);
+}
+
+void image_roi_by_descriptor()
+{
+    auto tool = visionpro::tools::vision::threshold_descriptor();
+    tool.id = key<ToolTypeId>("test.segmentation");
+    const std::array registrations{visionpro::tools::vision::threshold_registration(tool)};
+    const Fixture fixture{take(ToolRegistry::create(registrations)), tool.id};
+
+    constexpr unsigned char bytes[]{255, 0, 255, 255};
+    const auto input = image({4, 1, 4, mono8}, bytes);
+    auto roi = region(camera(), FullImageRegion{});
+    roi.source = InheritedRegion{id<WorkflowId>(), id<NodeId>('9'), key<OutputId>("effective_roi"), camera(), pixels};
+    roi.exclusions.push_back(RegionPrimitive{camera(), pixels, AxisAlignedRect{2, 0, 1, 1}});
+    const auto original = take(ConfigValue::region2d(roi));
+    const auto target = key<ParameterId>("roi");
+    const ScopedInputReference source{id<WorkflowId>(), {}, key<InputId>("image"), {}};
+    Node node{id<NodeId>(), "Test segmenter", ToolConfiguration{tool.id, tool.config_version},
+        {fixture.choice("roi_mode", "Image"), {source.input, {source}}, {key<InputId>("mask_source"), {source}},
+            {target, {original}}}};
+    const auto draft = fixture.solution(input, {node});
+    const auto& flow = draft.workflows.front();
+    take(validate_edited_binding(draft, flow, flow.nodes.front(), target, fixture.registry.descriptors()));
+    take(validate_solution(draft, fixture.registry.descriptors()));
+
+    // The full template lists both modes. Only a selected image mode has to accept projected shields.
+    auto active = specialize_tool(tool, node);
+    active.specialize = nullptr;
+    take(validate_descriptor(active));
+    take(validate_edited_binding(draft, flow, node, target, std::span{&active, 1}));
+    take(validate_solution(draft, std::span{&active, 1}));
+    auto broken = tool;
+    broken.specialize = [](ToolDescriptor&, std::span<const FixedToolParameter>, std::span<const ToolResourceBinding>) {};
+    take(validate_descriptor(broken));
+    const auto invalid = std::span{&broken, 1};
+    const auto rejects_projection = [&](const auto& checked) {
+        const auto* error = std::get_if<Diagnostic>(&checked);
+        check(error && error->code == ErrorCode::InvalidDescriptor && error->location.node == node.id
+            && error->location.tool == tool.id && error->location.parameter == target
+            && error->location.input == tool.region_inputs->mask_image,
+            "An incompatible active image ROI must identify the descriptor, node, parameter and mask port before conversion.");
+    };
+    rejects_projection(validate_edited_binding(draft, flow, node, target, invalid));
+    rejects_projection(validate_solution(draft, invalid));
+    const SnapshotIdentity identity{id<SolutionSessionId>(), take(RuntimeIdFactory::from_value<ConfigSnapshotId>(1))};
+    rejects_projection(ConfigSnapshot::capture(draft, invalid, identity));
+    rejects_projection(ToolExecutionConfiguration::create({identity.session, identity.snapshot, flow.id, node.id, broken, {}, {}}));
+    active.region_capabilities->shapes = {RegionShapeKind::AxisAlignedRect};
+    const auto restricted = validate_descriptor(active);
+    const auto* error = std::get_if<Diagnostic>(&restricted);
+    check(error && error->code == ErrorCode::InvalidDescriptor && error->location.parameter == target,
+        "The active ROI must support the full-image base used to retain local shields.");
+    check(std::get<ConfigValue>(flow.nodes.front().bindings.back().sources.front()) == original,
+        "Rejected projection must leave the stored geometry and shields intact.");
+
+    // Matching field names alone must leave the inherited source active.
+    const ToolDescriptor plain{tool.id, tool.display_name, tool.config_version, tool.schema,
+        tool.parameters, tool.inputs, tool.outputs};
+    const auto unprojected = validate_edited_binding(draft, flow, flow.nodes.front(), target, std::span{&plain, 1});
+    const auto* missing = std::get_if<Diagnostic>(&unprojected);
+    check(missing && missing->code == ErrorCode::UnknownTarget, "A tool without image ROI must validate its geometric source.");
+
+    const auto directory = fs::temp_directory_path() / ("vp-roi-" + take(IdFactory::generate<MessageId>()).to_string());
+    check(fs::create_directory(directory), "Create an isolated ROI solution directory.");
+    struct Cleanup {
+        fs::path path;
+        ~Cleanup() { std::error_code ignored; fs::remove_all(path, ignored); }
+    } cleanup{directory};
+    take(write_new_solution(directory, draft));
+    auto reopened = take(load_solution(directory, fixture.registry)).solution();
+    const auto run = accepted(fixture.execute(reopened, input));
+    const auto progress = take(run.inspect());
+    check(progress.status == ExecutionStatus::Succeeded, "Image ROI ignores the unavailable geometric source.");
+    const auto result = result_of(run, progress_of(progress, '1'));
+    constexpr unsigned char members[]{255, 0, 0, 255};
+    expect_pixels(produced(result, "roi_mask").as_raster_mask()->pixels, members);
+
+    auto& restored = reopened.workflows.front();
+    auto& edited = restored.nodes.front();
+    const auto saved = std::ranges::find(edited.bindings, BindingTarget{target}, &Binding::target);
+    check(saved != edited.bindings.end() && saved->sources == std::vector<BindingSource>{original},
+        "Save, reload and execution preserve the inactive geometric source and its shield.");
+    const auto requires_primary = [&] {
+        const auto checked = validate_edited_binding(reopened, restored, edited, target, fixture.registry.descriptors());
+        const auto* issue = std::get_if<Diagnostic>(&checked);
+        return issue && issue->code == ErrorCode::UnknownTarget;
+    };
+    edited.bindings.push_back(fixture.choice("method", "Legacy"));
+    check(requires_primary(), "Legacy mode ignores a dormant image ROI choice.");
+    edited.bindings.pop_back();
+    const auto geometry = fixture.choice("roi_mode", "Geometry");
+    const auto mode = std::ranges::find(edited.bindings, geometry.target, &Binding::target);
+    check(mode != edited.bindings.end(), "Reload preserves the image ROI choice.");
+    *mode = geometry;
+    check(requires_primary(), "Geometry mode must resolve the original source again.");
+}
+
+void image_roi_none(const Fixture& fixture)
+{
+    constexpr unsigned char full[]{255, 255, 255, 255}, shielded[]{0, 255, 255, 255};
+    const auto input = image({2, 2, 2, mono8}, full);
+    auto tool = visionpro::tools::vision::threshold_descriptor();
+    tool.id = key<ToolTypeId>("test.optional_segmenter");
+    const ScopedInputReference source{id<WorkflowId>(), {}, key<InputId>("image"), {}};
+    Node node{id<NodeId>(), "Optional ROI", ToolConfiguration{tool.id, tool.config_version},
+        {fixture.choice("roi_mode", "Image"), {source.input, {source}}, {key<InputId>("mask_source"), {source}}}};
+    tool = specialize_tool(tool, node);
+    tool.specialize = nullptr;
+    const auto target = tool.region_inputs->region;
+    const auto field = std::ranges::find(tool.parameters, target, &ParameterDescriptor::id);
+    check(field != tool.parameters.end() && field->type == DataType::optional(DataType::region2d()),
+        "The image ROI receives optional local shields.");
+    auto local = region(camera(), FullImageRegion{});
+    local.exclusions.push_back(RegionPrimitive{camera(), pixels, AxisAlignedRect{0, 0, 1, 1}});
+    field->default_value = ConfigValue::some(take(ConfigValue::region2d(local)));
+    const auto unbound = fixture.solution(input, {node});
+    const auto none = ConfigValue::none(DataType::region2d());
+    node.bindings.push_back({target, {none}});
+    const auto cleared = fixture.solution(input, {node});
+    const auto verify = [&](bool explicit_none, std::span<const unsigned char> expected) {
+        const auto& draft = explicit_none ? cleared : unbound;
+        const std::array registrations{visionpro::tools::vision::threshold_registration(tool)};
+        const Fixture custom{take(ToolRegistry::create(registrations)), tool.id};
+        const auto& flow = draft.workflows.front();
+        take(validate_edited_binding(draft, flow, flow.nodes.front(), target, custom.registry.descriptors()));
+        take(validate_solution(draft, custom.registry.descriptors()));
+        const auto run = accepted(custom.execute(draft, input));
+        if (explicit_none) {
+            const auto& saved = run.request().snapshot().solution().workflows.front().nodes.front();
+            const auto binding = std::ranges::find(saved.bindings, BindingTarget{target}, &Binding::target);
+            check(binding != saved.bindings.end() && binding->sources == std::vector<BindingSource>{none},
+                "Projection must preserve an explicit None in the execution snapshot.");
+        }
+        const auto progress = take(run.inspect());
+        check(progress.status == ExecutionStatus::Succeeded, "The active image ROI executes with its selected shields.");
+        const auto result = result_of(run, progress_of(progress, '1'));
+        expect_pixels(produced(result, "roi_mask").as_raster_mask()->pixels, expected);
+    };
+    verify(false, shielded);
+    verify(true, full);
+    auto invalid = cleared;
+    auto& sources = invalid.workflows.front().nodes.front().bindings.back().sources;
+    sources.clear();
+    const auto rejects_sources = [&] {
+        const auto result = validate_solution(invalid, std::span{&tool, 1});
+        const auto* failure = std::get_if<Diagnostic>(&result);
+        return failure && failure->code == ErrorCode::InvalidBinding && failure->location.parameter == target;
+    };
+    check(rejects_sources(), "An empty source list must not silently use the default ROI.");
+    sources = {none, none};
+    check(rejects_sources(), "Multiple sources must not silently use the default ROI.");
+    field->binding.allow_bound_none = false;
+    const auto forbidden = validate_solution(cleared, std::span{&tool, 1});
+    const auto* rejected = std::get_if<Diagnostic>(&forbidden);
+    check(rejected && rejected->code == ErrorCode::InputUnavailable && rejected->location.parameter == target,
+        "A forbidden explicit None cannot silently fall back to the default shields.");
+    field->binding.allow_bound_none = true;
+    field->required = true;
+    field->default_value.reset();
+    verify(true, full);
+    const auto missing = validate_solution(unbound, std::span{&tool, 1});
+    const auto* absent = std::get_if<Diagnostic>(&missing);
+    check(absent && absent->code == ErrorCode::MissingRequiredValue && absent->location.parameter == target,
+        "A required optional ROI still needs a binding.");
 }
 
 void sauvola_and_geometry(const Fixture& fixture)
@@ -771,6 +1006,8 @@ int main(int argc, char** argv)
         fixed_mask(fixture);
         interval_and_masks(fixture);
         dynamic_mask(fixture);
+        image_roi_by_descriptor();
+        image_roi_none(fixture);
         local_and_automatic(fixture);
         sauvola_and_geometry(fixture);
         std::cout << "Real threshold workflow pixel, ROI, ownership and failure checks passed.\n";

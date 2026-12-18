@@ -1,7 +1,12 @@
 #include "image_panel.hpp"
+#include "preview_image.hpp"
 #include "formatting_text.hpp"
 #include "module_display.hpp"
 #include "workspace_style.hpp"
+#include "workspace_icons.hpp"
+#include <QKeyEvent>
+#include <QMouseEvent>
+#include <QStandardItemModel>
 #include <QComboBox>
 #include <QCache>
 #include <QListView>
@@ -10,17 +15,20 @@
 #include <QSignalBlocker>
 
 #include <visionpro/core/schema_id_factory.hpp>
+#include <visionpro/core/geometry_display.hpp>
 #include <visionpro/core/id_factory.hpp>
 #include <visionpro/infrastructure/region_text.hpp>
 #include <visionpro/workflow/run.hpp>
 
 #include <QHBoxLayout>
 #include <QDialog>
+#include <QMenu>
 #include <QLabel>
 #include <QPainter>
 #include <QPushButton>
 #include <QToolButton>
 #include <QVBoxLayout>
+#include <algorithm>
 
 namespace visionpro::ui {
 namespace {
@@ -70,9 +78,118 @@ protected:
     {
         QPainter painter(this);
         painter.setPen(palette().color(foregroundRole()));
-        painter.drawText(contentsRect(), Qt::AlignLeft | Qt::AlignVCenter,
+        painter.drawText(contentsRect(), alignment(),
             fontMetrics().elidedText(text().simplified(), Qt::ElideRight, contentsRect().width()));
     }
+};
+
+class SourceChoice final : public QComboBox {
+public:
+    explicit SourceChoice(QWidget* parent) : QComboBox(parent)
+    {
+        setFont(workspace_font(WorkspaceText::Secondary));
+        setSizeAdjustPolicy(AdjustToMinimumContentsLengthWithIcon);
+        setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
+        setMinimumWidth(66);
+        setFixedHeight(std::max(23, fontMetrics().height() + 5));
+        auto* list = new QListView(this);
+        list->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        list->setMinimumWidth(210);
+        list->setUniformItemSizes(true);
+        list->setStyleSheet("QListView { background:#2c2e30; border:1px solid #17191a;"
+                            " color:#e2e4e5; selection-background-color:#57595b; }");
+        setView(list);
+    }
+
+    QSize sizeHint() const override
+    {
+        return {std::clamp(fontMetrics().horizontalAdvance(currentText()) + 38, 125, 244), height()};
+    }
+
+protected:
+    void paintEvent(QPaintEvent*) override
+    {
+        QPainter painter(this);
+        painter.fillRect(rect(), QColor("#17191c"));
+        painter.setPen(hasFocus() ? QColor("#ef8820") : QColor("#2f3134"));
+        painter.drawRect(rect().adjusted(0,0,-1,-1));
+        const auto area = rect().adjusted(8, 0, -12, 0);
+        painter.setPen(QColor("#e0e3e6"));
+        const QString label = currentIndex() < 0 ? placeholderText() : currentText();
+        painter.drawText(area, Qt::AlignLeft | Qt::AlignVCenter, fontMetrics().elidedText(label, Qt::ElideMiddle, area.width()));
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(QColor("#b9babc"));
+        painter.drawPolygon(QPolygon{QPoint(width()-8,height()-3), QPoint(width()-3,height()-8), QPoint(width()-3,height()-3)});
+    }
+};
+
+class SourceChoiceDelegate final : public QStyledItemDelegate {
+public:
+    using QStyledItemDelegate::QStyledItemDelegate;
+    QSize sizeHint(const QStyleOptionViewItem& option, const QModelIndex& index) const override
+    {
+        return {std::clamp(option.fontMetrics.horizontalAdvance(index.data().toString()) + 62, 210, 480),
+                std::max(28, option.fontMetrics.height() + 8)};
+    }
+    void paint(QPainter* painter, const QStyleOptionViewItem& option, const QModelIndex& index) const override
+    {
+        const auto area = option.rect;
+        painter->save();
+        painter->fillRect(area, option.state & QStyle::State_Selected ? QColor("#57595b") : QColor("#2c2e30"));
+        const auto state = index.data(Qt::CheckStateRole);
+        const int mid = area.center().y();
+        if (state.isValid()) {
+            const bool checked = state.toInt() == Qt::Checked;
+            const QRect box(area.left()+6, mid-6, 12, 12);
+            painter->setPen(checked ? QColor("#f47c00") : QColor("#9b9d9e"));
+            if (checked) { painter->setBrush(QColor("#f47c00")); }
+            painter->drawRect(box);
+            if (checked) {
+                painter->setPen(QPen(Qt::white, 1.6));
+                painter->setRenderHint(QPainter::Antialiasing);
+                painter->drawPolyline(QPolygon{box.topLeft()+QPoint(2,6), box.topLeft()+QPoint(5,9), box.topLeft()+QPoint(10,3)});
+            }
+        }
+        painter->setPen(QColor("#e1e4e6"));
+        const auto text = area.adjusted(state.isValid() ? 26 : 8,0,-28,0);
+        painter->drawText(text, Qt::AlignLeft | Qt::AlignVCenter,
+                          option.fontMetrics.elidedText(index.data().toString(), Qt::ElideMiddle, text.width()));
+        painter->setPen(QColor("#a9abae"));
+        painter->setBrush(Qt::NoBrush);
+        painter->translate(area.right()-20, mid-5);
+        painter->drawRect(0,0,13,10);
+        painter->drawPolyline(QPolygon{{1,9},{5,4},{8,7},{10,5},{13,9}});
+        painter->drawPoint(9,2);
+        painter->restore();
+    }
+};
+
+class NavigationButton final : public QToolButton {
+public:
+    NavigationButton(bool previous, QWidget* owner) : QToolButton(owner), previous_(previous)
+    {
+        setObjectName(previous ? "viewportPreviousImage" : "viewportNextImage");
+        setAccessibleName(previous ? tr("上一张图像") : tr("下一张图像"));
+        setToolTip(accessibleName());
+        setCursor(Qt::PointingHandCursor);
+        setFixedSize(28, 48);
+        hide();
+    }
+protected:
+    void paintEvent(QPaintEvent*) override
+    {
+        QPainter painter(this);
+        if (underMouse() && isEnabled()) { painter.fillRect(rect(), QColor(16, 17, 18, 140)); }
+        painter.setRenderHint(QPainter::Antialiasing);
+        if (!previous_) { painter.translate(width(), 0); painter.scale(-1,1); }
+        const QPolygon arrow{{18,14},{8,24},{18,34}};
+        painter.setPen(QPen(QColor(0,0,0,95),4));
+        painter.drawPolyline(arrow);
+        painter.setPen(QPen(QColor(240,240,240,isEnabled() ? 215 : 95),2));
+        painter.drawPolyline(arrow);
+    }
+private:
+    bool previous_;
 };
 
 template<class Id>
@@ -177,13 +294,28 @@ ImagePanel::ImagePanel(QWidget* parent)
       pixel_info_(new InfoLabel(this))
 {
     auto* layout = new QVBoxLayout(this);
-    layout->setContentsMargins(8, 6, 8, 4);
-    layout->setSpacing(4);
-    auto* controls = new QHBoxLayout;
-    auto* fit = new QPushButton(QStringLiteral("适应窗口"), this);
+    layout->setContentsMargins(0,0,0,0);
+    layout->setSpacing(0);
+    auto* toolbar = new QWidget(this);
+    toolbar->setObjectName("imageControls");
+    toolbar->setAttribute(Qt::WA_StyledBackground);
+    toolbar->setStyleSheet(QStringLiteral(
+        "QWidget#imageControls { background:#393b3d; border:0; }"
+        "#imageControls QToolButton, #imageControls QPushButton { background:transparent; color:#e4e5e6; border:0; padding:0; }"
+        "#imageControls QToolButton:hover, #imageControls QPushButton:hover { background:#515457; }"
+        "#imageControls QToolButton:checked, #imageControls QToolButton:pressed { background:#252729; border-bottom:2px solid #f58220; }"
+        "#imageControls QToolButton:focus { border:1px solid #ed8b37; }"
+        "#imageControls QComboBox { color:#ebedef; background:#17191c; border:0; }"
+        "#imageControls QCheckBox { color:#e4e5e6; }"));
+    auto* controls = controls_ = new QHBoxLayout(toolbar);
+    controls->setContentsMargins(8, 3, 4, 3);
+    controls->setSpacing(2);
+    auto* fit = new QToolButton(toolbar);
+    fit->setIcon(workspace_icon(WorkspaceIcon::Fit));
+    fit->setAccessibleName(tr("自适应"));
     fit->setObjectName(QStringLiteral("fitImage"));
     fit->setToolTip(QStringLiteral("适应图像窗口。滚轮缩放，拖动平移。"));
-    connect(fit, &QPushButton::clicked, view_, &ImageView::fit_image);
+    connect(fit, &QToolButton::clicked, this, [this] { active_view()->fit_image(); });
     image_info_->setObjectName(QStringLiteral("imageInfo"));
     provenance_->setObjectName(QStringLiteral("imageProvenance"));
     pixel_info_->setObjectName(QStringLiteral("imagePixel"));
@@ -191,28 +323,50 @@ ImagePanel::ImagePanel(QWidget* parent)
     image_info_->setFont(secondary);
     provenance_->setFont(secondary);
     pixel_info_->setFont(secondary);
+    pixel_info_->hide();
+    image_info_->hide();
     view_->setObjectName(QStringLiteral("imageView"));
+    view_->enable_image_readout();
     view_->setAccessibleName(tr("输出图像"));
     view_->setAccessibleDescription(tr("方向键逐像素取样，加号和减号缩放，数字 1 恢复原始像素大小。"));
     view_->setToolTip(view_->accessibleDescription());
     view_->setMinimumSize(260, 170);
-    sources_ = new QComboBox(this);
+    sources_ = new SourceChoice(toolbar);
+    sources_->setItemDelegate(new SourceChoiceDelegate(sources_));
     sources_->setObjectName(QStringLiteral("workspaceImageSource"));
     sources_->setAccessibleName(QStringLiteral("输出图来源"));
     sources_->setMinimumContentsLength(7);
     sources_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
     sources_->setPlaceholderText(QStringLiteral("选择来源图"));
     sources_->hide();
-    follow_ = new QPushButton(QStringLiteral("返回运行输出"), this);
+    follow_ = new QPushButton(QStringLiteral("返回运行输出"), toolbar);
     follow_->setObjectName(QStringLiteral("resumeWorkspaceImage"));
     follow_->hide();
     connect(sources_, &QComboBox::currentTextChanged, sources_, &QWidget::setToolTip);
+    sources_->view()->viewport()->installEventFilter(this);
+    sources_->view()->installEventFilter(this);
     connect(follow_, &QPushButton::clicked, this, &ImagePanel::follow_requested);
-    controls->addWidget(sources_, 2);
+    controls->addWidget(sources_);
     controls->addWidget(follow_);
-    controls->addWidget(provenance_, 2);
-    layout->addLayout(controls);
-    layout->addWidget(view_, 1);
+    controls->addStretch(1);
+    layout->addWidget(toolbar);
+    screens_=new QWidget(this);
+    screens_->setObjectName("imageScreens");
+    screens_->setStyleSheet("QWidget#imageScreens { background:#17191b; border:0; }");
+    screens_->setAttribute(Qt::WA_StyledBackground);
+    auto* pair=new QHBoxLayout(screens_);
+    pair->setContentsMargins(0,0,0,0);
+    pair->setSpacing(2);
+    pair->addWidget(view_,1);
+    previous_ = new NavigationButton(true, screens_);
+    next_ = new NavigationButton(false, screens_);
+    connect(previous_, &QToolButton::clicked, this, &ImagePanel::previous_requested);
+    connect(next_, &QToolButton::clicked, this, &ImagePanel::next_requested);
+    provenance_->setParent(screens_);
+    provenance_->setAlignment(Qt::AlignCenter);
+    provenance_->setStyleSheet("QLabel#imageProvenance { color:#dedfe1; background:rgba(17,18,19,165); border:0; }");
+    screens_->installEventFilter(this);
+    layout->addWidget(screens_, 1);
     thumbnails_ = new QListView(this);
     thumbnails_->setObjectName(QStringLiteral("workspaceImageThumbnails"));
     thumbnails_->setAccessibleName(tr("来源图缩略图"));
@@ -239,20 +393,14 @@ ImagePanel::ImagePanel(QWidget* parent)
         if (current.isValid()) { sources_->setCurrentIndex(current.row()); }
     });
     connect(sources_, &QComboBox::currentIndexChanged, this, [this](int row) {
+        sources_->setToolTip(sources_->currentText());
+        sources_->updateGeometry();
+        if (mode_==Mode::Module) { restore_overlay_rows({}); }
         thumbnails_->setCurrentIndex(sources_->model()->index(row, 0));
         emit source_changed();
     });
-    auto* inspection = new QHBoxLayout;
-    inspection->setSpacing(workspace_size::small_gap);
-    inspection->addWidget(image_info_, 1);
-    inspection->addWidget(pixel_info_, 1);
-    auto* zoom_level = new QLabel(this);
-    zoom_level->setObjectName(QStringLiteral("imageZoomLevel"));
-    zoom_level->setFont(workspace_font(WorkspaceText::Technical));
-    zoom_level->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
-    zoom_level->setMinimumWidth(zoom_level->fontMetrics().horizontalAdvance(QStringLiteral("9999%")));
-    inspection->addWidget(zoom_level);
-    roi_toggle_ = new QToolButton(this);
+    zoom_level_ = zoom_caption(view_, "imageZoomLevel");
+    roi_toggle_ = new QToolButton(toolbar);
     roi_toggle_->setObjectName(QStringLiteral("showDetectionRoi"));
     roi_toggle_->setText(tr("检测区"));
     roi_toggle_->setToolTip(tr("显示或隐藏检测区、屏蔽区和区域掩膜"));
@@ -260,57 +408,279 @@ ImagePanel::ImagePanel(QWidget* parent)
     roi_toggle_->setCheckable(true);
     roi_toggle_->setChecked(true);
     connect(roi_toggle_, &QToolButton::toggled, view_, &ImageView::set_roi_visible);
-    inspection->addWidget(roi_toggle_);
-    inspection->addWidget(fit);
-    fit->setMinimumHeight(workspace_size::control_height);
-    connect(view_, &ImageView::zoom_changed, zoom_level, [zoom_level](double ratio) {
-        zoom_level->setText(QString::number(qRound(100 * ratio)) + u'%');
+    controls->addWidget(roi_toggle_);
+    fit->setIconSize({16,16});
+    fit->setFixedSize(28, 26);
+    connect(view_, &ImageView::zoom_changed, zoom_level_, [fit](double ratio) {
+        fit->setToolTip(tr("自适应图像（当前 %1%） · 按 1 恢复原始大小").arg(qRound(100 * ratio)));
     });
-    connect(this, &ImagePanel::frame_changed, this, [this, fit, zoom_level] {
+    connect(this, &ImagePanel::frame_changed, this, [this, fit] {
         fit->setEnabled(frame_.has_value());
-        zoom_level->setVisible(frame_.has_value());
+        refresh_zoom_labels();
     });
-    const auto button = [&](const QString& name, const QString& label, const QString& description, auto invoke) {
-        auto* control = new QToolButton(this);
+    view_->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(view_, &QWidget::customContextMenuRequested, this, [this](const QPoint& point) {
+        if (!frame_) { return; }
+        QMenu menu(view_);
+        menu.addAction(tr("自适应"), view_, &ImageView::fit_image);
+        menu.addAction(tr("原始大小（1）"), view_, &ImageView::actual_size);
+        if (roi_toggle_->isEnabled() && mode_ == Mode::Module) {
+            auto* roi = menu.addAction(tr("显示检测区"));
+            roi->setCheckable(true);
+            roi->setChecked(roi_toggle_->isChecked());
+            connect(roi, &QAction::toggled, roi_toggle_, &QToolButton::setChecked);
+        }
+        menu.exec(view_->viewport()->mapToGlobal(point));
+    });
+    const auto button = [&](const QString& name, WorkspaceIcon icon, const QString& description, auto invoke) {
+        auto* control = new QToolButton(toolbar);
         control->setObjectName(name);
-        control->setText(label);
+        control->setIcon(workspace_icon(icon));
+        control->setAutoRaise(true);
         control->setAccessibleName(description);
         control->setToolTip(description);
-        control->setMinimumHeight(workspace_size::control_height);
-        inspection->addWidget(control);
+        control->setFixedSize(28,26);
+        control->setIconSize({16,16});
+        controls->addWidget(control);
         connect(control, &QToolButton::clicked, this, invoke);
         connect(this, &ImagePanel::frame_changed, control, [this, control] { control->setEnabled(frame_.has_value()); });
+        return control;
     };
-    button("imageZoomOut", QStringLiteral("−"), tr("缩小图像 (−)"), [this] { view_->zoom_by(1 / 1.2); });
-    button("imageZoomIn", QStringLiteral("+"), tr("放大图像 (+)"), [this] { view_->zoom_by(1.2); });
-    button("imageActualSize", QStringLiteral("1:1"), tr("原始像素大小 (1)"), [this] { view_->actual_size(); });
-    button("imageFullscreen",tr("全屏"),tr("全屏查看图像"),[this,layout] {
+    dual_=button("imageDual",WorkspaceIcon::Compare,tr("单画面或双画面，左侧为订阅输入"),[this] {
+        update_input_view();
+    });
+    dual_->setCheckable(true);
+    dual_->hide();
+    cross_=button("imageCrosshair",WorkspaceIcon::Crosshair,tr("十字辅助线"),[this]{active_view()->configure_crosshairs();});
+    button("imageZoomIn", WorkspaceIcon::ZoomIn, tr("放大图像 (+)"), [this] { active_view()->zoom_by(1.2); });
+    button("imageZoomOut", WorkspaceIcon::ZoomOut, tr("缩小图像 (−)"), [this] { active_view()->zoom_by(1 / 1.2); });
+    fit->setAutoRaise(true);
+    controls->addWidget(fit);
+    button("imageFullscreen",WorkspaceIcon::Fullscreen,tr("全屏查看图像"),[this,layout] {
         if (auto* open = findChild<QDialog*>("fullScreenImage"); open && open->isVisible()) { open->raise(); return; }
         auto* full = new QDialog(this);
         full->setObjectName("fullScreenImage");
         full->setAttribute(Qt::WA_DeleteOnClose);
         full->setWindowTitle(tr("全屏图像"));
         auto* content = new QVBoxLayout(full);
+        content->setContentsMargins(0,0,0,0);
+        content->setSpacing(0);
         auto* close = new QPushButton(tr("退出全屏（Esc）"),full);
-        const int position = layout->indexOf(view_);
-        content->addWidget(view_,1);
+        const int position = layout->indexOf(screens_);
+        content->addWidget(screens_,1);
         content->addWidget(close,0,Qt::AlignRight);
         connect(close,&QPushButton::clicked,full,&QDialog::accept);
         connect(full,&QDialog::finished,this,[this,layout,position] {
-            layout->insertWidget(position,view_,1);
-            view_->show();
+            layout->insertWidget(position,screens_,1);
+            screens_->show();
             view_->fit_image();
+            if (input_view_ && input_view_->isVisible()) { input_view_->fit_image(); }
         });
         full->showFullScreen();
-        view_->show();
+        screens_->show();
         view_->fit_image();
+        if (input_view_ && input_view_->isVisible()) { input_view_->fit_image(); }
     });
-    layout->addLayout(inspection);
     connect(view_, &ImageView::pixel_changed, this, [this](const QString& sample) {
         pixel_info_->setText(sample);
         pixel_info_->setToolTip(sample);
     });
     clear_frame();
+}
+
+void ImagePanel::enable_narrow_preview()
+{
+    // Wrap the inspector toolbar below the source selector in a narrow splitter.
+    view_->setMinimumWidth(120);
+    auto* source = new QHBoxLayout;
+    auto* tools = new QHBoxLayout;
+    source->setSpacing(controls_->spacing());
+    tools->setSpacing(controls_->spacing());
+    const int split = controls_->indexOf(roi_toggle_) + 1;
+    for (int i = 0; auto* item = controls_->takeAt(0); ++i) {
+        (i < split ? source : tools)->addItem(item);
+    }
+    controls_->addLayout(source, 1);
+    controls_->addLayout(tools);
+    controls_->parentWidget()->installEventFilter(this);
+}
+
+QLabel* ImagePanel::zoom_caption(ImageView* view, const char* name)
+{
+    auto* label = new QLabel(view->viewport());
+    label->setObjectName(name);
+    label->setFont(workspace_font(WorkspaceText::Secondary));
+    label->setAttribute(Qt::WA_TransparentForMouseEvents);
+    label->setStyleSheet("QLabel { color:#ededed; background:rgba(17,18,19,176); padding:2px 5px; border:0; }");
+    label->move(4, 4);
+    label->hide();
+    connect(view, &ImageView::zoom_changed, this, &ImagePanel::refresh_zoom_labels);
+    return label;
+}
+
+void ImagePanel::refresh_zoom_labels()
+{
+    const bool dual = input_view_ && !input_view_->isHidden();
+    const auto update = [](ImageView* view, QLabel* label, const QString& title, bool visible) {
+        const auto ratio = view->transform().m11() * view->viewport()->devicePixelRatioF();
+        label->setText(title + (ratio < .01 ? QStringLiteral("<1%") : QString::number(qRound(100 * ratio)) + u'%'));
+        label->adjustSize();
+        label->setVisible(visible);
+    };
+    update(view_, zoom_level_, dual ? tr("右 · 结果　") : QString{}, frame_.has_value());
+    if (input_view_) { update(input_view_, input_zoom_level_, tr("左 · 输入　"), dual); }
+}
+
+void ImagePanel::set_mode(Mode mode)
+{
+    mode_=mode;
+    dual_->setVisible(mode==Mode::Module);
+    cross_->setVisible(mode!=Mode::Configuration);
+    if (mode!=Mode::Standard) { thumbnails_->hide(); }
+    if (mode==Mode::Module && !input_view_) {
+        input_view_=new ImageView(screens_);
+        input_zoom_level_ = zoom_caption(input_view_, "inputZoomLevel");
+        input_view_->enable_image_readout();
+        input_view_->setObjectName("subscribedInputImage");
+        input_view_->setAccessibleName(tr("实际订阅的输入图像"));
+        input_view_->setMinimumWidth(100);
+        view_->setMinimumWidth(120);
+        static_cast<QHBoxLayout*>(screens_->layout())->insertWidget(0,input_view_,1);
+        input_view_->hide();
+        input_sources_ = new SourceChoice(controls_->parentWidget());
+        input_sources_->setObjectName("subscribedInputs");
+        input_sources_->setAccessibleName(tr("左画面 · 订阅输入"));
+        input_sources_->hide();
+        controls_->insertWidget(0, input_sources_);
+        connect(input_sources_, &QComboBox::currentIndexChanged, this, [this]{ update_input_view(); });
+        connect(this,&ImagePanel::frame_changed,this,[this] {
+            dual_->setEnabled(frame_ && !inputs_.empty() && follow_->isHidden());
+        });
+    }
+}
+
+ImageView* ImagePanel::active_view() const
+{
+    if (input_view_ && input_view_->isVisible() && (input_view_->hasFocus() || input_sources_->hasFocus())) {
+        return input_view_;
+    }
+    return view_;
+}
+
+void ImagePanel::set_input_view(const std::optional<ImageHandle>& input)
+{
+    if (input) { set_input_views({{tr("实际输入"), *input}}); }
+    else { set_input_views({}); }
+}
+
+void ImagePanel::set_input_views(std::vector<std::pair<QString, ImageHandle>> inputs)
+{
+    if (!input_sources_) { return; }
+    const QSignalBlocker block(input_sources_);
+    const auto previous = input_sources_->currentIndex();
+    const bool same_ports = std::ranges::equal(inputs_, inputs, [](const auto& a, const auto& b) {
+        return a.first == b.first;
+    });
+    inputs_ = std::move(inputs);
+    if (!same_ports) {
+        input_sources_->clear();
+        for (const auto& input : inputs_) { input_sources_->addItem(input.first); }
+    } else { input_sources_->setCurrentIndex(previous); }
+    dual_->setEnabled(frame_ && !inputs_.empty() && follow_->isHidden());
+    update_input_view();
+}
+
+void ImagePanel::update_input_view()
+{
+    if (!input_sources_) { return; }
+    const int index = input_sources_->currentIndex();
+    const bool dual = dual_->isEnabled() && dual_->isChecked() && index >= 0 && std::size_t(index) < inputs_.size();
+    input_sources_->setVisible(dual);
+    input_view_->setVisible(dual);
+    refresh_zoom_labels();
+    if (!dual) { input_view_->clear_image(); return; }
+    input_sources_->setToolTip(input_sources_->currentText());
+    auto result = input_view_->set_image(inputs_[index].second);
+    if (const auto* failure = std::get_if<Diagnostic>(&result)) {
+        input_view_->clear_image();
+        input_view_->setToolTip(QString::fromStdString(failure->message));
+    } else {
+        input_view_->setToolTip(input_sources_->currentText());
+    }
+    position_overlays();
+}
+
+void ImagePanel::set_navigation(int row, int count, bool locked)
+{
+    const bool valid = row >= 0 && row < count;
+    previous_->setEnabled(valid && !locked && row > 0);
+    next_->setEnabled(valid && !locked && row + 1 < count);
+    previous_->setVisible(valid);
+    next_->setVisible(valid);
+    position_overlays();
+}
+
+void ImagePanel::position_overlays()
+{
+    previous_->move(0, (screens_->height() - previous_->height()) / 2);
+    next_->move(screens_->width() - next_->width(), (screens_->height() - next_->height()) / 2);
+    previous_->raise();
+    next_->raise();
+    const int width = std::min(std::max(0, screens_->width() - 64),
+        provenance_->fontMetrics().horizontalAdvance(provenance_->text()) + 14);
+    const int height = provenance_->fontMetrics().height() + 6;
+    provenance_->setGeometry((screens_->width() - width)/2, frame_ ? 4 : (screens_->height() - height)/2, width, height);
+    provenance_->raise();
+}
+
+bool ImagePanel::eventFilter(QObject* object,QEvent* event)
+{
+    if (event->type() == QEvent::Resize && object == controls_->parentWidget()) {
+        const auto width = controls_->parentWidget()->width();
+        const auto minimum = controls_->itemAt(0)->minimumSize().width() + controls_->itemAt(1)->minimumSize().width()
+            + controls_->contentsMargins().left() + controls_->contentsMargins().right() + controls_->spacing();
+        controls_->setDirection(width < minimum ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight);
+        return false;
+    }
+    if (object == screens_) {
+        if (event->type() == QEvent::Resize) { position_overlays(); }
+        return false;
+    }
+    if (mode_!=Mode::Module) { return QWidget::eventFilter(object,event); }
+    auto* popup=sources_->view();
+    QModelIndex index;
+    if (object==popup->viewport() && (event->type()==QEvent::MouseButtonRelease || event->type()==QEvent::MouseButtonPress)) {
+        auto* mouse=static_cast<QMouseEvent*>(event);
+        index=popup->indexAt(mouse->position().toPoint());
+        if (!index.isValid() || mouse->button()!=Qt::LeftButton
+            || mouse->position().x()>popup->visualRect(index).left()+24) { return false; }
+        if (event->type()==QEvent::MouseButtonPress) { return true; }
+    } else if (object==popup && event->type()==QEvent::KeyPress && static_cast<QKeyEvent*>(event)->key()==Qt::Key_Space) {
+        index=popup->currentIndex();
+    }
+    if (!index.isValid()) { return false; }
+    if (index.row()!=sources_->currentIndex()) {
+        sources_->setItemData(index.row(),index.data(Qt::CheckStateRole).toInt()==Qt::Checked ? Qt::Unchecked : Qt::Checked,Qt::CheckStateRole);
+        emit layers_changed();
+    }
+    return true;
+}
+
+void ImagePanel::restore_overlay_rows(const std::vector<int>& rows)
+{
+    for (int i=0;i<sources_->count();++i) {
+        const bool checked=i==sources_->currentIndex() || std::ranges::find(rows,i)!=rows.end();
+        sources_->setItemData(i,checked?Qt::Checked:Qt::Unchecked,Qt::CheckStateRole);
+    }
+}
+
+std::vector<int> ImagePanel::overlay_rows() const
+{
+    std::vector<int> rows;
+    for (int i=0;i<sources_->count();++i) {
+        if (i!=sources_->currentIndex() && sources_->itemData(i,Qt::CheckStateRole).toInt()==Qt::Checked) { rows.push_back(i); }
+    }
+    return rows;
 }
 
 Result<std::monostate> ImagePanel::set_frame(const ImageHandle& image, const std::optional<RunImageSource>& source)
@@ -323,6 +693,7 @@ Result<std::monostate> ImagePanel::set_frame(const ImageHandle& image, const std
     text_presentation_.reset();
     blob_result_.reset();
     roi_toggle_->hide();
+    roi_toggle_->setEnabled(false);
     view_->set_roi_visible(true);
     frame_ = image;
     const auto frame = image.coordinate_frame().text();
@@ -456,7 +827,8 @@ Result<std::monostate> ImagePanel::present_result(const NodeResult& image_result
     if (roi_result && roi_result->data().identity.run != image_result.data().identity.run) {
         return issue(ErrorCode::InvalidValue, "Image and overlays must come from the same run.");
     }
-    const auto* image = output_value(image_result, image_output);
+    const auto* value = output_value(image_result, image_output);
+    const auto* image = value ? preview_value(*value) : nullptr;
     const auto* frame = image ? image->as_image() : nullptr;
     if (!frame) { return issue(ErrorCode::InvalidValue, "The selected result has no image at this output."); }
     const auto& id = image_result.data().identity;
@@ -480,7 +852,8 @@ Result<std::monostate> ImagePanel::present_image(const ImageHandle& image, const
     if (auto shown = set_frame(image, source); std::holds_alternative<Diagnostic>(shown)) { return shown; }
     auto shown = view_->set_overlays(region, mask);
     if (roi_result && !std::holds_alternative<Diagnostic>(shown)) {
-        roi_toggle_->show();
+        roi_toggle_->setEnabled(true);
+        roi_toggle_->setVisible(mode_ == Mode::Standard);
         view_->set_roi_visible(roi_toggle_->isChecked());
     }
     return shown;
@@ -495,7 +868,11 @@ void ImagePanel::set_provenance(const QString& text)
     }
     provenance_->setText(description);
     provenance_->setToolTip(description);
-    provenance_->setVisible(!description.isEmpty());
+    QStringList hint{description, image_info_->toolTip(), view_->accessibleDescription()};
+    hint.removeAll(QString{});
+    view_->setToolTip(hint.join(u'\n'));
+    provenance_->setVisible(!description.isEmpty() && (!frame_ || !overlay_notice_.isEmpty() || !follow_->isHidden()));
+    position_overlays();
 }
 
 void ImagePanel::set_overlay_notice(const QString& text)
@@ -514,7 +891,9 @@ Result<std::monostate> ImagePanel::append_graphic(const NodeResult& source, Outp
     const bool ok = source.data().judgement == workflow::Judgement::OK;
     const auto* flow = workflow::find_workflow(snapshot, identity.run.workflow);
     const auto* producer = flow ? workflow::find_node(*flow, identity.invocation.node) : nullptr;
-    if (item.text() == "text" && value->as_string()) {
+    if (!frame_) { return issue(ErrorCode::InvalidImage, "Select an image before adding graphics."); }
+    if (item.text() == "text") {
+        if (!value->as_string()) { return issue(ErrorCode::TypeMismatch, "Text layers require a string output."); }
         const bool condition = module_display::result_text(producer) == &module_display::condition_text;
         auto display = module_display::text(module_display::config(placement),
             condition ? module_display::condition_text : module_display::format_text);
@@ -530,6 +909,7 @@ Result<std::monostate> ImagePanel::append_graphic(const NodeResult& source, Outp
     }
     auto style = override_style ? *override_style : module_display::upstream_style(placement, producer, item);
     if (item.text() == "blob_centroids" || item.text() == "blob_aabbs" || item.text() == "blob_boxes" || item.text() == "blob_contours") {
+        if (port.text() != "items") { return issue(ErrorCode::TypeMismatch, "Blob layers require the items output."); }
         return view_->append_blob_layer(source, item.text(), style);
     }
     if (item.text() == "bounds" || item.text() == "centroids") {
@@ -538,10 +918,13 @@ Result<std::monostate> ImagePanel::append_graphic(const NodeResult& source, Outp
         const auto marker = item.text() == "bounds" ? ImageView::BlobMarker::Bounds : ImageView::BlobMarker::Centroids;
         return view_->append_blob_annotations(std::get<std::vector<BlobAnnotation>>(blobs), marker, style, ok);
     }
+    if (geometry_display_item(value->type().kind()) != item.text()) {
+        return issue(ErrorCode::TypeMismatch, "The output does not match the selected graphic layer.");
+    }
     if (source.data().judgement == workflow::Judgement::NotEvaluated) { style.ok_color.clear(); style.ng_color.clear(); }
     if (const auto* mask = value->as_raster_mask()) { return view_->set_overlays({}, *mask, true, style, ok); }
     if (const auto* region = value->as_region2d()) { return view_->set_overlays(*region, {}, true, style, ok); }
-    return view_->append_geometry(*value,style,ok);
+    return view_->append_geometry(*value, style, ok);
 }
 
 void ImagePanel::set_sources(const QStringList& labels, int selected, ThumbnailProvider thumbnail)
@@ -551,12 +934,16 @@ void ImagePanel::set_sources(const QStringList& labels, int selected, ThumbnailP
     thumbnail_delegate_->reset(std::move(thumbnail));
     sources_->clear();
     sources_->addItems(labels);
+    if (mode_==Mode::Module) {
+        for (int i=0;i<sources_->count();++i) { sources_->setItemData(i,i==selected?Qt::Checked:Qt::Unchecked,Qt::CheckStateRole); }
+    }
     for (int row = 0; row < sources_->count(); ++row) { sources_->setItemData(row, labels[row], Qt::ToolTipRole); }
     sources_->setCurrentIndex(selected);
+    sources_->updateGeometry();
     thumbnails_->setCurrentIndex(sources_->model()->index(selected, 0));
     sources_->setToolTip(sources_->currentText());
     sources_->setVisible(!labels.isEmpty());
-    thumbnails_->setVisible(labels.size() > 1);
+    thumbnails_->setVisible(mode_==Mode::Standard && labels.size() > 1);
 }
 
 int ImagePanel::selected_source() const { return sources_->currentIndex(); }
@@ -566,7 +953,8 @@ void ImagePanel::set_manual_view(bool manual)
 {
     follow_->setVisible(manual);
     sources_->setVisible(!manual && sources_->count() > 0);
-    thumbnails_->setVisible(!manual && sources_->count() > 1);
+    thumbnails_->setVisible(mode_==Mode::Standard && !manual && sources_->count() > 1);
+    if (manual) { set_input_view({}); }
 }
 
 void ImagePanel::clear_overlays()
@@ -582,6 +970,7 @@ void ImagePanel::clear_overlays()
 
 void ImagePanel::clear_frame(bool retain_view)
 {
+    set_input_view({});
     overlay_notice_.clear();
     view_->clear_image(retain_view);
     roi_toggle_->hide();

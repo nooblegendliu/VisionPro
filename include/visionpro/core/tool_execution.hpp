@@ -94,7 +94,12 @@ struct ResolvedRegionInput {
     ToolInvocationIdentity producer;
     std::size_t source_index{0};
     std::vector<DiagnosticPathStep> path;
+    std::shared_ptr<const ImageProvenance> provenance{};
 };
+
+// A spatial transform maps coordinates. It cannot establish acquisition identity.
+[[nodiscard]] Result<std::monostate> validate_region_reference(const InheritedRegion& reference,
+    const ImageProvenance* source, const ImageFrame* target);
 
 // Adapter-owned RAII lease. Concrete capabilities stay in typed adapter interfaces;
 // no opaque device handle or service lookup is exposed through the invocation ABI.
@@ -155,6 +160,12 @@ struct ToolCompletion {
 };
 [[nodiscard]] Result<std::monostate> validate_tool_completion(const InvocationContext& context,
     const ToolCompletion& result);
+// Borrows the declared reference from this exact invocation or its completion.
+[[nodiscard]] const ImageFrame* reference_image(const InvocationContext& context, const ToolCompletion& result);
+// No provenance for image-independent tools. Missing references on image tools
+// yield a non-null, unverified provenance so they cannot become static guides.
+[[nodiscard]] std::shared_ptr<const ImageProvenance> result_image_provenance(
+    const InvocationContext& context, const ToolCompletion& result);
 
 class InvocationOperation;
 class InvocationControl;

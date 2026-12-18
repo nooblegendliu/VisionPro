@@ -20,6 +20,7 @@ protected:
     void hideEvent(QHideEvent* event) override;
 private:
     void render_frame();
+    void show_frame_origin(bool previous);
     void save_user_set();
     void control_device(int action);
     void start(bool continuous);
@@ -36,6 +37,8 @@ private:
     QLabel* status_;
     QLabel* acquisition_status_;
     QLabel* image_;
+    QLabel* frame_info_;
+    QString frame_origin_;
     QScrollArea* viewport_;
     QImage original_;
     QComboBox* zoom_;

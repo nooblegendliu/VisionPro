@@ -728,7 +728,8 @@ Result<Bytes> register_block_transaction(Wire& wire, std::uint16_t transaction, 
     if (length == 3) { return protocol_error(modbus, "modbus.length", length, "Truncated normal Modbus response."); }
     if (write) {
         if (word(pdu.data() + 1) != address) {
-            return protocol_error(modbus, "modbus.echo.address", word(pdu.data() + 1), "FC06 confirmation echoed a different address.");
+            return protocol_error(modbus, "modbus.echo.address", word(pdu.data() + 1),
+                function == 16 ? "FC16 confirmation echoed a different address." : "FC06 confirmation echoed a different address.");
         }
         if (word(pdu.data() + 3) != write_value.value_or(quantity)) {
             return protocol_error(modbus, "modbus.echo.value", word(pdu.data() + 3), "Modbus confirmation echoed a different value or register count.");

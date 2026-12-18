@@ -1,4 +1,5 @@
 #include <visionpro/core/tool_execution.hpp>
+#include <visionpro/core/region_inputs.hpp>
 
 #include <algorithm>
 #include <condition_variable>
@@ -183,6 +184,30 @@ Check completion_check(const InvocationContext& context, const ToolCompletion& r
             }
         }
     }
+    // Check relations only after every output has passed the type and omission checks.
+    if (const auto& geometry = descriptor.image_geometry; success && geometry && !geometry->aligned_outputs.empty()) {
+        const auto published = [&](const OutputId& id) -> const DataValue* {
+            const auto* output = find(result.outputs, id);
+            return output ? std::get_if<DataValue>(&output->content) : nullptr;
+        };
+        const auto* base = reference_image(context, result);
+        for (const auto& id : geometry->aligned_outputs) {
+            const auto* value = published(id);
+            if (!value) { continue; }
+            if (!base) {
+                return output_error(id, ErrorCode::MissingRequiredValue, "An aligned output requires its reference image.");
+            }
+            const auto* image = value->as_image();
+            const auto* mask = value->as_raster_mask();
+            const auto& pixels = image ? image->image : mask->pixels;
+            if (!pixels.shares_origin_with(base->image) || (image && base->frame && image->frame != base->frame)) {
+                return output_error(id, ErrorCode::ResultIdentityMismatch, "An aligned output must preserve the reference image origin and frame.");
+            }
+            if (!pixels.same_geometry_as(base->image) || (mask && mask->mapping.transform)) {
+                return output_error(id, ErrorCode::CoordinateMismatch, "An aligned output must use the reference pixel grid directly.");
+            }
+        }
+    }
     std::set<ControlOutputId> controls;
     for (const auto& control : result.selected_control_outputs) {
         if (!find(descriptor.control_outputs, control) || !controls.insert(control).second) {
@@ -191,7 +216,60 @@ Check completion_check(const InvocationContext& context, const ToolCompletion& r
     }
     return std::monostate{};
 }
+const ImageFrame* input_reference(const InvocationContextData& call)
+{
+    const auto& geometry = call.configuration.data().tool.image_geometry;
+    const auto* input = geometry ? std::get_if<InputId>(&geometry->reference) : nullptr;
+    const auto* consumed = input ? find(call.inputs, *input) : nullptr;
+    return consumed ? consumed->value.as_image() : nullptr;
+}
+
+bool contains_image(const DataType& type)
+{
+    if (type.kind() == TypeKind::Image) { return true; }
+    if (const auto* element = type.element_type()) { return contains_image(*element); }
+    return std::ranges::any_of(type.fields(), [](const auto& field) { return contains_image(field.type); });
+}
+
+bool uses_images(const ToolDescriptor& tool)
+{
+    const auto image_port = [](const auto& port) { return contains_image(port.type); };
+    return tool.image_geometry || std::ranges::any_of(tool.inputs, image_port)
+        || std::ranges::any_of(tool.parameters, image_port) || std::ranges::any_of(tool.outputs, image_port);
+}
 } // namespace
+
+const ImageFrame* reference_image(const InvocationContext& context, const ToolCompletion& result)
+{
+    const auto& call = context.data();
+    const auto& geometry = call.configuration.data().tool.image_geometry;
+    if (!geometry || result.identity != call.identity) { return nullptr; }
+    if (std::holds_alternative<InputId>(geometry->reference)) { return input_reference(call); }
+    const auto* output = find(result.outputs, std::get<OutputId>(geometry->reference));
+    const auto* published = output ? std::get_if<DataValue>(&output->content) : nullptr;
+    return published ? published->as_image() : nullptr;
+}
+
+std::shared_ptr<const ImageProvenance> result_image_provenance(
+    const InvocationContext& context, const ToolCompletion& result)
+{
+    if (!uses_images(context.data().configuration.data().tool)) { return {}; }
+    return std::make_shared<const ImageProvenance>(reference_image(context, result));
+}
+
+Result<std::monostate> validate_region_reference(const InheritedRegion& reference,
+    const ImageProvenance* source, const ImageFrame* target)
+{
+    if (!source || !target || !source->matches(*target)) {
+        return error(ErrorCode::ResultIdentityMismatch,
+            "Inherited ROI requires verified references with the same image origin and acquisition frame.");
+    }
+    if (!reference.transform && !source->same_geometry_as(target->image)) {
+        return error(ErrorCode::CoordinateMismatch,
+            "Inherited ROI requires the same pixel grid or an explicit coordinate transform.");
+    }
+    return std::monostate{};
+}
 
 Result<std::monostate> validate_tool_completion(const InvocationContext& context, const ToolCompletion& result)
 {
@@ -217,6 +295,9 @@ Result<ToolExecutionConfiguration> ToolExecutionConfiguration::create(const Tool
 {
     const auto fail = [&](Diagnostic diagnostic) -> Result<ToolExecutionConfiguration> { return contextualize(std::move(diagnostic), data); };
     if (auto checked = validate_descriptor(data.tool); const auto* failure = std::get_if<Diagnostic>(&checked)) { return fail(*failure); }
+    if (data.tool.specialize) {
+        if (auto checked = validate_image_roi_projection(data.tool); const auto* failure = std::get_if<Diagnostic>(&checked)) { return fail(*failure); }
+    }
     if (auto checked = validate_shared_targets(data.tool, data.shared_targets); const auto* failure = std::get_if<Diagnostic>(&checked)) { return fail(*failure); }
     std::set<ParameterId> parameters;
     for (const auto& parameter : data.parameters) {
@@ -335,6 +416,8 @@ Result<InvocationContext> InvocationContext::create(const InvocationContextData&
     if (leases.size() != configuration.resources.size() && !message_filtered(configuration.tool, data.parameters)) {
         return fail(error(ErrorCode::MissingRequiredValue, "Every configured resource requires a typed lease for this invocation."));
     }
+    const bool image_consumer = !data.regions.empty() && uses_images(configuration.tool);
+    const auto* target_image = image_consumer ? input_reference(data) : nullptr;
     for (std::size_t i = 0; i < data.regions.size(); ++i) {
         const auto& region = data.regions[i];
         const bool known = std::visit([&](auto target) {
@@ -348,6 +431,15 @@ Result<InvocationContext> InvocationContext::create(const InvocationContextData&
             || region.producer.invocation.workflow_run != data.identity.invocation.workflow_run
             || region.value.coordinate_frame != region.reference.coordinate_frame || region.value.unit != region.reference.unit) {
             return fail(error(ErrorCode::InvalidValue, "Frozen ROI source must retain a matching current-run identity, target and coordinates."));
+        }
+        if (image_consumer) {
+            auto checked = validate_region_reference(region.reference, region.provenance.get(), target_image);
+            if (auto* failure = std::get_if<Diagnostic>(&checked)) {
+                if (const auto* input = std::get_if<InputId>(&region.target)) { failure->location.input = *input; }
+                else { failure->location.parameter = std::get<ParameterId>(region.target); }
+                failure->location.path = region.path;
+                return fail(std::move(*failure));
+            }
         }
         if (auto checked = validate_region(region.value); const auto* failure = std::get_if<Diagnostic>(&checked)) { return fail(*failure); }
         if (std::holds_alternative<InheritedRegion>(region.value.source)

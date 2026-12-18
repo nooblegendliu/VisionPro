@@ -411,9 +411,10 @@ core::Result<std::string> encode_shield_regions(const core::RegionDefinition& re
     return payload.dump();
 }
 
-core::Result<std::monostate> append_shield_regions(std::string_view text, core::RegionDefinition& target)
+namespace {
+Result<std::vector<RegionSource>> decode_shields(std::string_view text, const RegionDefinition* target)
 {
-    if (text.empty()) { return std::monostate{}; }
+    if (text.empty()) { return std::vector<RegionSource>{}; }
     try {
         const auto value = detail::parse_manifest(text);
         std::vector<Diagnostic> unknown;
@@ -422,8 +423,9 @@ core::Result<std::monostate> append_shield_regions(std::string_view text, core::
         if (reader.field("version").u32() != 1) {
             reader.field("version").fail(ErrorCode::IncompatibleSchemaVersion, "Unsupported shield string version.");
         }
-        if (detail::read_id<CoordinateSystemId>(reader.field("coordinate_frame")) != target.coordinate_frame
-            || detail::read_enum<MeasurementUnit>(reader.field("unit")) != target.unit) {
+        const auto frame = detail::read_id<CoordinateSystemId>(reader.field("coordinate_frame"));
+        const auto unit = detail::read_enum<MeasurementUnit>(reader.field("unit"));
+        if (target && (frame != target->coordinate_frame || unit != target->unit)) {
             reader.fail(ErrorCode::CoordinateMismatch, "Shield coordinates must match the receiving ROI.");
         }
         auto additions = detail::read_array<RegionSource>(reader.field("exclusions"), detail::decode_region_source);
@@ -431,16 +433,39 @@ core::Result<std::monostate> append_shield_regions(std::string_view text, core::
         if (!resolved_exclusions(additions)) {
             reader.fail(ErrorCode::InvalidGeometry, "A shield string must contain resolved geometry.");
         }
-        auto combined = target;
-        combined.exclusions.insert(combined.exclusions.end(),
-            std::make_move_iterator(additions.begin()), std::make_move_iterator(additions.end()));
-        if (auto checked = validate_region(combined); auto* error = std::get_if<Diagnostic>(&checked)) { return *error; }
-        target.exclusions = std::move(combined.exclusions);
-        return std::monostate{};
+        return additions;
     } catch (const detail::CodecError& error) {
         return error.diagnostic;
     } catch (const detail::Json::exception& error) {
         return Diagnostic{ErrorCode::InvalidGeometry, Severity::Error, {}, error.what()};
     }
+}
+} // namespace
+
+core::Result<std::vector<core::ResourceReference>> shield_resources(std::string_view text)
+{
+    auto decoded = decode_shields(text, nullptr);
+    if (auto* failure = std::get_if<Diagnostic>(&decoded)) { return std::move(*failure); }
+    std::vector<ResourceReference> references;
+    for (const auto& source : std::get<std::vector<RegionSource>>(decoded)) {
+        if (const auto* mask = std::get_if<MaskConfig>(&std::get<RegionPrimitive>(source).geometry)) {
+            references.push_back(mask->resource);
+        }
+    }
+    return references;
+}
+
+core::Result<std::monostate> append_shield_regions(std::string_view text, core::RegionDefinition& target)
+{
+    if (text.empty()) { return std::monostate{}; }
+    auto decoded = decode_shields(text, &target);
+    if (auto* failure = std::get_if<Diagnostic>(&decoded)) { return std::move(*failure); }
+    auto& additions = std::get<std::vector<RegionSource>>(decoded);
+    auto combined = target;
+    combined.exclusions.insert(combined.exclusions.end(),
+        std::make_move_iterator(additions.begin()), std::make_move_iterator(additions.end()));
+    if (auto checked = validate_region(combined); auto* error = std::get_if<Diagnostic>(&checked)) { return *error; }
+    target.exclusions = std::move(combined.exclusions);
+    return std::monostate{};
 }
 } // namespace visionpro::infrastructure

@@ -3,6 +3,7 @@
 #include <visionpro/workflow/run_handle.hpp>
 
 #include <QWidget>
+#include <array>
 
 class QComboBox;
 class QLabel;
@@ -15,12 +16,13 @@ namespace visionpro::ui {
 QString shared_value_text(const core::DataValue& value);
 QString shared_value_text(const core::ConfigValue& value);
 QString run_diagnostic_text(const core::Diagnostic& diagnostic);
+QString run_diagnostic_hint(const core::Diagnostic& item, const workflow::Solution* snapshot = nullptr);
 QString run_source_text(const workflow::SourceTrace& source);
 QString run_source_label(const workflow::SourceTrace& source, const workflow::Workflow* flow);
 QString execution_status_text(workflow::ExecutionStatus status);
 QString node_execution_text(const workflow::RunNodeProgress& call);
 QString integer_branch_result_text(const workflow::NodeResult& result, const workflow::Workflow& flow,
-    const workflow::Node& branch);
+    const workflow::Node& branch, bool include_ids = true);
 
 class RunPanel final : public QWidget {
     Q_OBJECT
@@ -31,6 +33,7 @@ public:
     void update_runs(std::span<const workflow::RunHandle> runs, std::uint64_t dropped);
     void set_camera_status(const QString& status);
     void set_cancel_enabled(bool enabled);
+    void inspect_call(const workflow::RunHandle& run, const std::optional<core::InvocationKey>& invocation);
     void clear();
     void suspend();
 
@@ -42,6 +45,7 @@ public:
 
 signals:
     void image_requested();
+    void review_call_requested();
     void cancel_requested();
     void selected_run_changed();
 
@@ -64,7 +68,17 @@ private:
     QLabel* cleanup_{};
     QLabel* notifications_{};
     QLabel* camera_{};
+    struct IssueGroup {
+        QPushButton* locate{};
+        QString label;
+        std::vector<int> rows;
+    };
+    std::array<IssueGroup, 3> issues_;
     QTreeWidget* nodes_{};
+    QLabel* subject_{};
+    QLabel* finding_{};
+    QPushButton* review_{};
+    QPushButton* details_toggle_{};
     QLabel* judgement_{};
     QComboBox* outputs_{};
     QPushButton* show_image_{};

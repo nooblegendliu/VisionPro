@@ -1,6 +1,7 @@
 #include "node_ui_tests.hpp"
 #include "control_scene.hpp"
 #include "editor_window.hpp"
+#include "empty_solution.hpp"
 #include "image_panel.hpp"
 #include "image_source_fields.hpp"
 #include "image_source_strip.hpp"
@@ -8,9 +9,13 @@
 #include "module_display.hpp"
 #include "run_controller.hpp"
 #include "run_image.hpp"
+#include "run_panel.hpp"
 #include "production_tool_catalog.hpp"
 #include "workspace_appearance.hpp"
+#include "workspace_toolbox.hpp"
+#include "vision/threshold.hpp"
 
+#include <simulation.hpp>
 #include <visionpro/core/id_factory.hpp>
 #include <visionpro/core/shared_data.hpp>
 #include <visionpro/core/schema_id_factory.hpp>
@@ -52,6 +57,7 @@
 #include <QUndoStack>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <filesystem>
 #include <iterator>
@@ -104,12 +110,25 @@ QDialog* visible_properties(EditorWindow& window)
     return dialog && dialog->isVisible() ? dialog : nullptr;
 }
 
+void show_module_results(EditorWindow& window)
+{
+    auto* tabs = control<QTabBar>(window, "workspaceOutputTabs");
+    QCOMPARE(tabs->count(), 2);
+    QCOMPARE(tabs->tabText(1), QStringLiteral("模块结果"));
+    tabs->setCurrentIndex(1);
+    auto* tree = control<QTreeWidget>(window, "moduleOutputTree");
+    QCOMPARE(tree->columnCount(), 3);
+    QCOMPARE(tree->headerItem()->text(0), QStringLiteral("结果名称"));
+    QCOMPARE(tree->headerItem()->text(1), QStringLiteral("当前值"));
+    QCOMPARE(tree->headerItem()->text(2), QStringLiteral("变量管理"));
+}
+
 QPushButton* mapping_button(EditorWindow& window, const QString& field)
 {
     auto* tree = control<QTreeWidget>(window, "moduleOutputTree");
     for (QTreeWidgetItemIterator it(tree); *it; ++it) {
         if ((*it)->data(0, Qt::UserRole).toString() == field) {
-            return qobject_cast<QPushButton*>(tree->itemWidget(*it, 4));
+            return qobject_cast<QPushButton*>(tree->itemWidget(*it, 2));
         }
     }
     return nullptr;
@@ -210,6 +229,109 @@ void NodeUiTests::toolbar_icons_keep_transparent_margins()
     }
 }
 
+void NodeUiTests::toolbox_uses_declared_visual_ports()
+{
+    auto registrations = tools::simulation_registrations();
+    auto visual = tools::vision::threshold_descriptor();
+    visual.id = source_key<ToolTypeId>("test.processor");
+    visual.display_name = "临时处理";
+    registrations.push_back(tools::vision::threshold_registration(std::move(visual)));
+    const auto registry = take(ToolRegistry::create(registrations));
+    WorkspaceToolbox toolbox(registry);
+    toolbox.resize(410, 520);
+    toolbox.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&toolbox));
+    QToolButton* processing{};
+    QToolButton* logic{};
+    QToolButton* processor{};
+    QToolButton* addition{};
+    for (auto* button : toolbox.findChildren<QToolButton*>()) {
+        if (button->text() == QStringLiteral("图像处理")) { processing = button; }
+        if (button->text() == QStringLiteral("逻辑工具")) { logic = button; }
+        if (button->property("toolType").toString() == "test.processor") { processor = button; }
+        if (button->property("toolType").toString() == "visionpro.sim.add") { addition = button; }
+    }
+    QVERIFY(processing && logic && processor && addition);
+    processing->click();
+    QTRY_VERIFY(processor->isVisible() && !addition->isVisible());
+    QCOMPARE(processor->text(), QStringLiteral("临时处理"));
+    processor->click();
+    QCOMPARE(toolbox.selected_type(), QStringLiteral("test.processor"));
+    logic->click();
+    QTRY_VERIFY(!processor->isVisible() && addition->isVisible());
+    auto& appearance = WorkspaceAppearance::instance();
+    const auto restore = qScopeGuard([&appearance, mode = appearance.mode()] { appearance.setMode(mode); });
+    for (const auto mode : {AppearanceMode::Light, AppearanceMode::Dark}) {
+        appearance.setMode(mode);
+        QVERIFY(!processor->icon().isNull() && !addition->icon().isNull());
+        QVERIFY(processor->icon().pixmap(32).toImage() != addition->icon().pixmap(32).toImage());
+    }
+}
+
+void NodeUiTests::geometry_value_summaries()
+{
+    const auto frame = source_key<CoordinateSystemId>("test.frame");
+    constexpr auto unit = MeasurementUnit::Pixel;
+    const Point2D center{frame, unit, 12.5, 8};
+    const auto point = take(DataValue::point2d(center));
+    QCOMPARE(shared_value_text(point), QStringLiteral("Point (12.5, 8) · test.frame (px)"));
+    const auto line = take(DataValue::line2d({center, {frame, unit, 42, 18.5}}));
+    QCOMPARE(shared_value_text(line), QStringLiteral("Line (12.5, 8) → (42, 18.5) · test.frame (px)"));
+    const auto circle = take(DataValue::circle2d({center, 4.25}));
+    QCOMPARE(shared_value_text(DataValue::some(circle)), QStringLiteral("Circle 圆心 (12.5, 8) · 半径 4.25 · test.frame (px)"));
+    const auto pose = take(ConfigValue::pose2d({center, -0.75}));
+    QVERIFY(shared_value_text(pose).contains(QStringLiteral("(12.5, 8) · -0.75 rad")));
+
+    const RegionDefinition region{fixture_id<RegionId>("6811"), frame, unit,
+        RegionPrimitive{frame, unit, AxisAlignedRect{3, 5, 40, 20}},
+        {RegionPrimitive{frame, unit, CircleRegion{12.5, 8, 2}}}};
+    const auto roi = shared_value_text(take(DataValue::region2d(region)));
+    QVERIFY(roi.contains(QStringLiteral("ROI 矩形 (3, 5) · 40 × 20 · test.frame (px) · 屏蔽区 1")));
+    QVERIFY(roi.contains(QString::fromStdString(region.id.to_string())));
+
+    std::array<std::byte, 64 * 32> samples{};
+    const auto pixels = take(ImageHandle::copy({64, 32, 64, {PixelDepth::UInt8, ChannelOrder::Mono}}, samples, frame));
+    const auto mask = take(DataValue::raster_mask({pixels, {frame, 64, 32}, {MaskValueMode::AtLeastThreshold, 127}}));
+    QCOMPARE(shared_value_text(mask), QStringLiteral("Raster mask 64 × 32 · test.frame (px) · 有效值 ≥ 127"));
+    const auto circles = take(DataValue::list(DataType::circle2d(), std::vector<DataValue>(100, circle)));
+    const auto preview = shared_value_text(circles);
+    QVERIFY(preview.contains(QStringLiteral("100 items")) && preview.contains(QStringLiteral("…")));
+    QCOMPARE(preview.count(QStringLiteral("半径 4.25")), 8);
+}
+
+void NodeUiTests::toolbox_shortcuts_avoid_existing_cards()
+{
+    const auto registry = take(app::make_production_tool_registry());
+    EditorWindow window(take(make_empty_solution("Toolbox")), registry);
+    window.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&window));
+    auto& scene = dynamic_cast<ControlScene&>(*control<QGraphicsView>(window, "workflowCanvas")->scene());
+    const auto& model = static_cast<const ControlGraphModel&>(scene.graphModel());
+    control<QLineEdit>(window, "toolSearch")->setText("visionpro.logic.format");
+    QToolButton* tile{};
+    for (auto* button : control<QWidget>(window, "toolDrawer")->findChildren<QToolButton*>()) {
+        if (button->property("toolType").toString() == "visionpro.logic.format") { tile = button; break; }
+    }
+    QVERIFY(tile);
+    QTRY_VERIFY(tile->isVisible());
+    const auto count = window.draft().workflows.front().nodes.size();
+    for (std::size_t i = 1; i <= 3; ++i) {
+        QTest::keyClick(tile, Qt::Key_Return);
+        QTRY_COMPARE(window.draft().workflows.front().nodes.size(), count + i);
+        const auto added = model.canvas_id(window.draft().workflows.front().nodes.back().id);
+        auto* card = scene.nodeGraphicsObject(added);
+        QVERIFY(card);
+        for (const auto other : model.allNodeIds()) {
+            if (other == added) { continue; }
+            auto* existing = scene.nodeGraphicsObject(other);
+            QVERIFY(existing);
+            QVERIFY(!card->sceneBoundingRect().intersects(existing->sceneBoundingRect()));
+        }
+    }
+    control<QAction>(window, "undoDraft")->trigger();
+    QCOMPARE(window.draft().workflows.front().nodes.size(), count + 2);
+}
+
 void NodeUiTests::remembers_and_resets_workspace_layout()
 {
     QTemporaryDir temp;
@@ -301,7 +423,25 @@ void NodeUiTests::blob_analysis_workspace_layout()
     auto* canvas = control<QGraphicsView>(window, "workflowCanvas");
     auto* scene = dynamic_cast<ControlScene*>(canvas->scene());
     QVERIFY(scene && scene->select_workflow(flow.id) && scene->reveal_node(node->id));
+    auto* strip = control<ImageSourceStrip>(window, "imageSourceStrip");
+    QTRY_VERIFY(strip->isVisible());
+    QVERIFY(!control<QPushButton>(*strip, "addSourceImages")->isVisible());
+    QVERIFY(!control<QPushButton>(*strip, "addSourceFolder")->isVisible());
+    QVERIFY(control<QCheckBox>(*strip, "imageSourceAutoNext")->isVisible());
+    QVERIFY(control<QComboBox>(*strip, "imageSourceRange")->isVisible());
+    auto* fold = control<QToolButton>(*strip, "collapseImageSourceStrip");
+    auto* thumbnails = control<QListWidget>(*strip, "imageSourceThumbnails");
+    fold->click();
+    QVERIFY(!thumbnails->isVisible() && strip->isVisible());
+    fold->click();
+    QVERIFY(thumbnails->isVisible() && control<QToolButton>(*strip, "firstSourceImage")->isVisible());
     auto* results = control<QTabBar>(window, "workspaceResultTabs");
+    QCOMPARE(results->count(), 3);
+    QCOMPARE(results->tabText(0), QStringLiteral("当前结果"));
+    results->setCurrentIndex(2);
+    auto* help = control<QLabel>(window, "moduleHelp");
+    QTRY_VERIFY(help->isVisible() && help->text().contains(QStringLiteral("Blob")));
+    QVERIFY(help->text().contains(QStringLiteral("操作\n1.")));
     results->setCurrentIndex(0);
     auto& appearance = WorkspaceAppearance::instance();
     const auto restore = qScopeGuard([&appearance, mode = appearance.mode()] { appearance.setMode(mode); });
@@ -336,7 +476,7 @@ void NodeUiTests::blob_analysis_workspace_layout()
         QTest::keyClick(ok, Qt::Key_Space);
         QTRY_VERIFY(!visible_properties(window));
     }
-    control<QTabBar>(window, "workspaceOutputTabs")->setCurrentIndex(2);
+    show_module_results(window);
     auto* mapping = control<QPushButton>(window, "mapResultVariable.total_area");
     bool mapped = false;
     QTimer::singleShot(0, [&] {
@@ -375,7 +515,10 @@ void NodeUiTests::condition_detection_history_and_overlay()
     auto* controller = window.findChild<RunController*>();
     auto* history = window.findChild<ModuleHistoryPanel*>();
     auto* run = control<QAction>(window, "runWorkflow");
-    control<QTabBar>(window, "workspaceResultTabs")->setCurrentIndex(0);
+    auto* result_tabs = control<QTabBar>(window, "workspaceResultTabs");
+    QCOMPARE(result_tabs->count(), 2);
+    QCOMPARE(result_tabs->tabText(0), QStringLiteral("历史结果"));
+    QCOMPARE(result_tabs->tabText(1), QStringLiteral("帮助"));
     auto* table = control<QTableView>(window, "conditionResults");
     auto* model = table->model();
     QCOMPARE(model->rowCount(), 0);
@@ -387,17 +530,21 @@ void NodeUiTests::condition_detection_history_and_overlay()
     QCOMPARE(model->index(0, 3).data().toString(), "3");
     QCOMPARE(model->index(1, 3).data().toString(), "62");
     QVERIFY(model->index(1, 7).data().toString().contains("total_area"));
-    auto* outputs = control<QTabBar>(window, "workspaceOutputTabs");
-    outputs->setCurrentIndex(2);
+    show_module_results(window);
     auto* tree = control<QTreeWidget>(window, "moduleOutputTree");
     auto* root = tree->topLevelItem(0);
     QVERIFY(root && root->childCount() == 6);
-    QCOMPARE(root->child(2)->text(2), "OK");
+    QCOMPARE(root->child(2)->text(1), "OK");
     root->child(4)->setExpanded(true);
     QCOMPARE(root->child(4)->childCount(), 2);
-    QCOMPARE(root->child(4)->child(1)->text(2), "OK");
+    QCOMPARE(root->child(4)->child(1)->text(1), "OK");
 
-    outputs->setCurrentIndex(1);
+    QVERIFY(table->isVisible());
+    QVERIFY(edit_mapping(window, "result_int", VariableScope::Global, "new", "条件判定"));
+    const auto mapped = window.draft().variables.back().id;
+    QTRY_VERIFY(mapping_button(window, "result_int")->text().contains(QStringLiteral("条件判定")));
+    auto* inspect = control<QAction>(window, "inspectFlowImage");
+    inspect->setChecked(true);
     auto* pane = control<ImagePanel>(window, "flowImagePanel");
     auto* sources = control<QComboBox>(window, "flowImageChannel");
     QVERIFY(!pane->frame());
@@ -412,7 +559,8 @@ void NodeUiTests::condition_detection_history_and_overlay()
     };
     const auto caption = [&](const QString& text) { return find_caption(*pane, text); };
     QTRY_VERIFY(caption(QStringLiteral("结果：OK")));
-    auto* comparison = control<QCheckBox>(window, "flowImageComparison");
+    auto* comparison = control<QToolButton>(window, "flowImageComparison");
+    QVERIFY(pane->isAncestorOf(sources) && pane->isAncestorOf(comparison));
     comparison->setChecked(true);
     auto* compare_image = control<ImagePanel>(window, "comparisonImage1");
     control<QComboBox>(window, "comparisonSource1")->setCurrentIndex(1);
@@ -434,6 +582,7 @@ void NodeUiTests::condition_detection_history_and_overlay()
         style.text_y = 9;
     }));
     QTRY_VERIFY(caption(QStringLiteral("检测 OK")));
+    show_module_results(window);
     table->sortByColumn(0, Qt::AscendingOrder);
     QCOMPARE(model->index(0, 0).data().toString(), "Float0");
     table->setCurrentIndex(model->index(0, 0));
@@ -446,15 +595,126 @@ void NodeUiTests::condition_detection_history_and_overlay()
     visible_properties(window)->close();
     QCOMPARE(model->index(0, 5).data().toString(), "65");
     QVERIFY(control<QLabel>(window, "resultContext")->text().contains(QStringLiteral("此前配置")));
+    auto* banner = control<QLabel>(window, "workspaceBrowseContext");
+    QVERIFY(banner->isVisible() && banner->text().contains(QStringLiteral("此前配置")));
     run->trigger();
     QTRY_VERIFY_WITH_TIMEOUT(controller->can_start() && controller->runs().size() == 2, 10000);
     QTRY_COMPARE(model->index(0, 6).data().toString(), "NG");
     QCOMPARE(model->index(0, 5).data().toString(), "61");
+    const auto globals = take(controller->shared_preview());
+    QVERIFY(globals);
+    const auto value = take(globals->data->read(mapped));
+    QVERIFY(value.current_value.as_int64() && *value.current_value.as_int64() == 0);
+    QCOMPARE(value.revision, 1U);
+    control<QTabBar>(window, "workspaceOutputTabs")->setCurrentIndex(0);
     QTRY_VERIFY(caption(QStringLiteral("检测 NG")));
     const auto* ng = caption(QStringLiteral("检测 NG"));
     QCOMPARE(ng->brush().color(), QColor("#C03365"));
     QCOMPARE(ng->font().pixelSize(), 23);
     QCOMPARE(ng->pos(), QPointF(6.5, 8.5));
+    const auto& graph = dynamic_cast<const ControlGraphModel&>(scene.graphModel());
+    const auto badge = scene.node_badge(graph.canvas_id(node->id));
+    QCOMPARE(badge.status, ExecutionStatus::Succeeded);
+    QCOMPARE(badge.judgement, Judgement::NG);
+    QCOMPARE(badge.text, QStringLiteral("成功"));
+    control<QToolButton>(window, "openRunDetails")->click();
+    auto* locate = control<QPushButton>(window, "locateRunIssue2");
+    QTRY_VERIFY(locate->isVisible());
+    locate->click();
+    QCOMPARE(control<QLabel>(window, "runJudgement")->text(), QStringLiteral("模块判定　NG"));
+    QVERIFY(!control<QPushButton>(window, "locateRunIssue0")->isVisible());
+    control<QDockWidget>(window, "runDock")->close();
+
+    show_module_results(window);
+    history->browse_run(first);
+    QTRY_VERIFY(mapping_button(window, "result_int") && !mapping_button(window, "result_int")->isEnabled());
+    QCOMPARE(take(globals->data->read(mapped)).revision, 1U);
+    auto* rows = control<QTreeWidget>(window, "moduleHistoryTable");
+    QCOMPARE(rows->topLevelItemCount(), 2);
+    QCOMPARE(rows->headerItem()->text(2), QStringLiteral("模块数据"));
+    QVERIFY(rows->topLevelItem(0)->text(1).contains('.'));
+    auto* heading = control<QWidget>(window, "historyHeading");
+    auto* details = control<QAction>(window, "showResultDetails");
+    QVERIFY(heading->isHidden() && rows->isColumnHidden(3));
+    details->trigger();
+    QVERIFY(!heading->isHidden() && !rows->isColumnHidden(3));
+    details->trigger();
+    QVERIFY(heading->isHidden() && rows->isColumnHidden(3));
+    QVERIFY(!history->following_latest());
+    QVERIFY(banner->text().contains(QStringLiteral("历史锁定")));
+    control<QPushButton>(window, "resumeLatestResult")->click();
+    QVERIFY(history->following_latest());
+    history->browse_run(first);
+    rows->setFocus();
+    QTest::keyClick(rows, Qt::Key_Escape);
+    QTRY_VERIFY(history->following_latest());
+    history->browse_run(first);
+    QSignalSpy saved(history, &ModuleHistoryPanel::records_saved);
+    const auto csv = scratch.filePath("results.csv");
+    history->save_records(csv);
+    QTRY_COMPARE_WITH_TIMEOUT(saved.count(), 1, 10000);
+    QFile exported(csv);
+    QVERIFY(exported.open(QIODevice::ReadOnly));
+    const auto content = exported.readAll();
+    QVERIFY(content.contains("\"result_int\""));
+    QVERIFY(content.contains("\"total_area\""));
+    QVERIFY(content.contains("\"OK\"") && content.contains("\"NG\""));
+    QVERIFY(saved.front().at(1).toLongLong() > 2);
+    history->update_runs(std::span<const RunHandle>{controller->runs()}.last(1));
+    QVERIFY(!history->selected_run() && !history->following_latest());
+    QVERIFY(history->selection_message().contains(QStringLiteral("已淘汰")));
+    control<QCheckBox>(window,"followLatest")->setChecked(true);
+    QVERIFY(history->selected_run() && history->selected_run()->identity() == controller->runs().back().identity());
+    history->update_runs(controller->runs());
+    history->browse_run(first);
+    control<QAction>(window, "clearResultRecords")->trigger();
+    QCOMPARE(rows->topLevelItemCount(), 0);
+    history->update_runs(controller->runs());
+    QCOMPARE(rows->topLevelItemCount(), 0);
+    QCOMPARE(controller->runs().size(), 2U);
+    QCOMPARE(take(globals->data->read(mapped)).revision, 1U);
+    run->trigger();
+    QTRY_VERIFY_WITH_TIMEOUT(controller->can_start() && controller->runs().size() == 3, 10000);
+    QTRY_COMPARE(rows->topLevelItemCount(), 1);
+    QCOMPARE(history->selected_run()->identity(), controller->runs().back().identity());
+
+    // Evict even the latest pinned row. Returning to live results must not
+    // recreate a history row or silently export the live call.
+    const auto latest = controller->runs().back();
+    history->browse_run(latest);
+    controller->set_limits(0, controller->observation_capacity());
+    QVERIFY(controller->runs().empty() && history->retained_runs().empty());
+    QVERIFY(!history->following_latest() && !history->selected_run());
+    QVERIFY(history->selection_message().contains(QStringLiteral("已淘汰")));
+    control<QPushButton>(window, "resumeLatestResult")->click();
+    QVERIFY(history->following_latest() && history->selected_run() && history->selected_invocation());
+    QCOMPARE(history->selected_run()->identity(), latest.identity());
+    QVERIFY(history->current_result().contains("NG"));
+    QCOMPARE(scene.node_badge(graph.canvas_id(node->id)).judgement, Judgement::NG);
+    QCOMPARE(rows->topLevelItemCount(), 0);
+    history->save_records(scratch.filePath("empty-history.csv"));
+    QTRY_COMPARE_WITH_TIMEOUT(saved.count(), 2, 10000);
+    QCOMPARE(saved.back().at(1).toLongLong(), 0LL);
+
+    auto* overview = control<QAction>(window, "showSolutionOverview");
+    overview->trigger();
+    QVERIFY(std::ranges::any_of(window.findChildren<QLabel*>("flowCardState"), [&](const QLabel* state) {
+        return state->parentWidget()->property("workflowId").toString() == QString::fromStdString(flow.id.to_string())
+            && state->text().contains(QStringLiteral("流程第 %1 轮").arg(latest.identity().run.value()));
+    }));
+    overview->trigger();
+    control<QAction>(window, "clearResultRecords")->trigger();
+    QVERIFY(controller->displayed_workflow(flow.id));
+    history->update_runs(controller->runs());
+    QVERIFY(!history->selected_run() && !history->selected_invocation());
+    run->trigger();
+    QTRY_VERIFY_WITH_TIMEOUT(controller->can_start() && history->selected_run() && history->selected_invocation(), 10000);
+    QVERIFY(history->selected_run()->identity() != latest.identity());
+    QVERIFY(controller->runs().empty() && rows->topLevelItemCount() == 0);
+    control<QAction>(window, "clearSolutionResults")->trigger();
+    QVERIFY(!controller->displayed_workflow(flow.id));
+    QVERIFY(!history->selected_run() && !history->selected_invocation());
+    QCOMPARE(scene.node_badge(graph.canvas_id(node->id)).text, QStringLiteral("未运行"));
 }
 
 void NodeUiTests::image_output_keeps_exact_history_and_result_fields()
@@ -489,6 +749,49 @@ void NodeUiTests::image_output_keeps_exact_history_and_result_fields()
         return std::monostate{};
     }));
     QVERIFY(scene.reveal_node(output));
+    auto* strip = control<ImageSourceStrip>(window,"imageSourceStrip");
+    auto* thumbnails = control<QListWidget>(*strip, "imageSourceThumbnails");
+    QTRY_VERIFY(strip->isVisible() && thumbnails->count() == 1);
+    QVERIFY(!control<QPushButton>(*strip, "addSourceImages")->isVisible());
+    strip->add_files({path});
+    QCOMPARE(thumbnails->count(), 1);
+    for (auto* action : strip->findChildren<QAction*>()) {
+        if (action->text() == QStringLiteral("清空图像清单")) { QVERIFY(!action->isVisible() && !action->isEnabled()); }
+    }
+    auto* next = control<QCheckBox>(*strip, "imageSourceAutoNext");
+    next->click();
+    QVERIFY(!source_flag(*find_node(window.draft().workflows.front(),source), "auto_next", true));
+    QVERIFY(!source_value(*find_node(window.draft().workflows.front(),output), "auto_next"));
+    next->click();
+    QVERIFY(scene.reveal_node(source));
+    QTRY_VERIFY(control<QPushButton>(*strip, "addSourceImages")->isVisible());
+    QVERIFY(scene.reveal_node(output));
+    // A second subscribed image must never be resolved by container order.
+    {
+        auto draft = window.draft();
+        auto& f = draft.workflows.front();
+        auto second = *find_node(f, source);
+        second.id = fixture_id<NodeId>("6272");
+        second.resources.clear();
+        f.nodes.push_back(second);
+        const auto group = fixture_id<NodeId>("6273");
+        const auto left = source_key<InputId>("left"), right = source_key<InputId>("right");
+        const OutputReference a{f.id,source,image,{}}, b{f.id,second.id,image,{}};
+        f.nodes.push_back({group,"双图输入",GroupConfiguration{{source_key<SchemaId>("test.two.images"),1,
+            {{left,"左",DataType::image()}, {right,"右",DataType::image()}}}}, {{left,{a}}, {right,{b}}}});
+        ControlGraphModel model(std::move(draft), inspection_id, registry);
+        QWidget host;
+        ImageSourceStrip preview(&host);
+        const NodeTarget target{inspection_id,group};
+        preview.set_selection(&model,nullptr,target,{},{},false);
+        QVERIFY(preview.isHidden());
+        preview.set_selection(&model,nullptr,target,{},{},false,a);
+        QVERIFY(!preview.isHidden());
+        QCOMPARE(control<QListWidget>(preview,"imageSourceThumbnails")->count(), 1);
+        preview.set_selection(&model,nullptr,target,{},{},false,b);
+        QVERIFY(!preview.isHidden());
+        QCOMPARE(control<QListWidget>(preview,"imageSourceThumbnails")->count(), 0);
+    }
     auto* start = control<QAction>(window,"runWorkflow");
     auto* history = window.findChild<ModuleHistoryPanel*>();
     auto* controller = window.findChild<RunController*>();
@@ -501,8 +804,8 @@ void NodeUiTests::image_output_keeps_exact_history_and_result_fields()
     QVERIFY(record && record->data().identity.invocation.node == output);
     const auto pixels = std::get<DataValue>(record->output(image)->content).as_image()->image;
     QVERIFY(pixels == *panel->frame());
-    auto* tabs = control<QTabBar>(window,"workspaceOutputTabs");
-    tabs->setCurrentIndex(2);
+    auto* inspect = control<QAction>(window, "inspectFlowImage");
+    show_module_results(window);
     auto* tree = control<QTreeWidget>(window,"moduleOutputTree");
     QTRY_VERIFY(tree->topLevelItemCount() == 1 && tree->topLevelItem(0)->text(0) == QStringLiteral("输出图像"));
     const auto output_row = [&](QString id) -> QTreeWidgetItem* {
@@ -516,17 +819,17 @@ void NodeUiTests::image_output_keeps_exact_history_and_result_fields()
     };
     QVERIFY(output_row("image") && output_row("module_status") && output_row("original_path") && output_row("big_file_path"));
     QCOMPARE(output_row("image")->childCount(),4);
-    QCOMPARE(output_row("image")->child(1)->text(2),QStringLiteral("11"));
-    QCOMPARE(output_row("image")->child(3)->text(2),QStringLiteral("35127316（RGB24）"));
-    QVERIFY(output_row("module_status")->text(2).startsWith("1"));
+    QCOMPARE(output_row("image")->child(1)->text(1),QStringLiteral("11"));
+    QCOMPARE(output_row("image")->child(3)->text(1),QStringLiteral("35127316（RGB24）"));
+    QVERIFY(output_row("module_status")->text(1).startsWith("1"));
     const auto canvas_output = static_cast<const ControlGraphModel&>(scene.graphModel()).canvas_id(output);
     QTRY_VERIFY(scene.node_badge(canvas_output).completion == 1);
     QCOMPARE(scene.node_badge(canvas_output).judgement,Judgement::NotEvaluated);
     QVERIFY(window.findChild<QPushButton*>("mapResultVariable.rendered_path"));
     QVERIFY(output_row("original_big_file_path") && output_row("original_big_file_path")->text(0) == QStringLiteral("原图大文件路径"));
     QVERIFY(output_row("rendered_big_file_path") && output_row("rendered_big_file_path")->text(0) == QStringLiteral("渲染图大文件路径"));
-    tabs->setCurrentIndex(1);
-    auto* compare = control<QCheckBox>(window,"flowImageComparison");
+    inspect->setChecked(true);
+    auto* compare = control<QToolButton>(window,"flowImageComparison");
     compare->click();
     auto* left = control<QComboBox>(window,"comparisonSource1");
     auto* right = control<QComboBox>(window,"comparisonSource2");
@@ -543,7 +846,7 @@ void NodeUiTests::image_output_keeps_exact_history_and_result_fields()
     const auto first_left = *left_view->frame();
     QVERIFY(take(to_display_image(first_left)).convertToFormat(QImage::Format_RGB32)
         != take(to_display_image(pixels)).convertToFormat(QImage::Format_RGB32));
-    tabs->setCurrentIndex(0);
+    inspect->setChecked(false);
     QVERIFY(scene.edit_draft("关闭结果图输出",[&](Solution& draft) -> Result<std::monostate> {
         auto& nodes = draft.workflows.front().nodes;
         set_source_value(*std::ranges::find(nodes,output,&Node::id),"output_enabled",ConfigValue::boolean(false));
@@ -552,17 +855,21 @@ void NodeUiTests::image_output_keeps_exact_history_and_result_fields()
     QTRY_VERIFY(start->isEnabled());
     start->trigger();
     QTRY_VERIFY_WITH_TIMEOUT(controller->can_start() && controller->runs().size() == 2 && !panel->frame(),10000);
-    tabs->setCurrentIndex(1);
+    inspect->setChecked(true);
     QTRY_VERIFY(left_view->frame() && !right_view->frame());
     QCOMPARE(left->currentIndex(),channel_index(left,source));
     QCOMPARE(right->currentIndex(),channel_index(right,output));
     history->browse_run(first);
     QTRY_VERIFY(left_view->frame() && *left_view->frame() == first_left && right_view->frame() && *right_view->frame() == pixels);
     QCOMPARE(controller->runs().size(),2U);
-    compare->click();
+    auto* single = control<QToolButton>(window,"exitFlowComparison");
+    QVERIFY(single->isVisible());
+    single->click();
     QVERIFY(control<QComboBox>(window,"flowImageChannel")->isVisible());
-    tabs->setCurrentIndex(0);
+    inspect->setChecked(false);
     QTRY_VERIFY(panel->frame() && *panel->frame() == pixels);
+    control<QToolButton>(*strip, "firstSourceImage")->click();
+    QVERIFY(!window.file_busy() && panel->frame() && *panel->frame() == pixels);
     QCOMPARE(QDir(pictures.path()).entryList(QDir::Files).size(),1);
     const auto package_dir = pictures.filePath("packages");
     QTimer::singleShot(0, [&] {
@@ -642,7 +949,7 @@ void NodeUiTests::binarization_shield_vertices_display_and_export_coordinates()
     auto& scene = dynamic_cast<ControlScene&>(*control<QGraphicsView>(window, "workflowCanvas")->scene());
     QVERIFY(scene.reveal_node(node->id));
     control<QAction>(window, "runWorkflow")->trigger();
-    const auto* controller = window.findChild<RunController*>();
+    auto* controller = window.findChild<RunController*>();
     QTRY_VERIFY_WITH_TIMEOUT(controller->can_start() && controller->runs().size() == 1, 10000);
     const auto exported = take(controller->runs().front().public_result());
     const auto entry = std::ranges::find(exported.outputs, vertex_x, &OutputSlot::id);
@@ -651,8 +958,21 @@ void NodeUiTests::binarization_shield_vertices_display_and_export_coordinates()
     QVERIFY(scalar && scalar->as_float64());
     QCOMPARE(*scalar->as_float64(), 6.5);
 
-    control<QTabBar>(window, "workspaceOutputTabs")->setCurrentIndex(2);
+    show_module_results(window);
     auto* tree = control<QTreeWidget>(window, "moduleOutputTree");
+    QTreeWidgetItem* mask_row = nullptr;
+    for (QTreeWidgetItemIterator it(tree); *it; ++it) {
+        if ((*it)->data(0, Qt::UserRole).toString() == "roi_mask") { mask_row = *it; break; }
+    }
+    QVERIFY(mask_row);
+    QVERIFY(mask_row->toolTip(1).contains(QStringLiteral("Raster mask")));
+    QVERIFY(mask_row->toolTip(1).contains(QStringLiteral("预览此输出")));
+    auto* records = control<QTreeWidget>(window, "moduleHistoryTable");
+    QTRY_VERIFY(records->topLevelItemCount() > 0);
+    const auto summary = records->topLevelItem(0)->toolTip(2);
+    QVERIFY(summary.contains(QStringLiteral("roi_mask = Raster mask")));
+    QVERIFY(summary.contains(QStringLiteral("effective_roi = ROI ")));
+    QVERIFY(summary.contains(QStringLiteral("另有 ")));
     const auto rows = tree->findItems(QStringLiteral("屏蔽区多边形"), Qt::MatchExactly | Qt::MatchRecursive);
     QCOMPARE(rows.size(), 1);
     rows.front()->setExpanded(true);
@@ -667,9 +987,9 @@ void NodeUiTests::binarization_shield_vertices_display_and_export_coordinates()
     vertex->setExpanded(true);
     QCOMPARE(vertex->childCount(), 2);
     QCOMPARE(vertex->child(0)->text(0), QStringLiteral("多边形点X"));
-    QCOMPARE(vertex->child(0)->text(2).toDouble(), 6.5);
+    QCOMPARE(vertex->child(0)->text(1).toDouble(), 6.5);
     QCOMPARE(vertex->child(1)->text(0), QStringLiteral("多边形点Y"));
-    QCOMPARE(vertex->child(1)->text(2).toDouble(), 2.25);
+    QCOMPARE(vertex->child(1)->text(1).toDouble(), 2.25);
 
     // Keep the properties window on the threshold while browsing a different canvas node.
     control<QAction>(window, "showProperties")->trigger();
@@ -729,6 +1049,18 @@ void NodeUiTests::binarization_shield_vertices_display_and_export_coordinates()
     history->browse_run(first);
     QTRY_VERIFY(preview->frame() && preview->frame()->width() == original_width);
     QVERIFY(!control<QLabel>(*dialog, "blobInputFormat")->text().contains(QStringLiteral("310 × 170")));
+
+    controller->set_limits(0, controller->observation_capacity());
+    QVERIFY(!history->selected_run() && !history->following_latest());
+    history->set_following(true);
+    QVERIFY(scene.reveal_node(flow.nodes.front().id));
+    QTRY_VERIFY(history->selected_run() && history->selected_run()->identity() == first.identity());
+    QTRY_VERIFY(preview->frame() && preview->frame()->width() == 310);
+    QVERIFY(status->text().contains(QStringLiteral("第 %1 轮").arg(debug.identity().run.value())));
+    QVERIFY(history->retained_runs().empty());
+    QVERIFY(scene.reveal_node(node->id));
+    QTRY_VERIFY(history->selected_run() && history->selected_run()->identity() == debug.identity());
+    QCOMPARE(control<QTreeWidget>(window, "moduleHistoryTable")->topLevelItemCount(), 0);
 }
 
 namespace {
@@ -781,6 +1113,24 @@ void NodeUiTests::image_source_sequence_edits() try
 {
     SequenceEditor editor;
     QTRY_COMPARE(editor.rows->count(), 3);
+    auto* image = control<ImagePanel>(editor.window, "imagePanel");
+    auto* previous = control<QToolButton>(*image, "viewportPreviousImage");
+    auto* next = control<QToolButton>(*image, "viewportNextImage");
+    QTRY_VERIFY(next->isVisible() && next->isEnabled());
+    QVERIFY(!previous->isEnabled());
+    next->click();
+    QCOMPARE(editor.rows->currentRow(), 1);
+    const auto* count = control<QLabel>(*editor.strip, "imageSourceCount");
+    QVERIFY(count->text().contains(QStringLiteral("预览第 2 张")));
+    QVERIFY(count->text().contains(QStringLiteral("配置起点第 1 张")));
+    next->click();
+    QCOMPARE(editor.rows->currentRow(), 2);
+    QVERIFY(!next->isEnabled());
+    previous->click();
+    previous->click();
+    QCOMPARE(editor.rows->currentRow(), 0);
+    QTRY_VERIFY(!editor.window.file_busy() && image->frame() && image->frame()->width() == 9);
+    QCOMPARE(editor.sequence().initial_index, 0u);
     QVERIFY(editor.scene().edit_draft("清单策略", [](Solution& draft) -> Result<std::monostate> {
         auto& sequence = std::get<ImageSequenceResource>(draft.resources.front().location);
         sequence.advance = SequenceAdvance::ExplicitCommand;
@@ -801,6 +1151,7 @@ void NodeUiTests::image_source_sequence_edits() try
     editor.rows->setCurrentRow(2);
     editor.command(QStringLiteral("从当前图像开始运行"));
     QCOMPARE(editor.sequence().initial_index, 2u);
+    QTRY_VERIFY(count->text().contains(QStringLiteral("配置起点第 3 张")));
     editor.rows->setCurrentRow(0);
     editor.command(QStringLiteral("移除当前项"));
     QTRY_COMPARE(editor.rows->count(), 3);
@@ -1236,19 +1587,19 @@ void NodeUiTests::image_source_workbench()
     QCOMPARE(table->headerItem()->text(0), QStringLiteral("执行序号"));
     QVERIFY(table->topLevelItem(0)->text(1).contains(u'.'));
     auto* tabs = control<QTabBar>(window, "workspaceOutputTabs");
-    QCOMPARE(tabs->tabText(2), QStringLiteral("模块结果"));
-    tabs->setCurrentIndex(2);
+    QCOMPARE(tabs->tabText(0), QStringLiteral("图像"));
+    show_module_results(window);
     auto* outputs = control<QTreeWidget>(window, "moduleOutputTree");
     QTRY_COMPARE(outputs->topLevelItemCount(), 1);
     auto* root = outputs->topLevelItem(0);
     QCOMPARE(root->text(0), QStringLiteral("图像源"));
-    QCOMPARE(root->text(2), QStringLiteral("第 1 轮"));
+    QCOMPARE(root->text(1), QStringLiteral("第 1 轮"));
     QCOMPARE(root->childCount(), 6);
     QCOMPARE(root->child(0)->text(0), QStringLiteral("耗时（ms）"));
     auto* image_row = root->child(1);
     QCOMPARE(image_row->data(0, Qt::UserRole).toString(), QStringLiteral("image"));
     QCOMPARE(image_row->childCount(), 4);
-    QCOMPARE(image_row->child(3)->text(2), QStringLiteral("17301505（Mono8）"));
+    QCOMPARE(image_row->child(3)->text(1), QStringLiteral("17301505（Mono8）"));
     QCOMPARE(root->child(5)->text(0), QStringLiteral("SN 码"));
     outputs->setCurrentItem(image_row);
     const auto expression = QStringLiteral("run.lookup_output(call, \"%1\", \"image\")").arg(QString::fromStdString(selected.to_string()));
@@ -1332,7 +1683,7 @@ void NodeUiTests::image_source_workbench()
         auto* workspace = control<ImagePanel>(window, "imagePanel");
         QTRY_VERIFY(workspace->frame() && *workspace->frame() == pixels);
     }
-    tabs->setCurrentIndex(2);
+    show_module_results(window);
     QTRY_COMPARE(outputs->topLevelItemCount(), 1);
     QTRY_COMPARE(outputs->topLevelItem(0)->childCount(), 4);
     QCOMPARE(outputs->topLevelItem(0)->child(3)->text(0), QStringLiteral("SN 码"));
@@ -1358,7 +1709,7 @@ void NodeUiTests::edits_image_result_variables()
     picture.fill(Qt::blue);
     QVERIFY(picture.save(path));
     control<ImageSourceStrip>(window, "imageSourceStrip")->add_files({path});
-    control<QTabBar>(window, "workspaceOutputTabs")->setCurrentIndex(2);
+    show_module_results(window);
     QTRY_VERIFY(mapping_button(window, "image_width"));
     QVERIFY(edit_mapping(window, "image_width", VariableScope::Global, {}, {}, [](const auto& scopes, const auto&) {
         auto* dialog = scopes.window();
@@ -1448,7 +1799,7 @@ void NodeUiTests::restricts_image_result_variables_to_direct_group()
     const auto inner = scene.selected_nodes().front();
     QVERIFY(scene.open_group(model.canvas_id(inner)));
     QVERIFY(scene.add_tool(source_key<ToolTypeId>("visionpro.image.source"), {120, 80}));
-    control<QTabBar>(window, "workspaceOutputTabs")->setCurrentIndex(2);
+    show_module_results(window);
     QTRY_VERIFY(mapping_button(window, "sn"));
     QVERIFY(edit_mapping(window, "sn", VariableScope::Local, "new", "内组编号", [&](const auto& scopes, const auto& targets) {
         return scopes.currentText().contains(QStringLiteral("内组"))

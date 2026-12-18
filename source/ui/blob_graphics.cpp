@@ -1,6 +1,9 @@
 #include "blob_graphics.hpp"
 #include "image_source_fields.hpp"
 #include <visionpro/tools/blob_overlay.hpp>
+#ifdef VISIONPRO_WITH_OPENCV
+#include "vision/blob_analysis_result_contract.hpp"
+#endif
 #include <QPainter>
 
 namespace visionpro::ui {
@@ -20,6 +23,11 @@ Result<std::monostate> BlobGraphics::load(const workflow::NodeResult& result, co
     const auto* slot = result.output(source_key<OutputId>("items"));
     const auto* published = slot ? std::get_if<DataValue>(&slot->content) : nullptr;
     if (!published) { return std::monostate{}; }
+#ifdef VISIONPRO_WITH_OPENCV
+    static const auto expected = DataType::list(tools::vision::blob_analysis_item_type());
+    if (published->type() != expected) {
+        return Diagnostic{ErrorCode::TypeMismatch, Severity::Error, {}, "Blob analysis layers require BlobItem v1."};
+    }
     std::vector<Shape> shapes;
     shapes.reserve(published->elements()->size());
     for (const auto& item : *published->elements()) {
@@ -58,6 +66,9 @@ Result<std::monostate> BlobGraphics::load(const workflow::NodeResult& result, co
     shapes_ = std::move(shapes);
     identity_ = result.data().identity;
     return std::monostate{};
+#else
+    return Diagnostic{ErrorCode::TypeMismatch, Severity::Error, {}, "Blob analysis layers are unavailable in this build."};
+#endif
 }
 
 void BlobGraphics::select(const std::optional<workflow::ResultIdentity>& result, int row)

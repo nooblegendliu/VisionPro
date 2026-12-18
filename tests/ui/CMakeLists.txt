@@ -4,6 +4,26 @@ target_link_libraries(visionpro_send_composition_tests PRIVATE visionpro_ui visi
 find_package(Qt6Test 6.11.1 EXACT CONFIG QUIET)
 if(TARGET Qt6::Test)
     if(VISIONPRO_WITH_OPENCV)
+        add_executable(visionpro_debug_configuration_tests debug_configuration_tests.cpp)
+        set_target_properties(visionpro_debug_configuration_tests PROPERTIES AUTOMOC ON)
+        target_link_libraries(visionpro_debug_configuration_tests PRIVATE
+            visionpro_ui visionpro_product_catalog visionpro_product_tools visionpro_infrastructure visionpro_build_options Qt6::Test)
+        target_compile_definitions(visionpro_debug_configuration_tests PRIVATE
+            "VISIONPRO_SAMPLES_DIRECTORY=\"${PROJECT_SOURCE_DIR}/samples\"")
+        add_executable(visionpro_runtime_view_tests runtime_view_tests.cpp inspection_station_cli.cpp)
+        add_dependencies(visionpro_runtime_view_tests visionpro_cli)
+        set_target_properties(visionpro_runtime_view_tests PROPERTIES AUTOMOC ON)
+        target_link_libraries(visionpro_runtime_view_tests PRIVATE
+            visionpro_ui visionpro_product_catalog visionpro_product_tools visionpro_infrastructure visionpro_build_options Qt6::Test)
+        target_compile_definitions(visionpro_runtime_view_tests PRIVATE
+            "VISIONPRO_TEST_CLI=\"$<TARGET_FILE:visionpro_cli>\""
+            "VISIONPRO_SAMPLES_DIRECTORY=\"${PROJECT_SOURCE_DIR}/samples\"")
+        if(WIN32)
+            target_link_libraries(visionpro_runtime_view_tests PRIVATE ws2_32)
+            add_executable(visionpro_switch_settings_tests switch_settings_tests.cpp)
+            target_link_libraries(visionpro_switch_settings_tests PRIVATE visionpro_ui visionpro_product_catalog
+                visionpro_product_tools visionpro_infrastructure visionpro_build_options Qt6::Widgets ws2_32)
+        endif()
         add_executable(visionpro_module_config_tests module_config_tests.cpp)
         set_target_properties(visionpro_module_config_tests PROPERTIES AUTOMOC ON)
         target_link_libraries(visionpro_module_config_tests PRIVATE

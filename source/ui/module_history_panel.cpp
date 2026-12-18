@@ -1,9 +1,13 @@
 #include "module_history_panel.hpp"
+#include "background_result.hpp"
+#include "blob_result_model.hpp"
+#include "coordinate_text.hpp"
 #include "image_source_fields.hpp"
 #include "formatting_text.hpp"
 #include "send_data_editor.hpp"
 #include <QDateTime>
 
+#include "run_controller.hpp"
 #include "run_panel.hpp"
 #include "workspace_appearance.hpp"
 #include "workspace_style.hpp"
@@ -12,7 +16,10 @@
 #include <QHeaderView>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QMessageBox>
+#include <QSaveFile>
 #include <QSignalBlocker>
+#include <QKeyEvent>
 #include <QStyleOptionViewItem>
 #include <QStyledItemDelegate>
 #include <QTreeWidget>
@@ -25,7 +32,14 @@ namespace {
 using namespace core;
 using namespace workflow;
 
-enum HistoryColumn { Round, Execution, Verdict, Summary, Elapsed };
+enum HistoryColumn { Round, Time, Summary, Execution, Verdict, Elapsed };
+
+QString recorded_time(const NodeResultData& result)
+{
+    if (result.recorded_at == std::chrono::system_clock::time_point{}) { return {}; }
+    const auto millis = std::chrono::duration_cast<std::chrono::milliseconds>(result.recorded_at.time_since_epoch()).count();
+    return QDateTime::fromMSecsSinceEpoch(millis).toString(QStringLiteral("yyyy-MM-dd HH:mm:ss.zzz"));
+}
 
 bool matches_module(const RunHandle& run, const std::optional<WorkflowId>& workflow, const std::optional<NodeId>& node)
 {
@@ -90,17 +104,47 @@ QString algorithm_time(const NodeResultData& result)
     return times.isEmpty() ? dash() : times.join(QStringLiteral(" / "));
 }
 
-QString result_summary(const NodeResultData& result)
+bool geometry_output(const OutputSlot& output)
 {
-    QStringList fields;
-    for (const auto& output : result.outputs) {
-        if (const auto* value = std::get_if<DataValue>(&output.content)) {
-            fields.append(QStringLiteral("%1 = %2").arg(QString::fromUtf8(output.id.text()), shared_value_text(*value)));
-        } else if (const auto* invalid = std::get_if<InvalidOutput>(&output.content)) {
-            fields.append(QStringLiteral("%1 · %2").arg(QString::fromUtf8(output.id.text()), run_diagnostic_text(invalid->diagnostic)));
-        }
-        if (fields.size() == 3) { break; }
+    const auto* type = &output.type;
+    while (type->element_type()) { type = type->element_type(); }
+    switch (type->kind()) {
+    case TypeKind::Point2D:
+    case TypeKind::Line2D:
+    case TypeKind::Circle2D:
+    case TypeKind::Pose2D:
+    case TypeKind::Region2D:
+    case TypeKind::RasterMask: return true;
+    default: return false;
     }
+}
+
+QString result_summary(const NodeResultData& result, QString& tooltip)
+{
+    constexpr qsizetype field_limit = 8;
+    constexpr qsizetype text_limit = 240;
+    QStringList fields;
+    qsizetype omitted = 0;
+    // Measurements can follow several image ports. Keep declaration order within each group.
+    for (const bool geometry : {true, false}) {
+        for (const auto& output : result.outputs) {
+            if (std::holds_alternative<NotProduced>(output.content) || geometry_output(output) != geometry) { continue; }
+            if (fields.size() == field_limit) { ++omitted; continue; }
+            const auto id = QString::fromUtf8(output.id.text());
+            QString field;
+            if (const auto* value = std::get_if<DataValue>(&output.content)) {
+                const auto* bytes = value->as_binary();
+                const auto text = bytes ? QStringLiteral("Binary (%1 bytes)").arg(bytes->size()) : shared_value_text(*value);
+                field = QStringLiteral("%1 = %2").arg(id, text);
+            } else if (const auto* invalid = std::get_if<InvalidOutput>(&output.content)) {
+                field = QStringLiteral("%1 · %2").arg(id, run_diagnostic_text(invalid->diagnostic));
+            }
+            if (field.size() > text_limit) { field = field.left(text_limit) + QStringLiteral("…"); }
+            fields.append(field);
+        }
+    }
+    if (omitted) { fields.append(QStringLiteral("另有 %1 项").arg(omitted)); }
+    tooltip = fields.join(u'\n');
     return fields.isEmpty() ? dash() : fields.join(QStringLiteral(" · "));
 }
 
@@ -113,8 +157,12 @@ std::optional<RunIdentity> identity(const std::optional<RunHandle>& run)
 ModuleHistoryPanel::ModuleHistoryPanel(QWidget* parent) : QWidget(parent)
 {
     auto* layout = new QVBoxLayout(this);
-    layout->setContentsMargins(6, 4, 6, 4);
-    auto* heading = new QHBoxLayout;
+    layout->setContentsMargins(10, 10, 10, 8);
+    layout->setSpacing(3);
+    heading_ = new QWidget(this);
+    heading_->setObjectName("historyHeading");
+    auto* heading = new QHBoxLayout(heading_);
+    heading->setContentsMargins(0, 0, 0, 0);
     module_ = new QLabel(this);
     module_->setTextFormat(Qt::PlainText);
     module_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
@@ -127,21 +175,29 @@ ModuleHistoryPanel::ModuleHistoryPanel(QWidget* parent) : QWidget(parent)
     heading->addWidget(module_, 1);
     heading->addWidget(round_);
     heading->addWidget(follow_);
-    layout->addLayout(heading);
+    layout->addWidget(heading_);
 
     table_ = new QTreeWidget(this);
     table_->setObjectName(QStringLiteral("moduleHistoryTable"));
     table_->setRootIsDecorated(false);
+    table_->setAlternatingRowColors(true);
+    table_->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
+    table_->setAccessibleName(tr("历史结果"));
+    table_->setAccessibleDescription(tr("选择一条记录锁定历史，按 Esc 恢复跟随最新。右键可导出记录或显示详情。"));
+    table_->installEventFilter(this);
     table_->setItemDelegate(new HistoryRowDelegate(table_));
     table_->setUniformRowHeights(true);
+    table_->setWordWrap(false);
     table_->setSelectionMode(QAbstractItemView::SingleSelection);
-    table_->setHeaderLabels({QStringLiteral("轮次"), QStringLiteral("执行"), QStringLiteral("判定"),
-        QStringLiteral("结果摘要"), QStringLiteral("模块耗时")});
+    table_->setHeaderLabels({tr("执行序号"), tr("时间"), tr("模块数据"), tr("执行"), tr("判定"), tr("耗时")});
+    set_details_visible(false);
     table_->header()->setFont(workspace_font(WorkspaceText::Secondary));
     table_->headerItem()->setTextAlignment(Elapsed, Qt::AlignRight | Qt::AlignVCenter);
     table_->header()->setStretchLastSection(false);
+    table_->header()->moveSection(Verdict, 1);
     table_->header()->setSectionResizeMode(QHeaderView::ResizeToContents);
-    table_->header()->setSectionResizeMode(Summary, QHeaderView::Stretch);
+    table_->header()->setSectionResizeMode(Round, QHeaderView::Interactive);
+    table_->header()->resizeSection(Round, 82);
     layout->addWidget(table_, 1);
 
     connect(&WorkspaceAppearance::instance(), &WorkspaceAppearance::colorsChanged, this, [this] {
@@ -150,13 +206,18 @@ ModuleHistoryPanel::ModuleHistoryPanel(QWidget* parent) : QWidget(parent)
             set_verdict_ink(*item, item->text(Verdict));
         }
     });
-    connect(table_, &QTreeWidget::currentItemChanged, this, [this](QTreeWidgetItem* item) { pin_item(item); });
+    connect(table_, &QTreeWidget::currentItemChanged, this, [this](QTreeWidgetItem* item) {
+        if (!item) { return; }
+        pin_item(item);
+        emit browse_requested();
+    });
     connect(table_, &QTreeWidget::itemClicked, this, [this](QTreeWidgetItem* item) {
         pin_item(item);
         emit browse_requested();
     });
     connect(follow_, &QCheckBox::toggled, this, [this](bool follow) {
         if (follow) {
+            retired_.reset();
             pinned_run_.reset();
             pinned_row_.reset();
         } else {
@@ -170,8 +231,42 @@ ModuleHistoryPanel::ModuleHistoryPanel(QWidget* parent) : QWidget(parent)
     refresh();
 }
 
+bool ModuleHistoryPanel::eventFilter(QObject* watched, QEvent* event)
+{
+    if (watched == table_ && (event->type() == QEvent::ShortcutOverride || event->type() == QEvent::KeyPress)) {
+        const auto* key = static_cast<QKeyEvent*>(event);
+        if (key->key() == Qt::Key_Escape && key->modifiers() == Qt::NoModifier && !following_latest()) {
+            // While reviewing a record, Escape belongs to this table before the canvas clears its selection.
+            event->accept();
+            if (event->type() == QEvent::KeyPress) { set_following(true); }
+            return true;
+        }
+    }
+    return QWidget::eventFilter(watched, event);
+}
+
+void ModuleHistoryPanel::set_following(bool follow)
+{
+    if (follow_->isEnabled()) { follow_->setChecked(follow); }
+}
+
+void ModuleHistoryPanel::set_details_visible(bool visible)
+{
+    heading_->setVisible(visible);
+    for (const int column : {Execution, Elapsed}) { table_->setColumnHidden(column, !visible); }
+    table_->setColumnHidden(Time, blob_ && !visible);
+}
+
+void ModuleHistoryPanel::set_run_controller(RunController* controller)
+{
+    controller_ = controller;
+}
+
 void ModuleHistoryPanel::clear()
 {
+    cleared_.clear();
+    cleared_calls_.clear();
+    retired_.reset();
     retained_.clear();
     pinned_run_.reset();
     pinned_row_.reset();
@@ -179,8 +274,171 @@ void ModuleHistoryPanel::clear()
     node_.reset();
     node_name_.clear();
     image_source_ = false;
+    blob_ = false;
     summaries_.clear();
     refresh();
+}
+
+void ModuleHistoryPanel::clear_records()
+{
+    // A running workflow may publish further calls after the user clears the table.
+    const auto clear_run = [this](const RunHandle& run) {
+        const auto state = run.inspect();
+        const auto* progress = std::get_if<RunProgress>(&state);
+        if (!progress || progress->quiescent) {
+            cleared_.insert(run.identity());
+            cleared_calls_.erase(run.identity());
+            return;
+        }
+        auto& calls = cleared_calls_[run.identity()];
+        for (const auto& call : progress->nodes) {
+            if (call.status != ExecutionStatus::Pending && call.status != ExecutionStatus::Running) {
+                calls.emplace(call.node, call.scope, call.invocation);
+            }
+        }
+    };
+    for (const auto& run : retained_) { clear_run(run); }
+    if (controller_) {
+        for (const auto& run : controller_->displayed_runs()) {
+            if (std::ranges::find(retained_, run.identity(), &RunHandle::identity) == retained_.end()) { clear_run(run); }
+        }
+    }
+    retained_.clear();
+    summaries_.clear();
+    retired_.reset();
+    pinned_run_.reset();
+    pinned_row_.reset();
+    refresh();
+}
+
+bool ModuleHistoryPanel::record_visible(const RunIdentity& id, const RunNodeProgress& call) const
+{
+    const auto cutoff = cleared_calls_.find(id);
+    if (cutoff == cleared_calls_.end()) { return !cleared_.contains(id); }
+    return call.status != ExecutionStatus::Pending && call.status != ExecutionStatus::Running
+        && !cutoff->second.contains({call.node, call.scope, call.invocation});
+}
+
+void ModuleHistoryPanel::save_records(const QString& path, QueueHistory queues)
+{
+    if (path.isEmpty()) { return; }
+    // Capture the available calls before the worker starts. A call finishing
+    // while the file is written belongs to the next export.
+    struct ExportRun {
+        RunHandle run;
+        RunProgress progress;
+    };
+    std::vector<ExportRun> captured;
+    for (const auto& run : retained_) {
+        auto state = run.inspect();
+        if (const auto* error = std::get_if<Diagnostic>(&state)) {
+            QMessageBox::warning(this, tr("无法读取结果"), run_diagnostic_text(*error));
+            return;
+        }
+        auto& progress = std::get<RunProgress>(state);
+        std::erase_if(progress.nodes, [&](const auto& call) { return !record_visible(run.identity(), call); });
+        captured.push_back({run, std::move(progress)});
+    }
+    on_worker(this, [path, captured = std::move(captured), queues = std::move(queues)]() -> Result<qsizetype> {
+        QSaveFile file(path);
+        const auto failure = [&] {
+            return Diagnostic{ErrorCode::ExecutionBoundaryFailure, Severity::Error, {}, file.errorString().toStdString()};
+        };
+        if (!file.open(QIODevice::WriteOnly)) { return failure(); }
+        const auto write = [&](QStringList fields) {
+            for (auto& field : fields) {
+                field.replace('"', QStringLiteral("\"\""));
+                field = u'"' + field + u'"';
+            }
+            const auto bytes = (fields.join(u',') + QStringLiteral("\r\n")).toUtf8();
+            return file.write(bytes) == bytes.size();
+        };
+        if (file.write("\xEF\xBB\xBF", 3) != 3 || !write({tr("方案"), tr("会话"), tr("流程"), tr("模块"), tr("名称"),
+            tr("快照"), tr("轮次"), tr("作用域"), tr("调用"), tr("尝试"), tr("时间"), tr("执行"), tr("判定"),
+            tr("耗时"), tr("输出"), tr("值或缺失原因"), tr("单位"), tr("图像引用")})) { return failure(); }
+        qsizetype count = 0;
+        for (const auto& [run, progress] : captured) {
+            const auto& id = run.identity();
+            const auto& snapshot = run.request().snapshot();
+            const auto* flow = find_workflow(snapshot.solution(), id.workflow);
+            if (!flow) { continue; }
+            for (const auto& call : progress.nodes) {
+                if (call.status == ExecutionStatus::Pending || call.status == ExecutionStatus::Running) { continue; }
+                const auto* node = find_node(*flow, call.node);
+                if (!node) { continue; }
+                std::optional<NodeResult> result;
+                if (call.invocation) {
+                    auto entry = run.lookup(*call.invocation);
+                    if (auto* error = std::get_if<Diagnostic>(&entry)) { return *error; }
+                    result = std::get<std::optional<NodeResult>>(entry);
+                }
+                const auto* data = result ? &result->data() : nullptr;
+                const auto verdict = data ? data->judgement : Judgement::NotEvaluated;
+                const QStringList common{QString::fromStdString(snapshot.solution().id.to_string()), QString::fromStdString(id.snapshot.session.to_string()),
+                    QString::fromStdString(id.workflow.to_string()), QString::fromStdString(call.node.to_string()), QString::fromStdString(node->name),
+                    QString::number(id.snapshot.snapshot.value()), QString::number(id.run.value()), call.scope ? QString::number(call.scope->value()) : QString{},
+                    call.invocation ? QString::number(call.invocation->invocation.value()) : QString{},
+                    data ? QString::number(data->identity.attempt.value()) : QString{}, data ? recorded_time(*data) : QString{},
+                    node_execution_text(call), verdict == Judgement::OK ? "OK" : verdict == Judgement::NG ? "NG" : tr("未评价"),
+                    data ? elapsed_text(data->elapsed) : QString{}};
+                if (!data || data->outputs.empty()) {
+                    if (!write(common + QStringList{{}, node_execution_text(call), {}, {}})) { return failure(); }
+                    ++count;
+                    continue;
+                }
+                const auto* group = std::get_if<GroupConfiguration>(&node->configuration);
+                const auto* tool = snapshot.find_tool(*node);
+                for (const auto& output : data->outputs) {
+                    QString text, unit, image;
+                    if (const auto* value = std::get_if<DataValue>(&output.content)) {
+                        text = shared_value_text(*value);
+                        if (const auto* frame = value->as_image()) {
+                            if (frame->frame) {
+                                image = QStringLiteral("%1/%2").arg(QString::fromStdString(frame->frame->source.to_string())).arg(frame->frame->sequence);
+                            } else { image = tr("按本行调用和端口定位"); }
+                        }
+                    } else if (const auto* invalid = std::get_if<InvalidOutput>(&output.content)) {
+                        text = run_diagnostic_text(invalid->diagnostic);
+                    } else {
+                        switch (std::get<NotProduced>(output.content).reason) {
+                        case OutputAbsenceReason::NotSelected: text = tr("未选中"); break;
+                        case OutputAbsenceReason::Disabled: text = tr("已禁用"); break;
+                        case OutputAbsenceReason::ToolDidNotProduce: text = tr("工具未产出"); break;
+                        case OutputAbsenceReason::Failed: text = tr("失败"); break;
+                        case OutputAbsenceReason::Cancelled: text = tr("取消"); break;
+                        case OutputAbsenceReason::TimedOut: text = tr("超时"); break;
+                        case OutputAbsenceReason::ConditionNotMet: text = tr("条件未满足"); break;
+                        }
+                    }
+                    if (group || tool) {
+                        const auto& ports = group ? group->interface.outputs : tool->outputs;
+                        const auto port = std::ranges::find(ports, output.id, &OutputDescriptor::id);
+                        if (port != ports.end() && port->semantics.unit != MeasurementUnit::Unspecified) { unit = unit_symbol(port->semantics.unit); }
+                    }
+                    if (!write(common + QStringList{QString::fromUtf8(output.id.text()), text, unit, image})) { return failure(); }
+                    ++count;
+                }
+            }
+        }
+        for (const auto& [queue, messages] : queues) {
+            for (const auto& message : messages) {
+                const auto* producer = std::get_if<SessionInvocationKey>(&message.producer);
+                if (!write({QString::fromStdString(message.solution.to_string()), QString::fromStdString(message.observed.session.to_string()),
+                    {}, QString::fromStdString(queue.to_string()), tr("队列观察记录"), QString::number(message.observed.snapshot.value()),
+                    producer ? QString::number(producer->key.workflow_run.value()) : QString{},
+                    producer ? QString::number(producer->key.scope.value()) : QString{},
+                    producer ? QString::number(producer->key.invocation.value()) : QString{},
+                    {}, message.timestamp, tr("已入队"), {}, {},
+                    tr("序号 %1 · %2").arg(message.sequence).arg(message.correlation), message.payload, {}, {}})) { return failure(); }
+                ++count;
+            }
+        }
+        if (!file.commit()) { return failure(); }
+        return count;
+    }, [this, path](Result<qsizetype> outcome) {
+        if (auto* issue = std::get_if<Diagnostic>(&outcome)) { QMessageBox::warning(this, tr("保存失败"), run_diagnostic_text(*issue)); }
+        else { emit records_saved(path, std::get<qsizetype>(outcome)); }
+    });
 }
 
 void ModuleHistoryPanel::set_selection(const Workflow* workflow, const Node* node)
@@ -192,6 +450,7 @@ void ModuleHistoryPanel::set_selection(const Workflow* workflow, const Node* nod
     if (workflow_ == flow_id && node_ == node_id && node_name_ == node_name
         && image_source_ == source) { return; }
     if (workflow_ != flow_id) {
+        retired_.reset();
         pinned_run_.reset();
         pinned_row_.reset();
     } else if (node_ != node_id && pinned_row_) {
@@ -204,34 +463,91 @@ void ModuleHistoryPanel::set_selection(const Workflow* workflow, const Node* nod
     node_ = node_id;
     node_name_ = node_name;
     image_source_ = source;
+    blob_ = is_blob_analysis(node);
+    table_->setColumnHidden(Time, blob_ && !details_visible());
+    table_->header()->setSectionResizeMode(Summary, QHeaderView::Stretch);
     refresh();
 }
 
 void ModuleHistoryPanel::update_runs(std::span<const RunHandle> runs)
 {
-    retained_.assign(runs.begin(), runs.end());
+    if (!cleared_.empty() || !cleared_calls_.empty()) {
+        const auto current = controller_ ? controller_->displayed_runs() : std::vector<RunHandle>{};
+        const auto expired = [&](const RunIdentity& id) {
+            return std::ranges::find(runs, id, &RunHandle::identity) == runs.end()
+                && std::ranges::find(current, id, &RunHandle::identity) == current.end();
+        };
+        std::erase_if(cleared_, expired);
+        std::erase_if(cleared_calls_, [&](const auto& entry) { return expired(entry.first); });
+    }
+    retained_.clear();
+    for (const auto& run : runs) {
+        if (cleared_.contains(run.identity())) { continue; }
+        if (cleared_calls_.contains(run.identity())) {
+            const auto state = run.inspect();
+            const auto* progress = std::get_if<RunProgress>(&state);
+            if (!progress || std::ranges::none_of(progress->nodes,
+                [&](const auto& call) { return record_visible(run.identity(), call); })) { continue; }
+        }
+        retained_.push_back(run);
+    }
+    if (pinned_run_ && std::ranges::find(retained_, pinned_run_->identity(), &RunHandle::identity) == retained_.end()) {
+        retired_ = pinned_run_->identity();
+        pinned_run_.reset();
+        pinned_row_.reset();
+    }
     refresh();
 }
 
 void ModuleHistoryPanel::browse_run(const RunHandle& run)
 {
-    if (workflow_ != run.identity().workflow) { return; }
+    if (workflow_ != run.identity().workflow ||
+        std::ranges::find(retained_, run.identity(), &RunHandle::identity) == retained_.end()) { return; }
+    retired_.reset();
     pinned_run_ = run;
     pinned_row_.reset();
     refresh();
     emit browse_requested();
 }
 
+bool ModuleHistoryPanel::browse_invocation(const RunIdentity& run, const InvocationKey& invocation)
+{
+    const auto found = std::ranges::find_if(addresses_, [&](const RowAddress& item) {
+        return item.run == run && item.invocation == invocation;
+    });
+    if (found == addresses_.end()) { return false; }
+    pin_item(table_->topLevelItem(static_cast<int>(found - addresses_.begin())));
+    emit browse_requested();
+    return selected_run_ && selected_run_->identity() == run && selected_call_ == invocation;
+}
+
 std::optional<RunHandle> ModuleHistoryPanel::run_for(const NodeTarget& target) const
 {
     // A modeless properties window can stay on a different node from the canvas.
-    if (pinned_run_ || (workflow_ == target.workflow && node_ == target.node)) {
+    if (!following_latest() || (workflow_ == target.workflow && node_ == target.node)) {
         return workflow_ == target.workflow ? selected_run_ : std::nullopt;
     }
-    for (auto it = retained_.rbegin(); it != retained_.rend(); ++it) {
-        if (matches_module(*it, target.workflow, target.node)) { return *it; }
+    return latest_run(target.workflow, target.node);
+}
+
+std::optional<RunHandle> ModuleHistoryPanel::latest_run(WorkflowId workflow, std::optional<NodeId> node) const
+{
+    if (!controller_) {
+        for (auto it = retained_.rbegin(); it != retained_.rend(); ++it) {
+            if (matches_module(*it, workflow, node)) { return *it; }
+        }
+        return {};
     }
-    return {};
+    auto run = controller_->displayed_module(workflow, node);
+    if (!run || cleared_.contains(run->identity())) { return {}; }
+    if (cleared_calls_.contains(run->identity())) {
+        const auto state = run->inspect();
+        const auto* progress = std::get_if<RunProgress>(&state);
+        if (!progress || std::ranges::none_of(progress->nodes, [&](const auto& call) {
+            return (!node || call.node == *node) && record_visible(run->identity(), call);
+        })) { return {}; }
+    }
+    return run;
 }
 
 ModuleHistoryPanel::RunSummary ModuleHistoryPanel::summarize(const RunHandle& run) const
@@ -259,12 +575,28 @@ ModuleHistoryPanel::RunSummary ModuleHistoryPanel::summarize(const RunHandle& ru
     summary.run_statistics = QStringLiteral("执行%1").arg(state);
     summary.dispatch_count = QStringLiteral("已派发 %1 次").arg(progress.call_order.size());
     if (progress.elapsed) { summary.run_statistics += QStringLiteral(" · 流程 %1").arg(elapsed_text(progress.elapsed)); }
-    if (!definition) { return summary; }
+    if (!definition) {
+        if (flow && !node_) {
+            summary.node_name = summary.flow_name;
+            QStringList values_text;
+            auto values = run.public_result();
+            if (const auto* result = std::get_if<WorkflowPublicResult>(&values)) {
+                for (const auto& port : result->outputs) {
+                    const auto* output = std::get_if<DataValue>(&port.content);
+                    values_text << QString::fromUtf8(port.id.text()) + " = " + (output ? shared_value_text(*output) : tr("未产出"));
+                }
+            }
+            summary.rows.push_back({{}, {}, true, {QString::number(run.identity().run.value()), {},
+                values_text.isEmpty() ? summary.run_statistics : values_text.join(QStringLiteral(" · ")), state, dash(), elapsed_text(progress.elapsed)},
+                tr("快照 %1").arg(run.identity().snapshot.snapshot.value()), dash()});
+        }
+        return summary;
+    }
     // Body calls are appended as their scopes are created. Present the last iteration first.
     for (auto it = progress.nodes.rbegin(); it != progress.nodes.rend(); ++it) {
         const auto& call = *it;
-        if (call.node != definition->id) { continue; }
-        auto label = QStringLiteral("#%1").arg(run.identity().run.value());
+        if (call.node != definition->id || !record_visible(run.identity(), call)) { continue; }
+        auto label = QString::number(run.identity().run.value());
         if (std::holds_alternative<NodeTarget>(run.request().target())) {
             label += run.request().debug_state() == DebugStatePolicy::Active ? tr(" · 模块执行") : tr(" · 隔离调试");
         }
@@ -276,7 +608,7 @@ ModuleHistoryPanel::RunSummary ModuleHistoryPanel::summarize(const RunHandle& ru
             else if (call.scope->value() != 0) { label += QStringLiteral(" · 域 %1").arg(call.scope->value()); }
         }
         Row row{call.scope, call.invocation, false,
-            {label, node_execution_text(call), dash(), dash(), dash()}, tooltip, dash()};
+            {label, {}, dash(), node_execution_text(call), dash(), dash()}, tooltip, dash()};
         if ((summary.integer_branch || is_formatting(definition) || is_send_data(definition)) && call.status == ExecutionStatus::Failed && !call.invocation) {
             // An unhandled preparation failure stops the run before the call receives an address.
             // Recovered failures for earlier calls are also retained, with their invocation attached.
@@ -293,6 +625,8 @@ ModuleHistoryPanel::RunSummary ModuleHistoryPanel::summarize(const RunHandle& ru
                 if (const auto* record = std::get_if<std::optional<NodeResult>>(&lookup); record && *record) {
                     const auto& published = (*record)->data();
                     row.published = true;
+                    row.cells[Time] = recorded_time(published);
+                    row.tooltip += tr(" · 尝试 %1").arg(published.identity.attempt.value());
                     if (published.judgement == Judgement::OK) { row.cells[Verdict] = QStringLiteral("OK"); }
                     else if (published.judgement == Judgement::NG) { row.cells[Verdict] = QStringLiteral("NG"); }
                     if (is_send_data(definition)) {
@@ -306,26 +640,21 @@ ModuleHistoryPanel::RunSummary ModuleHistoryPanel::summarize(const RunHandle& ru
                         const auto choice = integer_branch_result_text(**record, *flow, *definition);
                         if (!choice.isEmpty()) { row.cells[Summary] = choice; }
                     } else if (is_image_source(definition)) {
-                        const auto millis = std::chrono::duration_cast<std::chrono::milliseconds>(published.recorded_at.time_since_epoch()).count();
-                        row.cells[Execution] = QDateTime::fromMSecsSinceEpoch(millis).toString(QStringLiteral("yyyy-MM-dd HH:mm:ss.zzz"));
-                        QStringList data;
+                        QStringList values_text;
                         for (const auto& out : published.outputs) {
                             const auto* v = std::get_if<DataValue>(&out.content);
                             if (!v) { continue; }
                             if (out.id.text() == "image" && v->as_image()) {
                                 const auto& img = v->as_image()->image;
-                                data << tr("%1 × %2 px").arg(img.width()).arg(img.height());
-                            } else if (out.id.text() == "sn" && v->as_int64()) { data << tr("SN %1").arg(*v->as_int64()); }
-                            else if (out.id.text() == "file_name" && v->as_string()) { data << QString::fromUtf8(*v->as_string()); }
+                                values_text << tr("%1 × %2 px").arg(img.width()).arg(img.height());
+                            } else if (out.id.text() == "sn" && v->as_int64()) { values_text << tr("SN %1").arg(*v->as_int64()); }
+                            else if (out.id.text() == "file_name" && v->as_string()) { values_text << QString::fromUtf8(*v->as_string()); }
                         }
-                        row.cells[Summary] = data.isEmpty() ? execution_status_text(published.status) : data.join(QStringLiteral(" · "));
+                        row.cells[Summary] = values_text.isEmpty() ? execution_status_text(published.status) : values_text.join(QStringLiteral(" · "));
                     } else if (is_blob_analysis(definition) && published.status == ExecutionStatus::Succeeded) {
-                        const auto integer = [&](std::string_view name) {
-                            const auto* slot = (*record)->output(source_key<OutputId>(name));
-                            return *std::get<DataValue>(slot->content).as_int64();
-                        };
-                        row.cells[Summary] = tr("候选 %1 · 筛选通过 %2 · 输出 %3")
-                            .arg(integer("candidate_count")).arg(integer("eligible_count")).arg(integer("count"));
+                        const auto fields = blob_history_fields(**record);
+                        row.cells[Summary] = blob_history_summary(**record);
+                        row.summary_tooltip = fields.join(u'\n');
                     } else if (is_condition_detection(definition) && published.status == ExecutionStatus::Succeeded) {
                         const auto* slot = (*record)->output(source_key<OutputId>("condition_statuses"));
                         const auto* value = slot ? std::get_if<DataValue>(&slot->content) : nullptr;
@@ -349,9 +678,10 @@ ModuleHistoryPanel::RunSummary ModuleHistoryPanel::summarize(const RunHandle& ru
                             }
                         }
                         row.cells[Summary] = files.isEmpty() ? tr("本次未生成图像或文件") : files.join(QStringLiteral(" · "));
-                    } else { row.cells[Summary] = result_summary(published); }
+                    } else { row.cells[Summary] = result_summary(published, row.summary_tooltip); }
                     if (published.status == ExecutionStatus::Failed && !published.diagnostics.empty()) {
                         row.cells[Summary] = run_diagnostic_text(published.diagnostics.front());
+                        row.summary_tooltip.clear();
                     }
                     row.cells[Elapsed] = elapsed_text(published.elapsed);
                     row.algorithm_time = algorithm_time(published);
@@ -361,6 +691,10 @@ ModuleHistoryPanel::RunSummary ModuleHistoryPanel::summarize(const RunHandle& ru
                 }
             }
         }
+        row.tooltip.prepend(label + " · ");
+        row.tooltip += tr(" · %1 · %2 · 耗时 %3\n选择记录锁定历史，按 Esc 恢复跟随最新。")
+            .arg(row.cells[Execution], row.cells[Verdict], row.cells[Elapsed]);
+        if (row.cells[Summary] == dash()) { row.cells[Summary] = row.cells[Execution]; }
         summary.rows.push_back(std::move(row));
     }
     return summary;
@@ -377,6 +711,7 @@ void ModuleHistoryPanel::pin_item(QTreeWidgetItem* item)
         if (run == retained_.end()) { return; }
         pinned_run_ = *run;
     }
+    retired_.reset();
     pinned_row_ = address;
     refresh();
 }
@@ -392,15 +727,17 @@ void ModuleHistoryPanel::refresh()
     for (auto it = retained_.rbegin(); it != retained_.rend(); ++it) {
         if (matches_module(*it, workflow_, node_)) { visible.push_back(*it); }
     }
-    if (pinned_run_ && std::ranges::find(visible, pinned_run_->identity(), &RunHandle::identity) == visible.end()) {
-        visible.push_back(*pinned_run_);
-    }
+    selected_run_ = following_latest() && workflow_ ? latest_run(*workflow_, node_) : pinned_run_;
+    // A current result can outlive its history row. Summarize it for the
+    // workbench without making it browsable or including it in an export.
+    const bool current_only = selected_run_
+        && std::ranges::find(visible, selected_run_->identity(), &RunHandle::identity) == visible.end();
+    if (current_only) { visible.push_back(*selected_run_); }
     std::erase_if(summaries_, [&](const auto& entry) {
         return std::ranges::find(visible, entry.first, &RunHandle::identity) == visible.end();
     });
-    selected_run_ = pinned_run_;
-    if (!selected_run_ && !visible.empty()) { selected_run_ = visible.front(); }
     selected_call_.reset();
+    selected_cells_.clear();
     selected_integer_branch_ = false;
     statistics_ = QStringLiteral("等待运行");
     details_.clear();
@@ -409,16 +746,20 @@ void ModuleHistoryPanel::refresh()
     QString round_caption;
     const QSignalBlocker table_blocker(table_);
     const QSignalBlocker follow_blocker(follow_);
-    follow_->setEnabled(selected_run_.has_value());
-    follow_->setChecked(!pinned_run_);
+    follow_->setEnabled(!following_latest() || (selected_run_ && !current_only));
+    follow_->setChecked(following_latest());
+    if (retired_) {
+        round_caption = tr("历史 · 第 %1 轮已淘汰").arg(retired_->run.value());
+        statistics_ = round_caption;
+        message_ = details_ = tr("结果已淘汰，请选择其他记录或恢复跟随最新。");
+    }
     addresses_.clear();
     int selected_index = -1;
-    bool show_elapsed = false;
     for (const auto& run : visible) {
         const auto& id = run.identity();
         auto& summary = summaries_[id];
         if (!summary.complete) { summary = summarize(run); }
-        const bool selected = selected_run_->identity() == id;
+        const bool selected = selected_run_ && selected_run_->identity() == id;
         if (selected) {
             selected_integer_branch_ = summary.integer_branch;
             if (!summary.node_name.isEmpty()) { title = summary.node_name; }
@@ -436,13 +777,26 @@ void ModuleHistoryPanel::refresh()
             }
         }
         const bool ambiguous = selected && pinned_row_ && !pinned_row_->invocation
-            && std::ranges::count(summary.rows, pinned_row_->scope, &Row::scope) > 1;
+            && std::ranges::count_if(summary.rows, [&](const Row& row) {
+                return row.scope == pinned_row_->scope;
+            }) > 1;
         if (selected && node_ && pinned_row_ && summary.diagnostic.isEmpty()) {
             message_ = ambiguous ? tr("此作用域有多次调用，请在历史结果中选择")
                                  : tr("此模块在锁定的作用域内没有调用");
         }
         for (const auto& row : summary.rows) {
             const int index = static_cast<int>(addresses_.size());
+            if (selected && !ambiguous && selected_cells_.isEmpty() && (!pinned_row_ || (pinned_row_->scope == row.scope
+                && (!pinned_row_->invocation || pinned_row_->invocation == row.invocation)))) {
+                if (!current_only) { selected_index = index; }
+                selected_cells_ = row.cells;
+                if (row.published) { selected_call_ = row.invocation; }
+                message_ = row.published ? QString{} : row.cells[Summary] != dash() ? row.cells[Summary]
+                    : QStringLiteral("模块%1，当前没有已发布输出").arg(row.cells[Execution]);
+                details_ += QStringLiteral("\n%1 · 模块耗时 %2 · 算法耗时 %3")
+                    .arg(summary.node_name, row.cells[Elapsed], row.algorithm_time);
+            }
+            if (selected && current_only) { continue; }
             auto* item = index < table_->topLevelItemCount() ? table_->topLevelItem(index) : new QTreeWidgetItem(table_);
             if (item->text(Verdict) != row.cells[Verdict]) {
                 set_verdict_ink(*item, row.cells[Verdict]);
@@ -450,33 +804,20 @@ void ModuleHistoryPanel::refresh()
             for (int col = 0; col < row.cells.size(); ++col) {
                 if (item->text(col) != row.cells[col]) {
                     item->setText(col, row.cells[col]);
+                    if (col == Round || col == Time) { item->setTextAlignment(col, Qt::AlignCenter); }
                     if (col == Elapsed) { item->setTextAlignment(col, Qt::AlignRight | Qt::AlignVCenter); }
-                    if (col >= Summary) { item->setToolTip(col, row.cells[col]); }
+                    if (col > Summary) { item->setToolTip(col, row.cells[col]); }
                 }
             }
+            const auto& summary_hint = row.summary_tooltip.isEmpty() ? row.cells[Summary] : row.summary_tooltip;
+            if (item->toolTip(Summary) != summary_hint) { item->setToolTip(Summary, summary_hint); }
             if (item->toolTip(Round) != row.tooltip) { item->setToolTip(Round, row.tooltip); }
-            show_elapsed |= row.cells[Elapsed] != dash();
             addresses_.push_back({id, row.scope, row.invocation});
-            if (selected && !ambiguous && selected_index < 0 && (!pinned_row_ || (pinned_row_->scope == row.scope
-                && (!pinned_row_->invocation || pinned_row_->invocation == row.invocation)))) {
-                selected_index = index;
-                if (row.published) { selected_call_ = row.invocation; }
-                message_ = row.published ? QString{} : row.cells[Summary] != dash() ? row.cells[Summary]
-                    : QStringLiteral("模块%1，当前没有已发布输出").arg(row.cells[Execution]);
-                details_ += QStringLiteral("\n%1 · 模块耗时 %2 · 算法耗时 %3")
-                    .arg(summary.node_name, row.cells[Elapsed], row.algorithm_time);
-            }
         }
     }
     while (table_->topLevelItemCount() > static_cast<int>(addresses_.size())) {
         delete table_->takeTopLevelItem(table_->topLevelItemCount() - 1);
     }
-    table_->setColumnHidden(Elapsed, !show_elapsed);
-    table_->headerItem()->setText(Round, image_source_ ? tr("执行序号") : tr("轮次"));
-    table_->headerItem()->setText(Execution, image_source_ ? tr("时间") : tr("执行"));
-    table_->headerItem()->setText(Summary, image_source_ ? tr("模块数据") : tr("结果摘要"));
-    table_->setColumnHidden(Verdict, image_source_ || selected_integer_branch_);
-    if (image_source_) { table_->setColumnHidden(Elapsed, true); }
     auto* selection = selected_index >= 0 ? table_->topLevelItem(selected_index) : nullptr;
     if (table_->currentItem() != selection) { table_->setCurrentItem(selection); }
     if (title.isEmpty()) { title = node_ ? QStringLiteral("所选模块") : QStringLiteral("请选择一个模块"); }
@@ -498,14 +839,14 @@ std::optional<ExecutionScopeId> ModuleHistoryPanel::selected_scope() const
 
 QString ModuleHistoryPanel::current_result() const
 {
-    const auto* row = table_->currentItem();
-    if (!row || !selected_call_) { return message_; }
+    if (!selected_call_) { return message_; }
+    const auto& cells = selected_cells_;
     if (selected_integer_branch_) {
-        return tr("%1 · %2\n执行 %3\n%4").arg(module_->text(), row->text(Round), row->text(Execution), row->text(Summary));
+        return tr("%1 · %2\n执行 %3\n%4").arg(module_->text(), cells[Round], cells[Execution], cells[Summary]);
     }
-    const auto verdict = row->text(Verdict);
-    QStringList lines{QStringLiteral("%1 · %2").arg(module_->text(), row->text(Round)),
-        tr("执行状态：%1　检测判定：%2").arg(row->text(Execution), verdict == dash() ? tr("未评价") : verdict)};
+    const auto& verdict = cells[Verdict];
+    QStringList lines{QStringLiteral("%1 · %2").arg(module_->text(), cells[Round]),
+        tr("执行状态：%1　检测判定：%2").arg(cells[Execution], verdict == dash() ? tr("未评价") : verdict)};
     return lines.join(u'\n');
 }
 

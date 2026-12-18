@@ -102,7 +102,7 @@ void RoiGestures::collect_handles()
 void RoiGestures::paint(QPainter* painter, const QStyleOptionGraphicsItem*, QWidget*)
 {
     if (!view_ || !shape_) { return; }
-    QPen pen(view_->palette().color(QPalette::Highlight), 2);
+    QPen pen(view_->palette().color(QPalette::Accent), 2);
     pen.setCosmetic(true);
     painter->setPen(pen);
     painter->setBrush(view_->palette().color(QPalette::Base));

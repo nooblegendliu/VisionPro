@@ -1,6 +1,5 @@
 #include "roi.hpp"
 
-#include "roi_mask.hpp"
 #include "region_support.hpp"
 
 #include <visionpro/core/schema_id_factory.hpp>
@@ -438,7 +437,7 @@ Result<std::monostate> validate_target(const ImageHandle& image, const RegionDef
 
 Result<RoiEvaluation> evaluate_layers(const ImageHandle& image, const RegionDefinition& region,
     const ToolValueTarget& binding, const RegionDefinition* inherited_source,
-    std::optional<ToolInvocationIdentity> producer, std::span<const InvocationResourceLease> resources,
+    std::optional<ToolInvocationIdentity> producer, RoiMaskResource& masks,
     const std::optional<Transform2D>& placement = {})
 {
     const auto& base = inherited_source ? *inherited_source : region;
@@ -451,7 +450,6 @@ Result<RoiEvaluation> evaluate_layers(const ImageHandle& image, const RegionDefi
     const auto* inherited = std::get_if<InheritedRegion>(&region.source);
     const auto correction = combine(inherited ? inherited->transform : std::nullopt, placement);
     auto primary = transform_primitive(std::get<RegionPrimitive>(base.source), correction);
-    RoiMaskResource masks(resources);
     auto prepared = prepare_shape(primary, image, masks);
     if (auto* failure = std::get_if<Diagnostic>(&prepared)) { return locate(std::move(*failure), base, binding, {field("source")}); }
     const auto& inclusion = std::get<PlacedShape>(prepared);
@@ -519,7 +517,7 @@ Result<RoiEvaluation> evaluate_layers(const ImageHandle& image, const RegionDefi
 
 core::Result<RoiEvaluation> evaluate_roi(const core::ImageHandle& image, const core::RegionDefinition& region,
     const core::ToolValueTarget& binding, std::span<const core::ResolvedRegionInput> regions,
-    std::span<const core::InvocationResourceLease> resources, const std::optional<Transform2D>& placement)
+    RoiMaskResource masks, const std::optional<Transform2D>& placement)
 {
     if (auto checked = validate_target(image, region, binding, placement); auto* failure = std::get_if<Diagnostic>(&checked)) {
         return std::move(*failure);
@@ -528,12 +526,12 @@ core::Result<RoiEvaluation> evaluate_roi(const core::ImageHandle& image, const c
     if (auto* failure = std::get_if<Diagnostic>(&selected)) { return locate(std::move(*failure), region, binding, {field("source")}); }
     const auto* frozen = std::get<const ResolvedRegionInput*>(selected);
     return evaluate_layers(image, region, binding, frozen ? &frozen->value : nullptr,
-        frozen ? std::optional{frozen->producer} : std::nullopt, resources, placement);
+        frozen ? std::optional{frozen->producer} : std::nullopt, masks, placement);
 }
 
 core::Result<RoiEvaluation> evaluate_roi_preview(const core::ImageHandle& image, const core::RegionDefinition& region,
     const core::ToolValueTarget& binding, const core::RegionDefinition* inherited_source,
-    std::span<const core::InvocationResourceLease> resources, const std::optional<Transform2D>& placement)
+    RoiMaskResource masks, const std::optional<Transform2D>& placement)
 {
     if (auto checked = validate_target(image, region, binding, placement); auto* failure = std::get_if<Diagnostic>(&checked)) {
         return std::move(*failure);
@@ -552,7 +550,7 @@ core::Result<RoiEvaluation> evaluate_roi_preview(const core::ImageHandle& image,
             return fail(ErrorCode::UnsupportedRegion, "Preview source must have a self-contained primary shape.");
         }
     }
-    return evaluate_layers(image, region, binding, inherited_source, {}, resources, placement);
+    return evaluate_layers(image, region, binding, inherited_source, {}, masks, placement);
 }
 
 } // namespace visionpro::tools::vision

@@ -23,7 +23,8 @@ private:
 // One invocation owns the lease and can prepare several rules/mappings over the same decoded file.
 class RoiMaskResource {
 public:
-    explicit RoiMaskResource(std::span<const core::InvocationResourceLease> leases);
+    RoiMaskResource() = default;
+    RoiMaskResource(const core::SchemaId& slot, std::span<const core::InvocationResourceLease> leases);
     [[nodiscard]] core::Result<PreparedRoiMask> prepare(const core::MaskConfig& config);
     [[nodiscard]] core::Result<std::monostate> finish() const;
     [[nodiscard]] std::optional<core::ResourceReference> reference() const;

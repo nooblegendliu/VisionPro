@@ -1,10 +1,12 @@
 #include "production_tool_catalog.hpp"
+#include "listen_command.hpp"
 #include <visionpro/core/id_factory.hpp>
 #include <visionpro/infrastructure/camera.hpp>
 #include <visionpro/infrastructure/communication_package.hpp>
 #include <visionpro/infrastructure/device_migration.hpp>
 #include <visionpro/infrastructure/plc_address.hpp>
 #include <visionpro/infrastructure/solution_file.hpp>
+#include <visionpro/infrastructure/solution_devices.hpp>
 #include <algorithm>
 #include <iostream>
 #include <stdexcept>
@@ -118,13 +120,43 @@ Solution prepare_plc(Solution draft,unsigned short other_port,bool fresh_project
     return std::move(selected.draft);
 }
 
+// Exercise the command after a real snapshot replacement. The old provider
+// releases its loopback connection, then reports a failure retiring the device.
+class FailingRetirement final : public InvocationResourceProvider {
+public:
+    std::shared_ptr<SolutionDevices> devices = std::make_shared<SolutionDevices>();
+    unsigned releases{};
+    void activate_devices(const ConfigSnapshot& capture) override
+    { devices->activate(capture.identity(), capture.solution().resources); }
+    void release_devices(SolutionSessionId owner) override
+    {
+        ++releases;
+        devices->release(owner);
+        throw std::runtime_error("fixture retirement failure");
+    }
+    std::span<const ResourceKind> kinds() const noexcept override { return {}; }
+    Result<std::shared_ptr<const ResourceLease>> acquire(const ToolExecutionConfiguration&, const ToolResourceBinding&) override
+    { throw std::logic_error("The switch fixture cannot run tools."); }
+};
+
 int main(int argc,char** argv)
 {
     try{
-        if(argc!=4 && argc!=5)return 2;
+        const bool fail_switch = argc == 3 && std::string_view(argv[2]) == "listen-release-failure";
+        if(!fail_switch && argc!=4 && argc!=5)return 2;
         auto registry=require(app::make_production_tool_registry());
         auto source=require(load_solution(std::filesystem::absolute(argv[1]),registry));
         check(source.can_save(),"Fixture contains unknown configuration.");
+        if (fail_switch) {
+            auto provider = std::make_shared<FailingRetirement>();
+            std::shared_ptr<WorkflowSession> session = require(WorkflowSession::create(registry));
+            auto capture = require(session->activate(source.solution(), provider));
+            const auto status = app::listen_for_events(session, provider->devices, std::move(source), std::move(capture),
+                registry, std::chrono::seconds{30});
+            check(session->inspect().status == WorkflowSessionStatus::Closed && provider->releases == 1,
+                "Switch failure did not close the session and release the old devices once.");
+            return status;
+        }
         auto draft=source.solution();
         const std::string_view mode=argv[3];
         if(mode=="sample-camera" || mode=="sample-communication" || mode=="sample-send" || mode=="tcp-crlf")

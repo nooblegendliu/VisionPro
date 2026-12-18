@@ -353,6 +353,121 @@ void exit_during_cancel(const ToolExecutionConfiguration& configuration, const S
     rejects(token.complete(result), ErrorCode::InvalidState, "late completion stays rejected after deferred exit");
 }
 
+void image_completion()
+{
+    const auto grid = key<CoordinateSystemId>("camera");
+    const ImageLayout layout{2, 1, 2, {PixelDepth::UInt8, ChannelOrder::Mono}};
+    const std::byte pixels[2]{};
+    const auto original = take(ImageHandle::copy(layout, pixels, grid));
+    const auto derived = take(original.copy_with_pixels(layout, pixels));
+    const FrameId frame{uuid<ResourceId>(), 7};
+    const auto mask = key<OutputId>("mask");
+    auto data = configured();
+    data.tool.inputs.front().type = DataType::image();
+    data.tool.inputs.front().binding.allowed_sources = {BindingSourceKind::RunOutput};
+    data.tool.outputs = {{output_id(), "Filtered", DataType::image()}, {mask, "Mask", DataType::raster_mask()}};
+    data.tool.image_geometry = ImageGeometry{input_id(), {output_id(), mask}};
+    auto invocation = context_data(take(ToolExecutionConfiguration::create(data)));
+    invocation.inputs.front().value = take(DataValue::image({original, frame}));
+    const auto context = take(InvocationContext::create(invocation));
+    const auto filtered = take(DataValue::image({derived, frame}));
+    RasterMask direct{derived, {grid, 2, 1}, {}};
+    ToolCompletion result{invocation.identity, ToolCompletionStatus::Succeeded, ToolJudgement::NotEvaluated,
+        {{output_id(), filtered}, {mask, take(DataValue::raster_mask(direct))}}, {}};
+    take(validate_tool_completion(context, result));
+    auto& image_value = result.outputs.front().content;
+    image_value = take(DataValue::image({take(original.clone()), frame}));
+    rejects(validate_tool_completion(context, result), ErrorCode::ResultIdentityMismatch, "equal frame IDs cannot disguise an independent image");
+    image_value = take(DataValue::image({derived}));
+    rejects(validate_tool_completion(context, result), ErrorCode::ResultIdentityMismatch, "derived output cannot drop a frame ID");
+    image_value = take(DataValue::image({derived, FrameId{frame.source, 8}}));
+    rejects(validate_tool_completion(context, result), ErrorCode::ResultIdentityMismatch, "derived output cannot change a frame ID");
+    image_value = take(DataValue::image({take(original.crop({0, 0, 1, 1}, grid)), frame}));
+    rejects(validate_tool_completion(context, result), ErrorCode::CoordinateMismatch, "a crop changes the reference grid");
+    result.outputs.back().content = DataValue::integer(0);
+    rejects(validate_tool_completion(context, result), ErrorCode::TypeMismatch, "type errors precede image relation checks");
+    image_value = filtered;
+    direct.mapping.transform = Transform2D{grid, grid, MeasurementUnit::Pixel, MeasurementUnit::Pixel};
+    direct.mapping.sampling = MaskSampling::Nearest;
+    result.outputs.back().content = take(DataValue::raster_mask(direct));
+    rejects(validate_tool_completion(context, result), ErrorCode::CoordinateMismatch, "aligned masks cannot require resampling");
+
+    const auto primary = key<OutputId>("primary");
+    data.tool.inputs.clear();
+    data.tool.outputs = {{output_id(), "Gray", DataType::image(), {}, false, {OutputAbsenceReason::ConditionNotMet}},
+        {primary, "Primary", DataType::image(), {}, false, {OutputAbsenceReason::ConditionNotMet}}};
+    data.tool.image_geometry = ImageGeometry{primary, {output_id()}};
+    invocation.configuration = take(ToolExecutionConfiguration::create(data));
+    invocation.inputs.clear();
+    const auto source = take(InvocationContext::create(invocation));
+    result.outputs.back() = {primary, take(DataValue::image({original, frame}))};
+    take(validate_tool_completion(source, result));
+    const NotProduced absent{OutputAbsenceReason::ConditionNotMet};
+    result.outputs.back().content = absent;
+    const auto missing = validate_tool_completion(source, result);
+    rejects(missing, ErrorCode::MissingRequiredValue, "published derivative requires a primary image");
+    const auto* diagnostic = std::get_if<Diagnostic>(&missing);
+    check(diagnostic && diagnostic->location.output == output_id(), "alignment diagnostics identify the derived output");
+    image_value = absent;
+    take(validate_tool_completion(source, result));
+    const auto missing_reference = result_image_provenance(source, result);
+    check(missing_reference && !missing_reference->matches({original, frame}),
+        "A missing primary image cannot make other outputs appear image-independent.");
+}
+
+void inherited_image_regions()
+{
+    constexpr auto unit = MeasurementUnit::Pixel;
+    const auto grid = key<CoordinateSystemId>("crop");
+    const std::byte pixels[3]{};
+    const auto root = take(ImageHandle::copy({3, 1, 3, {PixelDepth::UInt8, ChannelOrder::Mono}},
+        pixels, key<CoordinateSystemId>("camera")));
+    const FrameId frame{uuid<ResourceId>(), 7};
+    const ImageFrame reference{take(root.crop({0, 0, 2, 1}, grid)), frame};
+    const auto shifted = take(root.crop({1, 0, 2, 1}, grid));
+    const auto image = key<InputId>("target");
+    auto data = configured();
+    data.tool.inputs[0].type = DataType::region2d();
+    data.tool.inputs.push_back({image, "Target", DataType::image()});
+    data.tool.inputs.back().binding.allowed_sources = {BindingSourceKind::RunOutput};
+    data.tool.image_geometry = ImageGeometry{image};
+    auto context = context_data(take(ToolExecutionConfiguration::create(data)));
+    context.inputs.push_back({image, take(DataValue::image(reference))});
+    auto producer = context.identity;
+    producer.invocation.node = uuid<NodeId>(9);
+    InheritedRegion inherited{data.workflow, producer.invocation.node, output_id(), grid, unit};
+    const RegionDefinition frozen{uuid<RegionId>(2), grid, unit, RegionPrimitive{grid, unit, AxisAlignedRect{1, 0, 1, 1}}};
+    const auto bind = [&] {
+        context.inputs.front().value = take(DataValue::region2d({uuid<RegionId>(), grid, unit,
+            RegionPrimitive{grid, unit, FullImageRegion{}}, {inherited}}));
+        context.regions = {{input_id(), inherited, frozen, producer, 0,
+            {key<FieldId>("exclusions"), DiagnosticElementIndex{0}}, std::make_shared<const ImageProvenance>(&reference)}};
+    };
+    bind();
+    take(InvocationContext::create(context));
+    context.inputs.back().value = take(DataValue::image({shifted, frame}));
+    const auto mismatch = InvocationContext::create(context);
+    rejects(mismatch, ErrorCode::CoordinateMismatch, "Inherited exclusions must match the actual consumer grid.");
+    const auto* failure = std::get_if<Diagnostic>(&mismatch);
+    check(failure && failure->location.input == input_id() && failure->location.path == context.regions.front().path,
+        "The mismatch identifies the exact inherited exclusion.");
+    inherited.transform = Transform2D{grid, grid, unit, unit, TransformModel::Affine, {1,0,-1, 0,1,0, 0,0,1}};
+    bind();
+    take(InvocationContext::create(context));
+    context.inputs.back().value = take(DataValue::image({shifted, FrameId{frame.source, 8}}));
+    rejects(InvocationContext::create(context), ErrorCode::ResultIdentityMismatch,
+        "Coordinate correction cannot authorize a different acquisition.");
+    context.inputs.back().value = take(DataValue::image(reference));
+    context.regions.front().provenance.reset();
+    rejects(InvocationContext::create(context), ErrorCode::ResultIdentityMismatch,
+        "An image consumer requires a verified source for inherited features.");
+    bind();
+    data.tool.image_geometry.reset();
+    context.configuration = take(ToolExecutionConfiguration::create(data));
+    rejects(InvocationContext::create(context), ErrorCode::ResultIdentityMismatch,
+        "An image consumer cannot infer the target reference from the first input.");
+}
+
 void tool_execution()
 {
     static_assert(!std::is_default_constructible_v<ToolExecutionConfiguration>);
@@ -602,7 +717,7 @@ void tool_execution()
 
 int main()
 {
-    try { tool_execution(); state_execution_boundary(); }
+    try { tool_execution(); state_execution_boundary(); image_completion(); inherited_image_regions(); }
     catch (const std::exception& error) { std::cerr << "Unexpected exception: " << error.what() << '\n'; return 1; }
     catch (...) { std::cerr << "Unexpected non-standard exception\n"; return 1; }
     std::cout << "tool_execution: " << checks << " checks, " << failures << " failures\n";

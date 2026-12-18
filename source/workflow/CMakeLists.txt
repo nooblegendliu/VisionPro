@@ -4,6 +4,7 @@ add_library(visionpro_workflow STATIC
     model.cpp
     communication_signal.cpp
     threshold_migration.cpp
+    image_roi.cpp
     image_output_migration.cpp
     snapshot.cpp
     copy.cpp

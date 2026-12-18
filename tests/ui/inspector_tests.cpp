@@ -533,7 +533,11 @@ void NodeUiTests::edits_integer_branch_routes()
     QVERIFY(initial.size() == 2 && initial[0].output == accepted && initial[0].target == good
         && initial[1].output == rejected && initial[1].target == bad);
     const auto target = table()->topLevelItem(0)->text(0);
-    QVERIFY(target.contains("Accepted") && target.contains(QString::fromStdString(good.to_string())));
+    QCOMPARE(target, QStringLiteral("Accepted"));
+    QVERIFY(table()->topLevelItem(0)->toolTip(0).contains(QString::fromStdString(good.to_string())));
+    const auto* details = inspector.findChild<QPlainTextEdit*>("moduleBindingDetails");
+    QVERIFY(details && details->isReadOnly() && !details->isVisible());
+    QVERIFY(details->toPlainText().contains(QString::fromStdString(good.to_string())));
     QVERIFY(model.connectionExists({card, 0, model.canvas_id(good), 0}));
     QVERIFY(model.connectionExists({card, 1, model.canvas_id(bad), 0}));
     const auto original_rules = rules();
@@ -989,7 +993,8 @@ void NodeUiTests::configures_blob_analysis()
     inspector.show();
     auto* tabs = inspector.findChild<QTabBar*>("moduleConfigTabs");
     QCOMPARE(tabs->tabText(1), QStringLiteral("运行参数"));
-    QCOMPARE(tabs->tabText(2), QStringLiteral("结果显示"));
+    QCOMPARE(tabs->tabText(2), QStringLiteral("判定规则"));
+    QCOMPARE(tabs->tabText(3), QStringLiteral("图层与文字"));
     QVERIFY(binding_button(inspector, "image"));
     QVERIFY(inspector.findChild<QPushButton*>("editRegion"));
     const auto choose = [&](const char* field, const QString& text) {
@@ -1035,6 +1040,8 @@ void NodeUiTests::configures_blob_analysis()
     tabs->setCurrentIndex(2);
     QVERIFY(choose("judge_count_enabled", QStringLiteral("是")));
     QTRY_VERIFY(constant_editor<QSpinBox>(inspector, "judge_count_min"));
+    QVERIFY(!inspector.findChild<QCheckBox*>("blobBounds")->isVisible());
+    tabs->setCurrentIndex(3);
     auto* bounds = inspector.findChild<QCheckBox*>("blobBounds");
     QVERIFY(bounds && bounds->isChecked());
     bounds->click();
@@ -1392,8 +1399,10 @@ void NodeUiTests::configures_image_output_and_selects_upstream_marks()
     inspector.pin(NodeTarget{flow.id,sink});
     auto* tabs = inspector.findChild<QTabBar*>("moduleConfigTabs");
     QVERIFY(tabs);
-    QTRY_COMPARE(tabs->tabText(2),QStringLiteral("渲染设置"));
-    QCOMPARE(tabs->tabText(1),QStringLiteral("渲染参数"));
+    QTRY_COMPARE(tabs->tabText(2),QStringLiteral("文字与图层"));
+    QCOMPARE(tabs->tabText(1),QStringLiteral("图形样式"));
+    QCOMPARE(tabs->tabText(3),QStringLiteral("存图与传输"));
+    tabs->setCurrentIndex(3);
     const auto control = [&](const char* id) -> QCheckBox* {
         for (auto* box : inspector.findChildren<QCheckBox*>(QLatin1String(id))) {
             if (box->isVisible()) { return box; }

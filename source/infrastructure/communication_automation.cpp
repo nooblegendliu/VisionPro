@@ -79,8 +79,14 @@ struct CommunicationAutomation::Impl {
         std::shared_ptr<CommunicationEventStream> stream;
         CommunicationEvent event;
         ConfigSnapshot snapshot;
+        std::string machine_rule{};
+        std::shared_ptr<const std::string> reservation{};
+        std::stop_token policy_token{};
     };
     std::deque<SwitchRequest> requested_switches;
+    std::vector<MachineSwitchRule> machine_rules;
+    std::stop_source machine_lifetime;
+    std::weak_ptr<const std::string> pending_machine_switch;
     std::shared_ptr<WorkflowSession> session;
     ConfigSnapshot original;
     std::vector<Lane> lanes;
@@ -109,6 +115,31 @@ struct CommunicationAutomation::Impl {
     {
         const std::lock_guard lock(results);
         stats.last_error = std::move(e);
+    }
+    // Exactly one reader owns a physical endpoint. An exact station command
+    // consumes the frame before any solution-level reply, switch or submission.
+    bool dispatch_machine_switch(const Lane& lane, const CommunicationEvent& event, const ConfigSnapshot& capture)
+    {
+        const auto* bytes = std::get_if<Bytes>(&event.data);
+        if (!bytes || bytes->empty()) { return false; }
+        const std::string_view payload(reinterpret_cast<const char*>(bytes->data()), bytes->size());
+        const std::lock_guard lock(results);
+        for (const auto& rule : machine_rules) {
+            if (rule.device != event.device || rule.command != payload) { continue; }
+            ++stats.matches;
+            if (auto pending = pending_machine_switch.lock()) {
+                if (*pending != rule.path) {
+                    stats.last_error = failure(ErrorCode::InvalidState, "正在切换方案，本次不同目标的请求未受理。");
+                }
+                return true;
+            }
+            auto reservation = std::make_shared<const std::string>(rule.path);
+            pending_machine_switch = reservation;
+            requested_switches.push_front({rule.path, lane.stream, event, capture, rule.id,
+                std::move(reservation), machine_lifetime.get_token()});
+            return true;
+        }
+        return false;
     }
     bool refresh_capture(ConfigSnapshot& capture)
     {
@@ -143,6 +174,7 @@ struct CommunicationAutomation::Impl {
         };
         if (!live()) { return; }
         { const std::lock_guard lock(results); ++stats.received; }
+        if (dispatch_machine_switch(lane, e, capture)) { return; }
         static const auto source = std::get<SchemaId>(SchemaIdFactory::parse<SchemaId>("visionpro.communication.event"));
         static const auto domain = std::get<CorrelationDomainId>(SchemaIdFactory::parse<CorrelationDomainId>("visionpro.communication.event"));
         auto correlation = RuntimeIdFactory::correlation(domain, e.device.to_string() + "/" + std::to_string(instance) + "/" +
@@ -310,20 +342,35 @@ Result<std::monostate> CommunicationAutomation::validate_rules(const Solution& s
 }
 
 Result<std::shared_ptr<CommunicationAutomation>> CommunicationAutomation::start(std::shared_ptr<WorkflowSession> session,
-    std::shared_ptr<SolutionDevices> devices, const ConfigSnapshot& snapshot, std::stop_token lifetime)
+    std::shared_ptr<SolutionDevices> devices, const ConfigSnapshot& snapshot, std::stop_token lifetime,
+    MachineSwitchPolicy policy)
 {
     if (!session || !devices) { return failure(ErrorCode::InvalidResource, "缺少通信事件的方案会话或设备管理器。"); }
     auto active = session->inspect().active;
     if (!active || !active->same_capture(snapshot)) { return failure(ErrorCode::ResourceVersionMismatch, "只能监听已发布的方案。"); }
-    auto validated = validate_rules(snapshot.solution());
-    if (auto* err = std::get_if<Diagnostic>(&validated)) { return *err; }
+    if (policy.rules.empty()) {
+        if (!policy.include_solution_events) { return failure(ErrorCode::InvalidState, "没有启用的本机方案切换规则。"); }
+        auto validated = validate_rules(snapshot.solution());
+        if (auto* err = std::get_if<Diagnostic>(&validated)) { return *err; }
+    }
     auto impl = std::make_unique<Impl>(std::move(session), snapshot);
     impl->cancel.emplace(lifetime, [p=impl.get()] { p->seal(); });
     std::map<ResourceId, std::vector<CommunicationEventRule>> groups;
     for (const auto& rule : snapshot.solution().communication_events) {
-        if (!rule.enabled) { continue; }
+        if (!policy.include_solution_events || !rule.enabled) { continue; }
+        if (!policy.rules.empty()) {
+            auto valid = validate_communication_event(snapshot.solution(), rule);
+            if (auto* err = std::get_if<Diagnostic>(&valid)) { return *err; }
+        }
         groups[rule.device].push_back(rule);
     }
+    for (const auto& rule : policy.rules) {
+        if (rule.id.empty() || rule.command.empty() || rule.path.empty() || !resource(snapshot.solution(), rule.device)) {
+            return failure(ErrorCode::InvalidResource, "本机方案切换规则缺少设备、标识、目标或通信字符串。");
+        }
+        groups.try_emplace(rule.device);
+    }
+    impl->machine_rules = std::move(policy.rules);
     for (auto& [device, rules] : groups) {
         if (impl->stopping.stop_requested()) { return failure(ErrorCode::SourceCancelled, "已取消启动通信事件。"); }
         const auto& definition = *resource(snapshot.solution(), device);
@@ -359,6 +406,23 @@ void CommunicationAutomation::clear_observation(CommunicationEventId id)
     const std::lock_guard lock(impl_->results);
     impl_->observations.erase(id);
 }
+bool CommunicationAutomation::set_machine_switches(std::vector<MachineSwitchRule> rules)
+{
+    if (impl_->stopping.stop_requested()) { return false; }
+    for (const auto& rule : rules) {
+        if (rule.command.empty() || rule.id.empty() || rule.path.empty() ||
+            std::ranges::none_of(impl_->lanes, [&](const auto& lane) { return lane.device.id == rule.device; })) {
+            return false;
+        }
+    }
+    const std::lock_guard lock(impl_->results);
+    impl_->machine_lifetime.request_stop();
+    impl_->machine_lifetime = std::stop_source{};
+    impl_->machine_rules = std::move(rules);
+    std::erase_if(impl_->requested_switches, [](const auto& request) { return !request.machine_rule.empty(); });
+    impl_->pending_machine_switch.reset();
+    return true;
+}
 std::optional<CommunicationSolutionSwitch> CommunicationAutomation::take_solution_switch()
 {
     std::optional<Impl::SwitchRequest> request;
@@ -368,14 +432,25 @@ std::optional<CommunicationSolutionSwitch> CommunicationAutomation::take_solutio
         request=std::move(impl_->requested_switches.front());
         impl_->requested_switches.pop_front();
     }
+    const auto source = request->event.device.to_string() + "/" + std::to_string(request->event.generation)
+        + "/" + std::to_string(request->event.sequence);
     auto current=[token=impl_->stopping.get_token(),s=std::weak_ptr{impl_->session},stream=std::weak_ptr{request->stream},
-        event=std::move(request->event),snapshot=std::move(request->snapshot)]{
+        policy=request->policy_token,reservation=std::move(request->reservation),event=std::move(request->event),
+        snapshot=std::move(request->snapshot)]{
         auto session=s.lock();auto source=stream.lock();
-        if(token.stop_requested() || !session || !source || !source->current(event))return false;
-        const auto state=session->inspect();return state.status==WorkflowSessionStatus::Active && state.active && state.active->same_capture(snapshot);
+        if(token.stop_requested() || policy.stop_requested() || !session || !source || !source->current(event))return false;
+        const auto state=session->inspect();
+        if(state.status!=WorkflowSessionStatus::Active || !state.active) return false;
+        if(state.active->same_capture(snapshot)) return true;
+        // A new round may republish the same communication definition. A
+        // station command survives that publication, never a replacement.
+        if (!reservation || state.active->identity().session != snapshot.identity().session) return false;
+        const auto* original = resource(snapshot.solution(), event.device);
+        return original && same_source(*original, resource(state.active->solution(), event.device))
+            && snapshot.solution().communication_events == state.active->solution().communication_events;
     };
     if(!current())return {};
-    return CommunicationSolutionSwitch{std::move(request->path),std::move(current)};
+    return CommunicationSolutionSwitch{std::move(request->path),std::move(current),std::move(request->machine_rule),source};
 }
 std::vector<RunHandle> CommunicationAutomation::take_runs()
 {

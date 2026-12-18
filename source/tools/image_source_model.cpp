@@ -75,6 +75,9 @@ void specialize(ToolDescriptor& tool, std::span<const FixedToolParameter> config
     const bool gain = acquire && on("control_gain");
     const bool has_sequence = std::ranges::any_of(resources, [](const auto& item){ return item.slot.text() == "sequence"; });
     const bool has_file = std::ranges::any_of(resources, [](const auto& item){ return item.slot.text() == "source"; });
+    if (!on("output_mono8") || (local && equals("decode_mode", "Gray8"))) {
+        tool.image_geometry->aligned_outputs.clear();
+    }
     if (local || acquire) { tool.inputs.clear(); }
     std::erase_if(tool.resources, [&](const auto& slot) {
         if (slot.slot.text() == "camera") { return !acquire; }
@@ -160,6 +163,9 @@ core::ToolDescriptor descriptor()
     for (const auto name : {"device_ticks","tick_frequency_hz","device_frame_number"}) { output(name, DataType::optional(DataType::string())); }
     output("elapsed_ms", DataType::real());
     tool.state = source_state();
+    // Gray is converted from the final primary image. Strobe planes have
+    // independent pixels and a shared device frame number alone is insufficient.
+    tool.image_geometry = ImageGeometry{key<OutputId>("image"), {key<OutputId>("gray_image")}};
     tool.state_in_admission_order = true;
     tool.image_formats = {{PixelDepth::UInt8, ChannelOrder::Mono},{PixelDepth::UInt8, ChannelOrder::BGR},{PixelDepth::UInt8, ChannelOrder::RGB}};
     tool.execution.mode = ToolExecutionMode::Asynchronous;

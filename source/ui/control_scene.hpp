@@ -26,9 +26,9 @@ public:
     bool show_available_ports(const QtNodes::NodeGraphicsObject& node) const;
     bool add_workflow(std::string name);
     bool remove_workflow(core::WorkflowId workflow);
-    bool add_tool(core::ToolTypeId type, QPointF position);
+    bool add_tool(core::ToolTypeId type, QPointF position, bool find_space = false);
     enum class GroupKind { Group, Loop };
-    bool add_group(std::string name, QPointF position, GroupKind kind = GroupKind::Group);
+    bool add_group(std::string name, QPointF position, GroupKind kind = GroupKind::Group, bool find_space = false);
     bool remove_selected_nodes();
     bool copy_selected_nodes();
     bool paste_nodes();
@@ -76,6 +76,7 @@ private:
     };
 
     bool report_edit(core::Result<bool> result);
+    QPointF available_position(const workflow::Node& node, QPointF center);
     void cancel_gesture();
     void set_wiring_target(QtNodes::NodeId target);
     void finish_connection(const QtNodes::ConnectionId& draft, const QPointF& scene_point);

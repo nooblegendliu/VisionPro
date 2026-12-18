@@ -211,6 +211,19 @@ SendDataEditor::SendDataEditor(SendDraft draft, const Solution& solution, std::m
     layout->addWidget(ignore);
     connect(ignore, &QCheckBox::toggled, this, [this](bool enable) { auto next = draft_; next.settings.ignore_invalid = enable; save_(next); });
 
+    add_preview(*layout);
+}
+
+SendDataEditor::SendDataEditor(Configuration settings, QString device, std::vector<FixedToolInput> constants, QWidget* parent)
+    : QWidget(parent), draft_{std::move(settings), {}}, constants_(std::move(constants)), target_names_{std::move(device)}
+{
+    auto* column = new QVBoxLayout(this);
+    column->setContentsMargins(0, 0, 0, 0);
+    add_preview(*column);
+}
+
+void SendDataEditor::add_preview(QVBoxLayout& layout)
+{
     auto* group = new QGroupBox(tr("草稿预览，未发送"), this);
     auto* preview_layout = new QVBoxLayout(group);
     preview_ = new QPlainTextEdit(group);
@@ -218,7 +231,7 @@ SendDataEditor::SendDataEditor(SendDraft draft, const Solution& solution, std::m
     preview_->setObjectName("sendPreview");
     preview_->setMaximumHeight(155);
     preview_layout->addWidget(preview_);
-    layout->addWidget(group);
+    layout.addWidget(group);
 }
 
 int SendDataEditor::row_index() const { return rows_?rows_->indexOfTopLevelItem(rows_->currentItem()):-1; }
@@ -239,7 +252,8 @@ void SendDataEditor::queues(QVBoxLayout& layout, const Solution& solution)
         const auto& schema = definition.message_schema;
         if (schema.kind() != TypeKind::Record || !std::ranges::all_of(schema.fields(), [](const auto& field) { return supported(field.type); })) { continue; }
         choices.emplace_back(definition.id, schema);
-        queue->addItem(QString::fromStdString(definition.name) + QStringLiteral(" · ") + type_text(schema));
+        queue->addItem(tr("%1 · %2 个字段").arg(QString::fromStdString(definition.name)).arg(schema.fields().size()));
+        queue->setItemData(queue->count() - 1, type_text(schema), Qt::ToolTipRole);
         if (!draft_.targets.empty() && draft_.targets.front() == SharedTargetId{definition.id}) { queue->setCurrentIndex(queue->count() - 1); }
     }
     fields->addRow(tr("首个队列"), queue);
@@ -466,16 +480,39 @@ void SendDataEditor::set_preview_inputs(std::vector<FixedToolInput> inputs)
     }
     const auto& cfg = draft_.settings;
     QStringList lines;
-    lines << (target_names_.isEmpty() ? tr("待选择目标") : target_names_.join(QStringLiteral(" → ")));
+    const auto mode = cfg.destination == Destination::Queue ? (cfg.whole_record ? tr("整条记录入队") : tr("按字段入队"))
+        : cfg.destination == Destination::GlobalVariables ? tr("写入变量")
+        : cfg.device_mode == DeviceMode::TcpRaw ? tr("TCP 原始字节") : tr("PLC 寄存器写入");
+    lines << tr("%1 · %2").arg(mode, target_names_.isEmpty() ? tr("待选择目标") : target_names_.join(QStringLiteral(" → ")));
     const auto has = [&](InputId id) { return std::ranges::find(inputs, id, &FixedToolInput::id) != inputs.end(); };
-    if (cfg.rows.empty() || std::ranges::any_of(cfg.rows, [&](const auto& row) { return !has(row.id); })
-        || (cfg.explicit_correlation && !has(source_key<InputId>("correlation")))) { lines << tr("待输入"); }
+    QStringList missing;
+    for (size_t i = 0; i < cfg.rows.size(); ++i) {
+        const auto& row = cfg.rows[i];
+        if (!has(row.id)) {
+            missing << (i < labels_.size() ? labels_[i] : tr("第 %1 项").arg(i + 1));
+        }
+    }
+    if (cfg.explicit_correlation && !has(source_key<InputId>("correlation"))) { missing << tr("业务关联键"); }
+    if (!missing.isEmpty()) { lines << tr("待输入 · %1").arg(missing.join(QStringLiteral("、"))); }
+    else if (cfg.rows.empty() && !cfg.named_pattern) { lines << tr("待输入"); }
     else {
         const auto prepared = prepare_send(cfg, inputs);
         if (const auto* problem = std::get_if<Diagnostic>(&prepared)) { lines << QString::fromUtf8(problem->message); }
         else {
             const auto& value = std::get<PreparedSend>(prepared);
-            if (value.message) { lines << payload_text(*value.message); }
+            if (value.message) {
+                const auto& message = *value.message;
+                if (const auto* fields = message.fields()) {
+                    lines << tr("记录 · %1 个字段").arg(fields->size());
+                    for (const auto& field : *fields) {
+                        auto type = type_text(field.value.type());
+                        if (const auto* text = field.value.as_string()) {
+                            type = tr("文本 · UTF-8 %1 字节").arg(text->size());
+                        }
+                        lines << tr("%1 = %2（%3）").arg(QString::fromUtf8(field.id.text()), shared_value_text(field.value), type);
+                    }
+                } else { lines << payload_text(message); }
+            }
             for (size_t i = 0; i < value.variables.size(); ++i) {
                 lines << tr("%1 = %2").arg(i < labels_.size() ? labels_[i] : tr("目标缺失"),
                     value.variables[i] ? shared_value_text(*value.variables[i]) : tr("本轮跳过"));
@@ -511,8 +548,14 @@ std::optional<DataValue> send_result_payload(const NodeResult& result)
     return payload && payload->optional_value() ? std::optional{*payload->optional_value()} : std::nullopt;
 }
 
-QString send_result_text(const NodeResult& result)
+QString send_result_text(const NodeResult& result, const Solution* snapshot, QString* technical_details)
 {
+    const auto& call = result.data().identity;
+    if (technical_details) {
+        *technical_details = QObject::tr("节点 %1 · 作用域 %2 · 调用 %3\n")
+            .arg(QString::fromStdString(call.invocation.node.to_string())).arg(call.invocation.scope.value())
+            .arg(call.invocation.invocation.value());
+    }
     const auto output = [&](std::string_view id) -> const DataValue* {
         const auto* slot = result.output(source_key<OutputId>(id));
         return slot ? std::get_if<DataValue>(&slot->content) : nullptr;
@@ -520,7 +563,29 @@ QString send_result_text(const NodeResult& result)
     const auto* receipt = output("receipt");
     if (!receipt) {
         QStringList lines{execution_status_text(result.data().status)};
-        for (const auto& issue : result.data().diagnostics) { lines << run_diagnostic_text(issue); }
+        const auto* flow = snapshot ? find_workflow(*snapshot, call.run.workflow) : nullptr;
+        const auto* node = flow ? find_node(*flow, call.invocation.node) : nullptr;
+        const auto* config = node ? std::get_if<ToolConfiguration>(&node->configuration) : nullptr;
+        for (const auto& issue : result.data().diagnostics) {
+            const auto diagnostic = run_diagnostic_text(issue);
+            if (technical_details) { *technical_details += diagnostic + u'\n'; }
+            if (!config || !issue.location.queue || issue.location.input) { lines << diagnostic; continue; }
+            const auto& targets = config->shared_targets;
+            const auto failed = std::ranges::find(targets, SharedTargetId{*issue.location.queue});
+            if (failed == targets.end()) { lines << diagnostic; continue; }
+            // send_queues visits the frozen target list in order and stops at the first rejected send.
+            const auto reason = issue.code == ErrorCode::QueueFull ? QObject::tr("队列已满，拒绝入队")
+                : QString::fromStdString(issue.message).section(QStringLiteral(" 失败目标 "), 0, 0);
+            for (auto it = targets.begin(); it != targets.end(); ++it) {
+                const auto* id = std::get_if<QueueId>(&*it);
+                if (!id) { continue; }
+                const auto queue = std::ranges::find(snapshot->queues, *id, &DataQueueDefinition::id);
+                const auto name = queue == snapshot->queues.end() ? QObject::tr("队列缺失") : QString::fromStdString(queue->name);
+                const auto state = it < failed ? QObject::tr("已入队")
+                    : it == failed ? QObject::tr("入队失败 · %1").arg(reason) : QObject::tr("未尝试 · 前一目标入队失败");
+                lines << QObject::tr("%1 · %2").arg(name, state);
+            }
+        }
         return lines.join(u'\n');
     }
     const auto field = [&](const DataValue& object, std::string_view key) { return object.field(source_key<FieldId>(key)); };
@@ -539,7 +604,19 @@ QString send_result_text(const NodeResult& result)
     if (elapsed && elapsed->as_float64()) { lines << QObject::tr("耗时 %1 ms").arg(*elapsed->as_float64(), 0, 'f', 3); }
     const auto* items = field(*receipt, "items");
     if (items && items->elements()) {
-        for (const auto& item : *items->elements()) { lines << string(item, "target") + QStringLiteral(" · ") + string(item, "summary"); }
+        for (const auto& item : *items->elements()) {
+            const auto state = string(item, "state");
+            const auto status_label = state == "skipped" ? QObject::tr("已跳过") : state == "empty" ? QObject::tr("空消息")
+                : state == "sent" ? QObject::tr("已发送") : state == "updated" ? QObject::tr("已更新")
+                : state == "enqueued" ? QObject::tr("已入队") : state;
+            const auto target = string(item, "target");
+            const auto summary = string(item, "summary");
+            if (technical_details) {
+                *technical_details += QStringLiteral("%1 · %2 · %3\n").arg(target, string(item, "row_id"), summary);
+            }
+            lines << (technical_details && state == "enqueued" ? QObject::tr("%1 · %2").arg(status_label, target)
+                : QObject::tr("%1 · %2 · %3").arg(status_label, target, summary));
+        }
     }
     const auto* payload = field(*receipt, "payload");
     if (payload && payload->optional_value()) { lines << payload_text(*payload->optional_value()); }

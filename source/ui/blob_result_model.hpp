@@ -1,8 +1,12 @@
 #pragma once
 #include <visionpro/workflow/run.hpp>
 #include <QAbstractTableModel>
+#include <QStringList>
 
 namespace visionpro::ui {
+
+QStringList blob_history_fields(const workflow::NodeResult& result);
+QString blob_history_summary(const workflow::NodeResult& result);
 
 class BlobResultModel final : public QAbstractTableModel {
 public:

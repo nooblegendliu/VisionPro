@@ -1,4 +1,5 @@
 #include "toolbox_catalog.hpp"
+#include "module_config.hpp"
 #include "workspace_appearance.hpp"
 
 #include <QCoreApplication>
@@ -16,6 +17,13 @@ QString display_field(const QString& declared)
 {
     static const QHash<QString, QString> names{
         {"image", "图像"}, {"item", "元素"}, {"binary", "二值图"},
+        {"auto_next", "自动切换"}, {"stop_at_end", "最后一张停止"}, {"show_name", "显示图像名称"},
+        {"selected_only", "运行选中"}, {"filter_enabled", "字符触发过滤"}, {"trigger_text", "触发字符"},
+        {"subscribe_folder", "订阅文件夹"}, {"refresh_thumbnails", "更新缩略图"}, {"folder_path", "图像路径"},
+        {"trigger_flow", "触发流程执行"}, {"embed_images", "内嵌图像"}, {"output_mono8", "输出灰度图"},
+        {"output_enabled", "输出使能"}, {"save_enabled", "存图使能"}, {"save_interval", "存图间隔（张）"},
+        {"trigger_enabled", "触发保存"}, {"save_condition", "保存条件"}, {"pixel_mode", "像素格式"},
+        {"save_original", "保存原图"}, {"save_rendered", "保存渲染图"},
         {"gray_image","灰度图像"},{"image_1","分时频闪图像 1"},{"image_2","分时频闪图像 2"},{"image_3","分时频闪图像 3"},
         {"sn","SN"},{"file_path","图像路径"},{"file_name","文件名"},{"serial","相机序列号"},
         {"module_status","模块状态"},{"sent_count","成功目标数"},{"skipped_count","跳过目标数"},{"receipt","发送回执"},{"original_path","本地原图保存路径"},{"original_name","原图名称"},
@@ -190,11 +198,18 @@ QString toolbox_category_name(ToolboxCategory category)
     return index < sections.size() ? QCoreApplication::translate("WorkspaceToolbox", sections[index].name) : QString{};
 }
 
-ToolboxEntry toolbox_entry(std::string_view type, const QString& original)
+ToolboxEntry toolbox_entry(const core::ToolDescriptor& tool)
+{
+    return toolbox_entry(tool.id.text(), QString::fromStdString(tool.display_name),
+        has_image_preview(tool) ? Category::ImageProcessing : Category::Logic);
+}
+
+ToolboxEntry toolbox_entry(std::string_view type, const QString& original, ToolboxCategory fallback)
 {
     const auto tool = std::ranges::find(tools, type, &Tool::type);
     if (tool == std::end(tools)) {
-        return {Category::Logic, original, make_icon(Category::Logic, Glyph::Generic, "")};
+        const auto glyph = fallback == Category::ImageProcessing ? Glyph::Image : Glyph::Generic;
+        return {fallback, original, make_icon(fallback, glyph, "")};
     }
     return {tool->category, QCoreApplication::translate("WorkspaceToolbox", tool->name),
         make_icon(tool->category, tool->glyph, tool->mark)};

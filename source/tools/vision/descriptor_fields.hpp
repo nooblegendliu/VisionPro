@@ -1,6 +1,7 @@
 #pragma once
 
 #include <visionpro/core/schema_id_factory.hpp>
+#include <visionpro/core/geometry_display.hpp>
 #include <visionpro/core/tool_descriptor.hpp>
 
 namespace visionpro::tools::vision::descriptor_fields {
@@ -45,9 +46,12 @@ inline InputDescriptor input(std::string_view id, DataType type, std::vector<Bin
 inline OutputDescriptor output(std::string_view id, DataType type, ValueSemantics semantics = {})
 {
     OutputDescriptor port{key<OutputId>(id), std::string(id), type, semantics};
-    if (type == DataType::raster_mask()) { port.display_items = {key<SchemaId>("masks")}; }
-    if (type == DataType::region2d()) { port.display_items = {key<SchemaId>("regions")}; }
-    if (type == DataType::point2d() && semantics.unit == MeasurementUnit::Pixel) { port.display_items = {key<SchemaId>("points")}; }
+    const bool implicit_pixels = semantics.unit == MeasurementUnit::Unspecified
+        && (type.kind() == TypeKind::Region2D || type.kind() == TypeKind::RasterMask);
+    if (semantics.unit == MeasurementUnit::Pixel || implicit_pixels) {
+        const auto item = geometry_display_item(type.kind());
+        if (!item.empty()) { port.display_items = {key<SchemaId>(item)}; }
+    }
     return port;
 }
 

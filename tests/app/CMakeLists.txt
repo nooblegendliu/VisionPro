@@ -36,6 +36,8 @@ foreach(check IN ITEMS camera_route_tests camera_stream_tests device_migration_f
     target_link_libraries(visionpro_${check} PRIVATE visionpro_product_catalog visionpro_product_tools
         visionpro_infrastructure visionpro_build_options Threads::Threads)
 endforeach()
+target_sources(visionpro_device_migration_fixture PRIVATE ../../source/app/listen_command.cpp ../../source/app/run_summary.cpp)
+target_include_directories(visionpro_device_migration_fixture SYSTEM PRIVATE "${PROJECT_SOURCE_DIR}/third_party/nlohmann_json/include")
 foreach(check IN ITEMS camera_route_tests camera_stream_tests)
     target_compile_definitions(visionpro_${check} PRIVATE VISIONPRO_CAMERA_DIRECTORY="${PROJECT_SOURCE_DIR}/samples/s6-camera")
 endforeach()

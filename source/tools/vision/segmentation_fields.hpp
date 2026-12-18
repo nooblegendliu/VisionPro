@@ -4,6 +4,8 @@
 #include "region_geometry.hpp"
 #include "region_support.hpp"
 
+#include <visionpro/infrastructure/region_text.hpp>
+
 #include <algorithm>
 #include <initializer_list>
 #include <span>
@@ -15,6 +17,7 @@ using namespace descriptor_fields;
 
 struct Parameters {
     ToolDescriptor& tool;
+    ParameterRole role{ParameterRole::Algorithm};
 
     ParameterDescriptor& add(std::string_view id, std::string label, ConfigValue initial, bool dynamic = false) const
     {
@@ -22,6 +25,7 @@ struct Parameters {
         field.display_name = std::move(label);
         field.required = false;
         field.default_value = std::move(initial);
+        field.role = role;
         return tool.parameters.emplace_back(std::move(field));
     }
 
@@ -47,7 +51,8 @@ struct Parameters {
 
     void roi_mode(std::string label, std::string geometry, std::string image) const
     {
-        choice("roi_mode", std::move(label), {{"Geometry", std::move(geometry)}, {"Image", std::move(image)}}, true);
+        Parameters{tool, ParameterRole::Region}.choice("roi_mode", std::move(label),
+            {{"Geometry", std::move(geometry)}, {"Image", std::move(image)}}, true);
     }
 };
 
@@ -62,6 +67,7 @@ inline ParameterDescriptor roi(bool required)
 {
     auto field = subscribable_parameter("roi", DataType::region2d(), pixels);
     field.display_name = "检测区域";
+    field.role = ParameterRole::Region;
     if (!required) { optional_roi(field); }
     return field;
 }
@@ -97,10 +103,37 @@ inline OutputDescriptor roi_mask(std::string label)
     return port;
 }
 
+// Both segmenters use this port convention. Rebuild the region and image
+// relations after specialization so dormant ports cannot affect the call.
+inline void declare_image_relations(ToolDescriptor& tool)
+{
+    const auto keep_active = [&](std::optional<InputId>& id) {
+        if (id && std::ranges::find(tool.inputs, *id, &InputDescriptor::id) == tool.inputs.end()) { id.reset(); }
+    };
+    if (auto& inputs = tool.region_inputs) {
+        keep_active(inputs->mask_image);
+        keep_active(inputs->shields);
+        keep_active(inputs->placement);
+    }
+    ImageGeometry geometry{key<InputId>("image")};
+    for (const auto& port : tool.outputs) {
+        if (port.type.kind() == TypeKind::Image || port.type.kind() == TypeKind::RasterMask) {
+            geometry.aligned_outputs.push_back(port.id);
+        } else if (port.id.text() == "effective_roi" && tool.region_inputs) {
+            geometry.region = RegionProjection{tool.region_inputs->region, port.id};
+        }
+    }
+    tool.image_geometry = std::move(geometry);
+}
+
 inline void declare_region_support(ToolDescriptor& tool)
 {
     region_geometry::declare_outputs(tool);
-    tool.resources.push_back({key<SchemaId>("mask"), ResourceKind::Mask, false});
+    const auto mask = key<SchemaId>("mask");
+    tool.region_inputs = RegionInputs{key<ParameterId>("roi"), key<InputId>("mask_source"),
+        key<InputId>("shield_source"), key<InputId>("placement"), mask, infrastructure::shield_resources};
+    declare_image_relations(tool);
+    tool.resources.push_back({mask, ResourceKind::Mask, false});
     tool.region_capabilities = vision_region_capabilities();
     tool.image_formats = {mono8};
 }
@@ -132,11 +165,12 @@ inline void specialize_roi(ToolDescriptor& tool, const FixedSettings& settings, 
     const auto mask = std::ranges::find(tool.parameters, key<ParameterId>("output_mask"), &ParameterDescriptor::id);
     const auto* initial = mask != tool.parameters.end() && mask->default_value ? mask->default_value->as_bool() : nullptr;
     const bool publish = settings.enabled("output_mask", initial && *initial);
-    std::erase_if(tool.inputs, [&](const auto& input) {
-        return input.id.text() == (image_roi ? "placement" : "mask_source");
-    });
-    if (image_roi) {
-        const auto field = std::ranges::find(tool.parameters, key<ParameterId>("roi"), &ParameterDescriptor::id);
+    if (const auto& inputs = tool.region_inputs) {
+        const auto& dormant = image_roi ? inputs->placement : inputs->mask_image;
+        std::erase_if(tool.inputs, [&](const auto& input) { return input.id == dormant; });
+    }
+    if (image_roi && tool.region_inputs) {
+        const auto field = std::ranges::find(tool.parameters, tool.region_inputs->region, &ParameterDescriptor::id);
         if (field != tool.parameters.end() && field->required) { optional_roi(*field); }
     }
     std::erase_if(tool.outputs, [&](const auto& port) {

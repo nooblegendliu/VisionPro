@@ -1,4 +1,5 @@
 #include "controller_editor.hpp"
+#include "workspace_style.hpp"
 #include <visionpro/workflow/model.hpp>
 #include <QCheckBox>
 #include <QComboBox>
@@ -119,7 +120,7 @@ bool edit_controller_settings(QWidget* parent,ControllerSettings& settings,const
     form->addRow(tr("IO 输出极性"),pnp);
     auto* poll=new QCheckBox(tr("轮询 IO 输入"));poll->setChecked(settings.poll);form->addRow(poll);
     auto* interval=number(int(settings.poll_us),60'000'000,1);form->addRow(tr("输入轮询间隔（µs）"),interval);
-    auto* tabs=new QTabWidget;layout->addWidget(tabs);
+    auto* tabs=make_workspace_tab_widget(&dialog);layout->addWidget(tabs);
     auto* io=new QTableWidget(16,6);tabs->addTab(io,tr("IO 输出"));
     io->setHorizontalHeaderLabels({tr("条件"),tr("判定来源模块"),tr("有效电平"),tr("延时 ms"),tr("持续 ms"),tr("最小间隔 ms")});
     auto* lights=new QTableWidget(16,4);tabs->addTab(lights,tr("光源"));

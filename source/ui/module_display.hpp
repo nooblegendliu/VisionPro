@@ -8,7 +8,7 @@ namespace visionpro::ui::module_display {
 
 // Widget names are separate from the stable item IDs stored in a solution.
 struct Graphic {
-    const char* id;
+    std::string_view id;
     const char* title;
     const char* widget;
     workflow::OverlayLayer initial;
@@ -35,7 +35,9 @@ struct Definition {
 extern const Graphic detection, shields, mask, bounds, rotated_box, centroid, contours;
 extern const Text region_text, blob_text, labels, condition_text, format_text;
 
-Definition definition(const workflow::Node& node);
+const Graphic* output_graphic(const core::SchemaId& item);
+bool has_output_graphics(const core::ToolDescriptor& tool);
+Definition definition(const workflow::Node& node, const core::ToolDescriptor& tool);
 const Text* result_text(const workflow::Node* node);
 core::DisplayItemStyle upstream_style(const workflow::NodePlacement* placement, const workflow::Node* producer,
     const core::SchemaId& item);

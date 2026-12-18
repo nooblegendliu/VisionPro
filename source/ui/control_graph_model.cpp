@@ -434,7 +434,16 @@ core::Result<bool> ControlGraphModel::edit_draft(QUndoStack& history, const QStr
     auto next = draft_;
     auto edited = edit(next);
     if (auto* failure = std::get_if<core::Diagnostic>(&edited)) { return std::move(*failure); }
-    if (next.id != draft_.id || next.format_version != draft_.format_version || next.revision != draft_.revision) {
+    // The explicit first solution graph edits the graph and its required manifest
+    // version together. CanvasEdit swaps both back on undo.
+    const bool graph_upgrade = draft_.format_version == 1 && !draft_.graph && next.graph
+        && next.format_version == solution_graph_manifest_version;
+    if (graph_upgrade) {
+        const auto checked = validate_solution_graph(next);
+        if (const auto* failure = std::get_if<core::Diagnostic>(&checked)) { return *failure; }
+    }
+    if (next.id != draft_.id || (next.format_version != draft_.format_version && !graph_upgrade)
+        || next.revision != draft_.revision) {
         return core::Diagnostic{core::ErrorCode::InvalidModel, core::Severity::Error, {},
             "An editor command must keep the draft identity, format and saved revision."};
     }

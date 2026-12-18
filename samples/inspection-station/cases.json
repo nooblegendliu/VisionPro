@@ -1,0 +1,64 @@
+{
+  "cases": [
+    {
+      "part_id": "P0001",
+      "scenario": "正常",
+      "image": "images/P0001.png",
+      "count": 3,
+      "area": 10800,
+      "areas": [3600, 3600, 3600],
+      "item_statuses": [1, 1, 1],
+      "product": "OK"
+    },
+    {
+      "part_id": "P0002",
+      "scenario": "缺件",
+      "image": "images/P0002.png",
+      "count": 2,
+      "area": 7200,
+      "areas": [3600, 3600],
+      "item_statuses": [1, 1],
+      "product": "NG"
+    },
+    {
+      "part_id": "P0003",
+      "scenario": "多件",
+      "image": "images/P0003.png",
+      "count": 4,
+      "area": 14400,
+      "areas": [3600, 3600, 3600, 3600],
+      "item_statuses": [1, 1, 1, 1],
+      "product": "NG"
+    },
+    {
+      "part_id": "P0004",
+      "scenario": "单件面积异常",
+      "image": "images/P0004.png",
+      "count": 3,
+      "area": 10800,
+      "areas": [3900, 3900, 3000],
+      "item_statuses": [1, 1, 0],
+      "product": "NG"
+    },
+    {
+      "part_id": "P0005",
+      "scenario": "空托盘",
+      "image": "images/P0005.png",
+      "count": 0,
+      "area": 0,
+      "areas": [],
+      "item_statuses": [],
+      "product": "NG"
+    },
+    {
+      "part_id": "P0006",
+      "scenario": "恢复正常，末张",
+      "image": "images/P0006.png",
+      "count": 3,
+      "area": 10800,
+      "areas": [3600, 3600, 3600],
+      "item_statuses": [1, 1, 1],
+      "product": "OK"
+    }
+  ]
+}

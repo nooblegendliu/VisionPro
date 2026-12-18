@@ -15,6 +15,7 @@ class QFileSystemWatcher;
 class QLabel;
 class QListWidget;
 class QPushButton;
+class QToolButton;
 
 namespace visionpro::ui {
 
@@ -27,10 +28,14 @@ public:
     explicit ImageSourceStrip(QWidget* parent = nullptr);
     void set_selection(ControlGraphModel* model, ControlScene* scene, std::optional<workflow::NodeTarget> target,
         const std::optional<std::filesystem::path>& directory,
-        std::span<const infrastructure::NamedResourceRoot> roots, bool editable);
+        std::span<const infrastructure::NamedResourceRoot> roots, bool editable,
+        const std::optional<workflow::OutputReference>& displayed = {});
     void add_files(const QStringList& files);
     std::function<std::optional<QString>(const workflow::GlobalReference&)> read_folder_variable;
     void refresh_bound_folder();
+    void set_preview_locked(bool locked);
+    void follow_result_file(const workflow::NodeTarget& producer, const QString& path);
+    void step_preview(int offset);
     struct PreviewRequest {
         core::SolutionId solution;
         workflow::NodeTarget target;
@@ -48,6 +53,7 @@ public:
     void invalidate_preview();
 
 signals:
+    void navigation_changed(int row, int count, bool locked);
     void preview_requested();
     void preview_invalidated();
     void notice(const QString& message);
@@ -61,12 +67,14 @@ private:
     bool write_list(std::optional<core::ImageSequenceResource> sequence, int removed = -1);
     void set_parameter(std::string_view name, core::ConfigValue value);
     void preview(int row);
+    void update_navigation();
     void update_checks();
 
     QPointer<ControlGraphModel> model_;
     QPointer<ControlScene> scene_;
     std::map<core::ResourceId, workflow::NodeTarget> created_sequences_;
-    std::optional<workflow::NodeTarget> target_;
+    std::optional<workflow::NodeTarget> consumer_;
+    std::optional<workflow::NodeTarget> target_; // The local source, possibly upstream from the selected module.
     std::optional<PreviewRequest> requested_;
     std::optional<std::filesystem::path> directory_;
     std::vector<infrastructure::NamedResourceRoot> roots_;
@@ -78,6 +86,7 @@ private:
     std::uint64_t generation_{};
     std::uint64_t preview_serial_{};
     bool editable_{};
+    bool preview_locked_{};
     bool watching_{};
     QFileSystemWatcher* watcher_;
     QListWidget* list_;
@@ -86,6 +95,8 @@ private:
     QLabel* count_;
     QPushButton* add_;
     QPushButton* folder_;
+    QToolButton* more_;
+    QToolButton* first_;
     QAction* remove_;
     QAction* clear_;
     QAction* start_;

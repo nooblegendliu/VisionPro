@@ -66,6 +66,7 @@ smoke,app,visionpro_production_dependency_tests,base,catalog|workflow
 storage,infrastructure,visionpro_image_archive_tests,base,local|packages|@ftp
 ui,app,visionpro_preview_dependency_tests,gui+opencv,@image
 ui,ui,visionpro_canvas_tests,qt,default
+ui,ui,visionpro_debug_configuration_tests,qt+opencv,default
 ui,ui,visionpro_device_editor_tests,qt,default
 ui,ui,visionpro_device_runtime_tests,qt,default
 ui,ui,visionpro_image_view_tests,qt,default
@@ -73,7 +74,9 @@ ui,ui,visionpro_module_config_tests,qt+opencv,default
 ui,ui,visionpro_node_ui_tests,qt+opencv,default
 ui,ui,visionpro_roi_editor_tests,qt,default
 ui,ui,visionpro_run_lifecycle_tests,qt,default
+ui,ui,visionpro_runtime_view_tests,qt+opencv,default
 ui,ui,visionpro_send_composition_tests,gui,default
+ui,ui,visionpro_switch_settings_tests,win+qt+opencv,default
 vision,app,visionpro_image_entry_tests,opencv,default
 vision,app,visionpro_image_summary_tests,base,default
 vision,tools,visionpro_blob_analysis_algorithm_tests,opencv,default

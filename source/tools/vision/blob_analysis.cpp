@@ -152,7 +152,7 @@ private:
         auto items = publish_items(result, analysis, options, settings.criteria, handle.coordinate_frame(), completion);
         if (cancelled()) { return stopped(); }
         if (auto* error = std::get_if<Diagnostic>(&items)) { return std::move(*error); }
-        const bool geometry = std::ranges::none_of(call.inputs, [](const auto& i) { return i.id.text() == "mask_source"; });
+        const bool geometry = !descriptor.region_inputs->mask_image;
         const auto& effective = std::get<RegionDefinition>(region.effective_region);
         auto projected = region_geometry::publish(result.outputs, effective, handle, geometry, descriptor, true);
         if (auto* error = std::get_if<Diagnostic>(&projected)) { return std::move(*error); }
@@ -166,9 +166,7 @@ private:
             if (matrix->empty()) { continue; }
             auto copied = copy_from_cv_mat(*matrix, handle.format(), image);
             if (auto* error = std::get_if<Diagnostic>(&copied)) { return std::move(*error); }
-            auto& frame = std::get<ImageFrame>(copied);
-            frame.acquisition = image.acquisition;
-            publish_image(result, prefix, frame);
+            publish_image(result, prefix, std::get<ImageFrame>(copied));
         }
         if (cancelled()) { return stopped(); }
         result.elapsed = std::chrono::steady_clock::now() - started;

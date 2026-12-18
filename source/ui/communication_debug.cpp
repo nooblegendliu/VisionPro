@@ -100,7 +100,8 @@ public:
     {
         setAttribute(Qt::WA_DeleteOnClose);
         setObjectName(QStringLiteral("communicationDebugDialog"));
-        setWindowTitle(tr("试收发与报文监视 · %1").arg(QString::fromStdString(resource.name)));
+        device_name_ = QString::fromStdString(resource.name);
+        setWindowTitle(tr("试收发与报文监视 · %1").arg(device_name_));
         resize(800, 690);
         auto* layout = new QVBoxLayout(this);
         status_ = label({});
@@ -128,7 +129,7 @@ public:
         form->addRow(actions);
         result_ = label(tr("尚未执行手工操作。"));
         result_->setObjectName(QStringLiteral("debugCommandResult"));
-        form->addRow(tr("本次结果"), result_);
+        form->addRow(tr("操作回执"), result_);
         layout->addWidget(command);
         add_monitor(*layout);
         auto* close = new QDialogButtonBox(QDialogButtonBox::Close);
@@ -149,6 +150,9 @@ private:
     std::stop_source closing_;
     std::shared_ptr<CommunicationMonitor> monitor_;
     std::string adapter_;
+    QString device_name_;
+    std::uint64_t receipt_epoch_{};
+    std::optional<core::PlcAddressId> receipt_address_;
     CommunicationEndpoint endpoint_{};
     bool busy_{};
     std::size_t retained_{};
@@ -258,31 +262,45 @@ private:
                     values<<QString::fromStdString(a.name)+"  "+format_registers(a,std::get<Bytes>(data),raw);
                 }
                 return values.isEmpty()?tr("没有可同步的读地址。"):values.join("\n");
-            });
+            }, sync_->text());
         });
         poll_ = label({}); form.addRow(tr("轮询最近值"), poll_);
-        connect(address_, &QComboBox::currentIndexChanged, this, [this] { refresh(); });
+        connect(address_, &QComboBox::currentIndexChanged, this, [this] {
+            if (!receipt_epoch_ && !busy_) { result_->setText(tr("当前地址尚未执行手工操作。")); }
+            refresh();
+        });
     }
-    template<class Job> void run(Job job)
+    template<class Job> void run(Job job, QString operation = {})
     {
         if (busy_ || closing_.stop_requested() || lifetime_.stop_requested()) { return; }
+        receipt_epoch_ = 0;
+        receipt_address_.reset();
         const auto epoch = lease_->output_epoch().id;
         if (!epoch) { result_->setText(tr("请先在通信管理连接设备。")); return; }
-        busy_ = true; refresh(); result_->setText(tr("正在执行本次操作…"));
+        if (operation.isEmpty()) {
+            operation = execute_->text();
+            if (address_ && selected()) {
+                operation += QStringLiteral(" · ") + address_->currentText();
+                receipt_address_ = selected()->id;
+            }
+        }
+        const auto origin = tr("%1 · %2 · %3\n").arg(device_name_, operation, QTime::currentTime().toString("HH:mm:ss.zzz"));
+        busy_ = true; refresh(); result_->setText(origin + tr("正在执行本次操作…"));
         on_worker(this, [lease = lease_, source = closing_, life = lifetime_, epoch,
             budget = std::chrono::milliseconds{timeout_->value()}, job = std::move(job)]() mutable -> Outcome {
             std::stop_callback cancel(life, [&] { source.request_stop(); });
             return job(*lease, epoch, budget, source.get_token());
-        }, [this](Outcome out) {
+        }, [this, origin, epoch](Outcome out) {
             busy_ = false;
-            result_->setText(std::holds_alternative<QString>(out) ? std::get<QString>(out) : issue_text(std::get<core::Diagnostic>(out)));
+            receipt_epoch_ = epoch;
+            result_->setText(origin + (std::holds_alternative<QString>(out) ? std::get<QString>(out) : issue_text(std::get<core::Diagnostic>(out))));
             refresh();
         });
     }
     void tcp_send()
     {
         const auto parsed = body();
-        if (const auto* d = std::get_if<core::Diagnostic>(&parsed)) { result_->setText(issue_text(*d)); return; }
+        if (const auto* d = std::get_if<core::Diagnostic>(&parsed)) { receipt_epoch_ = 0; result_->setText(issue_text(*d)); return; }
         const auto& data = std::get<QByteArray>(parsed);
         run([payload = Bytes(data.begin(), data.end())](const auto& lease, auto epoch, auto timeout, auto stop) -> Outcome {
             const auto r = lease.debug_send(epoch, payload, timeout, stop);
@@ -296,7 +314,7 @@ private:
             const auto r = lease.debug_receive(epoch, timeout, stop);
             if (const auto* d = std::get_if<core::Diagnostic>(&r)) { return *d; }
             return tr("已接收一条，正文 %1 字节。完整内容见下方监视。").arg(std::get<Bytes>(r).size());
-        });
+        }, read_->text());
     }
     static QString format_registers(const PlcAddressItem& a,const Bytes& bytes,bool raw)
     {
@@ -315,7 +333,7 @@ private:
         if(item->function==PlcFunction::WriteMultiple || (item->function==PlcFunction::WriteSingle &&
                 (item->value_type!=PlcValueType::UInt16 || item->order!=PlcByteOrder::ABCD))){
             auto v=parse_plc_value(*item,typed_value_->text().toStdString());
-            if(auto* d=std::get_if<core::Diagnostic>(&v)){result_->setText(issue_text(*d));return;}
+            if(auto* d=std::get_if<core::Diagnostic>(&v)){receipt_epoch_ = 0;result_->setText(issue_text(*d));return;}
             run([item=*item,value=std::get<PlcValue>(v)](const auto& lease,auto epoch,auto timeout,auto stop)->Outcome {
                 auto wrote=lease.debug_write_plc(epoch,item,value,timeout,stop);
                 if(auto* d=std::get_if<core::Diagnostic>(&wrote)) return *d;
@@ -458,6 +476,11 @@ private:
     {
         if (lifetime_.stop_requested()) { reject(); return; }
         const auto phase = lease_->status().phase;
+        if (receipt_epoch_ && (phase != CommunicationPhase::Connected || lease_->output_epoch().id != receipt_epoch_ ||
+            (receipt_address_ && (!selected() || selected()->id != *receipt_address_)))) {
+            result_->setText(tr("上一操作 · %1").arg(result_->text()));
+            receipt_epoch_ = 0;
+        }
         QString protocol=QString::fromStdString(adapter_).section('.',1);
         for(const auto& entry:core::plc_vendor_adapters) if(entry.id==adapter_)protocol=QString::fromUtf8(entry.label.data(),entry.label.size());
         const auto location=endpoint_.transport.kind==CommunicationTransportKind::Serial ? QString::fromStdString(endpoint_.transport.serial.port) :

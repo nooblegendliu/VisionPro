@@ -2,6 +2,11 @@
 
 #include <QFont>
 
+class QSplitter;
+class QTabBar;
+class QTabWidget;
+class QWidget;
+
 namespace visionpro::ui {
 
 enum class WorkspaceText { Body, Heading, Category, Secondary, NodeTitle, Technical };
@@ -19,5 +24,8 @@ inline constexpr int radius = 3;
 }
 
 QFont workspace_font(WorkspaceText role = WorkspaceText::Body);
+QTabBar* make_workspace_tab_bar(QWidget* parent);
+QTabWidget* make_workspace_tab_widget(QWidget* parent);
+void style_debug_workspace(QSplitter& workspace);
 
 } // namespace visionpro::ui

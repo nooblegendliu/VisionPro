@@ -93,6 +93,9 @@ public:
         layout->addWidget(tree_);
         summary_ = new QLabel(this);
         summary_->setWordWrap(true);
+        summary_->setTextFormat(Qt::PlainText);
+        summary_->setTextInteractionFlags(Qt::TextSelectableByKeyboard | Qt::TextSelectableByMouse);
+        summary_->setFocusPolicy(Qt::StrongFocus);
         layout->addWidget(summary_);
 
         std::map<BindingSourceKind, QTreeWidgetItem*> groups;
@@ -241,7 +244,10 @@ private:
             if (item->parent()) { names.prepend(name); }
         }
         std::ranges::reverse(path);
-        summary_->setText(names.join(QStringLiteral(" → ")));
+        const auto type = type_label(result->value_type);
+        const auto state = valid ? type : !result->selectable ? tr("%1 · 此类型与目标不匹配，请展开选择字段").arg(type)
+                                                             : tr("请输入有效的数组下标");
+        summary_->setText(names.join(QStringLiteral(" → ")) + QStringLiteral(" · ") + state);
         changed_(result->root, path, valid ? &result->value_type : nullptr);
     }
     QTreeWidget* tree_{};

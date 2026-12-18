@@ -1,4 +1,6 @@
 #include "run_panel.hpp"
+#include "preview_image.hpp"
+#include "runtime_layout.hpp"
 #include "binary_editor.hpp"
 #include "coordinate_text.hpp"
 #include "image_source_fields.hpp"
@@ -7,6 +9,7 @@
 #include "toolbox_catalog.hpp"
 
 #include <QComboBox>
+#include <QFileInfo>
 #include <QHeaderView>
 #include <QHBoxLayout>
 #include <QLabel>
@@ -21,6 +24,7 @@
 
 #include <algorithm>
 #include <array>
+#include <iterator>
 #include <map>
 #include <set>
 
@@ -45,36 +49,31 @@ template<class Enum, std::size_t N>
 QString enum_text(Enum value, const std::array<const char*, N>& names)
 {
     const auto i = static_cast<std::size_t>(value);
-    return i < names.size() ? QString::fromLatin1(names[i]) : QStringLiteral("Unknown");
-}
-
-QString status_text(ExecutionStatus status)
-{
-    return enum_text(status, std::array{"Pending", "Running", "Succeeded", "Failed", "Skipped", "Cancelled", "Timed out"});
+    return i < names.size() ? QString::fromUtf8(names[i]) : QStringLiteral("未知");
 }
 
 QString input_origin_text(InputOrigin origin)
 {
-    return enum_text(origin, std::array{"Provided", "Default"});
+    return enum_text(origin, std::array{"显式输入", "默认值"});
 }
 
 QString run_identity_text(const RunIdentity& run)
 {
-    return QStringLiteral("Run %1 · Snapshot %2 · Session %3 · Workflow %4")
+    return QStringLiteral("流程第 %1 轮 · 快照 %2 · 会话 %3 · 流程 %4")
         .arg(id_text(run.run), id_text(run.snapshot.snapshot), id_text(run.snapshot.session), id_text(run.workflow));
 }
 
 QString invocation_text(const InvocationKey& call)
 {
-    return QStringLiteral("Node %1 · Scope %2 · Invocation %3")
+    return QStringLiteral("节点 %1 · 作用域 %2 · 调用 %3")
         .arg(id_text(call.node), id_text(call.scope), id_text(call.invocation));
 }
 
 QString resource_text(const ResourceReference& resource)
 {
     const auto kind = enum_text(resource.kind, std::array{
-        "Image", "Mask", "Template", "Calibration", "Device", "Directory sequence", "Output path", "Binary"});
-    return QStringLiteral("%1 %2 · Revision %3")
+        "图像", "掩膜", "模板", "标定", "设备", "目录序列", "输出路径", "二进制"});
+    return QStringLiteral("%1 %2 · 修订 %3")
         .arg(kind, id_text(resource.id), resource.revision ? QString::number(*resource.revision) : QStringLiteral("—"));
 }
 
@@ -89,7 +88,7 @@ QString selector_text(const Selector& selector)
     for (const auto& step : selector) {
         if (const auto* field = std::get_if<FieldSelection>(&step)) { result += QStringLiteral(".") + id_text(field->field); }
         else if (const auto* item = std::get_if<ElementSelection>(&step)) { result += QStringLiteral("[%1]").arg(item->index); }
-        else { result += QStringLiteral("[index source]"); }
+        else { result += QStringLiteral("[索引来源]"); }
     }
     return result;
 }
@@ -108,42 +107,42 @@ QString referenced_port(const OutputReference& reference)
 QString source_text(const SourceTrace& source)
 {
     const auto origin = std::visit(Overload{
-        [](ConstantTrace value) { return value.defaulted ? QStringLiteral("Constant (Default)") : QStringLiteral("Constant"); },
+        [](ConstantTrace value) { return value.defaulted ? QStringLiteral("常量（默认值）") : QStringLiteral("常量"); },
         [](const ResultTrace& trace) {
             const auto& ref = trace.reference;
-            return QStringLiteral("Result %1 · Node %2 · Scope %3 · Invocation %4 · Attempt %5\n    %6")
+            return QStringLiteral("结果 %1 · 节点 %2 · 作用域 %3 · 调用 %4 · 尝试 %5\n    %6")
                 .arg(referenced_port(ref), id_text(ref.node), id_text(trace.scope),
                     id_text(trace.invocation), id_text(trace.attempt), run_identity_text(trace.run));
         },
         [](const PublicInputTrace& trace) {
-            return QStringLiteral("Public input %1%2 (%3) · Scope %4 · Group %5\n    %6")
+            return QStringLiteral("公开输入 %1%2 (%3) · 作用域 %4 · 工具组 %5\n    %6")
                 .arg(id_text(trace.reference.input), selector_text(trace.reference.selector),
                     input_origin_text(trace.origin), id_text(trace.scope), id_text(trace.reference.group), run_identity_text(trace.run));
         },
         [](const IndependentInputTrace& trace) {
-            return QStringLiteral("Independent input %1 (%2)\n    %3")
+            return QStringLiteral("独立输入 %1 (%2)\n    %3")
                 .arg(id_text(trace.input), input_origin_text(trace.origin), run_identity_text(trace.run));
         },
         [](const GlobalReadTrace& trace) {
             const auto update = std::visit(Overload{
                 [](const SessionInvocationKey& call) {
-                    return QStringLiteral("Session %1 · Run %2 · %3")
+                    return QStringLiteral("会话 %1 · 流程第 %2 轮 · %3")
                         .arg(id_text(call.session), id_text(call.key.workflow_run), invocation_text(call.key));
                 },
                 [](const ExternalUpdateOrigin& external) {
-                    return QStringLiteral("Session %1 · External source %2").arg(id_text(external.session), id_text(external.source));
+                    return QStringLiteral("会话 %1 · 外部来源 %2").arg(id_text(external.session), id_text(external.source));
                 }
             }, trace.update_origin);
-            return QStringLiteral("Global %1%2 · Revision %3\n    %4")
+            return QStringLiteral("全局变量 %1%2 · 修订 %3\n    %4")
                 .arg(id_text(trace.variable), selector_text(trace.selector)).arg(trace.revision).arg(update);
         },
         [](const ResourceReference& ref) { return resource_text(ref); }
     }, source.origin);
     const auto accepted = source.accepted_absence
-        ? QStringLiteral(" · Accepted absence %1").arg(enum_text(*source.accepted_absence,
-            std::array{"Not selected", "Disabled", "Tool omitted output", "Condition unmet"})) : QString{};
-    const auto role = source.selector_step ? QStringLiteral(" · Index at selector step %1 = %2").arg(*source.selector_step + 1)
-        .arg(source.index_value ? QString::number(*source.index_value) : QStringLiteral("Unavailable")) : QString{};
+        ? QStringLiteral(" · 允许缺失 · %1").arg(enum_text(*source.accepted_absence,
+            std::array{"未选中", "已禁用", "模块未提供输出", "未满足条件"})) : QString{};
+    const auto role = source.selector_step ? QStringLiteral(" · 选择器第 %1 步索引 = %2").arg(*source.selector_step + 1)
+        .arg(source.index_value ? QString::number(*source.index_value) : QStringLiteral("不可用")) : QString{};
     return QStringLiteral("  [%1]%2 %3%4").arg(source.source_index).arg(role, origin, accepted);
 }
 
@@ -162,7 +161,7 @@ QString diagnostic_text(const Diagnostic& item)
                     ? QStringLiteral("mapped") : QStringLiteral("unmapped")));
     }
     if (const auto& operation = item.operation_key) {
-        location.append(QStringLiteral("operation · Session %1 · Run %2 · %3")
+        location.append(QStringLiteral("操作 · 会话 %1 · 流程第 %2 轮 · %3")
             .arg(id_text(operation->session), id_text(operation->key.workflow_run), invocation_text(operation->key)));
     }
     const auto where = location.isEmpty() ? QString{} : QStringLiteral("\n  %1").arg(location.join(QStringLiteral(" · ")));
@@ -170,12 +169,76 @@ QString diagnostic_text(const Diagnostic& item)
         .arg(enum_text(item.severity, std::array{"Info", "Warning", "Error"}), text(error_code_name(item.code)), text(item.message), where);
 }
 
+QString number(double value) { return QString::number(value, 'g', 17); }
+
+QString xy(double x, double y)
+{
+    return QStringLiteral("(%1, %2)").arg(number(x), number(y));
+}
+
+QString circle_text(double x, double y, double radius)
+{
+    return QStringLiteral("圆心 %1 · 半径 %2").arg(xy(x, y), number(radius));
+}
+
+QString mask_rule(const MaskValueRule& rule)
+{
+    return rule.mode == MaskValueMode::NonZero ? QStringLiteral("非零有效")
+        : QStringLiteral("有效值 ≥ %1").arg(number(rule.threshold));
+}
+
+QString shape_text(const RegionShape& shape)
+{
+    return std::visit(Overload{
+        [](FullImageRegion) { return QStringLiteral("全图"); },
+        [](EmptyRegionShape) { return QStringLiteral("空区域"); },
+        [](const AxisAlignedRect& rect) {
+            return QStringLiteral("矩形 %1 · %2 × %3").arg(xy(rect.x, rect.y), number(rect.width), number(rect.height));
+        },
+        [](const RotatedRect& rect) {
+            return QStringLiteral("旋转矩形 中心 %1 · %2 × %3 · %4 rad")
+                .arg(xy(rect.center_x, rect.center_y), number(rect.width), number(rect.height), number(rect.angle_radians));
+        },
+        [](const CircleRegion& circle) { return circle_text(circle.center_x, circle.center_y, circle.radius); },
+        [](const RingRegion& ring) {
+            return QStringLiteral("圆环 %1 · 内半径 %2 · 外半径 %3")
+                .arg(xy(ring.center_x, ring.center_y), number(ring.inner_radius), number(ring.outer_radius));
+        },
+        [](const SectorRingRegion& ring) {
+            return QStringLiteral("圆弧 %1 · 内半径 %2 · 外半径 %3 · 起角 %4 rad · 扫角 %5 rad")
+                .arg(xy(ring.center_x, ring.center_y), number(ring.inner_radius), number(ring.outer_radius),
+                    number(ring.start_radians), number(ring.sweep_radians));
+        },
+        [](const PolygonRegion& polygon) { return QStringLiteral("多边形 %1 个顶点").arg(polygon.vertices.size()); },
+        [](const MaskConfig& mask) {
+            return QStringLiteral("掩膜 %1 × %2 · %3").arg(mask.width).arg(mask.height).arg(mask_rule(mask.valid_pixels));
+        }
+    }, shape);
+}
+
+QString region_text(const RegionDefinition& region)
+{
+    const auto* primitive = std::get_if<RegionPrimitive>(&region.source);
+    auto summary = primitive ? shape_text(primitive->geometry)
+        : QStringLiteral("继承 %1").arg(id_text(std::get<InheritedRegion>(region.source).output));
+    // Shape coordinates precede any correction into the result frame.
+    summary += std::visit([](const auto& source) {
+        auto frame = coordinate_text(source.coordinate_frame, source.unit);
+        if (source.transform) {
+            frame += QStringLiteral(" → ") + coordinate_text(source.transform->to, source.transform->to_unit);
+        }
+        return QStringLiteral(" · ") + frame;
+    }, region.source);
+    if (!region.exclusions.empty()) { summary += QStringLiteral(" · 屏蔽区 %1").arg(region.exclusions.size()); }
+    return QStringLiteral("ROI %1 · %2").arg(summary, id_text(region.id));
+}
+
 template<ValueDomain Domain>
 QString value_text(const BasicValue<Domain>& value, bool preview_list = true)
 {
     if (const auto* content = value.as_bool()) { return *content ? QStringLiteral("true") : QStringLiteral("false"); }
     if (const auto* content = value.as_int64()) { return QString::number(*content); }
-    if (const auto* content = value.as_float64()) { return QString::number(*content, 'g', 17); }
+    if (const auto* content = value.as_float64()) { return number(*content); }
     if (const auto* content = value.as_string()) {
         constexpr std::size_t limit = 256;
         auto preview = text(std::string_view(*content).substr(0, limit));
@@ -197,16 +260,35 @@ QString value_text(const BasicValue<Domain>& value, bool preview_list = true)
             return summary;
         }
         if (const auto* content = value.as_raster_mask()) {
-            return QStringLiteral("Raster mask %1 × %2 · %3").arg(content->pixels.width()).arg(content->pixels.height())
-                .arg(id_text(content->pixels.coordinate_frame()));
+            auto summary = QStringLiteral("Raster mask %1 × %2 · %3 · %4")
+                .arg(content->pixels.width()).arg(content->pixels.height())
+                .arg(coordinate_text(content->pixels.coordinate_frame(), MeasurementUnit::Pixel), mask_rule(content->valid_pixels));
+            const auto& mapping = content->mapping;
+            if (mapping.transform) {
+                summary += QStringLiteral(" → %1 × %2 · %3").arg(mapping.target_width).arg(mapping.target_height)
+                    .arg(coordinate_text(mapping.target_frame, MeasurementUnit::Pixel));
+            }
+            return summary;
         }
     }
-    if (const auto* content = value.as_region2d()) { return QStringLiteral("ROI %1").arg(id_text(content->id)); }
+    if (const auto* content = value.as_region2d()) { return region_text(*content); }
     if (const auto* content = value.as_resource_reference()) { return resource_text(*content); }
     if (const auto* content = value.as_point2d()) {
-        return QStringLiteral("Point (%1, %2) · %3")
-            .arg(QString::number(content->x, 'g', 17), QString::number(content->y, 'g', 17),
-                coordinate_text(content->coordinate_frame, content->unit));
+        return QStringLiteral("Point %1 · %2").arg(xy(content->x, content->y), coordinate_text(content->coordinate_frame, content->unit));
+    }
+    if (const auto* line = value.as_line2d()) {
+        return QStringLiteral("Line %1 → %2 · %3").arg(xy(line->start.x, line->start.y), xy(line->end.x, line->end.y),
+            coordinate_text(line->start.coordinate_frame, line->start.unit));
+    }
+    if (const auto* circle = value.as_circle2d()) {
+        const auto& center = circle->center;
+        return QStringLiteral("Circle %1 · %2").arg(circle_text(center.x, center.y, circle->radius),
+            coordinate_text(center.coordinate_frame, center.unit));
+    }
+    if (const auto* pose = value.as_pose2d()) {
+        const auto& position = pose->position;
+        return QStringLiteral("Pose %1 · %2 rad · %3").arg(xy(position.x, position.y), number(pose->angle_radians),
+            coordinate_text(position.coordinate_frame, position.unit));
     }
     if (const auto* transform = value.as_transform2d()) {
         return QStringLiteral("%1 · %2 → %3").arg(enum_text(transform->model,
@@ -249,7 +331,7 @@ QString output_text(const OutputSlot& output, const QString& label = {})
 bool is_image(const OutputSlot& output)
 {
     const auto* data = std::get_if<DataValue>(&output.content);
-    return data && (data->as_image() || data->as_raster_mask());
+    return data && preview_pixels(*data);
 }
 
 QLabel* panel_label(QWidget* parent, const char* name)
@@ -313,7 +395,7 @@ QString node_execution_text(const workflow::RunNodeProgress& call)
 }
 
 QString integer_branch_result_text(const workflow::NodeResult& result, const workflow::Workflow& flow,
-    const workflow::Node& branch)
+    const workflow::Node& branch, bool include_ids)
 {
     if (result.data().status != workflow::ExecutionStatus::Succeeded) { return {}; }
     const auto* flag = result.output(source_key<core::OutputId>("transfer_flag"));
@@ -338,7 +420,7 @@ QString integer_branch_result_text(const workflow::NodeResult& result, const wor
     for (const auto& link : flow.control_links) {
         if (link.source != branch.id || !link.output || !outlets.contains(*link.output) || !displayed.insert(link.target).second) { continue; }
         if (const auto* target = workflow::find_node(flow, link.target)) {
-            targets.append(QObject::tr("%1（%2）").arg(text(target->name), id_text(target->id)));
+            targets.append(include_ids ? QObject::tr("%1（%2）").arg(text(target->name), id_text(target->id)) : text(target->name));
         }
     }
     return summary + QObject::tr(" · 目标模块 %1").arg(targets.isEmpty() ? QObject::tr("未连接") : targets.join(QStringLiteral("、")));
@@ -347,6 +429,38 @@ QString integer_branch_result_text(const workflow::NodeResult& result, const wor
 QString shared_value_text(const core::DataValue& value) { return shared_summary(value); }
 QString shared_value_text(const core::ConfigValue& value) { return shared_summary(value); }
 QString run_diagnostic_text(const core::Diagnostic& diagnostic) { return diagnostic_text(diagnostic); }
+
+QString run_diagnostic_hint(const core::Diagnostic& item, const workflow::Solution* snapshot)
+{
+    using core::ErrorCode;
+    QString resource;
+    if (snapshot && item.location.resource) {
+        const auto found = std::ranges::find(snapshot->resources, *item.location.resource, &core::ResourceDefinition::id);
+        if (found != snapshot->resources.end()) {
+            resource = text(found->name);
+            if (const auto* file = std::get_if<core::ExternalFileResource>(&found->location)) {
+                resource = QFileInfo(text(file->path.path)).fileName();
+            } else if (const auto* managed = std::get_if<core::ManagedResource>(&found->location)) {
+                resource = QFileInfo(text(managed->path.path)).fileName();
+            }
+        }
+    }
+    switch (item.code) {
+    case ErrorCode::ResourceNotFound:
+        return resource.isEmpty() ? QObject::tr("找不到资源，请检查模块绑定和资源路径")
+            : QObject::tr("找不到“%1”，请检查模块绑定和资源路径").arg(resource);
+    case ErrorCode::InvalidImage:
+        return resource.isEmpty() ? QObject::tr("图像无效，请检查图像源、文件内容和格式")
+            : QObject::tr("图像“%1”无效，请检查文件内容和格式").arg(resource);
+    case ErrorCode::UnsupportedPixelFormat: return QObject::tr("不支持该像素格式，请检查图像深度和通道数");
+    case ErrorCode::InvalidPath: return QObject::tr("路径无效，请检查文件位置和资源根目录");
+    case ErrorCode::InputUnavailable: return QObject::tr("输入不可用，请检查绑定和本轮上游输出");
+    case ErrorCode::SourceTimedOut: return QObject::tr("来源超时，请检查上游运行状态和超时设置");
+    case ErrorCode::SourceFailed: return QObject::tr("来源执行失败，请先定位本轮失败的上游模块");
+    case ErrorCode::EmptyRegion: return QObject::tr("有效区域为空，请检查检测区和屏蔽区");
+    default: return {};
+    }
+}
 QString run_source_text(const workflow::SourceTrace& source) { return source_text(source); }
 QString run_source_label(const workflow::SourceTrace& source, const workflow::Workflow* flow)
 {
@@ -390,7 +504,7 @@ RunPanel::RunPanel(QWidget* parent)
     history_->setObjectName(QStringLiteral("runHistory"));
     history_->setMinimumContentsLength(16);
     history_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
-    auto* history_label = new QLabel(QStringLiteral("Run"), this);
+    auto* history_label = new QLabel(tr("流程轮次"), this);
     history_label->setBuddy(history_);
     history_row->addWidget(history_label);
     history_row->addWidget(history_, 1);
@@ -410,22 +524,49 @@ RunPanel::RunPanel(QWidget* parent)
     identity_ = panel_label(this, "runIdentity");
     identity_->setTextInteractionFlags(Qt::TextSelectableByMouse);
     identity_->setWordWrap(true);
-    layout->addWidget(identity_);
+    identity_->hide();
 
     auto* status_row = new QHBoxLayout;
     layout->addLayout(status_row);
     status_ = panel_label(this, "runStatus");
     completion_ = panel_label(this, "runCompletion");
     cleanup_ = panel_label(this, "runCleanup");
+    judgement_ = panel_label(this, "runJudgement");
     status_row->addWidget(status_);
-    status_row->addWidget(completion_);
     status_row->addWidget(cleanup_, 1);
+    status_row->addWidget(completion_);
+    auto* identity_toggle = new QPushButton(tr("标识详情"), this);
+    identity_toggle->setCheckable(true);
+    connect(identity_toggle, &QPushButton::toggled, identity_, &QWidget::setVisible);
+    status_row->addWidget(identity_toggle);
+    layout->addWidget(identity_);
+    auto* issue_row = new QHBoxLayout;
+    layout->addLayout(issue_row);
+    const QStringList labels{tr("失败"), tr("超时"), tr("模块 NG")};
+    for (std::size_t index = 0; index < issues_.size(); ++index) {
+        auto& group = issues_[index];
+        group.label = labels[static_cast<int>(index)];
+        group.locate = new QPushButton(this);
+        group.locate->setObjectName(QStringLiteral("locateRunIssue%1").arg(index));
+        group.locate->setToolTip(tr("在本轮记录中逐个定位%1的调用").arg(group.label));
+        issue_row->addWidget(group.locate);
+        connect(group.locate, &QPushButton::clicked, this, [this, index] {
+            const auto& rows = issues_[index].rows;
+            if (rows.empty()) { return; }
+            const auto current = std::ranges::find(rows, nodes_->indexOfTopLevelItem(nodes_->currentItem()));
+            const auto row = current != rows.end() && std::next(current) != rows.end() ? *std::next(current) : rows.front();
+            nodes_->setCurrentItem(nodes_->topLevelItem(row));
+            nodes_->scrollToItem(nodes_->currentItem());
+            nodes_->setFocus();
+        });
+    }
+    issue_row->addStretch();
 
     auto* splitter = new QSplitter(this);
     layout->addWidget(splitter, 1);
     nodes_ = new QTreeWidget(splitter);
     nodes_->setObjectName(QStringLiteral("runNodes"));
-    nodes_->setHeaderLabels({QStringLiteral("Node"), QStringLiteral("Status"), QStringLiteral("Iteration")});
+    nodes_->setHeaderLabels({tr("模块"), tr("执行状态"), tr("迭代")});
     nodes_->setRootIsDecorated(false);
     nodes_->setUniformRowHeights(true);
     nodes_->header()->setSectionResizeMode(0, QHeaderView::Stretch);
@@ -436,29 +577,55 @@ RunPanel::RunPanel(QWidget* parent)
     auto* call = new QWidget(splitter);
     auto* call_layout = new QVBoxLayout(call);
     call_layout->setContentsMargins(0, 0, 0, 0);
+    auto* title = new QHBoxLayout;
+    subject_ = panel_label(call, "runCallSubject");
+    subject_->setWordWrap(true);
+    auto heading = subject_->font();
+    heading.setBold(true);
+    subject_->setFont(heading);
+    title->addWidget(subject_, 1);
+    title->addWidget(judgement_);
+    call_layout->addLayout(title);
+    finding_ = panel_label(call, "runCallFinding");
+    finding_->setWordWrap(true);
+    finding_->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    call_layout->addWidget(finding_);
+    review_ = new QPushButton(tr("定位到工作台"), call);
+    review_->setObjectName("reviewRunCall");
+    review_->setToolTip(tr("在工作台锁定本次调用。配置一致时打开模块属性，旧配置仅复核历史结果。"));
+    connect(review_, &QPushButton::clicked, this, &RunPanel::review_call_requested);
     auto* result_row = new QHBoxLayout;
     call_layout->addLayout(result_row);
-    judgement_ = panel_label(call, "runJudgement");
-    result_row->addWidget(judgement_);
     outputs_ = new QComboBox(call);
     outputs_->setObjectName(QStringLiteral("runOutputs"));
     outputs_->setMinimumContentsLength(10);
     outputs_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
-    auto* output_label = new QLabel(QStringLiteral("Output"), call);
+    auto* output_label = new QLabel(tr("输出端口"), call);
     output_label->setBuddy(outputs_);
     result_row->addWidget(output_label);
     result_row->addWidget(outputs_, 1);
-    show_image_ = new QPushButton(QStringLiteral("Show Image"), call);
+    show_image_ = new QPushButton(tr("查看图像"), call);
     show_image_->setObjectName(QStringLiteral("showRunImage"));
     result_row->addWidget(show_image_);
-    show_bytes_ = new QPushButton(QStringLiteral("Show Bytes"), call);
+    show_bytes_ = new QPushButton(tr("查看字节"), call);
     show_bytes_->setObjectName(QStringLiteral("showRunBytes"));
     result_row->addWidget(show_bytes_);
+    result_row->addWidget(review_);
+    details_toggle_ = new QPushButton(tr("展开调用、绑定与原始诊断"), call);
+    details_toggle_->setObjectName("toggleRunDetails");
+    details_toggle_->setCheckable(true);
+    call_layout->addWidget(details_toggle_, 0, Qt::AlignLeft);
     details_ = new QPlainTextEdit(call);
     details_->setObjectName(QStringLiteral("runDetails"));
     details_->setReadOnly(true);
     details_->setMinimumHeight(90);
     call_layout->addWidget(details_, 1);
+    details_->hide();
+    call_layout->addStretch();
+    connect(details_toggle_, &QPushButton::toggled, this, [this](bool open) {
+        details_->setVisible(open);
+        details_toggle_->setText(open ? tr("收起调用、绑定与原始诊断") : tr("展开调用、绑定与原始诊断"));
+    });
     splitter->setStretchFactor(1, 2);
 
     connect(history_, &QComboBox::currentIndexChanged, this, &RunPanel::select_history);
@@ -477,7 +644,7 @@ RunPanel::RunPanel(QWidget* parent)
 void RunPanel::update_runs(std::span<const RunHandle> runs, std::uint64_t dropped)
 {
     try {
-        set_text(*notifications_, QStringLiteral("Dropped notifications: %1").arg(dropped));
+        set_text(*notifications_, tr("未送达通知 %1").arg(dropped));
         if (history_dirty_ || !std::ranges::equal(runs_, runs, {}, &RunHandle::identity, &RunHandle::identity)) {
             runs_.assign(runs.begin(), runs.end());
             rebuild_history();
@@ -495,6 +662,21 @@ void RunPanel::suspend()
     displayed_result_.reset();
     displayed_run_.reset();
     history_dirty_ = true;
+}
+
+void RunPanel::inspect_call(const RunHandle& run, const std::optional<InvocationKey>& invocation)
+{
+    try {
+        pinned_run_ = run;
+        rebuild_history();
+        refresh_run();
+        if (progress_ && invocation) {
+            const auto& calls = progress_->nodes;
+            const auto found = std::ranges::find(calls, invocation, &RunNodeProgress::invocation);
+            if (found != calls.end()) { nodes_->setCurrentItem(nodes_->topLevelItem(int(found - calls.begin()))); }
+        }
+        emit selected_run_changed();
+    } catch (...) { show_refresh_failure(); }
 }
 
 void RunPanel::clear()
@@ -555,25 +737,26 @@ void RunPanel::rebuild_history()
 {
     const QSignalBlocker blocker(history_);
     history_->clear();
-    history_->addItem(QStringLiteral("Latest run"));
+    history_->addItem(tr("跟随最新"));
     int selection = 0;
     const auto add_run = [&](const RunHandle& run, bool retired) {
         const auto* workflow = find_workflow(run.request().snapshot().solution(), run.identity().workflow);
         const auto name = workflow ? text(workflow->name) : id_text(run.identity().workflow);
-        QString kind;
+        QString kind = tr("流程运行");
         if (const auto* target = std::get_if<NodeTarget>(&run.request().target())) {
             const auto* node = workflow ? find_node(*workflow, target->node) : nullptr;
             if (node && std::holds_alternative<GroupConfiguration>(node->configuration)) {
-                kind = run.request().debug_state() == DebugStatePolicy::Active ? QStringLiteral(" · Group run") : QStringLiteral(" · Group debug");
-            } else { kind = QStringLiteral(" · Node debug"); }
+                kind = run.request().debug_state() == DebugStatePolicy::Active ? tr("工具组执行") : tr("工具组隔离调试");
+            } else { kind = run.request().debug_state() == DebugStatePolicy::Active ? tr("模块执行") : tr("隔离调试"); }
         }
-        const auto suffix = retired ? QStringLiteral(" (outside history)") : QString{};
+        const auto suffix = retired ? tr("（已移出历史）") : QString{};
         const int row = history_->count();
-        history_->addItem(QStringLiteral("Run %1 · %2%3%4").arg(id_text(run.identity().run), name, kind, suffix));
+        history_->addItem(tr("第 %1 轮 · %2 · %3%4").arg(id_text(run.identity().run), name, kind, suffix));
         history_->setItemData(row, run_identity_text(run.identity()), Qt::ToolTipRole);
         if (pinned_run_ && pinned_run_->identity() == run.identity()) { selection = row; }
     };
     for (auto it = runs_.rbegin(); it != runs_.rend(); ++it) { add_run(*it, false); }
+    if (!runs_.empty()) { history_->setItemText(0, tr("跟随最新 · %1").arg(history_->itemText(1))); }
     if (pinned_run_ && selection == 0) { add_run(*pinned_run_, true); }
     history_->setCurrentIndex(selection);
     history_->setEnabled(!runs_.empty() || pinned_run_.has_value());
@@ -602,7 +785,7 @@ void RunPanel::refresh_run()
         status_->clear();
         completion_->clear();
         cleanup_->clear();
-        show_details(QStringLiteral("No accepted run."));
+        show_details(tr("尚无已受理的运行。"));
         return;
     }
 
@@ -612,13 +795,13 @@ void RunPanel::refresh_run()
     const auto& solution = run->request().snapshot().solution();
     const auto* flow = find_workflow(solution, run->identity().workflow);
     const auto name = flow ? text(flow->name) : id_text(run->identity().workflow);
-    set_text(*identity_, QStringLiteral("%1 · %2 · Revision %3").arg(name, run_identity_text(run->identity())).arg(solution.revision));
+    set_text(*identity_, tr("%1 · %2 · 修订 %3").arg(name, run_identity_text(run->identity())).arg(solution.revision));
     if (!same_run) { reset_display(); }
 
     auto inspected = run->inspect();
     if (const auto* error = std::get_if<Diagnostic>(&inspected)) {
         reset_display();
-        set_text(*status_, QStringLiteral("Status unavailable"));
+        set_text(*status_, tr("执行状态不可用"));
         completion_->clear();
         cleanup_->clear();
         show_details(diagnostic_text(*error));
@@ -627,15 +810,15 @@ void RunPanel::refresh_run()
     auto progress = std::get<RunProgress>(std::move(inspected));
     displayed_run_ = run->identity();
     const bool queued = run->admission() == RunAdmission::Queued && progress.status == ExecutionStatus::Pending;
-    set_text(*status_, QStringLiteral("Status: %1").arg(queued ? QStringLiteral("Queued") : status_text(progress.status)));
+    set_text(*status_, tr("执行状态　%1").arg(queued ? tr("排队中") : execution_status_text(progress.status)));
     const bool pending = progress.status == ExecutionStatus::Pending || progress.status == ExecutionStatus::Running;
-    set_text(*completion_, pending ? QStringLiteral("Logical completion: Pending") : QStringLiteral("Logical completion: Complete"));
-    set_text(*cleanup_, progress.quiescent ? QStringLiteral("Cleanup: Quiescent") : QStringLiteral("Cleanup: Pending"));
+    set_text(*completion_, pending ? tr("尚未结束") : tr("逻辑已结束"));
+    set_text(*cleanup_, progress.quiescent ? tr("清理状态　已完成") : pending ? tr("清理状态　待开始") : tr("清理状态　进行中"));
 
     {
         const QSignalBlocker blocker(nodes_);
         nodes_->setColumnHidden(2, progress.iterations.empty() && progress.groups.empty());
-        nodes_->headerItem()->setText(2, progress.groups.empty() ? QStringLiteral("Iteration") : QStringLiteral("Scope"));
+        nodes_->headerItem()->setText(2, progress.groups.empty() ? tr("迭代") : tr("作用域"));
         std::map<ExecutionScopeId, std::pair<ExecutionScopeId, QString>> scopes;
         for (const auto& iteration : progress.iterations) {
             scopes.emplace(iteration.scope, std::pair{iteration.loop.scope, QString::number(iteration.index)});
@@ -652,12 +835,13 @@ void RunPanel::refresh_run()
                 path.prepend(ancestor->second.second);
                 ancestor = scopes.find(ancestor->second.first);
             }
-            labels.emplace(scope, QStringLiteral("%1 · Scope %2").arg(path.join(QStringLiteral(" / ")), id_text(scope)));
+            labels.emplace(scope, tr("%1 · 作用域 %2").arg(path.join(QStringLiteral(" / ")), id_text(scope)));
         }
         const auto count = static_cast<int>(progress.nodes.size());
         while (nodes_->topLevelItemCount() > count) { delete nodes_->takeTopLevelItem(nodes_->topLevelItemCount() - 1); }
         const int previous_count = nodes_->topLevelItemCount();
         int selected_row = 0;
+        for (auto& group : issues_) { group.rows.clear(); }
         for (int row = 0; row < count; ++row) {
             const auto index = static_cast<std::size_t>(row);
             const auto& node = progress.nodes[index];
@@ -667,7 +851,17 @@ void RunPanel::refresh_run()
                 item->setText(0, definition ? text(definition->name) : id_text(node.node));
                 item->setToolTip(0, id_text(node.node));
             }
-            const auto state = status_text(node.status);
+            auto state = node_execution_text(node);
+            if (node.status == ExecutionStatus::Failed) { issues_[0].rows.push_back(row); }
+            else if (node.status == ExecutionStatus::TimedOut) { issues_[1].rows.push_back(row); }
+            else if (node.status == ExecutionStatus::Succeeded && node.invocation) {
+                const auto lookup = run->lookup(*node.invocation);
+                const auto* value = std::get_if<std::optional<NodeResult>>(&lookup);
+                if (value && *value && (*value)->data().judgement == Judgement::NG) {
+                    issues_[2].rows.push_back(row);
+                    state += tr(" · NG");
+                }
+            }
             if (state != item->text(1)) { item->setText(1, state); }
             const auto scope = node.scope ? labels.find(*node.scope) : labels.end();
             const auto label = scope == labels.end() ? QString{} : scope->second;
@@ -676,6 +870,10 @@ void RunPanel::refresh_run()
                 && (!old_node->invocation || old_node->invocation == node.invocation)) {
                 selected_row = row;
             }
+        }
+        for (auto& group : issues_) {
+            group.locate->setVisible(!group.rows.empty());
+            group.locate->setText(tr("定位%1 (%2)").arg(group.label).arg(group.rows.size()));
         }
         auto* selection = count ? nodes_->topLevelItem(selected_row) : nullptr;
         if (selection != nodes_->currentItem()) { nodes_->setCurrentItem(selection); }
@@ -695,22 +893,22 @@ void RunPanel::refresh_call()
         const auto& request = run->request();
         const auto kind = request.trigger().kind;
         if (kind != TriggerKind::Manual && kind != TriggerKind::Debug) {
-            lines.append(QStringLiteral("%1 trigger · %2 · %3").arg(QString::fromUtf8(trigger_kind_name(kind)), id_text(request.trigger().source),
-                run->admission() == RunAdmission::Queued ? QStringLiteral("Queued at admission") : QStringLiteral("Immediate admission")));
+            lines.append(QStringLiteral("触发方式 %1 · 来源 %2 · %3").arg(QString::fromUtf8(trigger_kind_name(kind)), id_text(request.trigger().source),
+                run->admission() == RunAdmission::Queued ? QStringLiteral("受理时排队") : QStringLiteral("立即受理")));
             if (const auto& id = request.correlation()) {
-                lines.append(QStringLiteral("Correlation · %1 / %2").arg(id_text(id->domain()), text(id->key())));
+                lines.append(QStringLiteral("关联标识 · %1 / %2").arg(id_text(id->domain()), text(id->key())));
             }
             if (const auto& event = request.trigger().communication_event) {
                 lines.append(tr("通信事件 · %1").arg(QString::fromStdString(event->to_string())));
             }
         }
         if (const auto* target = std::get_if<NodeTarget>(&request.target())) {
-            const auto policy = request.debug_state() == DebugStatePolicy::Active ? QStringLiteral("Active") : QStringLiteral("Isolated");
-            lines.append(QStringLiteral("%1 %2 · State policy %3").arg(request.debug_state() == DebugStatePolicy::Active
-                ? QStringLiteral("Run target") : QStringLiteral("Debug target"), id_text(target->node), policy));
+            const auto policy = request.debug_state() == DebugStatePolicy::Active ? QStringLiteral("使用运行状态") : QStringLiteral("隔离状态");
+            lines.append(QStringLiteral("%1 %2 · %3").arg(request.debug_state() == DebugStatePolicy::Active
+                ? QStringLiteral("执行目标") : QStringLiteral("调试目标"), id_text(target->node), policy));
         }
         if (!request.inputs().empty()) {
-            lines.append(QStringLiteral("Run inputs"));
+            lines.append(QStringLiteral("运行输入"));
             for (const auto& input : request.inputs()) {
                 lines.append(QStringLiteral("%1 (%2) = %3").arg(id_text(input.id), input_origin_text(input.origin), value_text(input.value)));
             }
@@ -765,61 +963,103 @@ void RunPanel::refresh_call()
             if (node->scope) {
                 const auto owner = std::ranges::find(progress_->groups, *node->scope, &RunGroupCall::scope);
                 if (owner != progress_->groups.end()) {
-                    lines.append(QStringLiteral("Group call · %1").arg(invocation_text(owner->group)));
+                    lines.append(QStringLiteral("工具组调用 · %1").arg(invocation_text(owner->group)));
                 }
                 const auto iteration = std::ranges::find(progress_->iterations, *node->scope, &RunLoopIteration::scope);
                 if (iteration != progress_->iterations.end()) {
-                    lines.append(QStringLiteral("Loop index %1 · %2").arg(iteration->index).arg(invocation_text(iteration->loop)));
+                    lines.append(QStringLiteral("循环索引 %1 · %2").arg(iteration->index).arg(invocation_text(iteration->loop)));
                     for (const auto& exported : iteration->exports) {
                         if (exported.producer.invocation == node->invocation) {
-                            lines.append(QStringLiteral("Loop output %1 · Attempt %2")
+                            lines.append(QStringLiteral("循环输出 %1 · 尝试 %2")
                                 .arg(id_text(exported.output), id_text(exported.producer.attempt)));
                         }
                     }
                 }
             }
             if (node->skip_reason) {
-                lines.append(QStringLiteral("Skip reason: %1").arg(enum_text(*node->skip_reason,
-                    std::array{"Disabled", "Upstream closed", "Fail fast", "Run cancelled", "Run timed out", "Not selected"})));
+                lines.append(QStringLiteral("跳过原因 · %1").arg(enum_text(*node->skip_reason,
+                    std::array{"已禁用", "上游已关闭", "失败后停止", "运行已取消", "运行超时", "未选中"})));
             }
-            if (node->error_handled) { lines.append(QStringLiteral("Handled through error outlet")); }
+            if (node->error_handled) { lines.append(QStringLiteral("已通过异常出口处理")); }
             for (const auto& attempt : node->attempts) {
-                lines.append(QStringLiteral("Attempt %1 · %2").arg(id_text(attempt.attempt), status_text(attempt.status)));
+                lines.append(QStringLiteral("尝试 %1 · %2").arg(id_text(attempt.attempt), execution_status_text(attempt.status)));
                 for (const auto& item : attempt.diagnostics) { lines.append(diagnostic_text(item)); }
             }
-            if (!node->bindings.empty()) { lines.append(QStringLiteral("Binding sources")); }
+            if (!node->bindings.empty()) { lines.append(QStringLiteral("绑定来源")); }
             for (const auto& binding : node->bindings) {
                 lines.append(std::visit([](const auto& target) { return id_text(target); }, binding.target));
                 for (const auto& source : binding.sources) { lines.append(source_text(source)); }
                 for (const auto& region : binding.regions) {
                     const auto& identity = region.identity;
-                    lines.append(QStringLiteral("  ROI %1 from %2 · %3 · Attempt %4\n    %5")
+                    lines.append(QStringLiteral("  ROI %1 来自 %2 · %3 · 尝试 %4\n    %5")
                         .arg(id_text(region.value.id), id_text(region.reference.output), invocation_text(identity.invocation),
                             id_text(identity.attempt), run_identity_text(identity.run)));
                 }
             }
-            if (!node->resources.empty()) { lines.append(QStringLiteral("Acquired resources")); }
+            if (!node->resources.empty()) { lines.append(QStringLiteral("已获取的资源")); }
             for (const auto& resource : node->resources) {
                 lines.append(QStringLiteral("%1 · %2").arg(id_text(resource.slot), resource_text(resource.reference)));
             }
         }
-        const auto reported = displayed_result_ ? enum_text(displayed_result_->data().judgement, std::array{"Not evaluated", "OK", "NG"})
+        const auto reported = displayed_result_ && displayed_result_->data().status == ExecutionStatus::Succeeded
+            ? displayed_result_->data().judgement == Judgement::NG ? QStringLiteral("NG")
+                : displayed_result_->data().judgement == Judgement::OK ? QStringLiteral("OK") : tr("未判定")
             : QStringLiteral("—");
-        set_text(*judgement_, QStringLiteral("Judgement: %1").arg(reported));
+        set_text(*judgement_, tr("模块判定　%1").arg(reported));
+        const auto* selected = node && flow ? find_node(*flow, node->node) : nullptr;
+        auto subject = selected ? text(selected->name) : tr("未选择模块");
+        if (node && node->invocation) {
+            subject += tr(" · 调用 %1").arg(node->invocation->invocation.value());
+        }
+        set_text(*subject_, subject);
+        review_->setEnabled(selected && node->invocation.has_value() && ready);
+        QString finding = node ? node_execution_text(*node) : tr("请选择左侧模块查看本轮调用");
+        if (node && node->status == ExecutionStatus::TimedOut) {
+            finding = tr("模块执行超时，请检查输入是否就绪以及超时设置。");
+        } else if (node && node->status == ExecutionStatus::Failed) {
+            const Diagnostic* cause = nullptr;
+            const auto first_error = [](const auto& diagnostics) -> const Diagnostic* {
+                const auto it = std::ranges::find(diagnostics, Severity::Error, &Diagnostic::severity);
+                return it == diagnostics.end() ? nullptr : &*it;
+            };
+            if (displayed_result_) { cause = first_error(displayed_result_->data().diagnostics); }
+            if (!cause && !node->attempts.empty()) { cause = first_error(node->attempts.back().diagnostics); }
+            if (!cause) {
+                const auto it = std::ranges::find_if(progress_->diagnostics, [&](const auto& item) {
+                    return item.severity == Severity::Error && item.location.node == node->node
+                        && (!item.location.invocation || item.location.invocation == node->invocation);
+                });
+                if (it != progress_->diagnostics.end()) { cause = &*it; }
+            }
+            const auto hint = cause ? run_diagnostic_hint(*cause, &request.snapshot().solution()) : QString{};
+            finding = !hint.isEmpty() ? hint : cause ? text(cause->message) : tr("模块执行失败，请展开原始诊断查看原因。");
+        } else if (selected && displayed_result_ && node->status == ExecutionStatus::Succeeded) {
+            const auto count = runtime::count_detail(*selected, *node, *displayed_result_);
+            if (!count.isEmpty()) { finding = count; }
+            if (displayed_result_->data().judgement == Judgement::NG) {
+                finding += is_blob_analysis(selected) ? tr("\n请核对筛选条件和判定范围。") : tr("\n请核对本次输出和模块判定规则。");
+            } else if (count.isEmpty()) {
+                const auto produced = std::ranges::count_if(displayed_result_->data().outputs, [](const auto& output) {
+                    return std::holds_alternative<DataValue>(output.content);
+                });
+                finding = tr("执行成功 · 有效输出 %1 项").arg(produced);
+            }
+        }
+        set_text(*finding_, finding);
         if (displayed_result_) {
             const auto& result = displayed_result_->data();
-            if (!node || node->attempts.empty()) { lines.append(QStringLiteral("Attempt %1").arg(id_text(result.identity.attempt))); }
-            if (result.elapsed) { lines.append(QStringLiteral("Elapsed: %1 ns").arg(result.elapsed->count())); }
+            if (!node || node->attempts.empty()) { lines.append(QStringLiteral("尝试 %1").arg(id_text(result.identity.attempt))); }
+            if (result.elapsed) { lines.append(QStringLiteral("耗时 %1 ns").arg(result.elapsed->count())); }
             for (const auto& timing : result.timings) {
                 const auto unit = enum_text(timing.unit, std::array{"unknown", "ns", "µs", "ms", "s"});
                 if (timing.scope == TimingScope::ToolAlgorithm && timing.value && timing.unit != TimingUnit::Unknown) {
                     lines.append(QStringLiteral("算法耗时 %1 %2").arg(QString::number(*timing.value, 'g', 15), unit));
                 }
                 if (timing.source != TimingSource::AdapterReported || timing.scope != TimingScope::ToolModule) { continue; }
-                lines.append(QStringLiteral("Adapter duration: %1 · unit %2").arg(
+                lines.append(QStringLiteral("适配器耗时 %1 %2").arg(
                     timing.value ? QString::number(*timing.value, 'g', 15) : QStringLiteral("unknown"), unit));
             }
-            if (!result.outputs.empty()) { lines.append(QStringLiteral("Outputs")); }
+            if (!result.outputs.empty()) { lines.append(QStringLiteral("输出")); }
             const auto* definition = flow ? find_node(*flow, result.identity.invocation.node) : nullptr;
             if (is_formatting(definition)) {
                 lines.append(node && result.status == ExecutionStatus::Succeeded
@@ -850,19 +1090,19 @@ void RunPanel::refresh_call()
             if (!result.selected_control_outputs.empty()) {
                 QStringList outlets;
                 for (const auto& port : result.selected_control_outputs) { outlets.append(id_text(port)); }
-                lines.append(QStringLiteral("Selected control outlets: %1").arg(outlets.join(QStringLiteral(", "))));
+                lines.append(QStringLiteral("选中的控制出口 · %1").arg(outlets.join(QStringLiteral(", "))));
             }
             const auto group = std::ranges::find(progress_->groups, result.identity.invocation, &RunGroupCall::group);
             if (group != progress_->groups.end()) {
                 for (const auto& exported : group->exports) {
-                    lines.append(QStringLiteral("Group output %1 · %2 · Attempt %3")
+                    lines.append(QStringLiteral("工具组输出 %1 · %2 · 尝试 %3")
                         .arg(id_text(exported.output), invocation_text(exported.producer.invocation), id_text(exported.producer.attempt)));
                 }
             }
-            if (!result.diagnostics.empty()) { lines.append(QStringLiteral("Node diagnostics")); }
+            if (!result.diagnostics.empty()) { lines.append(QStringLiteral("节点诊断")); }
             for (const auto& item : result.diagnostics) { lines.append(diagnostic_text(item)); }
         }
-        if (!progress_->diagnostics.empty()) { lines.append(QStringLiteral("Run diagnostics")); }
+        if (!progress_->diagnostics.empty()) { lines.append(QStringLiteral("运行诊断")); }
         for (const auto& item : progress_->diagnostics) { lines.append(diagnostic_text(item)); }
         show_details(lines.join(QLatin1Char('\n')));
         refresh_output_buttons();
@@ -900,7 +1140,11 @@ void RunPanel::reset_display()
     nodes_->clear();
     outputs_->clear();
     outputs_->setEnabled(false);
-    judgement_->setText(QStringLiteral("Judgement: —"));
+    judgement_->setText(tr("模块判定　—"));
+    subject_->clear();
+    finding_->clear();
+    review_->setEnabled(false);
+    for (auto& group : issues_) { group.rows.clear(); group.locate->hide(); }
     show_image_->setEnabled(false);
     show_image_->show();
     show_bytes_->hide();
@@ -908,6 +1152,7 @@ void RunPanel::reset_display()
 
 void RunPanel::show_details(const QString& value)
 {
+    if (!progress_) { set_text(*finding_, value); }
     if (value == details_text_) { return; }
     const auto scroll = details_->verticalScrollBar()->value();
     details_->setPlainText(value);
@@ -918,10 +1163,10 @@ void RunPanel::show_details(const QString& value)
 void RunPanel::show_refresh_failure()
 {
     reset_display();
-    status_->setText(QStringLiteral("Status unavailable"));
+    status_->setText(tr("执行状态不可用"));
     completion_->clear();
     cleanup_->clear();
-    show_details(QStringLiteral("Could not refresh the selected run."));
+    show_details(tr("无法刷新所选轮次。"));
 }
 
 } // namespace visionpro::ui

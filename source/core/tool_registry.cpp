@@ -67,7 +67,7 @@ bool same_contract(const ToolDescriptor& left, const ToolDescriptor& right)
 {
     const auto same_parameter = [](const ParameterDescriptor& a, const ParameterDescriptor& b) {
         return same_target(a, b) && a.subscribable == b.subscribable && a.structural == b.structural
-            && a.validate_value == b.validate_value;
+            && a.validate_value == b.validate_value && a.role == b.role;
     };
     const auto same_resource = [](const ResourceRequirement& a, const ResourceRequirement& b) {
         return a.slot == b.slot && a.kind == b.kind && a.required == b.required && a.exclusive == b.exclusive;
@@ -82,6 +82,7 @@ bool same_contract(const ToolDescriptor& left, const ToolDescriptor& right)
         && same_state(left.state, right.state) && left.state_parameters == right.state_parameters
         && std::ranges::equal(left.resources, right.resources, same_resource)
         && left.region_capabilities == right.region_capabilities
+        && left.image_geometry == right.image_geometry && left.region_inputs == right.region_inputs
         && std::ranges::is_permutation(left.image_formats, right.image_formats)
         && left.execution == right.execution && left.shared_target == right.shared_target
         && left.shared_target_specs == right.shared_target_specs

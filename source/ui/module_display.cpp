@@ -1,5 +1,6 @@
 #include "module_display.hpp"
 #include "image_source_fields.hpp"
+#include <visionpro/core/geometry_display.hpp>
 
 #include <algorithm>
 
@@ -31,13 +32,46 @@ const Text* result_text(const Node* node)
     return nullptr;
 }
 
-Definition definition(const Node& node)
+const Graphic* output_graphic(const core::SchemaId& item)
+{
+    using core::TypeKind;
+    using core::geometry_display_item;
+    static const Graphic layers[] = {
+        {geometry_display_item(TypeKind::Point2D), "检测点", "resultPoints", centroid.initial},
+        {geometry_display_item(TypeKind::Line2D), "检测线", "resultLines", {true, {{}, {}, 100, 2, "#10D3A6"}}},
+        {geometry_display_item(TypeKind::Circle2D), "检测圆", "resultCircles", {true, {{}, {}, 100, 2, "#FFD155"}}},
+        {geometry_display_item(TypeKind::Region2D), "检测区域", "resultRegions", detection.initial},
+        {geometry_display_item(TypeKind::RasterMask), "区域掩膜", "resultMasks", mask.initial, false}
+    };
+    const auto found = std::ranges::find(layers, item.text(), &Graphic::id);
+    return found == std::end(layers) ? nullptr : found;
+}
+
+bool has_output_graphics(const core::ToolDescriptor& tool)
+{
+    return tool.image_geometry && std::ranges::any_of(tool.outputs, [](const auto& port) {
+        return std::ranges::any_of(port.display_items, output_graphic);
+    });
+}
+
+Definition definition(const Node& node, const core::ToolDescriptor& tool)
 {
     if (const auto* result = result_text(&node)) { return {{}, {result}}; }
     const bool blob = is_blob_analysis(&node);
-    if (!blob && !is_image_threshold(&node)) { return {}; }
-    const bool geometry = source_enum(node, "roi_mode", "Geometry") != "Image";
     Definition display;
+    if (!blob && !is_image_threshold(&node)) {
+        if (!tool.image_geometry) { return display; }
+        for (const auto& port : tool.outputs) {
+            for (const auto& item : port.display_items) {
+                const auto* spec = output_graphic(item);
+                if (spec && std::ranges::find(display.graphics, spec) == display.graphics.end()) {
+                    display.graphics.push_back(spec);
+                }
+            }
+        }
+        return display;
+    }
+    const bool geometry = source_enum(node, "roi_mode", "Geometry") != "Image";
     if (geometry) { display.graphics.push_back(&detection); }
     if (geometry || blob) { display.graphics.push_back(&shields); }
     display.graphics.push_back(&mask);
@@ -53,13 +87,17 @@ core::DisplayItemStyle upstream_style(const NodePlacement* placement, const Node
 {
     const auto& display = config(placement);
     if (item.text() == "blob_boxes") { return layer(display, rotated_box).style; }
-    if (item.text() == "blob_centroids" || item.text() == "centroids" || item.text() == "points") {
+    if (item.text() == "blob_centroids" || item.text() == "centroids") {
         return layer(display, centroid).style;
     }
     if (item.text() == "blob_aabbs" || item.text() == "bounds") { return layer(display, bounds).style; }
     if (item.text() == "blob_contours") { return layer(display, contours).style; }
-    if (item.text() == "masks") { return layer(display, mask).style; }
-    if (item.text() == "regions") { return layer(display, detection).style; }
+    if (is_image_threshold(producer) || is_blob_analysis(producer)) {
+        if (item.text() == "masks") { return layer(display, mask).style; }
+        if (item.text() == "regions") { return layer(display, detection).style; }
+        if (item.text() == "points") { return layer(display, centroid).style; }
+    }
+    if (const auto* spec = output_graphic(item)) { return layer(display, *spec).style; }
     const auto* result = result_text(producer);
     return text(display, result ? *result : region_text).layer.style;
 }

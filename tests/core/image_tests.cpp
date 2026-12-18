@@ -1,3 +1,4 @@
+#include <visionpro/core/geometry.hpp>
 #include <visionpro/core/image.hpp>
 #include <visionpro/core/id_factory.hpp>
 #include <visionpro/core/schema_id_factory.hpp>
@@ -142,6 +143,8 @@ void image_layout()
     const auto trailing = take(ImageHandle::copy(padded_layout,
         bytes({1, 2, 99, 99, 3, 4, 88, 88, 55}), coordinates("padded")));
     check(trailing.copy_pixels() == exact.copy_pixels(), "trailing bytes are not exposed as pixels");
+    check(trailing.same_geometry_as(exact) && !trailing.shares_origin_with(exact),
+        "separate input copies with identical pixels and coordinates have independent origins");
     expect_error(exact.row(2), ErrorCode::ImageBounds, "first row beyond image is rejected");
     expect_error(exact.row(maximum), ErrorCode::ImageBounds, "maximum row index is rejected before offset arithmetic");
 
@@ -204,6 +207,8 @@ void image_ownership()
     const auto nested_clone = take(nested.clone());
     check(nested_clone.row_stride() == 1 && !nested_clone.shares_storage_with(parent),
         "cloned crop has independent tightly packed storage");
+    check(nested_clone.same_geometry_as(nested) && !nested_clone.shares_origin_with(nested),
+        "clone starts a new runtime origin with the same geometry");
     check(nested_clone.coordinate_frame() == nested.coordinate_frame()
         && nested_clone.root_frame() == nested.root_frame()
         && nested_clone.origin_x() == 2 && nested_clone.origin_y() == 1,
@@ -218,6 +223,28 @@ void image_ownership()
     replacement.front() = std::byte{255};
     check(derived.format() == bgr8 && derived.row_stride() == 5 && !derived.shares_storage_with(parent),
         "replacement pixels have an independent layout and allocation");
+    check(derived.shares_origin_with(parent) && derived.same_geometry_as(nested) && derived != nested,
+        "changing channels and stride preserves origin through nested crops and keeps view identity separate");
+    const auto adjacent = take(parent.crop({1, 1, 1, 2}, nested.coordinate_frame()));
+    check(derived.shares_origin_with(adjacent) && !derived.same_geometry_as(adjacent),
+        "equal-sized views in the same named coordinate system may have different root offsets");
+    const auto reprocessed = take(derived.copy_with_pixels({1, 2, 1, mono8}, bytes({8, 9})));
+    check(reprocessed.shares_origin_with(parent) && reprocessed.same_geometry_as(nested)
+        && !reprocessed.shares_storage_with(derived), "transitive derivation preserves origin across allocations");
+    const RasterMask mask{reprocessed, {nested.coordinate_frame(), 1, 2}, {}};
+    check(std::holds_alternative<std::monostate>(validate_raster_mask(mask, derived)),
+        "a derived mask can be applied to its source crop despite different storage and format");
+    expect_error(validate_raster_mask(mask, adjacent), ErrorCode::CoordinateMismatch,
+        "a direct mask cannot move between equal-sized crops with different root offsets");
+    auto mapped = mask;
+    mapped.mapping = {parent.coordinate_frame(), parent.width(), parent.height(),
+        Transform2D{nested.coordinate_frame(), parent.coordinate_frame(), MeasurementUnit::Pixel, MeasurementUnit::Pixel,
+            TransformModel::Affine, {1, 0, 2, 0, 1, 1, 0, 0, 1}}, MaskSampling::Nearest};
+    check(std::holds_alternative<std::monostate>(validate_raster_mask(mapped, parent)),
+        "a crop can still declare an explicit mapping to its parent image");
+    const auto resource = take(ImageHandle::copy({1, 2, 1, mono8}, bytes({0, 1}), nested.coordinate_frame()));
+    check(std::holds_alternative<std::monostate>(validate_raster_mask({resource, mask.mapping, {}}, derived)),
+        "an independent static mask uses its declared local mapping");
     check(row_equals(derived, 0, {1, 2, 3}) && row_equals(derived, 1, {4, 5, 6}) && row_equals(nested, 0, {13}),
         "replacement input, derived image and source image have independent pixels");
     check(derived.coordinate_frame() == nested.coordinate_frame() && derived.root_frame() == parent.root_frame()

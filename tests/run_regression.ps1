@@ -73,6 +73,8 @@ $fixture = "$build/tests/app/visionpro_device_migration_fixture.exe"
 $mvs = $cache.VISIONPRO_WITH_MVS -match '^(ON|TRUE|1|YES)$'
 $qt = $gui -and $cache.Qt6Test_DIR -and $cache.Qt6Test_DIR -notlike '*-NOTFOUND'
 $available = @{base=$true; opencv=$cv; gui=$gui; 'gui+opencv'=($gui -and $cv); qt=$qt; 'qt+opencv'=($qt -and $cv); mvs=$mvs}
+# The Windows TCP loopback executable uses its own main and does not emit Qt Test reports.
+$available['win+qt+opencv'] = $IsWindows -and $qt -and $cv
 $targets = [Collections.Generic.HashSet[string]]::new()
 $catalog = Import-Csv -LiteralPath "$PSScriptRoot/regression_suites.csv"
 $manifest = (Get-Content -LiteralPath "$build/build.ninja" -Raw).Replace('\','/')
@@ -159,10 +161,13 @@ if ($Group -in 'all','runtime','communication','camera','stress') {
 if ($cv -and $Group -in 'all','runtime','vision') {
     Add-CliCase 'image_sequence_skip' @($cli,"$samples/blob-analysis")
 }
+if ($cv -and $Group -in 'all','vision','runtime','communication') {
+    Add-CliCase 'inspection_station_tests' @($cli,"$samples/inspection-station")
+}
 if ($Group -in 'all','communication') {
     [void]$targets.Add('visionpro_device_migration_fixture')
     Add-CliCase 'tcp_delimited_cli' @($cli,$fixture)
-    Add-CliCase 'communication_switch_cli' @($cli,"$samples/s6-communication/solution.json")
+    Add-CliCase 'communication_switch_cli' @($cli,"$samples/s6-communication/solution.json",$fixture)
     Add-CliCase 'device_migration_loopback' @($cli,$fixture,"$PSScriptRoot/app/fixtures/legacy-plc.json") $MigrationRounds
     foreach ($protocol in 'tcp','plc') {
         Add-RegressionCase "communication_cli $protocol" $python @('-B',"$PSScriptRoot/app/communication_cli_tests.py",

@@ -149,6 +149,49 @@ void upload_switches_without_rearming()
         "Changing upload restarted the socket or altered ordinary event delivery.");
 }
 
+void station_switch_precedes_solution_events()
+{
+    Listener server;
+    auto source = delimited(server);
+    auto receiver = flow("old workflow", DataType::binary());
+    Solution draft{id<SolutionId>(), "station", 1, 1, {receiver}, {source}};
+    draft.communication_events.push_back({id<CommunicationEventId>(), "legacy", true, source.id,
+        TcpFrameEvent{}, {{receiver.id, input}}, TcpEventReply{{'K'}}});
+    Host host(draft);
+    auto peer = server.accept_client();
+    host.automation.reset();
+    MachineSwitchPolicy policy{{{source.id, "乙2", "target", "rowB"}, {source.id, "A", "other", "rowA"}}};
+    host.automation = take(CommunicationAutomation::start(host.session, host.devices, *host.session->inspect().active, {}, policy));
+    // A split UTF-8 command and its duplicate consume both frames. They must
+    // neither run the old workflow nor solicit its ordinary acknowledgement.
+    send_bytes(peer, {0xe4, 0xb9});
+    send_bytes(peer, {0x99, '2', 13, 10, 0xe4, 0xb9, 0x99, '2', 13, 10, 'A', 13, 10});
+    until([&] { return host.automation->status().matches == 3; });
+    auto request = host.automation->take_solution_switch();
+    check(request && request->current() && request->machine_rule == "rowB" && request->path == "target" &&
+        !request->source.empty() && !host.automation->take_solution_switch(), "Station switch failed to coalesce or reject concurrent targets.");
+    const auto matched = host.automation->status();
+    check(!matched.accepted && !matched.replies && matched.last_error, "Machine switch escaped into the old solution.");
+    // A prefix must not match. Non-command frames keep their previous behavior.
+    send_bytes(peer, {'A', '1', 13, 10});
+    expect(peer, {'K'});
+    check(*host.runs(1, 1).front().request().input(input)->value.as_binary() == Bytes{'A', '1'},
+        "The station consumed a partial match.");
+    request.reset();
+    send_bytes(peer, {'A', 13, 10});
+    until([&] { request = host.automation->take_solution_switch(); return request.has_value(); });
+    check(request->machine_rule == "rowA", "A completed reservation blocked the next command.");
+    check(host.automation->set_machine_switches({}) && !request->current(), "Disabling the station failed to revoke an old command.");
+    send_bytes(peer, {'A', 13, 10});
+    expect(peer, {'K'});
+    host.runs(2, 1);
+    check(host.automation->set_machine_switches(policy.rules), "Could not reuse the active reader.");
+    send_bytes(peer, {'A', 13, 10});
+    until([&] { request = host.automation->take_solution_switch(); return request.has_value(); });
+    take(host.devices->disconnect(source));
+    check(!request->current(), "A disconnected station request remained valid.");
+}
+
 void observed_barcode()
 {
     Listener server;
@@ -684,7 +727,7 @@ int main(int argc, char** argv)
         if (argc != 2) { return 2; }
         const std::string_view test = argv[1];
         if (test == "tcp") { observed_barcode(); tcp_order(); fields_across_workflows(); gauge_reply(); upload_switches_without_rearming(); } else if (test == "disable") { disable_with_pending_work(); }
-        else if(test=="rules") {edge_rules();controller_pulses();mapped_node_and_switch_generation();}
+        else if(test=="rules") {edge_rules();controller_pulses();mapped_node_and_switch_generation();station_switch_precedes_solution_events();}
         else if(test=="transfer") {event_transfer_matrix();mapped_node_and_switch_generation(true);}
         else if(test=="controller-copy") {controller_pulses(true);}
         else if (test == "plc") { plc_updates(); plc_block_fields(); } else { return 2; }

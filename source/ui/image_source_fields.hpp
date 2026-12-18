@@ -104,15 +104,27 @@ inline void set_source_value(workflow::Node& node, std::string_view name, core::
     else { *it = std::move(next); }
 }
 
-inline core::CoordinateSystemId default_image_frame(workflow::Solution& solution, const workflow::Node& node)
+inline core::CoordinateSystemId suggested_image_frame(const workflow::Solution& solution, const workflow::Node& node)
 {
     const auto existing = std::ranges::find_if(solution.coordinates, [](const auto& frame) {
         return frame.kind == core::CoordinateKind::Image && frame.unit == core::MeasurementUnit::Pixel;
     });
     if (existing != solution.coordinates.end()) { return existing->id; }
-    const auto id = source_key<core::CoordinateSystemId>("image." + node.id.to_string());
-    solution.coordinates.push_back({id, core::CoordinateKind::Image, core::MeasurementUnit::Pixel,
-        {0,0}, {1,0}, {0,-1}, core::Handedness::LeftHanded});
+    return source_key<core::CoordinateSystemId>("image." + node.id.to_string());
+}
+
+inline void ensure_image_frame(workflow::Solution& solution, const core::CoordinateSystemId& id)
+{
+    if (std::ranges::find(solution.coordinates, id, &core::CoordinateFrameDefinition::id) == solution.coordinates.end()) {
+        solution.coordinates.push_back({id, core::CoordinateKind::Image, core::MeasurementUnit::Pixel,
+            {0,0}, {1,0}, {0,-1}, core::Handedness::LeftHanded});
+    }
+}
+
+inline core::CoordinateSystemId default_image_frame(workflow::Solution& solution, const workflow::Node& node)
+{
+    const auto id = suggested_image_frame(solution, node);
+    ensure_image_frame(solution, id);
     return id;
 }
 
@@ -123,13 +135,11 @@ inline core::Result<std::monostate> ensure_source_frame(workflow::Solution& solu
     const auto* original = source_value(node, "frame_origin");
     const auto* original_point = original ? original->as_point2d() : nullptr;
     const auto id = stitch ? source_key<core::CoordinateSystemId>("stitched." + node.id.to_string())
-        : default_image_frame(solution, node);
+        : suggested_image_frame(solution, node);
     if (stitch && original_point && original_point->coordinate_frame == id) {
         return core::Diagnostic{core::ErrorCode::InvalidCoordinate, core::Severity::Error, {}, "Stitched and source coordinate systems must differ."};
     }
-    if (std::ranges::find(solution.coordinates, id, &core::CoordinateFrameDefinition::id) == solution.coordinates.end()) {
-        solution.coordinates.push_back({id, core::CoordinateKind::Image, core::MeasurementUnit::Pixel, {0,0}, {1,0}, {0,-1}, core::Handedness::LeftHanded});
-    }
+    ensure_image_frame(solution, id);
     auto point = core::ConfigValue::point2d({id, core::MeasurementUnit::Pixel, 0, 0});
     if (const auto* failure = std::get_if<core::Diagnostic>(&point)) { return *failure; }
     set_source_value(node, field, std::get<core::ConfigValue>(std::move(point)));

@@ -292,7 +292,7 @@ InvocationPreparation PreparedTool::prepare(const ResolutionContext& context, co
         else { data.parameters.push_back({std::get<core::ParameterId>(target.target), resolved.value}); }
         for (const auto& region : resolved.regions) {
             data.regions.push_back({target.target, region.reference, region.value, projected_identity(region.identity),
-                region.source_index, region.path});
+                region.source_index, region.path, region.provenance});
         }
     }
     const bool filtered = core::message_filtered(fixed.tool, data.parameters);
@@ -386,9 +386,18 @@ core::Result<NodeResult> checked_node_result(const PreparedInvocation& invocatio
     case core::ToolJudgement::NG: data.judgement = Judgement::NG; break;
     default: return error(core::ErrorCode::InvalidNodeResult, "Unknown tool judgement.", invocation.snapshot, configuration.workflow, configuration.node);
     }
+    // Attach the producer's reference once, before any binding selects a field
+    // or a group exports the value. No result keeps an extra pixel buffer alive.
+    std::shared_ptr<const core::ImageProvenance> provenance;
+    if (data.status == ExecutionStatus::Succeeded) {
+        provenance = core::result_image_provenance(invocation.context, completion);
+    }
     for (const auto& output : completion.outputs) {
         const auto declaration = std::ranges::find(configuration.tool.outputs, output.id, &core::OutputDescriptor::id);
         auto& slot = data.outputs.emplace_back(OutputSlot{output.id, declaration->type, output.content});
+        if (auto* value = std::get_if<core::DataValue>(&slot.content); provenance && value && !value->as_image()) {
+            *value = value->with_image_provenance(provenance);
+        }
         if (auto* invalid = std::get_if<InvalidOutput>(&slot.content)) {
             invalid->diagnostic.location.solution = invocation.snapshot.solution().id;
             invalid->diagnostic.location.workflow = configuration.workflow;

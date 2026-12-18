@@ -37,7 +37,6 @@
 #include <QListWidget>
 #include <QMenuBar>
 #include <QMessageBox>
-#include <QPainter>
 #include <QPlainTextEdit>
 #include <QPointer>
 #include <QPushButton>
@@ -46,6 +45,7 @@
 #include <QTreeWidget>
 #include <QSignalBlocker>
 #include <QScreen>
+#include <QScrollArea>
 #include <QSettings>
 #include <QSplitter>
 #include <QStatusBar>
@@ -98,41 +98,22 @@ protected:
     }
 };
 
-class WorkflowTabs final : public QTabBar {
-public:
-    using QTabBar::QTabBar;
-
-protected:
-    void paintEvent(QPaintEvent* event) override
-    {
-        QTabBar::paintEvent(event);
-        if (currentIndex() < 0) { return; }
-        auto underline = tabRect(currentIndex()).adjusted(3, 0, -3, 0);
-        underline.setTop(underline.bottom() - 1);
-        QPainter(this).fillRect(underline, workspace_colors().accent);
-    }
-};
-
-QWidget* panel_header(QLabel* title, QWidget* action = nullptr)
+QWidget* panel_header(QDockWidget* owner, QTabBar* tabs, QToolButton* collapse = nullptr)
 {
-    auto* header = new QWidget(title->parentWidget());
+    auto* header = new QWidget(owner);
     header->setObjectName(QStringLiteral("workspacePanelHeader"));
-    title->setFont(workspace_font(WorkspaceText::Heading));
+    header->setAttribute(Qt::WA_StyledBackground);
     auto* layout = new QVBoxLayout(header);
     layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(0);
     auto* row = new QHBoxLayout;
-    row->setContentsMargins(9, 2, 6, 2);
-    row->addWidget(title, 1);
-    if (action) { row->addWidget(action); }
+    row->setContentsMargins(0, 0, 4, 0);
+    tabs->setExpanding(false);
+    tabs->setDrawBase(false);
+    row->addWidget(tabs, 1);
+    if (collapse) { row->addWidget(collapse); }
     layout->addLayout(row);
-    auto* separator = new QFrame(header);
-    separator->setFrameShape(QFrame::HLine);
-    separator->setFrameShadow(QFrame::Plain);
-    separator->setForegroundRole(QPalette::Midlight);
-    separator->setFixedHeight(1);
-    layout->addWidget(separator);
-    header->setMinimumHeight(std::max(workspace_size::header_height, title->fontMetrics().height() + workspace_size::gap));
+    header->setMinimumHeight(std::max(workspace_size::header_height, tabs->fontMetrics().height() + workspace_size::gap));
     return header;
 }
 
@@ -196,6 +177,9 @@ EditorWindow::EditorWindow(Solution draft, ToolRegistry registry, QWidget* paren
 
 EditorWindow::~EditorWindow()
 {
+    // The parameter editors borrow the inspector and the active document.
+    delete comprehensive_.data();
+    for (auto& [id, dialog] : flow_settings_) { delete dialog.data(); }
     if (scene_) {
         disconnect(scene_.get(), nullptr, this, nullptr);
         disconnect(&scene_->undoStack(), nullptr, this, nullptr);
@@ -278,7 +262,7 @@ void EditorWindow::create_actions()
         if (const auto id = model_->workflow_id()) { scene_->remove_workflow(*id); }
     });
     add_tool_ = action(graph, tr("添加选中工具"), "addTool", [this] {
-        add_workspace_tool(tools_->selected_type(), view_->mapToScene(view_->viewport()->rect().center()));
+        add_workspace_tool(tools_->selected_type());
     });
     connect(tools_, &WorkspaceToolbox::toolActivated, add_tool_, &QAction::trigger);
     connect(tools_, &WorkspaceToolbox::selectionChanged, this, [this] {
@@ -286,12 +270,12 @@ void EditorWindow::create_actions()
     });
     add_group_ = action(graph, tr("添加工具组…"), "addGroup", [this] {
         if (const auto name = ask_name(this, tr("新建工具组"), tr("工具组"))) {
-            scene_->add_group(*name, view_->mapToScene(view_->viewport()->rect().center()));
+            scene_->add_group(*name, view_->view_center(), ControlScene::GroupKind::Group, true);
         }
     });
     add_loop_ = action(graph, tr("添加循环…"), "addLoop", [this] {
         if (const auto name = ask_name(this, tr("新建循环"), tr("循环"))) {
-            scene_->add_group(*name, view_->mapToScene(view_->viewport()->rect().center()), ControlScene::GroupKind::Loop);
+            scene_->add_group(*name, view_->view_center(), ControlScene::GroupKind::Loop, true);
         }
     });
     connect_steps_ = action(graph, tr("连接执行步骤…"), "connectSteps",
@@ -312,6 +296,14 @@ void EditorWindow::create_actions()
 
     create_run_actions();
     auto& settings = *menuBar()->addMenu(tr("设置(&S)"));
+    action(settings, tr("本机通信切换…"), "switchSettings", [this] { show_switch_settings(); });
+    action(settings, tr("方案入口与映射…"), "solutionGraph", [this] { show_solution_graph(); });
+    flow_settings_action_ = action(graph, tr("流程设置…"), "flowSettings", [this] {
+        if (const auto id = model_->workflow_id()) { show_debug_configuration(*id); }
+    });
+    auto* comprehensive = action(settings, tr("综合配置"), "comprehensiveConfig", [this] { show_debug_configuration(); });
+    runtime_design_ = action(settings, tr("运行界面设计"), "runtimeDesigner", [this] { show_runtime_designer(); });
+    runtime_mode_ = action(settings, tr("运行模式"), "runtimeMode", [this] { show_runtime_mode(); });
     archive_policy_ = action(settings, tr("采集策略…"), "imageArchiveSettings", [this] {
         edit_archive_policy(this, draft().image_archive, [this](auto policy) {
             scene_->edit_draft(tr("修改大文件存图策略"), [policy=std::move(policy)](Solution& solution) -> Result<std::monostate> {
@@ -321,9 +313,28 @@ void EditorWindow::create_actions()
         });
     });
     auto& utilities = *menuBar()->addMenu(tr("工具(&T)"));
+    clear_results_ = action(utilities, tr("清空结果"), "clearSolutionResults", [this] {
+        if (!run_controller_->clear_retained_results()) { show_status(tr("请先停止运行和触发任务")); return; }
+        results_->clear_records();
+        module_history_->update_runs({});
+        scene_->display_run({}, {}, {});
+        auto& selection = *workspace_image_selection_;
+        selection.mode = WorkspaceImageSelection::Mode::Follow;
+        selection.consumer.reset();
+        selection.sources.clear();
+        selection.rendered_index = -2;
+        images_->set_manual_view(false);
+        images_->set_sources({}, -1);
+        images_->clear_frame();
+        show_status(tr("已清空当前方案的执行结果"));
+    });
     flush_archive_ = action(utilities, tr("完成存图队列写入"), "flushImageArchive", [this] { run_controller_->flush_archive(); });
     action(utilities, tr("存图大数据解压…"), "imagePackageTool", [this] { open_image_packages(this); });
     auto& view = *menuBar()->addMenu(tr("视图(&V)"));
+    inspect_flow_ = view.addAction(tr("查看流程图像及双画面对照"));
+    inspect_flow_->setObjectName(QStringLiteral("inspectFlowImage"));
+    inspect_flow_->setCheckable(true);
+    connect(inspect_flow_, &QAction::toggled, results_, &WorkspaceResults::set_flow_inspection);
     show_history_ = view.addAction(tr("显示结果面板"));
     show_history_->setObjectName(QStringLiteral("showResultPanel"));
     show_history_->setCheckable(true);
@@ -366,7 +377,7 @@ void EditorWindow::create_actions()
     toolbar->setObjectName(QStringLiteral("workspaceToolbar"));
     toolbar->setMovable(false);
     toolbar->setIconSize({workspace_size::toolbar_icon, workspace_size::toolbar_icon});
-    toolbar->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    toolbar->setToolButtonStyle(Qt::ToolButtonIconOnly);
     const auto add_action = [&](QAction* item, WorkspaceIcon icon, const QString& label) {
         item->setIcon(workspace_icon(icon));
         item->setIconText(label);
@@ -382,8 +393,23 @@ void EditorWindow::create_actions()
     add_action(undo_, WorkspaceIcon::Undo, tr("撤销"));
     add_action(redo_, WorkspaceIcon::Redo, tr("重做"));
     toolbar->addSeparator();
+    add_action(clear_results_, WorkspaceIcon::Clear, tr("清空结果"));
+    toolbar->addSeparator();
+    const auto command_button = [](QToolBar* bar, QAction* action) {
+        if (auto* button = qobject_cast<QToolButton*>(bar->widgetForAction(action))) {
+            button->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+        }
+    };
     add_action(solution_actions_.start, WorkspaceIcon::RunSolution, tr("运行整方案"));
+    add_action(solution_actions_.continuous, WorkspaceIcon::Repeat, tr("连续运行方案"));
+    toolbar->addSeparator();
     add_action(solution_actions_.stop, WorkspaceIcon::Stop, tr("取消整方案"));
+    for (auto* item : {solution_actions_.start, solution_actions_.continuous, solution_actions_.stop}) {
+        command_button(toolbar, item);
+    }
+    toolbar->addSeparator();
+    add_action(comprehensive, WorkspaceIcon::Configure, tr("综合配置"));
+    add_action(runtime_design_, WorkspaceIcon::Design, tr("运行界面设计"));
     workspace_trigger_ = action(graph, tr("启动当前流程触发"), "startWorkspaceTrigger", [this, flow_props] {
         if (arm_trigger_->isEnabled()) { arm_trigger_->trigger(); }
         else {
@@ -391,11 +417,14 @@ void EditorWindow::create_actions()
             show_status(tr("请先在流程属性中配置连续时钟或外部触发源。"));
         }
     });
-    toolbar->addSeparator();
-    add_action(props, WorkspaceIcon::Properties, tr("模块属性"));
     properties_dialog_->addActions({undo_, redo_, save_, run_workflow_, cancel_run_});
-    auto* details = run_dock_->toggleViewAction();
-    add_action(details, WorkspaceIcon::Details, details->text());
+    auto* stretch = new QWidget(toolbar);
+    stretch->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    toolbar->addWidget(stretch);
+    add_action(runtime_mode_, WorkspaceIcon::Runtime, tr("运行模式"));
+    if (auto* button = qobject_cast<QToolButton*>(toolbar->widgetForAction(runtime_mode_))) {
+        button->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    }
 
     solution_name_ = new QLabel(menuBar());
     solution_name_->setTextFormat(Qt::PlainText);
@@ -409,11 +438,11 @@ void EditorWindow::create_actions()
     strip->setFloatable(false);
     strip->setIconSize({workspace_size::toolbar_icon, workspace_size::toolbar_icon});
     canvas_host_->addToolBar(strip);
-    overview_action_ = strip->addAction(tr("方案总览"));
+    overview_action_ = strip->addAction(workspace_icon(WorkspaceIcon::Details), tr("所有流程"));
     overview_action_->setObjectName(QStringLiteral("showSolutionOverview"));
     overview_action_->setCheckable(true);
     connect(overview_action_, &QAction::triggered, this, &EditorWindow::set_overview_visible);
-    workflows_ = new WorkflowTabs(strip);
+    workflows_ = make_workspace_tab_bar(strip);
     workflows_->setObjectName(QStringLiteral("workflowSelector"));
     workflows_->setAccessibleName(tr("方案中的流程"));
     workflows_->setDocumentMode(true);
@@ -442,40 +471,54 @@ void EditorWindow::create_actions()
     manage->setAccessibleName(tr("管理当前流程"));
     manage->setPopupMode(QToolButton::InstantPopup);
     auto* management = new QMenu(manage);
+    management->addAction(flow_settings_action_);
     management->addAction(flow_props);
     management->addAction(arrange_);
     management->addAction(remove_workflow_);
     manage->setMenu(management);
     strip->addWidget(manage);
 
-    canvas_host_->addToolBarBreak();
     auto* commands = new QToolBar(tr("当前流程操作"), canvas_host_);
     commands->setObjectName(QStringLiteral("workflowRunBar"));
     commands->setMovable(false);
     commands->setFloatable(false);
     commands->setIconSize(toolbar->iconSize());
-    commands->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    commands->setToolButtonStyle(Qt::ToolButtonIconOnly);
+    // Flow tabs can fill the whole first row. Give the stop controls their own row.
+    canvas_host_->addToolBarBreak();
     canvas_host_->addToolBar(commands);
     run_workflow_->setIcon(workspace_icon(WorkspaceIcon::Run));
-    run_workflow_->setIconText(tr("运行流程"));
+    run_workflow_->setIconText(tr("运行 F5"));
     commands->addAction(run_workflow_);
+    command_button(commands, run_workflow_);
     cancel_workflow_->setIcon(workspace_icon(WorkspaceIcon::Stop));
     cancel_workflow_->setIconText(tr("取消流程"));
     commands->addAction(cancel_workflow_);
+    command_button(commands, cancel_workflow_);
     commands->addSeparator();
     workspace_trigger_->setIcon(workspace_icon(WorkspaceIcon::Repeat));
     workspace_trigger_->setIconText(tr("启动触发"));
     commands->addAction(workspace_trigger_);
+    command_button(commands, workspace_trigger_);
     auto* stop_trigger = new QToolButton(commands);
     stop_trigger->setObjectName(QStringLiteral("stopWorkflowTrigger"));
     drain_trigger_->setIconText(tr("停止触发"));
+    drain_trigger_->setIcon(workspace_icon(WorkspaceIcon::Stop));
     stop_trigger->setDefaultAction(drain_trigger_);
+    stop_trigger->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
     stop_trigger->setPopupMode(QToolButton::MenuButtonPopup);
     auto* strategies = new QMenu(stop_trigger);
     strategies->addAction(drain_trigger_);
     strategies->addAction(cancel_trigger_);
     stop_trigger->setMenu(strategies);
     commands->addWidget(stop_trigger);
+    route_status_ = new QLabel(commands);
+    route_status_->setObjectName("workflowTriggerStatus");
+    route_status_->setTextFormat(Qt::PlainText);
+    route_status_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    route_status_->setMinimumWidth(1);
+    route_status_->setIndent(8);
+    commands->addWidget(route_status_);
     up_->setIcon(workspace_icon(WorkspaceIcon::Parent));
     strip->addAction(up_);
     scope_path_ = new QLabel(strip);
@@ -566,6 +609,7 @@ void EditorWindow::create_docks()
     canvas_host_ = new QMainWindow(editor);
     canvas_host_->setWindowFlags(Qt::Widget);
     work_pages_ = new QStackedWidget(canvas_host_);
+    work_pages_->setObjectName(QStringLiteral("workspacePages"));
     canvas_host_->setCentralWidget(work_pages_);
     overview_ = new QTreeWidget(work_pages_);
     overview_->setObjectName(QStringLiteral("solutionOverview"));
@@ -573,7 +617,40 @@ void EditorWindow::create_docks()
     overview_->setHeaderLabels({tr("流程与关系"), tr("定义 / 本轮状态")});
     overview_->setAlternatingRowColors(true);
     overview_->setUniformRowHeights(true);
-    work_pages_->addWidget(overview_);
+    overview_page_ = new QWidget(work_pages_);
+    auto* overview_layout = new QVBoxLayout(overview_page_);
+    auto* overview_title = new QHBoxLayout;
+    auto* title = new QLabel(tr("所有流程"), overview_page_);
+    title->setFont(workspace_font(WorkspaceText::Category));
+    overview_title->addWidget(title);
+    overview_title->addStretch();
+    auto* graph = new QPushButton(tr("方案入口与映射…"), overview_page_);
+    connect(graph, &QPushButton::clicked, this, [this] { show_solution_graph(); });
+    overview_title->addWidget(graph);
+    overview_layout->addLayout(overview_title);
+    auto* scroll = new QScrollArea(overview_page_);
+    scroll->setWidgetResizable(true);
+    flow_cards_ = new QWidget(scroll);
+    flow_cards_->setObjectName(QStringLiteral("workflowCards"));
+    auto* card_layout = new QGridLayout(flow_cards_);
+    card_layout->setAlignment(Qt::AlignTop);
+    card_layout->setColumnStretch(0, 1);
+    card_layout->setColumnStretch(1, 1);
+    scroll->setWidget(flow_cards_);
+    overview_layout->addWidget(scroll, 1);
+    auto* details = new QToolButton(overview_page_);
+    details->setText(tr("流程关系与运行报告"));
+    details->setCheckable(true);
+    details->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    details->setArrowType(Qt::RightArrow);
+    overview_layout->addWidget(details);
+    overview_layout->addWidget(overview_, 1);
+    overview_->hide();
+    connect(details, &QToolButton::toggled, overview_, [this, details](bool open) {
+        details->setArrowType(open ? Qt::DownArrow : Qt::RightArrow);
+        overview_->setVisible(open);
+    });
+    work_pages_->addWidget(overview_page_);
     connect(overview_, &QTreeWidget::itemActivated, this, [this](QTreeWidgetItem* item) {
         const auto id = IdFactory::parse<WorkflowId>(item->data(0, Qt::UserRole).toString().toStdString());
         const auto* target = std::get_if<WorkflowId>(&id);
@@ -594,6 +671,18 @@ void EditorWindow::create_docks()
     workspace_stats_->setFont(workspace_font(WorkspaceText::Secondary));
     workspace_stats_->setSizePolicy(QSizePolicy::Minimum, QSizePolicy::Preferred);
     stats_layout->addWidget(workspace_stats_, 1);
+    auto* inspect_run = new QToolButton(stats_bar);
+    inspect_run->setText(tr("运行详情"));
+    inspect_run->setObjectName("openRunDetails");
+    inspect_run->setToolTip(tr("查看工作台所示轮次的失败、超时、模块 NG 和调用记录"));
+    connect(inspect_run, &QToolButton::clicked, this, [this] {
+        run_dock_->show();
+        run_dock_->raise();
+        if (const auto run = module_history_->selected_run()) {
+            run_panel_->inspect_call(*run, module_history_->selected_invocation());
+        }
+    });
+    stats_layout->addWidget(inspect_run);
     diagnostics_button_ = new QToolButton(stats_bar);
     diagnostics_button_->setObjectName(QStringLiteral("openDiagnostics"));
     diagnostics_button_->setText(tr("诊断"));
@@ -609,8 +698,12 @@ void EditorWindow::create_docks()
     images_dock_->setObjectName(QStringLiteral("imagesDock"));
     images_dock_->setFeatures(QDockWidget::NoDockWidgetFeatures);
     images_ = new ImagePanel(images_dock_);
+    images_->set_mode(ImagePanel::Mode::Module);
     images_->setObjectName(QStringLiteral("imagePanel"));
     image_source_strip_ = new ImageSourceStrip(images_);
+    connect(images_, &ImagePanel::previous_requested, this, [this] { image_source_strip_->step_preview(-1); });
+    connect(images_, &ImagePanel::next_requested, this, [this] { image_source_strip_->step_preview(1); });
+    connect(image_source_strip_, &ImageSourceStrip::navigation_changed, images_, &ImagePanel::set_navigation);
     image_source_strip_->read_folder_variable = [this](const GlobalReference& reference) -> std::optional<QString> {
         if (!run_controller_) { return {}; }
         auto status = run_controller_->shared_preview();
@@ -634,10 +727,33 @@ void EditorWindow::create_docks()
     result_history_dock_ = history;
     history->setObjectName(QStringLiteral("moduleHistoryDock"));
     history->setFeatures(QDockWidget::NoDockWidgetFeatures);
+    // While folded the title bar is the only visible child. Its maximum width
+    // must not constrain the image pane sharing this vertical splitter.
+    history->layout()->setSizeConstraint(QLayout::SetMinimumSize);
     module_history_ = new ModuleHistoryPanel(history);
     results_ = new WorkspaceResults(*images_dock_, *history, *images_, *module_history_);
-    images_dock_->setTitleBarWidget(panel_header(new QLabel(tr("输出"), images_dock_), results_->image_tabs()));
-    history->setTitleBarWidget(panel_header(new QLabel(tr("结果"), history), results_->result_tabs()));
+    auto* collapse = new QToolButton(history);
+    collapse->setObjectName(QStringLiteral("collapseResults"));
+    collapse->setAutoRaise(true);
+    collapse->setCheckable(true);
+    collapse->setArrowType(Qt::DownArrow);
+    collapse->setToolTip(tr("收起或展开结果"));
+    collapse->setAccessibleName(collapse->toolTip());
+    images_dock_->setTitleBarWidget(panel_header(images_dock_, results_->image_tabs()));
+    history->setTitleBarWidget(panel_header(history, results_->result_tabs(), collapse));
+    connect(collapse, &QToolButton::toggled, history, [history, results, columns, collapse, sizes = QList<int>{}](bool folded) mutable {
+        const auto widths = columns->sizes();
+        if (folded) { sizes = results->sizes(); }
+        history->widget()->setVisible(!folded);
+        collapse->setArrowType(folded ? Qt::UpArrow : Qt::DownArrow);
+        history->setMaximumHeight(folded ? history->titleBarWidget()->sizeHint().height() + 2 : QWIDGETSIZE_MAX);
+        if (!folded) { results->setSizes(sizes); }
+        // Hiding the results body changes its minimum width. Keep the user's horizontal split.
+        columns->setSizes(widths);
+    });
+    connect(results_, &WorkspaceResults::camera_settings_requested, this, [this](ResourceId id) {
+        show_solution_resources(ResourceView::Cameras, id);
+    });
     connect(results_, &WorkspaceResults::view_changed, this, &EditorWindow::refresh_workspace_statistics);
     connect(results_, &WorkspaceResults::source_variable_requested, this, &EditorWindow::map_source_variable);
     connect(results_, &WorkspaceResults::condition_requested, this, [this](WorkflowId flow, NodeId node, const QString& id) {
@@ -662,6 +778,7 @@ void EditorWindow::create_docks()
     });
     results->addWidget(images_dock_);
     results->addWidget(history);
+    style_debug_workspace(*results);
     results->setSizes({510, 215});
     columns->addWidget(toolbox);
     columns->addWidget(editor);
@@ -697,9 +814,14 @@ void EditorWindow::create_docks()
     });
     connect(diagnostics_, &QListWidget::currentItemChanged, this, [this] { if (scene_) { refresh_actions(); } });
     create_run_dock();
-    run_controller_->set_switch_availability([this]{ return !busy_ && !close_when_idle_ && !close_confirmed_ && !QApplication::activeModalWidget(); });
+    run_controller_->set_switch_availability([this] {
+        const auto* modal = QApplication::activeModalWidget();
+        return !busy_ && !close_when_idle_ && !close_confirmed_
+            && (!modal || (switch_runtime_ && modal->objectName() == "runtimeWindow" && modal->parentWidget() == this));
+    });
     connect(run_controller_, &RunController::communication_switch_requested,
         this, &EditorWindow::open_triggered_document);
+    connect(run_controller_, &RunController::station_retry_requested, this, &EditorWindow::retry_machine_switch);
     connect(run_controller_, &RunController::changed, this, [this, last = std::optional<std::uint64_t>{}, waiting = false]() mutable {
         const auto& report = run_controller_->solution_report();
         const auto sequence = report ? std::optional{report->sequence} : std::nullopt;
@@ -733,6 +855,14 @@ void EditorWindow::replace_canvas(Solution replacement, bool editable)
     // The replacement is ready. Cancel unsent work for the old document before
     // exposing any widgets or definitions from the new one.
     run_controller_->cancel_installed_document();
+    if (scene_) {
+        close_runtime_windows();
+        delete comprehensive_.data();
+        for (auto& [id, dialog] : flow_settings_) { delete dialog.data(); }
+        flow_settings_.clear();
+        results_->set_resource(nullptr);
+        inspect_flow_->setChecked(false);
+    }
     for (auto name : {QStringLiteral("solutionResourcesDialog"), QStringLiteral("cameraManagementDialog"), QStringLiteral("communicationManagementDialog")}) {
         for (auto* dialog : findChildren<QDialog*>(name)) { dialog->close(); }
     }
@@ -751,7 +881,11 @@ void EditorWindow::replace_canvas(Solution replacement, bool editable)
     scene_ = std::move(scene);
     view_ = view.release();
     inspector_ = inspector.release();
-    inspector_->enable_module_preview();
+    inspector_->enable_module_preview([this] {
+        if (!properties_dialog_->isVisible()) { return; }
+        refresh_properties_layout();
+        refresh_workspace_statistics();
+    });
     work_pages_->addWidget(view_);
     work_pages_->setCurrentWidget(view_);
     overview_action_->setChecked(false);
@@ -820,6 +954,7 @@ void EditorWindow::replace_canvas(Solution replacement, bool editable)
     });
     connect(&scene_->undoStack(), &QUndoStack::indexChanged, this, [this] {
         ++workspace_image_selection_->edit_generation;
+        run_controller_->prune_display(draft());
         refresh_workspace_statistics();
         queue_diagnostics();
         refresh_actions();
@@ -832,7 +967,7 @@ void EditorWindow::replace_canvas(Solution replacement, bool editable)
 
 void EditorWindow::refresh_canvas()
 {
-    if (overview_action_->isChecked()) { refresh_overview(); }
+    if (overview_action_->isChecked()) { rebuild_flow_cards(); refresh_overview(); }
     const QSignalBlocker blocker(workflows_);
     while (workflows_->count() > static_cast<int>(draft().workflows.size())) { workflows_->removeTab(workflows_->count() - 1); }
     int selected = -1;
@@ -860,19 +995,20 @@ void EditorWindow::refresh_canvas()
     refresh_workspace_selection();
 }
 
-void EditorWindow::add_workspace_tool(const QString& type, QPointF position)
+void EditorWindow::add_workspace_tool(const QString& type, std::optional<QPointF> drop)
 {
     if (!writable() || busy_ || close_confirmed_ || !model_->workflow_id() || type.isEmpty()) { return; }
+    const auto position = drop.value_or(view_->view_center());
     if (type == QStringLiteral("@group") || type == QStringLiteral("@loop")) {
         const bool loop = type == QStringLiteral("@loop");
         if (const auto name = ask_name(this, loop ? tr("新建循环") : tr("新建工具组"), loop ? tr("循环") : tr("工具组"))) {
-            scene_->add_group(*name, position, loop ? ControlScene::GroupKind::Loop : ControlScene::GroupKind::Group);
+            scene_->add_group(*name, position, loop ? ControlScene::GroupKind::Loop : ControlScene::GroupKind::Group, !drop);
         }
         return;
     }
     const auto parsed = SchemaIdFactory::parse<ToolTypeId>(type.toStdString());
     if (const auto* id = std::get_if<ToolTypeId>(&parsed); id && registry_.find_descriptor(*id)) {
-        scene_->add_tool(*id, position);
+        scene_->add_tool(*id, position, !drop);
     }
 }
 
@@ -958,14 +1094,8 @@ void EditorWindow::choose_control_connection()
     next_focus->setFocus(Qt::OtherFocusReason);
 }
 
-void EditorWindow::show_properties()
+void EditorWindow::refresh_properties_layout()
 {
-    const auto selected = scene_->selected_nodes();
-    const auto flow = model_->workflow_id();
-    const auto target = flow && selected.size() == 1 ? std::optional{NodeTarget{*flow, selected.front()}} : std::nullopt;
-    inspector_->pin(target);
-    auto* done = properties_dialog_->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Close);
-    done->setText(tr("关闭"));
     const bool visual = inspector_->module_preview() != nullptr;
     if (visual != properties_dialog_->property("visualLayout").toBool()) {
         properties_dialog_->setProperty("visualLayout", visual);
@@ -979,6 +1109,17 @@ void EditorWindow::show_properties()
             properties_dialog_->restoreGeometry(properties_dialog_->property("previousGeometry").toByteArray());
         }
     }
+}
+
+void EditorWindow::show_properties()
+{
+    const auto selected = scene_->selected_nodes();
+    const auto flow = model_->workflow_id();
+    const auto target = flow && selected.size() == 1 ? std::optional{NodeTarget{*flow, selected.front()}} : std::nullopt;
+    inspector_->pin(target);
+    auto* done = properties_dialog_->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Close);
+    done->setText(tr("关闭"));
+    refresh_properties_layout();
     refresh_workspace_statistics();
     properties_dialog_->show();
     refresh_properties_status();
@@ -1015,7 +1156,7 @@ void EditorWindow::refresh_properties_status()
     }
     properties_dialog_->setWindowTitle(title);
     const auto* group = node ? std::get_if<GroupConfiguration>(&node->configuration) : nullptr;
-    configured_debug_->setText(inspector_->active_debug() ? tr("执行本模块") : tr("调试本模块"));
+    configured_debug_->setText(inspector_->active_debug() ? inspector_->active_debug_label() : tr("调试本模块"));
     configured_debug_->setVisible(node && !(group && group->loop));
     configured_debug_->setEnabled(node && writable() && !busy_ && !close_confirmed_ && run_controller_->can_submit(*flow));
     configured_status_->setVisible(node);
@@ -1097,15 +1238,25 @@ void EditorWindow::refresh_actions()
     cancel_workflow_->setToolTip(targets.empty() ? tr("当前流程没有可取消的独立运行")
         : targets.size() == 1 ? tr("取消当前流程的第 %1 轮").arg(targets.front().identity().run.value()) : tr("选择要取消的流程轮次"));
     solution_actions_.start->setEnabled(editable && draft().graph && run_controller_->can_start());
+    solution_actions_.continuous->setEnabled(run_controller_->solution_continuous()
+        || (editable && draft().graph && run_controller_->can_start()));
+    clear_results_->setEnabled(available && run_controller_->can_start() && !run_controller_->solution_continuous()
+        && !run_controller_->communication_events_running() && std::ranges::none_of(draft().workflows,
+            [this](const Workflow& f) { return run_controller_->can_stop_trigger(f.id); }));
+    flow_settings_action_->setEnabled(available && active);
+    runtime_design_->setEnabled(editable && run_controller_->can_design_runtime());
+    runtime_mode_->setEnabled(available);
     solution_actions_.start->setToolTip(draft().graph ? tr("从方案入口执行已编排的流程") : tr("当前方案未配置流程间编排"));
     solution_actions_.stop->setEnabled(run_controller_->can_cancel_solution());
     solution_actions_.stop->setToolTip(solution_actions_.stop->isEnabled() ? tr("取消当前整方案运行") : tr("当前没有可取消的整方案运行"));
     QString solution_state;
     const auto activity = run_controller_->solution_activity();
-    if (activity == SolutionActivity::Running) { solution_state = tr("方案运行中"); }
+    if (activity == SolutionActivity::Running) {
+        solution_state = run_controller_->solution_continuous() ? tr("方案连续运行中") : tr("方案运行中");
+    }
     else if (activity == SolutionActivity::CancelRequested) { solution_state = tr("方案已请求取消"); }
     else if (const auto& report = run_controller_->solution_report()) {
-        solution_state = tr("方案第 %1 轮 · %2").arg(report->sequence).arg(execution_status_text(report->status));
+        solution_state = tr("方案第 %1 轮 · 执行%2").arg(report->sequence).arg(execution_status_text(report->status));
         if (activity == SolutionActivity::CleaningUp) { solution_state += tr(" · 正在清理"); }
     }
     solution_run_status_->setText(solution_state);
@@ -1126,14 +1277,40 @@ void EditorWindow::refresh_actions()
     arm_trigger_->setText(arm_label);
     arm_trigger_->setToolTip(arm_label);
     workspace_trigger_->setToolTip(arm_label);
+    const bool armed = available && flow && run_controller_->can_stop_trigger(flow->id);
+    workspace_trigger_->setIconText(route_order.isEmpty() ? tr("启动触发")
+        : armed ? tr("已布防") : tr("布防 %1").arg(fontMetrics().elidedText(route_order, Qt::ElideMiddle, 114)));
     workspace_trigger_->setEnabled(editable && flow && (!flow->trigger || arm_trigger_->isEnabled()));
     run_panel_->set_camera_status(flow ? run_controller_->camera_status(flow->id) : QString{});
     send_frame_->setEnabled(available && flow && run_controller_->can_send_frame(flow->id));
-    const bool armed = available && flow && run_controller_->can_stop_trigger(flow->id);
     drain_trigger_->setText(tr("停止“%1”触发并等待在途运行").arg(flow_name));
+    drain_trigger_->setIconText(route_order.isEmpty() ? tr("停止接收") :
+        tr("撤防 %1").arg(fontMetrics().elidedText(flow_name, Qt::ElideMiddle, 108)));
+    drain_trigger_->setToolTip(route_order.isEmpty() ? drain_trigger_->text()
+        : tr("仅撤防“%1”并等待在途运行，其他流程保持布防状态").arg(flow_name));
     cancel_trigger_->setText(tr("停止“%1”触发并取消在途运行").arg(flow_name));
     drain_trigger_->setEnabled(armed);
     cancel_trigger_->setEnabled(armed);
+    QString state, state_details;
+    if (flow && flow->trigger) {
+        const auto trigger = run_controller_->trigger_status(flow->id);
+        state_details = tr("%1 · %2").arg(flow_name, trigger);
+        state = trigger;
+        if (!route_order.isEmpty() && flow->trigger->camera) {
+            QStringList others;
+            for (const auto& [id, name] : run_controller_->armed_camera_flows(flow->trigger->camera->device)) {
+                if (id != flow->id) { others << name; }
+            }
+            if (armed && others.isEmpty()) { state = tr("%1 已布防").arg(flow_name); }
+            if (!others.isEmpty()) {
+                const auto members = others.join(QStringLiteral(" → "));
+                state = armed ? tr("%1 也已布防").arg(members) : tr("%1 仍布防").arg(members);
+                state_details += QStringLiteral(" · ") + state;
+            }
+        }
+    }
+    route_status_->setText(state);
+    route_status_->setToolTip(state_details);
     reset_state_->setEnabled(editable && selected_node && std::holds_alternative<ToolConfiguration>(selected_node->configuration)
         && run_controller_->can_reset_state({*model_->workflow_id(), selected_node->id}));
     run_limits_->setEnabled(!close_confirmed_);
@@ -1304,6 +1481,9 @@ void EditorWindow::restore_workspace_layout()
         && workspace_splitter_->restoreState(settings.value("columns").toByteArray())
         && results_splitter_->restoreState(settings.value("results").toByteArray());
     show_history_->setChecked(settings.value("showResults", true).toBool());
+    if (auto* commands = canvas_host_->findChild<QToolBar*>("workflowRunBar")) {
+        if (!canvas_host_->toolBarBreak(commands)) { canvas_host_->insertToolBarBreak(commands); }
+    }
     properties_dialog_->resize(settings.value("propertiesSize", QSize(680, 540)).toSize()
         .boundedTo(screen()->availableGeometry().size()));
     settings.endGroup();
@@ -1384,7 +1564,7 @@ void EditorWindow::render_diagnostics()
     }
     if (run_error_) {
         const auto location = diagnostic_location(draft(), run_error_->location);
-        const auto message = QStringLiteral("Run: %1").arg(run_diagnostic_text(*run_error_));
+        const auto message = tr("运行 · %1").arg(run_diagnostic_text(*run_error_));
         auto* item = new QListWidgetItem(location.isEmpty() ? message : location + QStringLiteral("  —  ") + message, diagnostics_);
         item->setData(Qt::UserRole, -1);
         item->setData(Qt::UserRole + 1, true);

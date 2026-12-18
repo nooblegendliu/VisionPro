@@ -26,7 +26,7 @@ core::ToolDescriptor threshold_descriptor()
     parameters.add("method", "二值化类型", std::get<ConfigValue>(ConfigValue::enumeration(workflow::threshold_method_type(),
         key<EnumMemberId>("Hard")))).structural = true;
     parameters.roi_mode("ROI区域类型", "图形类型", "图像类型");
-    parameters.toggle("output_mask", "输出掩膜", true);
+    segmentation_fields::Parameters{tool, ParameterRole::Region}.toggle("output_mask", "输出掩膜", true);
     parameters.choice("outside", "ROI外处理", {{"Black", "黑色"}, {"Original", "原图"}});
     parameters.integer("low_threshold", "低阈值", 128, 0, 255);
     parameters.integer("high_threshold", "高阈值", 255, 0, 255);
@@ -63,6 +63,7 @@ core::ToolDescriptor threshold_descriptor()
             });
             selected.module_status_output.reset();
         }
+        segmentation_fields::declare_image_relations(selected);
     };
     segmentation_fields::declare_inputs(tool, "image", "屏蔽区来源");
     tool.outputs = {output("binary", DataType::image(), pixels), segmentation_fields::effective_roi(),

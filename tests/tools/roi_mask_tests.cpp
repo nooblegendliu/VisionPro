@@ -100,6 +100,7 @@ struct Fixture {
     const fs::path filename{u8"掩膜 图像.png"};
     const CoordinateSystemId frame = key<CoordinateSystemId>("target");
     const CoordinateSystemId mask_frame = key<CoordinateSystemId>("mask_local");
+    const SchemaId slot = key<SchemaId>("mask");
     const ResourceReference resource{id<ResourceId>(), ResourceKind::Mask, {}};
     const ToolValueTarget roi = key<ParameterId>("roi");
 
@@ -121,14 +122,14 @@ struct Fixture {
                 ResourceReadPolicy::PerInvocation, {}, {}}};
         const Solution solution{id<SolutionId>(), "Mask fixture", 1, 1, {}, {file}, {}, {}, {}, {}};
         auto provider = take(FileResourceProvider::create(solution, scratch.path));
-        const auto slot = key<SchemaId>(slot_name);
-        const ToolResourceBinding binding{slot, {file.id, file.kind, {}}};
+        const auto acquired_slot = key<SchemaId>(slot_name);
+        const ToolResourceBinding binding{acquired_slot, {file.id, file.kind, {}}};
         const ToolDescriptor descriptor{key<ToolTypeId>("test.mask"), "Mask fixture", 1,
-            {key<SchemaId>("test.mask"), 1, {}}, {}, {}, {}, {}, {}, {{slot, kind}}, {}, {}, {}, {}};
+            {key<SchemaId>("test.mask"), 1, {}}, {}, {}, {}, {}, {}, {{acquired_slot, kind}}, {}, {}, {}, {}};
         const auto configuration = take(ToolExecutionConfiguration::create({id<SolutionSessionId>(),
             take(RuntimeIdFactory::from_value<ConfigSnapshotId>(1)), id<WorkflowId>(), id<NodeId>(),
             descriptor, {}, {binding}}));
-        return {slot, take(provider->acquire(configuration, binding))};
+        return {acquired_slot, take(provider->acquire(configuration, binding))};
     }
 
     MaskConfig direct(std::size_t width, std::size_t height) const
@@ -168,7 +169,7 @@ void mask_rules(const Fixture& fixture)
 {
     const std::array leases{fixture.acquire(rule_png)};
     fixture.replace(empty_png); // The existing invocation lease still owns rule_png.
-    RoiMaskResource masks(leases);
+    RoiMaskResource masks(fixture.slot, leases);
     check(!masks.reference(), "Unconsumed masks have no resource trace.");
     auto config = fixture.direct(3, 2);
     expect_members(take(masks.prepare(config)), {{1, 0}, {2, 0}, {0, 1}, {1, 1}});
@@ -181,7 +182,7 @@ void mask_rules(const Fixture& fixture)
 void nearest(const Fixture& fixture)
 {
     const std::array leases{fixture.acquire(diagonal_png)};
-    RoiMaskResource masks(leases);
+    RoiMaskResource masks(fixture.slot, leases);
     expect_members(take(masks.prepare(fixture.translated(1.0))), {{1, 0}, {2, 1}});
     expect_members(take(masks.prepare(fixture.translated(0.5))), {{0, 0}, {1, 1}});
     auto config = fixture.translated(1.0);
@@ -199,12 +200,12 @@ void resource_failures(const Fixture& fixture)
     const auto check_resource = [&](auto result, ErrorCode code) {
         check(fails(std::move(result), code).location.resource == where, "Mask errors locate the responsible resource.");
     };
-    RoiMaskResource none({});
+    RoiMaskResource none;
     check_resource(none.prepare(config), ErrorCode::MissingRequiredValue);
     take(none.finish());
 
     const std::array leases{fixture.acquire(rule_png)};
-    RoiMaskResource masks(leases);
+    RoiMaskResource masks(fixture.slot, leases);
     check_resource(masks.finish(), ErrorCode::InvalidResource);
     config.resource.revision = 7;
     check_resource(masks.prepare(config), ErrorCode::ResourceVersionMismatch);
@@ -222,19 +223,19 @@ void resource_failures(const Fixture& fixture)
     check_resource(masks.prepare(config), ErrorCode::CoordinateMismatch);
 
     const std::array duplicate{leases.front(), leases.front()};
-    check_resource(RoiMaskResource(duplicate).finish(), ErrorCode::InvalidResource);
+    check_resource(RoiMaskResource(fixture.slot, duplicate).finish(), ErrorCode::InvalidResource);
     const std::array wrong_slot{InvocationResourceLease{key<SchemaId>("spare"), leases.front().lease}};
-    check_resource(RoiMaskResource(wrong_slot).finish(), ErrorCode::InvalidResource);
+    check_resource(RoiMaskResource(fixture.slot, wrong_slot).finish(), ErrorCode::InvalidResource);
     const std::array wrong_kind{fixture.acquire(rule_png, "mask", ResourceKind::Image)};
-    check_resource(RoiMaskResource(wrong_kind).prepare(fixture.direct(3, 2)), ErrorCode::ResourceKindMismatch);
+    check_resource(RoiMaskResource(fixture.slot, wrong_kind).prepare(fixture.direct(3, 2)), ErrorCode::ResourceKindMismatch);
     const std::array other_kind{fixture.acquire(rule_png, "source", ResourceKind::Image)};
-    take(RoiMaskResource(other_kind).finish());
+    take(RoiMaskResource(fixture.slot, other_kind).finish());
 
     constexpr unsigned char corrupt[]{1, 2, 3};
     const std::array broken{fixture.acquire(corrupt)};
-    check_resource(RoiMaskResource(broken).prepare(fixture.direct(3, 2)), ErrorCode::InvalidMask);
+    check_resource(RoiMaskResource(fixture.slot, broken).prepare(fixture.direct(3, 2)), ErrorCode::InvalidMask);
     const std::array color{fixture.acquire(visionpro::test_fixtures::bmp)};
-    check_resource(RoiMaskResource(color).prepare(fixture.direct(2, 2)), ErrorCode::UnsupportedPixelFormat);
+    check_resource(RoiMaskResource(fixture.slot, color).prepare(fixture.direct(2, 2)), ErrorCode::UnsupportedPixelFormat);
 }
 
 void evaluate_with_lease(const Fixture& fixture)
@@ -245,20 +246,20 @@ void evaluate_with_lease(const Fixture& fixture)
     exclusion.valid_pixels = {MaskValueMode::AtLeastThreshold, 128};
     RegionDefinition region{id<RegionId>(), fixture.frame, pixel, fixture.primitive(FullImageRegion{}),
         {fixture.primitive(exclusion)}};
-    const auto evaluated = take(evaluate_roi(target, region, fixture.roi, {}, leases));
+    const auto evaluated = take(evaluate_roi(target, region, fixture.roi, {}, {fixture.slot, leases}));
     constexpr unsigned char expected[]{255, 255, 255, 0, 0, 255};
     check(evaluated.member_count == 4 && evaluated.mask_resource == fixture.resource
         && std::ranges::equal(evaluated.mask.pixels.copy_pixels(), std::as_bytes(std::span{expected})),
         "Mask exclusions subtract the fixed pixels and retain the used resource reference.");
-    check(fails(evaluate_roi(fixture.image(4, 2), region, fixture.roi, {}, leases), ErrorCode::CoordinateMismatch)
+    check(fails(evaluate_roi(fixture.image(4, 2), region, fixture.roi, {}, {fixture.slot, leases}), ErrorCode::CoordinateMismatch)
         .location.region == region.id, "A mask mapped to the wrong target size locates its ROI.");
 
     const std::array empty{fixture.acquire(empty_png)};
     region.source = fixture.primitive(fixture.direct(3, 2));
     region.exclusions.clear();
-    fails(evaluate_roi(target, region, fixture.roi, {}, empty), ErrorCode::EmptyRegion);
+    fails(evaluate_roi(target, region, fixture.roi, {}, {fixture.slot, empty}), ErrorCode::EmptyRegion);
     region.empty_policy = EmptyRegionPolicy::ValidEmptyOutput;
-    const auto cleared = take(evaluate_roi(target, region, fixture.roi, {}, empty));
+    const auto cleared = take(evaluate_roi(target, region, fixture.roi, {}, {fixture.slot, empty}));
     check(cleared.member_count == 0 && cleared.mask.pixels.width() == 3 && cleared.mask.pixels.height() == 2
         && std::ranges::all_of(cleared.mask.pixels.copy_pixels(), [](auto value) { return value == std::byte{}; }),
         "An allowed empty mask still produces a complete zero-member image.");
@@ -268,7 +269,7 @@ void evaluate_with_lease(const Fixture& fixture)
     corrected.transform = Transform2D{fixture.frame, fixture.frame, pixel, pixel, TransformModel::Affine,
         {1, 0, 1, 0, 1, 0, 0, 0, 1}};
     region.source = corrected;
-    const auto positioned = take(evaluate_roi(fixture.image(4, 2), region, fixture.roi, {}, mapped));
+    const auto positioned = take(evaluate_roi(fixture.image(4, 2), region, fixture.roi, {}, {fixture.slot, mapped}));
     constexpr unsigned char shifted[]{0, 0, 255, 0, 0, 0, 0, 255};
     check(positioned.member_count == 2 && positioned.mask_resource == fixture.resource
         && std::ranges::equal(positioned.mask.pixels.copy_pixels(), std::as_bytes(std::span{shifted})),

@@ -1,9 +1,12 @@
+#include "vision/descriptor_fields.hpp"
 #include "vision/image_origin_contract.hpp"
+#include "vision/image_output.hpp"
 #include "vision/region_support.hpp"
 
 #include <visionpro/core/id_factory.hpp>
 #include <visionpro/core/schema_id_factory.hpp>
 
+#include <algorithm>
 #include <iostream>
 #include <stdexcept>
 
@@ -33,6 +36,26 @@ Diagnostic rejects(const Result<T>& result, ErrorCode expected)
 
 template<UuidIdentity T>
 T id() { return take(IdFactory::parse<T>("10000000-0000-4000-8000-000000000001")); }
+
+void display_contracts()
+{
+    const auto consumer = vision::image_output_descriptor();
+    for (const auto& type : {DataType::point2d(), DataType::line2d(), DataType::circle2d(),
+                             DataType::region2d(), DataType::raster_mask()}) {
+        const auto port = vision::descriptor_fields::output("measurement", type, vision::descriptor_fields::pixels);
+        take(validate_output_descriptor(port));
+        check(port.display_items.size() == 1, "A pixel overlay should declare one standard display item.");
+        const auto target = take(SchemaIdFactory::parse<InputId>(port.display_items.front().text()));
+        const auto field = std::ranges::find(consumer.inputs, target, &InputDescriptor::id);
+        check(field != consumer.inputs.end() && field->binding.cardinality == BindingCardinality::MultipleSources
+            && field->type == DataType::list(type), "Generated layers must bind directly to image output.");
+    }
+    for (const auto& type : {DataType::point2d(), DataType::line2d(), DataType::circle2d()}) {
+        check(vision::descriptor_fields::output("measurement", type).display_items.empty()
+            && vision::descriptor_fields::output("measurement", type, {MeasurementUnit::Millimetre, {}}).display_items.empty(),
+            "Geometry without explicit pixel semantics should not opt into overlays.");
+    }
+}
 
 void adapter_limits()
 {
@@ -91,7 +114,8 @@ int main()
 {
     try {
         adapter_limits();
-        std::cout << "Vision coordinate and region adapter limits passed\n";
+        display_contracts();
+        std::cout << "Vision coordinate, region and display contracts passed\n";
         return 0;
     } catch (const std::exception& failure) {
         std::cerr << failure.what() << '\n';

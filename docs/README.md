@@ -5,6 +5,8 @@
 | 了解产品范围、验证边界及已知问题 | [当前状态](status.md) |
 | 配置、构建和启动桌面或 CLI | [开发指南](development.md) |
 | 编辑方案、运行流程、查看图像和结果 | [工作台](design/workbench.md) |
+| 对照 VM 第 10 章查看改造范围、剩余差距和验收项 | [方案调试与运行改造方案](plans/solution-debug-and-run.md)（分阶段实施中） |
+| 查看首个完整检测工位的接线、判定、运行布局与验收 | [P1 工业视觉工位](plans/inspection-station.md) · [P1-5 综合验收](plans/inspection-station.md#13-p1-5-综合验收) |
 | 判断功能范围及验收要求 | [需求](requirements.md) |
 | 确认模块职责和依赖 | [架构](architecture.md) |
 | 变更数据、绑定、资源或保存格式 | [数据模型](data-model.md) |
@@ -17,6 +19,8 @@
 | 查询原厂资料的适用版本和证据边界 | [资料索引](Manual/README.md)、[设备证据](design/device-management-evidence.md)与[后续取证](plans/device-management-follow-up.md) |
 
 ## 正式节点和当前样例
+
+[三件托盘检测工位](../samples/inspection-station/README.md)串联采图、二值化、Blob 判定、格式化、标注存图和 TCP 发送。可[导入工位操作屏](../samples/inspection-station/README.md#使用工位操作屏)运行六种工况，或通过[综合验收](../tests/README.md#工位综合验收)验证四类故障、模拟 PLC、历史回看和三档缩放下的连续批次。
 
 | 节点 | 在用样例 |
 | --- | --- |

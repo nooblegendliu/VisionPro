@@ -59,6 +59,7 @@ void specialize(ToolDescriptor& tool, std::span<const FixedToolParameter> fixed,
     const std::string condition{setting("save_condition").as_enum()->text()};
     const bool writing = saving && (!trigger || condition != "None");
     const bool drawing = *setting("output_enabled").as_bool() || (writing && rendered);
+    if (!*setting("output_enabled").as_bool()) { tool.image_geometry->aligned_outputs.clear(); }
     auto trigger_input = std::ranges::find(tool.inputs, key<InputId>("trigger"), &InputDescriptor::id);
     if (trigger_input != tool.inputs.end() && writing && trigger) {
         auto unclassified = unclassified_trigger(setting("trigger_source_type").as_enum()->text());
@@ -202,6 +203,7 @@ core::ToolDescriptor image_output_descriptor()
         tool.outputs.push_back(std::move(port));
     };
     output("image", DataType::image(), true);
+    tool.image_geometry = ImageGeometry{key<InputId>("image"), {key<OutputId>("image")}};
     tool.outputs.back().semantics.unit = MeasurementUnit::Pixel;
     for (auto id : {"image_width", "image_height", "pixel_format"}) {
         output(id, DataType::integer(), true);

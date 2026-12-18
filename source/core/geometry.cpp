@@ -426,6 +426,10 @@ Check validate_raster_mask(const RasterMask& mask, const ImageHandle& target)
         || target.height() != mask.mapping.target_height) {
         return error(ErrorCode::CoordinateMismatch, "Mask mapping does not match this target image's coordinates and dimensions.");
     }
+    // Only a shared origin makes crop offsets comparable. Static masks use their declared mapping.
+    if (!mask.mapping.transform && mask.pixels.shares_origin_with(target) && !mask.pixels.same_geometry_as(target)) {
+        return error(ErrorCode::CoordinateMismatch, "Direct mask and target image cover different areas of the source image.");
+    }
     return std::monostate{};
 }
 

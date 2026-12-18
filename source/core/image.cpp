@@ -13,6 +13,17 @@ Diagnostic error(ErrorCode code, std::string message)
 bool multiply_overflows(std::size_t a, std::size_t b) noexcept
 { return b != 0 && a > std::numeric_limits<std::size_t>::max() / b; }
 
+PixelRect root_window(const ImageHandle& image) noexcept
+{ return {image.origin_x(), image.origin_y(), image.width(), image.height()}; }
+
+bool matches_grid(const ImageHandle& image, const CoordinateSystemId& coordinates,
+    const CoordinateSystemId& root, PixelRect window) noexcept
+{
+    return image.coordinate_frame() == coordinates && image.root_frame() == root
+        && image.origin_x() == window.x && image.origin_y() == window.y
+        && image.width() == window.width && image.height() == window.height;
+}
+
 } // namespace
 
 Result<std::size_t> bytes_per_pixel(PixelFormat format)
@@ -62,8 +73,12 @@ Result<std::size_t> required_image_bytes(const ImageLayout& layout)
     return offset + row_bytes;
 }
 
+// A derived image keeps only this token alive, allowing the source pixels to expire.
+struct ImageHandle::Origin {};
+
 struct ImageHandle::View {
     std::shared_ptr<const std::vector<std::byte>> storage;
+    std::shared_ptr<const Origin> origin;
     ImageLayout layout;
     std::size_t offset;
     std::size_t pixel_bytes;
@@ -85,12 +100,12 @@ Result<ImageHandle> ImageHandle::copy_with_pixels(const ImageLayout& layout,
     if (layout.width != width() || layout.height != height()) {
         return error(ErrorCode::InvalidImage, "Replacement pixel dimensions must match the source image.");
     }
-    return copy_in_frame(layout, pixels, coordinate_frame(), root_frame(), origin_x(), origin_y());
+    return copy_in_frame(layout, pixels, coordinate_frame(), root_frame(), origin_x(), origin_y(), view_->origin);
 }
 
 Result<ImageHandle> ImageHandle::copy_in_frame(const ImageLayout& layout,
     std::span<const std::byte> pixels, const CoordinateSystemId& coordinates,
-    const CoordinateSystemId& root_coordinates, std::size_t x, std::size_t y)
+    const CoordinateSystemId& root_coordinates, std::size_t x, std::size_t y, std::shared_ptr<const Origin> origin)
 {
     auto length = required_image_bytes(layout);
     if (const auto* failure = std::get_if<Diagnostic>(&length)) { return *failure; }
@@ -101,9 +116,10 @@ Result<ImageHandle> ImageHandle::copy_in_frame(const ImageLayout& layout,
     // A fresh const-owned allocation prevents even retained external writable aliases.
     const auto selected = pixels.first(required);
     auto storage = std::make_shared<const std::vector<std::byte>>(selected.begin(), selected.end());
+    if (!origin) { origin = std::make_shared<const Origin>(); }
     const auto bytes = std::get<std::size_t>(bytes_per_pixel(layout.format));
     return ImageHandle{std::make_shared<const View>(View{
-        std::move(storage), layout, 0, bytes, coordinates, root_coordinates, x, y})};
+        std::move(storage), std::move(origin), layout, 0, bytes, coordinates, root_coordinates, x, y})};
 }
 
 Result<ImageHandle> ImageHandle::crop(PixelRect window, CoordinateSystemId view_coordinates) const
@@ -119,7 +135,7 @@ Result<ImageHandle> ImageHandle::crop(PixelRect window, CoordinateSystemId view_
         return error(ErrorCode::CoordinateMismatch, "A translated crop requires its own coordinate identity.");
     }
     const auto offset = view_->offset + window.y * row_stride() + window.x * view_->pixel_bytes;
-    return ImageHandle{std::make_shared<const View>(View{view_->storage,
+    return ImageHandle{std::make_shared<const View>(View{view_->storage, view_->origin,
         {window.width, window.height, row_stride(), format()}, offset, view_->pixel_bytes,
         std::move(view_coordinates), root_frame(), root_x, root_y})};
 }
@@ -146,7 +162,7 @@ Result<ImageHandle> ImageHandle::clone() const
 {
     const auto pixels = copy_pixels();
     const ImageLayout layout{width(), height(), width() * view_->pixel_bytes, format()};
-    return copy_with_pixels(layout, pixels);
+    return copy_in_frame(layout, pixels, coordinate_frame(), root_frame(), origin_x(), origin_y());
 }
 
 std::size_t ImageHandle::width() const noexcept { return view_->layout.width; }
@@ -158,6 +174,32 @@ const CoordinateSystemId& ImageHandle::root_frame() const noexcept { return view
 std::size_t ImageHandle::origin_x() const noexcept { return view_->x; }
 std::size_t ImageHandle::origin_y() const noexcept { return view_->y; }
 bool ImageHandle::shares_storage_with(const ImageHandle& other) const noexcept { return view_->storage == other.view_->storage; }
+bool ImageHandle::shares_origin_with(const ImageHandle& other) const noexcept { return view_->origin == other.view_->origin; }
+
+ImageProvenance::ImageProvenance(const ImageFrame* reference)
+{
+    if (reference) {
+        const auto& image = reference->image;
+        origin_ = image.view_->origin;
+        frame_ = reference->frame;
+        grid_.emplace(image.coordinate_frame(), image.root_frame(), root_window(image));
+    }
+}
+
+bool ImageProvenance::matches(const ImageFrame& base) const noexcept
+{
+    return origin_ == base.image.view_->origin && (!frame_ || !base.frame || frame_ == base.frame);
+}
+
+bool ImageProvenance::same_geometry_as(const ImageHandle& base) const noexcept
+{
+    return grid_ && matches_grid(base, grid_->coordinates, grid_->root, grid_->window);
+}
+
+bool ImageHandle::same_geometry_as(const ImageHandle& other) const noexcept
+{
+    return matches_grid(other, coordinate_frame(), root_frame(), root_window(*this));
+}
 
 bool ImageHandle::operator==(const ImageHandle& other) const
 {

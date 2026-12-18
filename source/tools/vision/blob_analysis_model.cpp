@@ -75,6 +75,7 @@ void specialize(ToolDescriptor& selected, std::span<const FixedToolParameter> fi
         return (!settings.enabled("output_binary", true) && id.starts_with("binary_"))
             || (!settings.enabled("output_blob_image", true) && id.starts_with("blob_"));
     });
+    segmentation_fields::declare_image_relations(selected);
 }
 } // namespace
 
@@ -95,8 +96,10 @@ ToolDescriptor blob_analysis_descriptor()
     using descriptor_fields::pixels;
     auto tool = descriptor_fields::descriptor(tool_id, "Blob分析");
     const segmentation_fields::Parameters parameters{tool};
-    const auto numeric = [&](const std::string& id, std::string label, double initial, double low, double high) {
-        parameters.add(id, std::move(label), std::get<ConfigValue>(ConfigValue::real(initial)), true).constraints.real_range = RealRange{low, high};
+    const segmentation_fields::Parameters judgement{tool, ParameterRole::Judgement};
+    const auto numeric = [&](const segmentation_fields::Parameters& group, const std::string& id,
+                             std::string label, double initial, double low, double high) {
+        group.add(id, std::move(label), std::get<ConfigValue>(ConfigValue::real(initial)), true).constraints.real_range = RealRange{low, high};
     };
     parameters.roi_mode("ROI 区域类型", "图形", "图像");
     tool.parameters.push_back(segmentation_fields::roi(false));
@@ -117,27 +120,28 @@ ToolDescriptor blob_analysis_descriptor()
     parameters.toggle("output_histogram", "输出灰度直方图", false, false);
     for (const auto& f : features) {
         const std::string name(f.id), label(f.label);
-        const auto interval = [&](const std::string& prefix, const std::string& group, double initial_min) {
-            numeric(prefix + "_min", label + group + "下限", initial_min, f.lower, f.upper);
-            numeric(prefix + "_max", label + group + "上限", f.upper, f.lower, f.upper);
+        const auto interval = [&](const segmentation_fields::Parameters& fields, const std::string& prefix,
+                                  const std::string& group, double initial_min) {
+            numeric(fields, prefix + "_min", label + group + "下限", initial_min, f.lower, f.upper);
+            numeric(fields, prefix + "_max", label + group + "上限", f.upper, f.lower, f.upper);
         };
         if (f.filter) {
             const bool area = f.feature == Feature::Area;
             parameters.toggle(name + "_filter_enabled", label + "筛选", area);
-            interval(name, "筛选", area ? 1 : f.lower);
+            interval(parameters, name, "筛选", area ? 1 : f.lower);
         }
         if (f.judge) {
-            parameters.toggle("judge_" + name + "_enabled", label + "判断", false);
-            interval("judge_" + name, "判断", f.lower);
+            judgement.toggle("judge_" + name + "_enabled", label + "判断", false);
+            interval(judgement, "judge_" + name, "判断", f.lower);
         }
     }
-    parameters.toggle("judge_count_enabled", "数量判断", false);
-    parameters.choice("judge_count_source", "判断数量", {{"Eligible","筛选后、截断前数量"}, {"Output","实际输出数量"}});
-    parameters.integer("judge_count_min", "数量下限", 1, 0, 2147483646);
-    parameters.integer("judge_count_max", "数量上限", 1, 0, 2147483646);
-    parameters.toggle("judge_total_area_enabled", "总面积判断", false);
-    numeric("judge_total_area_min", "总面积下限 (px²)", 0, 0, 2147483646);
-    numeric("judge_total_area_max", "总面积上限 (px²)", 2147483646, 0, 2147483646);
+    judgement.toggle("judge_count_enabled", "数量判断", false);
+    judgement.choice("judge_count_source", "判断数量", {{"Eligible","筛选后、截断前数量"}, {"Output","实际输出数量"}});
+    judgement.integer("judge_count_min", "数量下限", 1, 0, 2147483646);
+    judgement.integer("judge_count_max", "数量上限", 1, 0, 2147483646);
+    judgement.toggle("judge_total_area_enabled", "总面积判断", false);
+    numeric(judgement, "judge_total_area_min", "总面积下限 (px²)", 0, 0, 2147483646);
+    numeric(judgement, "judge_total_area_max", "总面积上限 (px²)", 2147483646, 0, 2147483646);
 
     segmentation_fields::declare_inputs(tool, "输入图像（Mono8）", "屏蔽区");
     auto placement = descriptor_fields::input("placement", DataType::optional(DataType::transform2d()),

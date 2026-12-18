@@ -63,12 +63,12 @@ bool PreparedRoiMask::contains(core::Vector2D point) const
     return rule_.mode == MaskValueMode::NonZero ? value != 0 : value >= rule_.threshold;
 }
 
-RoiMaskResource::RoiMaskResource(std::span<const core::InvocationResourceLease> leases)
+RoiMaskResource::RoiMaskResource(const core::SchemaId& slot, std::span<const core::InvocationResourceLease> leases)
 {
     for (const auto& binding : leases) {
-        if (binding.slot.text() != "mask") {
+        if (binding.slot != slot) {
             if (binding.lease && binding.lease->reference().kind == ResourceKind::Mask) {
-                slot_failure_ = error(ErrorCode::InvalidResource, "A mask lease is only accepted in the mask slot.",
+                slot_failure_ = error(ErrorCode::InvalidResource, "A mask lease must match the declared ROI mask slot.",
                     binding.lease->reference().id);
                 return;
             }

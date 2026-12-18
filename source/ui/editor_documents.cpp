@@ -14,6 +14,7 @@
 #include "visual_preview.hpp"
 #endif
 
+#include <QAction>
 #include <QFileDialog>
 #include <QFile>
 #include <QCryptographicHash>
@@ -231,6 +232,7 @@ void EditorWindow::open_document(const fs::path& directory)
 void EditorWindow::open_triggered_document(const infrastructure::CommunicationSolutionSwitch& request)
 {
     if (busy_ || close_when_idle_ || close_confirmed_ || !request.current()) { return; }
+    if (!request.machine_rule.empty()) { handle_machine_switch(request); return; }
     const auto target = file_path(QString::fromStdString(request.path));
     start_file_task(tr("正在读取通信触发指定的方案…"),
         [target, base=directory_.value_or(fs::path{}), registry = registry_, roots = roots_] {
@@ -244,7 +246,7 @@ void EditorWindow::open_triggered_document(const infrastructure::CommunicationSo
         });
 }
 
-void EditorWindow::accept_opened(SolutionDocument source)
+void EditorWindow::accept_opened(SolutionDocument source, bool station_switch)
 {
     if(source.offline_device_draft() && (source_ || run_controller_->has_session_work())) {
         auto* editor=new EditorWindow(source.solution(),registry_);
@@ -262,7 +264,7 @@ void EditorWindow::accept_opened(SolutionDocument source)
     render_diagnostics();
     show_status(QStringLiteral("Opened %1.").arg(path_text(*directory_)));
     if (!source_->offline_device_draft() && !close_when_idle_ && !close_confirmed_) {
-        run_controller_->document_installed(*source_,workspace_image_selection_->edit_generation);
+        run_controller_->document_installed(*source_, workspace_image_selection_->edit_generation, station_switch);
     }
 }
 
@@ -573,7 +575,7 @@ void EditorWindow::open_source_preview()
     if (busy_ || close_confirmed_ || !module_history_->following_latest()) { return; }
     const auto request = image_source_strip_->requested_preview();
     if (!request) { return; }
-    start_file_task(tr("加载本地预览…"), [request = *request] {
+    start_file_task(tr("加载清单预览…"), [request = *request] {
         return app::read_preview_image(file_path(request.file), request.frame, request.grayscale);
     }, [this, request = *request](Result<ImageHandle> result) {
         const auto current = image_source_strip_->requested_preview();
@@ -587,7 +589,7 @@ void EditorWindow::open_source_preview()
             return;
         }
         accept_preview_frame(std::get<ImageHandle>(result),
-            request.name.isEmpty() ? tr("本地预览") : tr("本地预览 · %1").arg(request.name));
+            request.name.isEmpty() ? tr("清单预览") : tr("清单预览 · %1").arg(request.name));
     });
 #else
     show_status(tr("当前构建未启用图像解码。"));
@@ -611,6 +613,7 @@ void EditorWindow::open_preview_resource(ResourceReference resource, CoordinateS
 
 void EditorWindow::accept_preview_frame(const ImageHandle& image, std::optional<QString> source_label)
 {
+    inspect_flow_->setChecked(false);
     results_->image_tabs()->setCurrentIndex(0);
     if (const auto shown = images_->set_frame(image); const auto* failure = std::get_if<Diagnostic>(&shown)) {
         if (source_label) { image_source_strip_->invalidate_preview(); }
@@ -624,7 +627,7 @@ void EditorWindow::accept_preview_frame(const ImageHandle& image, std::optional<
     images_->set_provenance(source_label.value_or(QStringLiteral("手动预览")));
     images_dock_->show();
     images_dock_->raise();
-    show_status(QStringLiteral("Image ready."));
+    show_status(tr("图像已加载"));
 }
 
 void EditorWindow::preview_selected_roi()
@@ -643,23 +646,41 @@ void EditorWindow::preview_selected_roi()
         report_error(QStringLiteral("Select a vision tool with ROI settings."));
         return;
     }
-    const auto parameter = std::ranges::find_if(descriptor->parameters,
-        [](const ParameterDescriptor& target) { return target.id.text() == "roi"; });
-    const auto* region = parameter != descriptor->parameters.end() ? configured_region(*node, *parameter) : nullptr;
+    const auto active = specialize_tool(*descriptor, *node);
+    const auto parameter = std::ranges::find_if(active.parameters, [&](const ParameterDescriptor& target) {
+        if (active.region_inputs) { return target.id == active.region_inputs->region; }
+        return active.image_geometry && active.image_geometry->region
+            ? target.id == active.image_geometry->region->parameter : target.id.text() == "roi";
+    });
+    const auto* region = parameter != active.parameters.end() ? configured_region(*node, *parameter) : nullptr;
     if (!region) {
         report_error(QStringLiteral("The selected ROI has no configured region available for preview."));
         return;
     }
     std::optional<DataValue> inherited_output;
-    if (const auto* inherited = std::get_if<InheritedRegion>(&region->source); inherited && showing_run_image_
-        && inspector_->roi_input(node->id) == images_->frame()) {
-        const auto read = inspector_->roi_output(*id, node->id);
-        if (read) { inherited_output = read(*inherited); }
+    if (const auto* inherited = std::get_if<InheritedRegion>(&region->source); inherited && showing_run_image_) {
+        const auto& selection = *workspace_image_selection_;
+        const auto index = selection.rendered_index;
+        if (selection.mode == WorkspaceImageSelection::Mode::Follow && selection.consumer
+            && selection.consumer->invocation.node == node->id && index >= 0 && std::size_t(index) < selection.sources.size()) {
+            const auto run = module_history_->selected_run();
+            if (!run || run->identity() != selection.consumer->run) { return; }
+            const auto aligned = aligned_workspace_pixels(*run, {*selection.consumer, {}, {}}, selection.sources[index]);
+            if (const auto* failure = std::get_if<Diagnostic>(&aligned)) {
+                report_error(QString::fromStdString(failure->message));
+                return;
+            }
+            if (std::get<ImageHandle>(aligned) != images_->frame()) { return; }
+            inherited_output = inherited_preview_output(*run, selection.consumer->invocation, *inherited);
+        } else if (inspector_->roi_input(node->id) == images_->frame()) {
+            const auto read = inspector_->roi_output(*id, node->id);
+            if (read) { inherited_output = read(*inherited); }
+        }
     }
     start_file_task(QStringLiteral("Evaluating ROI…"),
-        [image = *images_->frame(), solution, flow = *id, node = node->id, target = parameter->id,
+        [image = *images_->frame(), solution, flow = *id, registry = registry_, node = node->id, target = parameter->id,
             region = *region, directory = directory_, roots = roots_, inherited_output] {
-            return app::preview_roi(image, solution, flow, node, target, region, directory, roots, inherited_output);
+            return app::preview_roi(image, solution, flow, registry, node, target, region, directory, roots, inherited_output);
         },
         [this, id = *id, selected, source_frame = *images_->frame(),
             consumer = workspace_image_selection_->consumer](app::RoiPreview preview) {
@@ -673,7 +694,7 @@ void EditorWindow::preview_selected_roi()
             showing_run_image_ = false;
             workspace_image_selection_->mode = WorkspaceImageSelection::Mode::DraftPreview;
             images_->set_manual_view(true);
-            images_->set_provenance(QStringLiteral("Draft ROI preview"));
+            images_->set_provenance(tr("手动预览 · 草稿 ROI"));
             images_dock_->show();
             images_dock_->raise();
             auto summary = QStringLiteral("ROI contains %1 pixels.").arg(preview.member_count);

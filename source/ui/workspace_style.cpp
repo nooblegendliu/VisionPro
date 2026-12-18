@@ -1,11 +1,45 @@
 #include "workspace_style.hpp"
 
 #include <QFontDatabase>
+#include <QPainter>
+#include <QPalette>
+#include <QSplitter>
 #include <QStringList>
+#include <QTabBar>
+#include <QTabWidget>
 
 #include <algorithm>
 
 namespace visionpro::ui {
+namespace {
+
+class WorkspaceTabBar final : public QTabBar {
+public:
+    using QTabBar::QTabBar;
+
+protected:
+    void paintEvent(QPaintEvent* event) override
+    {
+        QTabBar::paintEvent(event);
+        if (currentIndex() < 0) { return; }
+        auto underline = tabRect(currentIndex()).adjusted(3, 0, -3, 0);
+        underline.setTop(underline.bottom() - 1);
+        QPainter(this).fillRect(underline, palette().accent());
+    }
+};
+
+class WorkspaceTabWidget final : public QTabWidget {
+public:
+    explicit WorkspaceTabWidget(QWidget* parent) : QTabWidget(parent)
+    {
+        setTabBar(new WorkspaceTabBar(this));
+    }
+};
+
+} // namespace
+
+QTabBar* make_workspace_tab_bar(QWidget* parent) { return new WorkspaceTabBar(parent); }
+QTabWidget* make_workspace_tab_widget(QWidget* parent) { return new WorkspaceTabWidget(parent); }
 
 QFont workspace_font(WorkspaceText role)
 {
@@ -32,6 +66,101 @@ QFont workspace_font(WorkspaceText role)
     case WorkspaceText::Body: break;
     }
     return font;
+}
+
+void style_debug_workspace(QSplitter& workspace)
+{
+    // A fixed viewing background keeps the surround and the image contrast
+    // stable when the editor follows a light or dark system palette.
+    auto palette = workspace.palette();
+    palette.setColor(QPalette::Window, QColor(0x3c3d3f));
+    palette.setColor(QPalette::Base, QColor(0x393a3c));
+    palette.setColor(QPalette::AlternateBase, QColor(0x424345));
+    palette.setColor(QPalette::Button, QColor(0x393b3d));
+    palette.setColor(QPalette::Mid, QColor(0x313234));
+    palette.setColor(QPalette::Midlight, QColor(0x2a2b2d));
+    palette.setColor(QPalette::Light, QColor(0x656769));
+    palette.setColor(QPalette::Dark, QColor(0x222324));
+    palette.setColor(QPalette::Highlight, QColor(0x595b5e));
+    palette.setColor(QPalette::Accent, QColor(0xf47b20));
+    palette.setColor(QPalette::HighlightedText, QColor(0xffffff));
+    palette.setColor(QPalette::PlaceholderText, QColor(0xb2b5b8));
+    for (auto role : {QPalette::Text, QPalette::WindowText, QPalette::ButtonText}) {
+        palette.setColor(role, QColor(0xeeeeee));
+        palette.setColor(QPalette::Disabled, role, QColor(0x999b9d));
+    }
+    workspace.setPalette(palette);
+    workspace.setAutoFillBackground(true);
+    workspace.setStyleSheet(QStringLiteral(R"(
+        QSplitter#resultsSplitter::handle { background: #27282a; }
+        QSplitter#resultsSplitter::handle:hover { background: #da742d; }
+        QDockWidget#imagesDock, QDockWidget#moduleHistoryDock { border: none; }
+        #workspacePanelHeader { background: #393b3d; border-bottom: 1px solid #292b2d; }
+        #workspaceOutputTabs::tab, #workspaceResultTabs::tab {
+            color: #e7e7e7; background: #393b3d; border-right: 1px solid #303234;
+            border-bottom: 2px solid transparent; padding: 0 12px; min-height: 29px;
+        }
+        #workspaceOutputTabs::tab { min-width: 79px; }
+        #workspaceResultTabs::tab { min-width: 51px; }
+        #workspaceOutputTabs::tab:hover, #workspaceResultTabs::tab:hover { background: #4b4d4f; }
+        #workspaceOutputTabs::tab:selected, #workspaceResultTabs::tab:selected {
+            background: #5b5d60; border-bottom-color: #f47b20; color: white;
+        }
+        #collapseResults { border: none; background: transparent; padding: 4px; color: #c8c8c8; }
+        #collapseResults:hover, #collapseResults:focus { background: #545658; }
+        QTreeView, QTableView {
+            border: 1px solid #303133; gridline-color: #38393b; outline: none;
+            background: #3e3f41; alternate-background-color: #464749;
+            color: #ededed; selection-background-color: #595b5e; selection-color: white;
+        }
+        QHeaderView::section {
+            background: #38393b; color: #eeeeee; padding: 5px 7px;
+            border: none; border-right: 1px solid #303133; border-bottom: 1px solid #303133;
+        }
+        #moduleHistoryTable QHeaderView { background: #38393b; }
+        #moduleOutputTree QHeaderView::section { background: #66686b; border-color: #515357; }
+        QTreeView::item { padding: 4px; border-bottom: 1px solid #38393b; }
+        QTreeView::item:hover, QTableView::item:hover { background: #525457; }
+        QTreeView::item:selected, QTableView::item:selected { background: #5b5c5e; color: white; border-bottom: 1px solid #f47b20; }
+        #moduleOutputTree { border: none; background: #44474a; alternate-background-color: #414448; }
+        #moduleOutputTree QPushButton, #copySourceReference {
+            background: transparent; border: none; color: #d5d7da; padding: 1px 4px;
+        }
+        #moduleOutputTree QPushButton:hover, #copySourceReference:hover { color: #ff9647; background: #535659; }
+        #sourceOutputReference { background: #252627; color: #e0e1e2; border: none; padding: 3px 6px; }
+        #moduleHistoryDock QLabel, #resultContext, #currentDetectionResult, #workspaceBrowseContext,
+        #moduleOutputOrigin, #imageSourceTitle { color: #ededed; }
+        #moduleHelpScroll, #moduleHelpScroll > QWidget, #moduleHelp {
+            background: #3c3d3f; color: #eeeeee; border: none;
+        }
+        #moduleHistoryDock QToolButton, #moduleHistoryDock QPushButton, #moduleHistoryDock QComboBox {
+            color: #ededed; border: 1px solid #323336; background: #47484b; padding: 3px 7px;
+        }
+        #moduleHistoryDock QCheckBox { color: #ededed; }
+        #moduleHistoryDock QToolButton:hover, #moduleHistoryDock QPushButton:hover { background: #5b5c60; }
+        #moduleHistoryDock #collapseResults { background: transparent; border: none; }
+        #moduleHistoryDock #collapseResults:hover { background: #55575a; }
+        #blobColumnPicker::menu-indicator { width: 0; image: none; }
+        #moduleHistoryDock QScrollBar:horizontal, #moduleOutputTree QScrollBar:horizontal {
+            background: #343537; height: 10px; margin: 0;
+        }
+        #moduleHistoryDock QScrollBar::handle:horizontal, #moduleOutputTree QScrollBar::handle:horizontal {
+            background: #707275; min-width: 20px; border-radius: 3px;
+        }
+        #moduleHistoryDock QScrollBar::add-line:horizontal, #moduleHistoryDock QScrollBar::sub-line:horizontal,
+        #moduleOutputTree QScrollBar::add-line:horizontal, #moduleOutputTree QScrollBar::sub-line:horizontal { width: 0; }
+        #resultContextMenu { background: #343638; color: #eeeeee; border: 1px solid #262728; padding: 3px; }
+        #resultContextMenu::item { padding: 5px 24px; }
+        #resultContextMenu::item:selected { background: #595b5e; color: white; }
+        #moduleHistoryDock QScrollBar:vertical, #moduleOutputTree QScrollBar:vertical {
+            background: #343537; width: 10px; margin: 0;
+        }
+        #moduleHistoryDock QScrollBar::handle:vertical, #moduleOutputTree QScrollBar::handle:vertical {
+            background: #707275; min-height: 20px; border-radius: 3px;
+        }
+        #moduleHistoryDock QScrollBar::add-line:vertical, #moduleHistoryDock QScrollBar::sub-line:vertical,
+        #moduleOutputTree QScrollBar::add-line:vertical, #moduleOutputTree QScrollBar::sub-line:vertical { height: 0; }
+    )"));
 }
 
 } // namespace visionpro::ui

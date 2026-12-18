@@ -1,6 +1,6 @@
 #pragma once
 
-#include <visionpro/core/tool_execution.hpp>
+#include "roi_mask.hpp"
 
 namespace visionpro::tools::vision {
 
@@ -24,18 +24,18 @@ struct RoiEvaluation {
 };
 
 // For a top-level Region2D (including Optional<Region2D> with a value), pass
-// the validated invocation's frozen sources and leases for this binding.
+// the validated invocation's frozen sources and the mask for its declared slot.
 [[nodiscard]] core::Result<RoiEvaluation> evaluate_roi(const core::ImageHandle& image,
     const core::RegionDefinition& region, const core::ToolValueTarget& binding,
     std::span<const core::ResolvedRegionInput> regions = {},
-    std::span<const core::InvocationResourceLease> resources = {},
+    RoiMaskResource masks = {},
     const std::optional<core::Transform2D>& placement = {});
 
 // Evaluate draft geometry with a separately resolved, self-contained configuration source.
 [[nodiscard]] core::Result<RoiEvaluation> evaluate_roi_preview(const core::ImageHandle& image,
     const core::RegionDefinition& region, const core::ToolValueTarget& binding,
     const core::RegionDefinition* inherited_source,
-    std::span<const core::InvocationResourceLease> resources = {},
+    RoiMaskResource masks = {},
     const std::optional<core::Transform2D>& placement = {});
 
 } // namespace visionpro::tools::vision

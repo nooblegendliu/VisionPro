@@ -182,6 +182,9 @@ void copy_solution()
     original.resources.push_back({id<ResourceId>(10), "Device", ResourceKind::Device,
         DeviceResource{key<SchemaId>("fixture.adapter"), nested}});
     original.layouts.push_back({flow.id, {{id<NodeId>(1), 1.5, -2.5}, {id<NodeId>(2), 10, 20}}});
+    auto& debug = original.layouts.front().nodes.front().debug;
+    debug.parameters.push_back({key<ParameterId>("threshold"), "Inspection", "Threshold"});
+    debug.outputs.push_back({output(), false});
     const auto copy = take(clone_solution(original, ExternalReferencePolicy::Reject));
     check(copy.report.preserved_references.empty() && copy.report.omitted_control_links.empty(), "closed solution copies all ownership without external references");
     check(copy.solution.id != original.id && copy.identities.solutions.at(original.id) == copy.solution.id,
@@ -238,6 +241,8 @@ void copy_solution()
     check(copy.solution.layouts.front().workflow == copied_flow.id
         && copy.solution.layouts.front().nodes.front().node == copy.identities.nodes.at(id<NodeId>(1))
         && copy.solution.layouts.front().nodes.front().x == 1.5, "layout identities remap independently of numeric editor positions");
+    check(copy.solution.layouts.front().nodes.front().debug == debug,
+        "debug parameter and output IDs stay local to the remapped placement");
     check(std::get<ManagedResource>(copy.solution.resources.front().location).path.path == "resources/image.bin",
         "configuration copy does not relocate or write resource files");
     const auto& device_config = std::get<DeviceResource>(copy.solution.resources.back().location).configuration;

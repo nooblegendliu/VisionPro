@@ -50,6 +50,7 @@ private:
     QPushButton *row_up_, *row_down_, *row_remove_, *row_edit_, *row_subscribe_;
     QLabel* validation_;
     QLabel* preview_state_;
+    QLabel* sample_;
     FormattingTextView* preview_text_;
     std::vector<core::FixedToolInput> inputs_;
 };

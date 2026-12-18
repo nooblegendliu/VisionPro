@@ -7,6 +7,7 @@
 
 #include <QKeySequence>
 #include <QMainWindow>
+#include <QPointer>
 
 #include <functional>
 #include <map>
@@ -71,6 +72,7 @@ protected:
     void closeEvent(QCloseEvent* event) override;
 
 private:
+    friend class DebugConfiguration;
     struct CommittedDocument;
     using Continuation = std::function<void()>;
 
@@ -85,9 +87,35 @@ private:
     void record_event(const QString& message);
     void create_run_actions();
     void create_run_dock();
-    void add_workspace_tool(const QString& type, QPointF position);
+    void add_workspace_tool(const QString& type, std::optional<QPointF> drop = {});
     void choose_control_connection();
     void show_properties();
+    void refresh_properties_layout();
+    void show_debug_configuration(std::optional<core::WorkflowId> workflow = {});
+    void show_solution_graph();
+    void show_runtime_designer();
+    void connect_runtime_report();
+    void show_runtime_mode();
+    bool runtime_layout_valid(const workflow::Solution& solution) const;
+    void close_runtime_windows();
+    void show_switch_settings();
+    void set_switch_runtime(bool active);
+    void retry_machine_switch();
+    void handle_machine_switch(const infrastructure::CommunicationSolutionSwitch& request);
+    struct SwitchRuntime;
+    std::shared_ptr<SwitchRuntime> switch_runtime_;
+    std::map<core::SolutionId, QByteArray> runtime_layouts_;
+    QByteArray report_layout_;
+    QPointer<QDialog> comprehensive_;
+    std::map<core::WorkflowId, QPointer<QDialog>> flow_settings_;
+    QAction* inspect_flow_{};
+    QAction* clear_results_{};
+    QAction* runtime_design_{};
+    QAction* runtime_mode_{};
+    QAction* flow_settings_action_{};
+    QWidget* overview_page_{};
+    QWidget* flow_cards_{};
+    void rebuild_flow_cards();
     void show_solution_resources(ResourceView view = ResourceView::All, std::optional<core::ResourceId> selected = {});
     void map_source_variable(core::WorkflowId flow, core::NodeId node, core::OutputId port, QString field_name);
     void set_overview_visible(bool visible);
@@ -99,7 +127,7 @@ private:
     void present_workspace_image();
     std::optional<workflow::RunHandle> workspace_cancel_target() const;
     void start_run(std::optional<workflow::DebugStatePolicy> debug = {},
-        std::optional<workflow::NodeTarget> configured = {});
+        std::optional<workflow::NodeTarget> configured = {}, std::optional<core::WorkflowId> specific_flow = {});
     void show_selected_run_image();
     void show_shared_preview();
     void choose_run_limits();
@@ -117,7 +145,7 @@ private:
     void begin_save(Continuation after = {});
     void begin_transfer(const std::filesystem::path& directory, infrastructure::SolutionTransfer operation,
         Continuation after);
-    void accept_opened(infrastructure::SolutionDocument source);
+    void accept_opened(infrastructure::SolutionDocument source, bool station_switch = false);
     void accept_committed(CommittedDocument committed, bool replace, const Continuation& after);
     void choose_resource_copy();
     void hash_resource_file(const QString& path, std::function<void(std::string)> apply);
@@ -162,6 +190,7 @@ private:
     bool showing_run_image_{false};
 
     QTabBar* workflows_{};
+    QLabel* route_status_{};
     QLabel* solution_name_{};
     QLabel* last_event_{};
     QLabel* solution_run_status_{};

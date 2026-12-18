@@ -185,12 +185,31 @@ struct ModuleDisplayConfig {
     [[nodiscard]] bool empty() const noexcept { return graphics.empty() && texts.empty() && upstream.empty(); }
     bool operator==(const ModuleDisplayConfig&) const = default;
 };
+// Debug exposure belongs to the owning node's presentation. Moving/copying the
+// placement carries local schema IDs without embedding a second node reference.
+struct DebugParameter {
+    core::ParameterId id;
+    std::string group;
+    std::string label;
+    bool operator==(const DebugParameter&) const = default;
+};
+struct DebugOutput {
+    core::OutputId id;
+    bool include_node_name{true};
+    bool operator==(const DebugOutput&) const = default;
+};
+struct DebugPresentation {
+    std::vector<DebugParameter> parameters;
+    std::vector<DebugOutput> outputs;
+    bool operator==(const DebugPresentation&) const = default;
+};
 struct NodePlacement {
     core::NodeId node;
     double x;
     double y;
     ClassPalette class_palette{};
     ModuleDisplayConfig display{};
+    DebugPresentation debug{};
 };
 template<class Visitor>
 void visit_display_references(NodePlacement& placement, Visitor visit)

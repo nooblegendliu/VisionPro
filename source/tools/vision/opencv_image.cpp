@@ -120,7 +120,7 @@ core::Result<core::ImageFrame> copy_from_cv_mat(const cv::Mat& matrix,
         return prototype.image.copy_with_pixels(layout, pixels);
     });
     if (const auto* failure = std::get_if<Diagnostic>(&copied)) { return *failure; }
-    return ImageFrame{std::get<ImageHandle>(std::move(copied)), prototype.frame, prototype.captured_at};
+    return ImageFrame{std::get<ImageHandle>(std::move(copied)), prototype.frame, prototype.captured_at, prototype.acquisition};
 }
 
 core::Diagnostic opencv_error(core::ErrorCode code, std::string_view operation, const cv::Exception& exception)

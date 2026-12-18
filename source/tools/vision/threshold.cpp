@@ -174,11 +174,10 @@ private:
         if (auto* failure = std::get_if<Diagnostic>(&evaluated)) { return std::move(*failure); }
         const auto& region = std::get<RoiEvaluation>(evaluated);
         const auto& effective = std::get<RegionDefinition>(region.effective_region);
-        const bool image_roi = std::ranges::any_of(invocation.inputs, [](const auto& item) { return item.id.text() == "mask_source"; });
+        const bool image_roi = invocation.configuration.data().tool.region_inputs->mask_image.has_value();
         auto thresholded = threshold_image(image, region.mask, parameters);
         if (auto* failure = std::get_if<Diagnostic>(&thresholded)) { return std::move(*failure); }
-        auto& frame = std::get<ImageFrame>(thresholded);
-        frame.acquisition = image.acquisition;
+        const auto& frame = std::get<ImageFrame>(thresholded);
         ToolCompletion result{invocation.identity, ToolCompletionStatus::Succeeded, ToolJudgement::NotEvaluated, {}, {}};
         const auto put = [&](std::string_view id, DataValue value) {
             result.outputs.push_back({key<OutputId>(id), std::move(value)});

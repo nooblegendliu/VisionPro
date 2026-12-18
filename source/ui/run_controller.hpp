@@ -41,6 +41,7 @@ struct SolutionEntryInputs {
 };
 
 enum class SolutionActivity { Idle, Running, CancelRequested, CleaningUp };
+enum class StationPhase { Idle, Releasing, Installing, Listening, Waiting, Faulted };
 
 class RunController final : public QObject {
     Q_OBJECT
@@ -52,12 +53,24 @@ public:
     void start(workflow::Solution draft, RunDocument document, workflow::RunArguments arguments,
         std::vector<RunImageInput> images);
     void cancel(const workflow::RunHandle& run);
-    void start_solution(workflow::Solution draft, RunDocument document, std::vector<SolutionEntryInputs> inputs);
+    void start_solution(workflow::Solution draft, RunDocument document, std::vector<SolutionEntryInputs> inputs,
+        bool continuous = false);
+    using CurrentSolution = std::function<std::optional<std::pair<workflow::Solution, RunDocument>>(std::uint64_t generation)>;
+    void set_current_solution(CurrentSolution source) { current_solution_ = std::move(source); }
+    void stop_continuous_solution();
+    bool solution_continuous() const noexcept { return static_cast<bool>(continuous_); }
+    bool can_design_runtime() const noexcept { return can_start() && triggers_.empty() && camera_routes_.empty(); }
+    bool clear_retained_results();
     void cancel_solution();
     bool can_cancel_solution() const noexcept { return solution_stop_ && !solution_stop_->stop_requested(); }
     SolutionActivity solution_activity() const noexcept;
     std::vector<workflow::RunHandle> cancellable_workflow_runs(core::WorkflowId workflow) const;
     const std::optional<workflow::SolutionRunReport>& solution_report() const noexcept { return solution_report_; }
+    std::optional<workflow::RunHandle> displayed_workflow(core::WorkflowId id) const;
+    std::optional<workflow::RunHandle> displayed_module(core::WorkflowId, std::optional<core::NodeId>) const;
+    std::vector<workflow::RunHandle> displayed_runs() const;
+    bool displaying_snapshot(const workflow::SnapshotIdentity&) const;
+    void prune_display(const workflow::Solution&);
     void arm_trigger(workflow::Solution draft, RunDocument document, core::WorkflowId workflow);
     void send_frame(core::WorkflowId workflow, std::int64_t frame);
     void stop_trigger(core::WorkflowId workflow, workflow::TriggerStopMode mode);
@@ -68,7 +81,10 @@ public:
     QString trigger_status(core::WorkflowId workflow) const;
     QString camera_status(core::WorkflowId workflow) const;
     static QString camera_route_order(const workflow::Solution&,core::WorkflowId);
-    void start_communication_events(workflow::Solution draft, RunDocument document);
+    void start_communication_events(workflow::Solution draft, RunDocument document,
+        infrastructure::MachineSwitchPolicy policy = {});
+    bool can_attach_machine_switch() const;
+    bool set_machine_switches(std::vector<infrastructure::MachineSwitchRule> rules);
     void stop_communication_events();
     bool communication_events_running() const;
     bool can_start_communication_events() const;
@@ -80,7 +96,15 @@ public:
     bool can_reset_state(const workflow::NodeTarget& target) const;
     core::Result<std::monostate> reset_state(const workflow::NodeTarget& target);
     void reset_document();
-    void document_installed(const infrastructure::SolutionDocument& document, std::uint64_t edit_generation);
+    void document_installed(const infrastructure::SolutionDocument& document, std::uint64_t edit_generation,
+        bool station_switch = false);
+    StationPhase station_phase() const noexcept { return station_phase_; }
+    const QString& station_fault() const noexcept { return station_fault_; }
+    std::uint64_t stop_generation() const noexcept { return stop_generation_; }
+    bool can_retry_station() const noexcept;
+    void station_failed(QString reason);
+    void station_ready();
+    void retry_station(const infrastructure::SolutionDocument&, std::uint64_t edit_generation);
     void cancel_installed_document();
     std::shared_ptr<infrastructure::SolutionDevices> device_manager();
     std::shared_ptr<infrastructure::SolutionDevices> existing_device_manager() const noexcept { return retiring_ ? nullptr : devices_; }
@@ -89,7 +113,7 @@ public:
     void set_observing(bool visible);
     void set_limits(std::size_t history, std::size_t notifications);
 
-    bool can_start() const noexcept { return !preparing_ && !retiring_ && active_.empty(); }
+    bool can_start() const noexcept { return station_phase_ == StationPhase::Idle && !preparing_ && !retiring_ && !continuous_ && active_.empty(); }
     bool can_submit(const workflow::Workflow& flow) const noexcept;
     bool can_cancel(const workflow::RunHandle& run) const noexcept;
     bool has_session_work() const noexcept { return session_ || preparing_ || retiring_; }
@@ -99,14 +123,19 @@ public:
     std::size_t observation_capacity() const noexcept { return observation_capacity_; }
 
 signals:
+    void solution_started(visionpro::core::SolutionId id);
     void snapshot_published(const visionpro::workflow::SnapshotIdentity& snapshot, std::uint64_t edit_generation);
     void changed();
     void operation_failed(const visionpro::core::Diagnostic& diagnostic);
     void trigger_notice(const QString& message);
     void communication_switch_requested(const infrastructure::CommunicationSolutionSwitch& request);
+    void station_retry_requested();
     void run_finished(const visionpro::workflow::RunHandle& run, visionpro::workflow::ExecutionStatus status);
 
 private:
+    struct SolutionSeries;
+    void submit_solution_round(const std::shared_ptr<SolutionSeries>& series);
+    void schedule_solution_round();
     void refresh_progress();
     void close_session();
     void activate_installed_document();
@@ -146,6 +175,7 @@ private:
     std::function<bool()> switch_available_;
     QString communication_status_;
     bool communication_stopping_{};
+    bool communication_attaching_{};
     std::optional<std::stop_source> communication_arm_stop_;
     std::shared_ptr<infrastructure::ImageArchivePool> archives_;
     struct ArmedTrigger {
@@ -164,6 +194,10 @@ private:
     std::map<core::WorkflowId, ArmedTrigger> triggers_;
     std::map<core::WorkflowId, QString> camera_status_;
     std::uint64_t document_generation_{};
+    std::uint64_t stop_generation_{};
+    StationPhase station_phase_{StationPhase::Idle};
+    QString station_fault_;
+    bool reconnect_station_{};
     std::optional<workflow::RunObservation> observation_;
     struct ActiveRun {
         workflow::RunHandle handle;
@@ -188,6 +222,12 @@ private:
     bool retiring_{false};
     std::optional<std::stop_source> solution_stop_;
     std::optional<workflow::SolutionRunReport> solution_report_;
+    // Current values own a handle independently of the bounded history. No image copies.
+    std::map<core::WorkflowId, workflow::RunHandle> displayed_workflows_;
+    std::map<std::pair<core::WorkflowId, core::NodeId>, workflow::RunHandle> displayed_debug_;
+    std::shared_ptr<SolutionSeries> continuous_;
+    QTimer solution_timer_;
+    CurrentSolution current_solution_;
 };
 
 } // namespace visionpro::ui

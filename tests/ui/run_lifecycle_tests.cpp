@@ -22,11 +22,13 @@
 #include <QListWidget>
 #include <QMessageBox>
 #include <QPointer>
+#include <QPlainTextEdit>
 #include <QPushButton>
 #include <QScopeGuard>
 #include <QTemporaryDir>
 #include <QTimer>
 #include <QToolBar>
+#include <QToolButton>
 #include <QTreeWidget>
 #include <QtTest>
 
@@ -185,7 +187,8 @@ private:
         const std::array pixels{setting, byte, byte, setting};
         const auto image = take(ImageHandle::copy({2, 2, 2, {PixelDepth::UInt8, ChannelOrder::Mono}}, pixels, frame()));
         return InvocationStart{ToolCompletion{call.identity, ToolCompletionStatus::Succeeded, ToolJudgement::OK,
-            {{key<OutputId>("image"), take(DataValue::image({image, {}, {}}))}}, {}}};
+            {{key<OutputId>("image"), take(DataValue::image({image, {}, {}}))},
+             {key<OutputId>("measurement"), NotProduced{OutputAbsenceReason::ConditionNotMet}}}, {}}};
     }
 };
 
@@ -215,7 +218,9 @@ ToolRegistry registry_for(const std::shared_ptr<Driver>& driver)
     ParameterDescriptor setting{key<ParameterId>("setting"), "Setting", DataType::integer()};
     setting.constraints.integer_range = IntegerRange{0, 255};
     ToolDescriptor image{image_tool_type(), "Resource image", 1, {key<SchemaId>("test.ui.resource_image.schema"), 1},
-        {setting}, {}, {{key<OutputId>("image"), "Image", DataType::image(), {MeasurementUnit::Pixel, frame()}}}};
+        {setting}, {}, {{key<OutputId>("image"), "Image", DataType::image(), {MeasurementUnit::Pixel, frame()}},
+                        {key<OutputId>("measurement"), "Measurement", DataType::integer(), {}, false,
+                         {OutputAbsenceReason::ConditionNotMet}}}};
     image.resources = {{key<SchemaId>("payload"), ResourceKind::Binary}};
     image.image_formats = {{PixelDepth::UInt8, ChannelOrder::Mono}};
     const auto factory = std::make_shared<Factory>(driver);
@@ -304,6 +309,7 @@ void RunLifecycleTests::routes_one_camera_stream_across_busy_workflows() try
     const auto root=fs::path(tmp.path().toStdU16String());
     take(write_new_solution(root,solution));
     EditorWindow window(solution,registry);
+    window.resize(1280,720);
     window.show();
     const auto camera=simulated_camera();
     camera->set_connected(true);
@@ -316,8 +322,27 @@ void RunLifecycleTests::routes_one_camera_stream_across_busy_workflows() try
     auto& arm=control<QAction>(window,"armWorkflowTrigger");
     QTRY_VERIFY(arm.text().contains("Lane B → Lane A") && arm.isEnabled() && controller.existing_device_manager());
     QTRY_VERIFY(controller.existing_device_manager()->status(solution.resources.front()).phase==DevicePhase::Connected);
-    arm.trigger();
+    auto& overview = control<QAction>(window,"showSolutionOverview");
+    overview.trigger();
+    const auto card_trigger = [&]() -> QToolButton* {
+        for (auto* button : window.findChildren<QToolButton*>("flowCardTrigger")) {
+            if (button->isVisible() && button->parentWidget()->property("workflowId").toString() == QString::fromStdString(a.to_string())) {
+                return button;
+            }
+        }
+        return nullptr;
+    };
+    QTRY_VERIFY(card_trigger() && card_trigger()->isEnabled());
+    QVERIFY(card_trigger()->accessibleName().contains("布防 Lane B → Lane A"));
+    card_trigger()->click();
     QTRY_VERIFY(controller.can_stop_trigger(a) && controller.can_stop_trigger(b));
+    QTRY_VERIFY(card_trigger() && card_trigger()->accessibleName() == QStringLiteral("撤防 Lane A"));
+    overview.trigger();
+    auto& stop = control<QToolButton>(window, "stopWorkflowTrigger");
+    QTRY_VERIFY(stop.isVisible() && stop.isEnabled() && stop.text().contains("撤防 Lane A"));
+    auto& route_status = control<QLabel>(window, "workflowTriggerStatus");
+    QTRY_VERIFY(route_status.isVisible() && route_status.text().contains("Lane B")
+        && route_status.width() >= route_status.fontMetrics().horizontalAdvance(route_status.text()));
     const auto pulse=[&] {
         if (!camera->wait_until_armed(std::chrono::steady_clock::now()+2s)) { return false; }
         camera->pulse(); return true;
@@ -348,6 +373,8 @@ void RunLifecycleTests::routes_one_camera_stream_across_busy_workflows() try
     owners.setCurrentIndex(owners.findData(QString::fromStdString(a.to_string())));
     control<QPushButton>(manager,"disarmCameraWorkflow").click();
     QTRY_VERIFY(!controller.can_stop_trigger(a) && controller.can_stop_trigger(b));
+    QVERIFY(controller.camera_status(a).contains(QStringLiteral("Lane B 仍布防")));
+    QTRY_VERIFY(route_status.text().contains("Lane B"));
     QTRY_COMPARE(owners.count(),1);
     QCOMPARE(owners.currentData().toString(),QString::fromStdString(b.to_string()));
     for (const auto i : {0,1}) {
@@ -499,7 +526,7 @@ void RunLifecycleTests::admits_multiple_runs_and_cancels_only_the_selected_ident
     QTRY_VERIFY(controller.runs().size() == 3 && start.isEnabled());
     const auto queued = controller.runs().back();
     QVERIFY(queued.admission() == RunAdmission::Queued && !driver->call(2));
-    QTRY_COMPARE(status.text(), QStringLiteral("Status: Queued"));
+    QTRY_COMPARE(status.text(), QStringLiteral("执行状态　排队中"));
     std::optional<Diagnostic> refusal;
     connect(&controller, &RunController::operation_failed, &window, [&](const Diagnostic& issue) { refusal = issue; });
     start.trigger();
@@ -735,11 +762,11 @@ void RunLifecycleTests::cancel_with_slow_panel_and_resume_after_hiding()
     QVERIFY(terminal.outcome == RunWaitOutcome::Satisfied);
     QVERIFY(terminal.progress.status == ExecutionStatus::Cancelled && !terminal.progress.quiescent);
     QTRY_VERIFY(driver->cancellations.load() == 1);
-    QTRY_COMPARE(status.text(), QStringLiteral("Status: Cancelled"));
+    QTRY_COMPARE(status.text(), QStringLiteral("执行状态　已取消"));
     QTRY_VERIFY(controller.dropped() > 0);
-    QCOMPARE(notifications.text(), QStringLiteral("Dropped notifications: %1").arg(controller.dropped()));
-    QCOMPARE(completion.text(), QStringLiteral("Logical completion: Complete"));
-    QCOMPARE(cleanup.text(), QStringLiteral("Cleanup: Pending"));
+    QCOMPARE(notifications.text(), QStringLiteral("未送达通知 %1").arg(controller.dropped()));
+    QCOMPARE(completion.text(), QStringLiteral("逻辑已结束"));
+    QCOMPARE(cleanup.text(), QStringLiteral("清理状态　进行中"));
     QVERIFY(!start.isEnabled());
 
     QVERIFY(dock.close());
@@ -748,9 +775,9 @@ void RunLifecycleTests::cancel_with_slow_panel_and_resume_after_hiding()
     const auto finished = await(run, RunWaitTarget::Quiescence);
     QVERIFY(finished.outcome == RunWaitOutcome::Satisfied && finished.progress.quiescent);
     QTRY_VERIFY(start.isEnabled());
-    QCOMPARE(cleanup.text(), QStringLiteral("Cleanup: Pending"));
+    QCOMPARE(cleanup.text(), QStringLiteral("清理状态　进行中"));
     dock.show();
-    QTRY_COMPARE(cleanup.text(), QStringLiteral("Cleanup: Quiescent"));
+    QTRY_COMPARE(cleanup.text(), QStringLiteral("清理状态　已完成"));
     QVERIFY(panel.selected_run() && panel.selected_run()->identity() == run.identity());
     const auto retained = take(run.lookup(call.identity.invocation));
     QVERIFY(retained && retained->data().status == ExecutionStatus::Cancelled);
@@ -766,9 +793,9 @@ void RunLifecycleTests::cancel_with_slow_panel_and_resume_after_hiding()
     QVERIFY(hidden_finished.outcome == RunWaitOutcome::Satisfied && hidden_finished.progress.status == ExecutionStatus::Succeeded);
     QTRY_VERIFY(start.isEnabled());
     dock.show();
-    QTRY_COMPARE(status.text(), QStringLiteral("Status: Succeeded"));
+    QTRY_COMPARE(status.text(), QStringLiteral("执行状态　成功"));
     QVERIFY(panel.selected_run() && panel.selected_run()->identity() == hidden_run.identity());
-    QVERIFY(control<QLabel>(window, "runJudgement").text() == QStringLiteral("Judgement: OK"));
+    QVERIFY(control<QLabel>(window, "runJudgement").text() == QStringLiteral("模块判定　OK"));
 }
 
 void RunLifecycleTests::replace_and_close_with_pending_physical_exit()
@@ -946,6 +973,7 @@ void RunLifecycleTests::edits_preserve_running_capture_and_displayed_image()
 
     nodes.setCurrentItem(nodes.topLevelItem(1));
     QVERIFY(open_image.isEnabled());
+    QVERIFY(control<QLabel>(window, "runCallFinding").text().contains(QStringLiteral("有效输出 1 项")));
     open_image.click();
     const std::array second_pixels{std::byte{11}, std::byte{31}, std::byte{31}, std::byte{11}};
     QVERIFY(images.frame() && std::ranges::equal(images.frame()->copy_pixels(), second_pixels));
@@ -966,6 +994,10 @@ void RunLifecycleTests::invalid_output_diagnostic()
     QTRY_VERIFY(driver->call(0));
     const auto call = *driver->call(0);
     const auto output = key<OutputId>("measurement");
+    auto& rows = control<QTreeWidget>(window, "moduleHistoryTable");
+    QTRY_COMPARE(rows.topLevelItemCount(), 1);
+    control<QAction>(window, "clearResultRecords").trigger();
+    QCOMPARE(rows.topLevelItemCount(), 0);
     Diagnostic failure{ErrorCode::InvalidValue, Severity::Error, {}, "Rejected fixture measurement."};
     failure.location.node = node;
     failure.location.output = output;
@@ -973,12 +1005,14 @@ void RunLifecycleTests::invalid_output_diagnostic()
         {{output, InvalidOutput{failure}}}, {failure}}));
     take(call.completion.mark_exited());
     auto& tabs = control<QTabBar>(window, "workspaceOutputTabs");
-    tabs.setCurrentIndex(2);
+    QCOMPARE(tabs.tabText(1), QStringLiteral("模块结果"));
+    tabs.setCurrentIndex(1);
     auto& outputs = control<QTreeWidget>(window, "moduleOutputTree");
-    QTRY_VERIFY(outputs.topLevelItemCount() == 1 && outputs.topLevelItem(0)->text(2).contains(QStringLiteral("无效")));
+    QTRY_VERIFY(outputs.topLevelItemCount() == 1 && outputs.topLevelItem(0)->text(1).contains(QStringLiteral("无效")));
+    QCOMPARE(rows.topLevelItemCount(), 1);
     auto* row = outputs.topLevelItem(0);
     QCOMPARE(row->data(0, Qt::UserRole).toString(), QStringLiteral("measurement"));
-    QVERIFY(row->text(2).contains(QString::fromStdString(failure.message)));
+    QVERIFY(row->text(1).contains(QString::fromStdString(failure.message)));
     outputs.setCurrentItem(row);
     QTest::keyClick(&outputs, Qt::Key_Return);
     auto* details = window.findChild<QMessageBox*>();
@@ -986,6 +1020,26 @@ void RunLifecycleTests::invalid_output_diagnostic()
     QVERIFY(details->text().contains(QStringLiteral("measurement")) && details->text().contains(QString::fromStdString(failure.message)));
     QVERIFY(details->close());
     QCOMPARE(outputs.currentItem(), row);
+    control<QToolButton>(window, "openRunDetails").click();
+    auto& locate = control<QPushButton>(window, "locateRunIssue0");
+    QTRY_VERIFY(locate.isVisible());
+    locate.click();
+    auto& raw = control<QPlainTextEdit>(window, "runDetails");
+    QVERIFY(!raw.isVisible());
+    QVERIFY(control<QLabel>(window, "runCallSubject").text().contains("调用 1"));
+    QVERIFY(control<QLabel>(window, "runCallFinding").text().contains(QString::fromStdString(failure.message)));
+    control<QPushButton>(window, "toggleRunDetails").click();
+    QVERIFY(raw.isVisible() && raw.toPlainText().contains(QString::fromStdString(failure.message)));
+    auto& scene = dynamic_cast<ControlScene&>(*canvas.scene());
+    QVERIFY(scene.edit_draft("更新模块名称", [](Solution& edited) -> Result<std::monostate> {
+        edited.workflows.front().nodes.front().name = "Changed";
+        return std::monostate{};
+    }));
+    control<QPushButton>(window, "reviewRunCall").click();
+    auto* history = window.findChild<ModuleHistoryPanel*>();
+    QVERIFY(history && !history->following_latest());
+    QCOMPARE(history->selected_invocation(), control<RunPanel>(window, "runPanel").selected_invocation());
+    QVERIFY(!control<QDialog>(window, "propertiesDialog").isVisible());
 }
 
 void RunLifecycleTests::late_completion_after_window_destruction()

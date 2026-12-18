@@ -24,7 +24,7 @@ struct OutputEditorActions {
 using UpstreamDisplayEdit = std::function<void(const std::function<void(workflow::UpstreamDisplay&)>&)>;
 void upstream_display_settings(QVBoxLayout& page, const workflow::Solution& solution, const workflow::Workflow& flow,
     const workflow::Node& node, const core::ToolRegistry& registry, const UpstreamDisplayEdit& edit);
-void image_output_settings(QVBoxLayout& basic, QVBoxLayout& render, QVBoxLayout& layers,
+void image_output_settings(QVBoxLayout& basic, QVBoxLayout& render, QVBoxLayout& layers, QVBoxLayout& storage,
     const workflow::Solution& solution, const workflow::Workflow& flow, const workflow::Node& node,
     const core::ToolRegistry& registry, const core::ToolDescriptor& descriptor, const OutputEditorActions& edit);
 } // namespace visionpro::ui

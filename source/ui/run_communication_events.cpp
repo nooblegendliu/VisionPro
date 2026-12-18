@@ -10,7 +10,15 @@ using namespace core;
 bool RunController::communication_events_running() const
 { return communication_events_ && communication_events_->status().listening; }
 bool RunController::can_start_communication_events() const
-{ return !preparing_ && !retiring_ && !communication_events_ && !communication_stopping_; }
+{ return station_phase_ == StationPhase::Idle && !preparing_ && !retiring_ && !communication_events_ && !communication_stopping_ && !communication_attaching_; }
+bool RunController::can_attach_machine_switch() const
+{
+    return (station_phase_ == StationPhase::Idle || station_phase_ == StationPhase::Listening)
+        && !retiring_ && !communication_events_ && !communication_stopping_ && !communication_attaching_
+        && (!preparing_ || solution_continuous()) && session_ && session_->inspect().active.has_value();
+}
+bool RunController::set_machine_switches(std::vector<MachineSwitchRule> rules)
+{ return communication_events_ && communication_events_->set_machine_switches(std::move(rules)); }
 QString RunController::communication_event_status() const
 { return communication_status_.isEmpty() ? tr("未监听") : communication_status_; }
 
@@ -50,20 +58,46 @@ void RunController::clear_communication_observation(CommunicationEventId id)
     if(communication_events_) communication_events_->clear_observation(id);
 }
 
-void RunController::start_communication_events(Solution draft, RunDocument document)
+void RunController::start_communication_events(Solution draft, RunDocument document, MachineSwitchPolicy policy)
 {
-    if (!can_start_communication_events() || !ensure_session()) { return; }
+    // A station listener uses the installed capture, even during a continuous
+    // round. Publishing over it would invalidate the series and its inputs.
+    const bool attach = !policy.rules.empty();
+    if (attach ? !can_attach_machine_switch() : (!can_start_communication_events() || !ensure_session())) { return; }
     document.archives = archives_;
     document.devices = devices_;
-    preparing_ = true;
+    if (attach) { communication_attaching_ = true; }
+    else { preparing_ = true; }
     communication_status_ = tr("正在启动监听");
     emit changed();
     const auto generation = document.edit_generation;
     const auto lifetime = communication_arm_stop_.emplace().get_token();
+    const bool reconnect = attach && std::exchange(reconnect_station_, false);
     using Outcome = Result<std::shared_ptr<CommunicationAutomation>>;
-    on_worker(this, [session = session_, draft = std::move(draft), document = std::move(document), lifetime]() -> Outcome {
+    on_worker(this, [session = session_, draft = std::move(draft), document = std::move(document), lifetime,
+        policy = std::move(policy), attach, reconnect]() mutable -> Outcome {
         if (!supports_solution_format(draft.format_version) || (document.source && (!document.source->can_save() || document.source->solution().id != draft.id))) {
             return Diagnostic{ErrorCode::UnsupportedSolutionContent, Severity::Error, {}, "无法为此方案启动通信事件。"};
+        }
+        if (attach) {
+            const auto active = session->inspect().active;
+            if (!active || active->solution().id != draft.id) {
+                return Diagnostic{ErrorCode::ResourceVersionMismatch, Severity::Error, {}, "通信切换的方案已改变。"};
+            }
+            if (reconnect) {
+                for (const auto& resource : active->solution().resources) {
+                    if (lifetime.stop_requested()) {
+                        return Diagnostic{ErrorCode::SourceCancelled, Severity::Error, {}, "已取消重试连接。"};
+                    }
+                    if (std::ranges::find(policy.rules, resource.id, &MachineSwitchRule::device) == policy.rules.end()) { continue; }
+                    const auto phase = document.devices->status(resource).phase;
+                    if (phase == DevicePhase::Disabled || phase == DevicePhase::Offline || phase == DevicePhase::InitializationFailed) {
+                        const auto connected = document.devices->connect(resource);
+                        if (const auto* failure = std::get_if<Diagnostic>(&connected)) { return *failure; }
+                    }
+                }
+            }
+            return CommunicationAutomation::start(session, document.devices, *active, lifetime, std::move(policy));
         }
         bool any{};
         for (const auto& rule : draft.communication_events) {
@@ -83,16 +117,31 @@ void RunController::start_communication_events(Solution draft, RunDocument docum
         auto snapshot = base ? session->publish(*base, draft, provider) : session->activate(draft, provider);
         if (auto* err = std::get_if<Diagnostic>(&snapshot)) { return *err; }
         return CommunicationAutomation::start(session, document.devices, std::get<ConfigSnapshot>(snapshot), lifetime);
-    }, [this, generation](Outcome outcome) {
-        preparing_ = false;
+    }, [this, generation, attach, lifetime](Outcome outcome) {
+        if (attach) { communication_attaching_ = false; }
+        else { preparing_ = false; }
+        if (attach && lifetime.stop_requested()) {
+            if (auto* events = std::get_if<std::shared_ptr<CommunicationAutomation>>(&outcome)) {
+                communication_events_ = std::move(*events);
+                stop_communication_events();
+            }
+            emit changed();
+            return;
+        }
         if (auto* err = std::get_if<Diagnostic>(&outcome)) {
             communication_status_ = QString::fromStdString(err->message);
+            if (attach && station_phase_ == StationPhase::Listening) {
+                station_failed(tr("启动目标监听失败　%1").arg(communication_status_));
+            }
             if (!retiring_) { emit operation_failed(*err); }
         } else {
             communication_events_ = std::get<std::shared_ptr<CommunicationAutomation>>(std::move(outcome));
             if (!retiring_) {
-                if (const auto snapshot = session_->inspect().active) { emit snapshot_published(snapshot->identity(), generation); }
+                if (!attach) {
+                    if (const auto snapshot = session_->inspect().active) { emit snapshot_published(snapshot->identity(), generation); }
+                }
                 communication_status_ = tr("正在监听");
+                if (attach && station_phase_ == StationPhase::Listening) { station_phase_ = StationPhase::Waiting; }
                 communication_refresh_.start(100);
             }
         }

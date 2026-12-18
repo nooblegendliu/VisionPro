@@ -1,4 +1,6 @@
 #include <visionpro/core/tool_descriptor.hpp>
+#include <visionpro/core/geometry_display.hpp>
+#include <visionpro/core/region_inputs.hpp>
 #include <visionpro/core/text.hpp>
 
 #include <algorithm>
@@ -105,6 +107,23 @@ Check semantics(const ValueSemantics& value)
     case MeasurementUnit::Degree: return std::monostate{};
     }
     return error(ErrorCode::InvalidDescriptor, "Unrecognized measurement unit.");
+}
+
+bool supports_display_item(const OutputDescriptor& output, std::string_view item)
+{
+    const auto kind = output.type.kind();
+    if (item == "text") { return kind == TypeKind::String; }
+    const auto layer = std::ranges::find(geometry_display_items, item, &GeometryDisplayItem::id);
+    if (layer != std::end(geometry_display_items)) {
+        const auto unit = output.semantics.unit;
+        return kind == layer->kind && (unit == MeasurementUnit::Unspecified || unit == MeasurementUnit::Pixel);
+    }
+    if (item == "bounds" || item == "centroids" || item == "blob_centroids" || item == "blob_aabbs"
+        || item == "blob_boxes" || item == "blob_contours") {
+        // Legacy components and Blob analysis items have distinct schemas owned by their consumers.
+        return kind == TypeKind::List && output.type.element_type()->kind() == TypeKind::Record;
+    }
+    return true; // Producer-specific extensions are not standard image layers.
 }
 
 Check label(const std::string& text)
@@ -265,6 +284,13 @@ DiagnosticLocation location(const InputDescriptor& descriptor)
 Check parameter_flags(const InputDescriptor&) { return std::monostate{}; }
 Check parameter_flags(const ParameterDescriptor& descriptor)
 {
+    switch (descriptor.role) {
+    case ParameterRole::Unspecified:
+    case ParameterRole::Algorithm:
+    case ParameterRole::Region:
+    case ParameterRole::Judgement: break;
+    default: return error(ErrorCode::InvalidDescriptor, "Unknown parameter role.");
+    }
     if ((!descriptor.subscribable || descriptor.structural)
         && descriptor.binding.allowed_sources != std::vector{BindingSourceKind::Constant}) {
         return error(ErrorCode::InvalidDescriptor, "Non-subscribable and structural parameters accept only constants.");
@@ -437,6 +463,12 @@ Result<std::monostate> validate_output_descriptor(const OutputDescriptor& descri
     if (duplicates(descriptor.display_items)) {
         return error(ErrorCode::InvalidDescriptor, "Result display items must have unique identifiers.", location);
     }
+    for (const auto& item : descriptor.display_items) {
+        if (!supports_display_item(descriptor, item.text())) {
+            return error(ErrorCode::InvalidDescriptor, "Output type or unit is incompatible with display item '"
+                + std::string(item.text()) + "'.", location);
+        }
+    }
     const bool may_omit = !descriptor.allowed_absence.empty();
     if (descriptor.required == may_omit) {
         return error(ErrorCode::InvalidDescriptor, "Required outputs cannot allow omissions; non-required outputs must declare a reason.", location);
@@ -470,6 +502,33 @@ Result<std::monostate> validate_shared_targets(const ToolDescriptor& descriptor,
             return error(ErrorCode::TypeMismatch, "The shared target kind does not match the tool.");
         }
         if (!seen.insert(target).second) { return error(ErrorCode::DuplicateIdentity, "A shared target is configured more than once."); }
+    }
+    return std::monostate{};
+}
+
+Result<std::monostate> validate_image_roi_projection(const ToolDescriptor& active)
+{
+    const auto& inputs = active.region_inputs;
+    if (!inputs || !inputs->mask_image) { return std::monostate{}; }
+    DiagnosticLocation where;
+    where.tool = active.id;
+    where.schema = active.schema.id;
+    where.input = inputs->mask_image;
+    where.parameter = inputs->region;
+    const auto mask = std::ranges::find(active.inputs, *inputs->mask_image, &InputDescriptor::id);
+    if (mask == active.inputs.end() || mask->type != DataType::image()) {
+        return error(ErrorCode::InvalidDescriptor, "Image ROI requires an active mask image input.", where);
+    }
+    const auto field = std::ranges::find(active.parameters, inputs->region, &ParameterDescriptor::id);
+    // Projection stores Some(local shields) as a single constant, without a producer or absence policy.
+    if (field == active.parameters.end() || (field->binding.required_absence && !field->binding.required_absence->empty())
+        || std::holds_alternative<Diagnostic>(validate_binding(*field, BindingSourceKind::Constant,
+            DataType::optional(DataType::region2d()), ConversionKind::Exact))) {
+        return error(ErrorCode::InvalidDescriptor,
+            "Image ROI requires an exact Optional<Region2D> constant for local shields without an absence policy.", where);
+    }
+    if (active.region_capabilities && !contains(active.region_capabilities->shapes, RegionShapeKind::FullImage)) {
+        return error(ErrorCode::InvalidDescriptor, "Image ROI requires a full-image base for local shields.", where);
     }
     return std::monostate{};
 }
@@ -592,6 +651,32 @@ Result<std::monostate> validate_descriptor(const ToolDescriptor& descriptor)
         return contextualize(*failure);
     }
     if (auto checked = check_targets(descriptor.inputs); std::holds_alternative<Diagnostic>(checked)) { return checked; }
+    if (const auto& region = descriptor.region_inputs) {
+        const auto field = std::ranges::find(descriptor.parameters, region->region, &ParameterDescriptor::id);
+        if (field == descriptor.parameters.end() || (field->type != DataType::region2d()
+                && field->type != DataType::optional(DataType::region2d())) || field->role == ParameterRole::Algorithm) {
+            auto where = tool_location;
+            where.parameter = region->region;
+            return error(ErrorCode::InvalidDescriptor, "Region inputs require a region parameter outside the algorithm reset group.", where);
+        }
+        const auto accepts = [&](const InputId& id, const DataType& type) {
+            const auto port = std::ranges::find(descriptor.inputs, id, &InputDescriptor::id);
+            return port != descriptor.inputs.end() && port->type == type;
+        };
+        if ((region->mask_image && !accepts(*region->mask_image, DataType::image()))
+            || (region->shields && !accepts(*region->shields, DataType::string()))
+            || (region->placement && !accepts(*region->placement, DataType::optional(DataType::transform2d())))) {
+            return error(ErrorCode::InvalidDescriptor, "Region inputs must reference declared mask, shield and placement ports of the correct type.", tool_location);
+        }
+        if (region->mask_resource && std::ranges::none_of(descriptor.resources, [&](const auto& resource) {
+                return resource.slot == *region->mask_resource && resource.kind == ResourceKind::Mask;
+            })) {
+            return error(ErrorCode::InvalidDescriptor, "Region mask resource must reference a declared mask slot.", tool_location);
+        }
+        if (!descriptor.specialize) {
+            if (auto checked = validate_image_roi_projection(descriptor); std::holds_alternative<Diagnostic>(checked)) { return checked; }
+        }
+    }
     std::set<OutputId> outputs;
     if (descriptor.module_status_output) {
         const auto port = std::ranges::find(descriptor.outputs, *descriptor.module_status_output, &OutputDescriptor::id);
@@ -611,6 +696,49 @@ Result<std::monostate> validate_descriptor(const ToolDescriptor& descriptor)
         }
         if (auto checked = consistent_schema(output.type, definitions, output_location); std::holds_alternative<Diagnostic>(checked)) {
             return checked;
+        }
+    }
+    if (const auto& geometry = descriptor.image_geometry) {
+        const auto output_kind = [&](const OutputId& id) -> std::optional<TypeKind> {
+            const auto port = std::ranges::find(descriptor.outputs, id, &OutputDescriptor::id);
+            if (port == descriptor.outputs.end()) { return {}; }
+            return port->type.kind();
+        };
+        std::set<OutputId> seen;
+        if (const auto* id = std::get_if<InputId>(&geometry->reference)) {
+            const auto input = std::ranges::find(descriptor.inputs, *id, &InputDescriptor::id);
+            if (input == descriptor.inputs.end() || input->type.kind() != TypeKind::Image) {
+                auto where = tool_location;
+                where.input = *id;
+                return error(ErrorCode::InvalidDescriptor, "Image geometry requires a declared image input.", where);
+            }
+        } else {
+            const auto& primary = std::get<OutputId>(geometry->reference);
+            if (output_kind(primary) != TypeKind::Image) {
+                auto where = tool_location;
+                where.output = primary;
+                return error(ErrorCode::InvalidDescriptor, "Image geometry requires a declared primary image output.", where);
+            }
+            seen.insert(primary);
+        }
+        for (const auto& id : geometry->aligned_outputs) {
+            const auto kind = output_kind(id);
+            if (!seen.insert(id).second || (kind != TypeKind::Image && kind != TypeKind::RasterMask)) {
+                auto where = tool_location;
+                where.output = id;
+                return error(ErrorCode::InvalidDescriptor, "Aligned outputs must be distinct derived images or raster masks.", where);
+            }
+        }
+        if (const auto& region = geometry->region) {
+            const auto field = std::ranges::find(descriptor.parameters, region->parameter, &ParameterDescriptor::id);
+            if (field == descriptor.parameters.end() || (field->type != DataType::region2d()
+                    && field->type != DataType::optional(DataType::region2d()))
+                || output_kind(region->output) != TypeKind::Region2D) {
+                auto where = tool_location;
+                where.parameter = region->parameter;
+                where.output = region->output;
+                return error(ErrorCode::InvalidDescriptor, "Region projection requires a region parameter and region output.", where);
+            }
         }
     }
     std::set<ControlOutputId> controls;
