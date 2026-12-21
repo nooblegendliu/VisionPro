@@ -2,6 +2,7 @@
 #include "preview_image.hpp"
 #include "formatting_text.hpp"
 #include "module_display.hpp"
+#include "workspace_appearance.hpp"
 #include "workspace_style.hpp"
 #include "workspace_icons.hpp"
 #include <QKeyEvent>
@@ -93,11 +94,12 @@ public:
         setMinimumWidth(66);
         setFixedHeight(std::max(23, fontMetrics().height() + 5));
         auto* list = new QListView(this);
+        list->setPalette(workbench_palette());
         list->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
         list->setMinimumWidth(210);
         list->setUniformItemSizes(true);
-        list->setStyleSheet("QListView { background:#2c2e30; border:1px solid #17191a;"
-                            " color:#e2e4e5; selection-background-color:#57595b; }");
+        list->setStyleSheet("QListView { background:#34363a; border:1px solid #696c72;"
+                            " color:#e2e4e5; selection-background-color:#474b51; selection-color:#fff; }");
         setView(list);
     }
 
@@ -110,11 +112,11 @@ protected:
     void paintEvent(QPaintEvent*) override
     {
         QPainter painter(this);
-        painter.fillRect(rect(), QColor("#17191c"));
-        painter.setPen(hasFocus() ? QColor("#ef8820") : QColor("#2f3134"));
+        painter.fillRect(rect(), QColor("#222327"));
+        painter.setPen(hasFocus() ? QColor("#ef8820") : QColor("#54565a"));
         painter.drawRect(rect().adjusted(0,0,-1,-1));
         const auto area = rect().adjusted(8, 0, -12, 0);
-        painter.setPen(QColor("#e0e3e6"));
+        painter.setPen(isEnabled() ? QColor("#d3d4d6") : QColor("#a9acb0"));
         const QString label = currentIndex() < 0 ? placeholderText() : currentText();
         painter.drawText(area, Qt::AlignLeft | Qt::AlignVCenter, fontMetrics().elidedText(label, Qt::ElideMiddle, area.width()));
         painter.setPen(Qt::NoPen);
@@ -135,7 +137,7 @@ public:
     {
         const auto area = option.rect;
         painter->save();
-        painter->fillRect(area, option.state & QStyle::State_Selected ? QColor("#57595b") : QColor("#2c2e30"));
+        painter->fillRect(area, option.state & QStyle::State_Selected ? QColor("#474b51") : QColor("#34363a"));
         const auto state = index.data(Qt::CheckStateRole);
         const int mid = area.center().y();
         if (state.isValid()) {
@@ -150,7 +152,7 @@ public:
                 painter->drawPolyline(QPolygon{box.topLeft()+QPoint(2,6), box.topLeft()+QPoint(5,9), box.topLeft()+QPoint(10,3)});
             }
         }
-        painter->setPen(QColor("#e1e4e6"));
+        painter->setPen(option.state & QStyle::State_Enabled ? QColor("#e1e4e6") : QColor("#adb1b5"));
         const auto text = area.adjusted(state.isValid() ? 26 : 8,0,-28,0);
         painter->drawText(text, Qt::AlignLeft | Qt::AlignVCenter,
                           option.fontMetrics.elidedText(index.data().toString(), Qt::ElideMiddle, text.width()));
@@ -293,6 +295,8 @@ ImagePanel::ImagePanel(QWidget* parent)
     : QWidget(parent), view_(new ImageView(this)), image_info_(new InfoLabel(this)), provenance_(new InfoLabel(this)),
       pixel_info_(new InfoLabel(this))
 {
+    setPalette(workbench_palette());
+    setAutoFillBackground(true);
     auto* layout = new QVBoxLayout(this);
     layout->setContentsMargins(0,0,0,0);
     layout->setSpacing(0);
@@ -300,12 +304,13 @@ ImagePanel::ImagePanel(QWidget* parent)
     toolbar->setObjectName("imageControls");
     toolbar->setAttribute(Qt::WA_StyledBackground);
     toolbar->setStyleSheet(QStringLiteral(
-        "QWidget#imageControls { background:#393b3d; border:0; }"
+        "QWidget#imageControls { background:#3b3e41; border:0; }"
         "#imageControls QToolButton, #imageControls QPushButton { background:transparent; color:#e4e5e6; border:0; padding:0; }"
-        "#imageControls QToolButton:hover, #imageControls QPushButton:hover { background:#515457; }"
+        "#imageControls QToolButton:hover:enabled, #imageControls QPushButton:hover:enabled { background:#515457; }"
+        "#imageControls QToolButton:disabled, #imageControls QPushButton:disabled { color:#a5a9ae; }"
         "#imageControls QToolButton:checked, #imageControls QToolButton:pressed { background:#252729; border-bottom:2px solid #f58220; }"
         "#imageControls QToolButton:focus { border:1px solid #ed8b37; }"
-        "#imageControls QComboBox { color:#ebedef; background:#17191c; border:0; }"
+        "#imageControls QComboBox { color:#d3d4d6; background:#222327; border:0; }"
         "#imageControls QCheckBox { color:#e4e5e6; }"));
     auto* controls = controls_ = new QHBoxLayout(toolbar);
     controls->setContentsMargins(8, 3, 4, 3);
@@ -352,7 +357,7 @@ ImagePanel::ImagePanel(QWidget* parent)
     layout->addWidget(toolbar);
     screens_=new QWidget(this);
     screens_->setObjectName("imageScreens");
-    screens_->setStyleSheet("QWidget#imageScreens { background:#17191b; border:0; }");
+    screens_->setStyleSheet("QWidget#imageScreens { background:#121416; border:0; }");
     screens_->setAttribute(Qt::WA_StyledBackground);
     auto* pair=new QHBoxLayout(screens_);
     pair->setContentsMargins(0,0,0,0);
@@ -363,12 +368,16 @@ ImagePanel::ImagePanel(QWidget* parent)
     connect(previous_, &QToolButton::clicked, this, &ImagePanel::previous_requested);
     connect(next_, &QToolButton::clicked, this, &ImagePanel::next_requested);
     provenance_->setParent(screens_);
+    provenance_->setAttribute(Qt::WA_StyledBackground);
     provenance_->setAlignment(Qt::AlignCenter);
     provenance_->setStyleSheet("QLabel#imageProvenance { color:#dedfe1; background:rgba(17,18,19,165); border:0; }");
     screens_->installEventFilter(this);
     layout->addWidget(screens_, 1);
     thumbnails_ = new QListView(this);
     thumbnails_->setObjectName(QStringLiteral("workspaceImageThumbnails"));
+    thumbnails_->setStyleSheet(QStringLiteral(
+        "QListView#workspaceImageThumbnails { background:#2d2f31; color:#e1e3e6; border:0;"
+        " selection-color:#fff; selection-background-color:#515459; }"));
     thumbnails_->setAccessibleName(tr("来源图缩略图"));
     thumbnails_->setFont(secondary);
     thumbnails_->setViewMode(QListView::IconMode);
@@ -459,6 +468,7 @@ ImagePanel::ImagePanel(QWidget* parent)
     button("imageFullscreen",WorkspaceIcon::Fullscreen,tr("全屏查看图像"),[this,layout] {
         if (auto* open = findChild<QDialog*>("fullScreenImage"); open && open->isVisible()) { open->raise(); return; }
         auto* full = new QDialog(this);
+        full->setPalette(workbench_palette());
         full->setObjectName("fullScreenImage");
         full->setAttribute(Qt::WA_DeleteOnClose);
         full->setWindowTitle(tr("全屏图像"));

@@ -1,15 +1,10 @@
 #include "toolbox_catalog.hpp"
 #include "module_config.hpp"
-#include "workspace_appearance.hpp"
 
 #include <QCoreApplication>
 #include <QHash>
-#include <QPainter>
-#include <QPixmap>
-#include <QPolygonF>
 
 #include <algorithm>
-#include <array>
 
 namespace visionpro::ui {
 
@@ -55,148 +50,27 @@ namespace {
 
 using Category = ToolboxCategory;
 
-struct SectionStyle {
-    const char* name;
-    QRgb light_ink;
-    QRgb dark_ink;
-};
-
-constexpr std::array sections{
-    SectionStyle{"图像采集", 0xff276290, 0xff94c8ef}, SectionStyle{"定位", 0xff137065, 0xff86d6c9},
-    SectionStyle{"测量", 0xff1e6593, 0xff8fcbed}, SectionStyle{"识别", 0xff704893, 0xffcea7ec},
-    SectionStyle{"缺陷检测", 0xffa14d37, 0xffeda996}, SectionStyle{"边缘学习", 0xff476f37, 0xffaed397},
-    SectionStyle{"深度学习", 0xff684ba1, 0xffc0a9ee}, SectionStyle{"标定", 0xff8a561b, 0xffe5bd82},
-    SectionStyle{"运算", 0xff735395, 0xffcbb2e6}, SectionStyle{"图像处理", 0xff355e9d, 0xffa3bfed},
-    SectionStyle{"颜色处理", 0xff8c456b, 0xffe7a5c9}, SectionStyle{"拆分组合", 0xff276f76, 0xff97d5d9},
-    SectionStyle{"图形生成", 0xff377344, 0xff9fd5a7}, SectionStyle{"逻辑工具", 0xff675196, 0xffc0aeeb},
-    SectionStyle{"通信", 0xff267084, 0xff91d3e5}
-};
-static_assert(sections.size() == static_cast<std::size_t>(Category::Count));
-
-enum class Glyph {
-    Image, Blobs, Threshold, Range, Text, Branch, Send, Write, Group, Loop, Generic
-};
-
 struct Tool {
     std::string_view type;
     Category category;
     const char* name;
-    Glyph glyph;
-    const char* mark = "";
+    const char* glyph;
 };
 
 constexpr Tool tools[] = {
-    {"visionpro.image.source", Category::Acquisition, "图像源", Glyph::Image},
-    {"visionpro.image.output", Category::Acquisition, "输出图像", Glyph::Write, "图"},
-    {"visionpro.locate.blob_analysis", Category::Location, "Blob分析", Glyph::Blobs},
-    {"visionpro.image.threshold", Category::ImageProcessing, "图像二值化", Glyph::Threshold},
-    {"visionpro.logic.branch", Category::Logic, "分支模块", Glyph::Branch},
-    {"visionpro.logic.format", Category::Logic, "格式化", Glyph::Text, "Aa"},
-    {"visionpro.logic.condition_detection", Category::Logic, "条件检测", Glyph::Range, "✓"},
-    {"@group", Category::Logic, "工具组", Glyph::Group},
-    {"@loop", Category::Logic, "循环", Glyph::Loop},
-    {"visionpro.communication.send_data", Category::Communication, "发送数据", Glyph::Send},
+    {"visionpro.image.source", Category::Acquisition, "图像源", "Camera"},
+    {"visionpro.image.output", Category::Acquisition, "输出图像", "FolderOutput"},
+    {"visionpro.locate.blob_analysis", Category::Location, "Blob分析", "ScanSearch"},
+    {"visionpro.image.threshold", Category::ImageProcessing, "图像二值化", "Sun"},
+    {"visionpro.logic.branch", Category::Logic, "分支模块", "Branch"},
+    {"visionpro.logic.format", Category::Logic, "格式化", "Braces"},
+    {"visionpro.logic.condition_detection", Category::Logic, "条件检测", "Check"},
+    {"@group", Category::Logic, "工具组", "Workflow"},
+    {"@loop", Category::Logic, "循环", "RotateCcw"},
+    {"visionpro.communication.send_data", Category::Communication, "发送数据", "Send"},
 };
 
-void symbol(QPainter& painter, const QRectF& bounds, const char* text, int pixels)
-{
-    auto font = painter.font();
-    font.setPixelSize(pixels);
-    font.setWeight(QFont::DemiBold);
-    painter.setFont(font);
-    painter.drawText(bounds, Qt::AlignCenter, QString::fromUtf8(text));
-}
-
-void draw_glyph(QPainter& p, Glyph glyph, const char* mark, const QColor& ink)
-{
-    // All motifs use the same 32-unit canvas, stroke width and optical margins.
-    switch (glyph) {
-    case Glyph::Image:
-        p.drawRoundedRect(QRectF(6, 8, 20, 16), 2, 2);
-        p.drawEllipse(QPointF(11, 12), 1.2, 1.2);
-        p.drawPolyline(QPolygonF{{7, 21}, {13, 16}, {16, 19}, {20, 14}, {25, 20}});
-        break;
-    case Glyph::Blobs:
-        p.setBrush(ink);
-        p.drawEllipse(QRectF(6, 8, 8, 10)); p.drawEllipse(QRectF(15, 15, 10, 8));
-        p.drawEllipse(QRectF(19, 7, 4, 4));
-        break;
-    case Glyph::Threshold:
-        p.drawRect(QRectF(7, 7, 18, 18));
-        p.fillRect(QRectF(7, 7, 9, 18), ink);
-        break;
-    case Glyph::Range:
-        p.drawPolyline(QPolygonF{{10, 9}, {7, 9}, {7, 23}, {10, 23}});
-        p.drawPolyline(QPolygonF{{22, 9}, {25, 9}, {25, 23}, {22, 23}});
-        symbol(p, QRectF(7, 9, 18, 14), mark, 9);
-        break;
-    case Glyph::Text:
-        p.drawLine(7, 23, 25, 23);
-        symbol(p, QRectF(5, 5, 22, 17), mark, 14);
-        break;
-    case Glyph::Branch:
-        p.drawPolyline(QPolygonF{{8, 23}, {8, 16}, {16, 16}, {16, 7}});
-        p.drawPolyline(QPolygonF{{16, 16}, {24, 16}, {24, 23}});
-        p.drawEllipse(QPointF(16, 7), 1.6, 1.6);
-        break;
-    case Glyph::Send:
-    case Glyph::Write: {
-        // The arrow shows direction while the label identifies the transport or payload.
-        p.drawLine(9, 10, 23, 10);
-        if (glyph == Glyph::Send) { p.drawPolyline(QPolygonF{{19, 6}, {23, 10}, {19, 14}}); }
-        else { p.drawPolyline(QPolygonF{{13, 6}, {9, 10}, {13, 14}}); }
-        if (glyph == Glyph::Write) {
-            p.drawRoundedRect(QRectF(6.5, 16, 19, 9), 2, 2);
-        }
-        symbol(p, QRectF(6, 15, 20, 11), mark, 8);
-        break;
-    }
-    case Glyph::Group:
-        p.drawRoundedRect(QRectF(6, 7, 20, 17), 2, 2);
-        p.drawRect(QRectF(9, 12, 5, 5)); p.drawRect(QRectF(18, 15, 5, 5));
-        p.drawLine(14, 15, 18, 17);
-        break;
-    case Glyph::Loop:
-        p.drawArc(QRectF(7, 7, 18, 18), -30*16, 285*16);
-        p.drawPolyline(QPolygonF{{20, 18}, {24, 21}, {26, 16}});
-        break;
-    case Glyph::Generic:
-        p.drawRoundedRect(QRectF(9, 10, 14, 12), 2, 2);
-        p.drawLine(5, 16, 9, 16); p.drawLine(23, 16, 27, 16);
-        break;
-    }
-}
-
-QIcon make_icon(Category category, Glyph glyph, const char* mark)
-{
-    const auto& section = sections[static_cast<std::size_t>(category)];
-    const bool dark = workspace_is_dark();
-    const QColor ink(dark ? section.dark_ink : section.light_ink);
-    QPixmap image(96, 96);
-    image.fill(Qt::transparent);
-    QPainter painter(&image);
-    painter.setRenderHint(QPainter::Antialiasing);
-    painter.scale(3, 3);
-    const auto& base = workspace_colors().surface;
-    const QColor background((ink.red() + 8 * base.red()) / 9, (ink.green() + 8 * base.green()) / 9,
-        (ink.blue() + 8 * base.blue()) / 9);
-    painter.setBrush(background);
-    painter.setPen(QPen(dark ? ink.darker(175) : ink.lighter(155), 0.8));
-    painter.drawRoundedRect(QRectF(1, 1, 30, 30), 6, 6);
-    painter.setBrush(Qt::NoBrush);
-    painter.setPen(QPen(ink, 1.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-    draw_glyph(painter, glyph, mark, ink);
-    painter.end();
-    return QIcon(image);
-}
-
 } // namespace
-
-QString toolbox_category_name(ToolboxCategory category)
-{
-    const auto index = static_cast<std::size_t>(category);
-    return index < sections.size() ? QCoreApplication::translate("WorkspaceToolbox", sections[index].name) : QString{};
-}
 
 ToolboxEntry toolbox_entry(const core::ToolDescriptor& tool)
 {
@@ -208,11 +82,10 @@ ToolboxEntry toolbox_entry(std::string_view type, const QString& original, Toolb
 {
     const auto tool = std::ranges::find(tools, type, &Tool::type);
     if (tool == std::end(tools)) {
-        const auto glyph = fallback == Category::ImageProcessing ? Glyph::Image : Glyph::Generic;
-        return {fallback, original, make_icon(fallback, glyph, "")};
+        return {fallback, original, fallback == Category::ImageProcessing ? QStringLiteral("Sun") : QStringLiteral("Branch")};
     }
     return {tool->category, QCoreApplication::translate("WorkspaceToolbox", tool->name),
-        make_icon(tool->category, tool->glyph, tool->mark)};
+        QString::fromLatin1(tool->glyph)};
 }
 
 } // namespace visionpro::ui

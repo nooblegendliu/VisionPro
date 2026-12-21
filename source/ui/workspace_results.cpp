@@ -386,6 +386,7 @@ WorkspaceResults::WorkspaceResults(QDockWidget& upper, QDockWidget& lower, Image
     });
     top->addWidget(output_page);
     auto* display = new QWidget(&upper);
+    display->setObjectName("workspaceImagesSurface");
     auto* display_layout = new QVBoxLayout(display);
     display_layout->setContentsMargins(0, 0, 0, 0);
     display_layout->setSpacing(0);
@@ -426,6 +427,7 @@ WorkspaceResults::WorkspaceResults(QDockWidget& upper, QDockWidget& lower, Image
         }
     });
     auto* bottom = new QWidget(&lower);
+    bottom->setObjectName("workspaceResultsSurface");
     auto* bottom_layout = new QVBoxLayout(bottom);
     bottom_layout->setContentsMargins(0, 0, 0, 0);
     bottom_layout->setSpacing(1);

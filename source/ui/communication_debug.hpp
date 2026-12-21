@@ -2,12 +2,18 @@
 
 #include <visionpro/infrastructure/communication.hpp>
 #include <visionpro/workflow/communication_event.hpp>
+#include <QWidget>
 #include <functional>
 
-class QWidget;
-class QTabWidget;
 namespace visionpro::ui {
-void show_communication_debug(QWidget* parent, const core::ResourceDefinition& published,
-    std::shared_ptr<const infrastructure::CommunicationLease> lease, std::stop_token document_lifetime = {}, QTabWidget* tabs = nullptr,
-    std::function<std::vector<workflow::CommunicationEventRule>()> preview_rules = {});
-}
+class CommunicationDebug : public QWidget {
+public:
+    using QWidget::QWidget;
+    virtual void attach(std::shared_ptr<const infrastructure::CommunicationLease>) = 0;
+    virtual void show_command(bool synchronize = false) = 0;
+    virtual void set_connection_hint(const QString& hint) = 0;
+};
+
+CommunicationDebug* make_communication_debug(QWidget* parent, const core::ResourceDefinition& device,
+    std::function<std::vector<workflow::CommunicationEventRule>()> preview_rules);
+} // namespace visionpro::ui

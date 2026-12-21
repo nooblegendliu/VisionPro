@@ -52,6 +52,7 @@
 #include <filesystem>
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <stdexcept>
 
 namespace visionpro::ui {
@@ -147,6 +148,29 @@ QSet<QString> station_archives(const QDir& results)
     QDirIterator files(results.path(), {"*.png"}, QDir::Files | QDir::Hidden, QDirIterator::Subdirectories);
     while (files.hasNext()) { paths.insert(results.relativeFilePath(files.next())); }
     return paths;
+}
+
+double text_contrast(const QColor& ink, const QColor& background)
+{
+    const auto luminance = [](const QColor& c) {
+        const auto linear = [](double value) {
+            return value <= 0.04045 ? value / 12.92 : std::pow((value + 0.055) / 1.055, 2.4);
+        };
+        return 0.2126 * linear(c.redF()) + 0.7152 * linear(c.greenF()) + 0.0722 * linear(c.blueF());
+    };
+    const double a = luminance(ink), b = luminance(background);
+    return (std::max(a, b) + 0.05) / (std::min(a, b) + 0.05);
+}
+
+void check_monitor_colors(QDialog& view)
+{
+    const auto colors = view.palette();
+    QCOMPARE(colors.window().color(), workspace_colors().window);
+    QVERIFY(colors.window().color().lightness() < 128);
+    QVERIFY(text_contrast(colors.windowText().color(), colors.window().color()) >= 4.5);
+    const auto* badge = child<QLabel>(view, "runtimeBadge");
+    QVERIFY(text_contrast(badge->palette().color(badge->foregroundRole()),
+                          badge->palette().color(badge->backgroundRole())) >= 4.5);
 }
 
 void check_station_layout(QDialog& view)
@@ -282,7 +306,7 @@ private slots:
             QVERIFY(QFontDatabase::addApplicationFont(font) >= 0);
         }
         qApp->setFont(workspace_font());
-        WorkspaceAppearance::instance();
+        initialize_workspace_appearance();
     }
 
     void graph_undo_and_control_free_handover()
@@ -353,6 +377,8 @@ private slots:
             invoke(editor, "runtimeDesigner");
             auto* designer = child<QDialog>(editor, "runtimeDesignerWindow");
             QVERIFY(designer->isWindow());
+            QCOMPARE(designer->palette().window().color(), configuration_colors().window);
+            QVERIFY(designer->palette().window().color().lightness() > 128);
             auto* palette = child<QListWidget>(*designer, "runtimePalette");
             auto* add = child<QPushButton>(*designer, "runtimeInsert");
             invoke(*designer, "runtimeTemplateSingle");
@@ -372,23 +398,38 @@ private slots:
             QVERIFY(blob > 0);
             source->setCurrentIndex(blob);
             emit source->activated(blob);
+            const auto form = child<QLineEdit>(*designer, "runtimeSearch")->palette();
+            QCOMPARE(form.base().color(), configuration_colors().surface);
+            QVERIFY(text_contrast(form.text().color(), form.base().color()) >= 4.5);
+            QVERIFY(text_contrast(form.placeholderText().color(), form.base().color()) >= 4.5);
+            capture_station(*designer, "designer");
             child<QPushButton>(*designer, "runtimePreview")->click();
             auto* preview = child<QDialog>(*designer, "runtimePreviewWindow");
             auto* controller = child<RunController>(editor, "runController");
             QVERIFY(preview->isWindow() && controller->runs().empty() && !controller->has_session_work());
             QVERIFY(!child<QPushButton>(*preview, "runtimeSingle")->isEnabled());
             QVERIFY(!child<QPushButton>(*preview, "runtimeContinuous")->isEnabled());
+            check_monitor_colors(*preview);
+            const auto button = child<QPushButton>(*preview, "runtimeSingle")->palette();
+            QVERIFY(text_contrast(button.color(QPalette::Disabled, QPalette::ButtonText),
+                button.color(QPalette::Disabled, QPalette::Button)) >= 4.5);
+            capture_station(*preview, "preview");
             child<QPushButton>(*preview, "runtimeSingle")->click();
             child<QPushButton>(*preview, "runtimeContinuous")->click();
             preview->reject();
             QVERIFY(!controller->has_session_work() && controller->runs().empty() && !controller->solution_report());
             child<QPushButton>(*designer, "runtimeTrial")->click();
             auto* trial = child<QDialog>(*designer, "runtimeTrialWindow");
+            check_monitor_colors(*trial);
             QVERIFY(!controller->has_session_work() && controller->runs().empty());
             child<QPushButton>(*trial, "runtimeSingle")->click();
             QTRY_VERIFY(controller->solution_report() && controller->can_start());
             QTRY_COMPARE(child<QLabel>(*trial, "runtimeDisplay")->text(), QStringLiteral("OK"));
+            auto* trial_result = child<QLabel>(*trial, "runtimeDisplay");
+            QCOMPARE(trial_result->palette().color(trial_result->foregroundRole()), workspace_colors().positive);
+            capture_station(*trial, "trial");
             trial->reject();
+            QCOMPARE(designer->palette().window().color(), configuration_colors().window);
             child<QPushButton>(*designer, "runtimeSave")->click();
             designer->accept();
             QCOMPARE(controller->runs().size(), 1u);
@@ -546,7 +587,9 @@ private slots:
         QCOMPARE(results.size(), 4);
         child<QPushButton>(*runtime, "runtimeSingle")->click();
         QTRY_COMPARE(results.at(0)->text(), QStringLiteral("NG"));
+        QCOMPARE(results.at(0)->palette().color(results.at(0)->foregroundRole()), workspace_colors().negative);
         QCOMPARE(results.at(1)->text(), QStringLiteral("成功"));
+        QCOMPARE(results.at(1)->palette().color(results.at(1)->foregroundRole()), workspace_colors().text);
         QCOMPARE(results.at(2)->text(), QStringLiteral("3 个"));
         QVERIFY(results.at(3)->text().endsWith(QStringLiteral(" px²")));
         const auto detail = child<QLabel>(*runtime, "runtimeDetail")->text();
@@ -1153,6 +1196,9 @@ private slots:
         invoke(editor, "runtimeMode");
         auto* view = child<QDialog>(editor, "runtimeWindow");
         view->resize(1440, 800);
+        check_monitor_colors(*view);
+        const auto* viewport = station_cell(*view, "检测标注图");
+        QCOMPARE(viewport->palette().color(viewport->backgroundRole()), workspace_colors().canvas);
         auto* single = child<QPushButton>(*view, "runtimeSingle");
         QVERIFY(single->isEnabled() && controller->runs().empty());
         QTest::mouseClick(single, Qt::LeftButton);
@@ -1180,6 +1226,9 @@ private slots:
         auto* verdict = station_cell(*view, "整件判定");
         QCOMPARE(verdict->text(), cli.product);
         QCOMPARE(verdict->palette().color(verdict->foregroundRole()), workspace_colors().surface);
+        const auto verdict_background = verdict->parentWidget()->palette().color(QPalette::Base);
+        QCOMPARE(verdict_background, cli.product == "OK" ? workspace_colors().positive : workspace_colors().negative);
+        QVERIFY(text_contrast(verdict->palette().color(verdict->foregroundRole()), verdict_background) >= 4.5);
         QVERIFY(child<QLabel>(*view, "runtimeOrigin")->text().contains(QStringLiteral("快照")));
         QVERIFY(verdict->accessibleDescription().contains(QStringLiteral("调用")));
         QCOMPARE(station_cell(*view, "有效数量")->text(), QString::number(cli.count) + " 个");
@@ -1215,6 +1264,8 @@ private slots:
             QTRY_COMPARE(station_cell(*view, "图像采集")->text(), QStringLiteral("失败"));
             QCOMPARE(verdict->text(), QStringLiteral("无同轮整件判定"));
             QCOMPARE(verdict->parentWidget()->palette().color(QPalette::Base), view->palette().color(QPalette::Base));
+            QCOMPARE(verdict->palette().color(verdict->foregroundRole()), workspace_colors().text);
+            QCOMPARE(viewport->palette().color(viewport->backgroundRole()), workspace_colors().canvas);
             QCOMPARE(station_cell(*view, "检测标注图")->text(), QStringLiteral("—"));
             QCOMPARE(station_cell(*view, "标注存图")->text(), QStringLiteral("已跳过"));
             QCOMPARE(station_cell(*view, "TCP 发送")->text(), QStringLiteral("已跳过"));

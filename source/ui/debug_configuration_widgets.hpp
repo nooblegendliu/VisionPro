@@ -1,5 +1,7 @@
 #pragma once
 
+#include "workspace_appearance.hpp"
+
 #include <QAction>
 #include <QDialog>
 #include <QHBoxLayout>
@@ -18,27 +20,10 @@
 
 namespace visionpro::ui::debug_widgets {
 
-// These controls belong to the two debug dialogs. Editor and image palettes
-// stay independent, including when the system color scheme changes.
+// Keep the parameter and result panes light. ImagePanel owns its dark controls.
 inline void style_dialog(QDialog& dialog)
 {
-    auto p = dialog.palette();
-    p.setColor(QPalette::Window, QColor(0xf1f1f1));
-    p.setColor(QPalette::Base, QColor(0xfafafa));
-    p.setColor(QPalette::AlternateBase, QColor(0xe5e5e5));
-    p.setColor(QPalette::Button, QColor(0xebebeb));
-    p.setColor(QPalette::Mid, QColor(0xb8b8b8));
-    p.setColor(QPalette::Light, QColor(0xffffff));
-    p.setColor(QPalette::Dark, QColor(0x999999));
-    p.setColor(QPalette::Highlight, QColor(0xf9dbc7));
-    p.setColor(QPalette::Accent, QColor(0xd45b00));
-    p.setColor(QPalette::HighlightedText, QColor(0x232323));
-    p.setColor(QPalette::PlaceholderText, QColor(0x777777));
-    for (auto role : {QPalette::Text, QPalette::ButtonText, QPalette::WindowText}) {
-        p.setColor(role, QColor(0x353535));
-        p.setColor(QPalette::Disabled, role, QColor(0x898989));
-    }
-    dialog.setPalette(p);
+    dialog.setPalette(configuration_palette());
     dialog.setStyleSheet(QStringLiteral(R"(
         #debugCaption { background: #252525; border-top: 1px solid #da4e23; }
         #debugCaption QLabel { color: #fafafa; padding-left: 8px; }
@@ -58,19 +43,27 @@ inline void style_dialog(QDialog& dialog)
         }
         #debugOutputHeader QToolButton:hover, #debugGroupHeader QToolButton:hover { background: #e4e4e4; }
         #debugOutputFilter::menu-indicator, #debugGroupList::menu-indicator { image: none; width: 0; }
-        #debugFields, #debugParameterRows, #debugOutputArea { border: none; background: #fbfbfb; }
+        #debugFields, #debugFields > QWidget, #debugParameterRows, #debugOutputArea {
+            border: none; background: #f9fafb; color:#292c30;
+        }
+        #debugImageContext { color:#e8ebee; background:#3b3e41; padding:3px 8px; }
         #debugParameterRow { background: #fbfbfb; border-bottom: 1px solid transparent; }
         #debugParameterRow:hover { background: #f2f2f2; }
         #debugParameterRow[current="true"] { background: #eeeeee; border-bottom: 1px solid #ee8e4e; }
         #debugParameterRow QLineEdit#inlineConstant, #debugParameterRow QComboBox, #debugParameterRow QSpinBox {
-            border: 1px solid #d7d7d7; background: white; padding: 1px 5px; min-height: 20px;
+            color:#282c32; border: 1px solid #c9cdd3; background: white; padding: 1px 5px; min-height: 20px;
+        }
+        #debugParameterRow QLineEdit#inlineConstant:disabled, #debugParameterRow QComboBox:disabled,
+        #debugParameterRow QSpinBox:disabled {
+            color:#666d76; background:#f0f1f3; border-color:#d4d8dd;
         }
         #debugParameterRow QLineEdit#inlineConstant:focus, #debugParameterRow QComboBox:focus,
         #debugParameterRow QSpinBox:focus { border-color: #e27b30; }
         #debugParameterRow QComboBox::drop-down { border: 0; width: 17px; }
         #debugParameterRow QLineEdit#inlineConstant[adjustable="true"], #debugParameterRow QSpinBox { padding-right: 18px; }
-        #debugParameterRow QToolButton { border: none; padding: 0; color: #ae9078; background: transparent; }
-        #debugParameterRow QToolButton:hover { background: #fcebdc; color: #da6916; }
+        #debugParameterRow QToolButton { border: none; padding: 0; color: #5e656e; background: transparent; }
+        #debugParameterRow QToolButton:hover:enabled { background: #fcebdc; color: #a44f06; }
+        #debugParameterRow QToolButton:disabled { color:#7b8087; }
         #debugParameterRow QCheckBox::indicator {
             width: 34px; height: 16px; border: 1px solid #b5b5b5; border-radius: 2px;
             background: qlineargradient(x1:0,y1:0,x2:1,y2:0,stop:0 #ededed,stop:0.44 white,stop:0.46 #999999,stop:0.51 #b5b5b5,stop:1 #c4c4c4);
@@ -82,10 +75,11 @@ inline void style_dialog(QDialog& dialog)
         #constantError { color: #ab341c; }
         #debugFields QScrollBar:vertical, #debugOutputs QScrollBar:vertical { width: 9px; background: #ededed; margin: 0; }
         #debugFields QScrollBar::handle:vertical { background: #494949; min-height: 25px; border-radius: 2px; }
-        #debugOutputs QScrollBar::handle:vertical { background: #bfbfbf; min-height: 16px; border-radius: 2px; }
+        #debugOutputs QScrollBar::handle:vertical { background: #85898f; min-height: 16px; border-radius: 2px; }
         #debugFields QScrollBar::sub-line:vertical, #debugFields QScrollBar::add-line:vertical,
         #debugOutputs QScrollBar::sub-line:vertical, #debugOutputs QScrollBar::add-line:vertical { height: 0; }
-        #debugOutputs { background: #ededed; alternate-background-color: #e1e1e1; border: none; outline: none; }
+        #debugOutputs { color:#282c32; background: #ededed; alternate-background-color: #e1e1e1;
+            selection-color:#282c32; selection-background-color:#f8dfc2; border: none; outline: none; }
         #debugOutputs::item { padding: 0 6px; border-right: 1px solid #d8d8d8; }
         #debugFooter { background: #e4e4e6; border-top: 1px solid #ccccce; }
         #debugFooter QPushButton {
@@ -94,7 +88,7 @@ inline void style_dialog(QDialog& dialog)
         }
         #debugFooter QPushButton:hover, #debugFooter QPushButton:focus { border-color: #e27b30; background: #fff2e6; }
         #debugFooter QPushButton:pressed { background: #fcd4b6; }
-        #debugFooter QPushButton:disabled { color: #949494; }
+        #debugFooter QPushButton:disabled { color: #666b72; background:#eceef0; border-color:#c8cbd0; }
         #debugColumns::handle, #debugPreviewResults::handle { background: #dedede; }
         #debugColumns::handle:hover, #debugPreviewResults::handle:hover { background: #ec8a45; }
     )"));

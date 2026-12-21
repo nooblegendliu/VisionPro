@@ -200,12 +200,6 @@ ModuleHistoryPanel::ModuleHistoryPanel(QWidget* parent) : QWidget(parent)
     table_->header()->resizeSection(Round, 82);
     layout->addWidget(table_, 1);
 
-    connect(&WorkspaceAppearance::instance(), &WorkspaceAppearance::colorsChanged, this, [this] {
-        for (int row = 0; row < table_->topLevelItemCount(); ++row) {
-            auto* item = table_->topLevelItem(row);
-            set_verdict_ink(*item, item->text(Verdict));
-        }
-    });
     connect(table_, &QTreeWidget::currentItemChanged, this, [this](QTreeWidgetItem* item) {
         if (!item) { return; }
         pin_item(item);

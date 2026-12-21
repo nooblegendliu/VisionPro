@@ -5,7 +5,7 @@
 | 项目 | 要求 |
 | --- | --- |
 | 编译器、生成器 | CMake 3.25 或更高，C++20。桌面或 OpenCV 构建要求 x64 MSVC、仅 Release、运行库 `/MD`。已验证环境使用 Visual Studio 18 的 MSVC 19.51 和 Ninja。 |
-| Qt 桌面 | Qt 6.11.1，Widgets、OpenGL；Qt 专项还需 Qt Test。`CMAKE_PREFIX_PATH` 指向 Qt 安装前缀。 |
+| Qt 桌面 | Qt 6.11.1，Widgets、OpenGL 和 Svg。Qt 专项还需 Qt Test。`CMAKE_PREFIX_PATH` 指向 Qt 安装前缀。构建时将 Qt 自带的 `translations/qtbase_zh_CN.qm` 嵌入程序。缺少该文件时 CMake 会提示，Qt 标准按钮将使用原文。 |
 | QtNodes | 3.0.16，固定到 `7c6341a66a8e46b8988140b9e60d892b6a3560b3`。CMake 校验 SHA-256；离线用 `VISIONPRO_QTNODES_ARCHIVE` 指向对应归档。 |
 | OpenCV | 4.14.0-pre Windows x64 Release，含 `core`、`imgproc`、`imgcodecs` 的导入库和 DLL。`OpenCV_DIR` 指向 `OpenCVConfig.cmake` 所在目录。 |
 | MVS | 可选的海康 GigE/USB 后端，默认关闭。启用需 Windows x64 SDK 的 `MvCameraControl.h`、`MvCameraControl.lib` 和运行时 DLL。可用 `MVCAM_COMMON_RUNENV`，或显式给出 `VISIONPRO_MVS_INCLUDE_DIR`、`VISIONPRO_MVS_LIBRARY`。 |

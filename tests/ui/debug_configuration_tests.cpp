@@ -79,6 +79,17 @@ void inspect_center(ImagePanel& panel)
     QCoreApplication::sendEvent(viewport,&move);
     QVERIFY(child<QLabel>(*viewport,"viewportReadout")->text().contains("X:"));
 }
+void check_preview_contrast(QDialog& dialog)
+{
+    const auto light = dialog.palette();
+    QVERIFY(light.window().color().lightness() - light.windowText().color().lightness() > 120);
+    auto* preview = child<ImagePanel>(dialog, "debugImagePanel");
+    const auto dark = child<ImageView>(*preview, "imageView")->palette();
+    QVERIFY(dark.text().color().lightness() - dark.base().color().lightness() > 120);
+    const auto results = child<QTableWidget>(dialog, "debugOutputs")->palette();
+    QVERIFY(results.base().color().lightness() - results.text().color().lightness() > 120);
+    QVERIFY(results.highlight().color().lightness() - results.highlightedText().color().lightness() > 120);
+}
 }
 
 class DebugConfigurationTests final : public QObject {
@@ -90,7 +101,7 @@ private slots:
             QFontDatabase::addApplicationFont(font);
         }
         qApp->setFont(workspace_font());
-        WorkspaceAppearance::instance();
+        initialize_workspace_appearance();
     }
     void continuous_blob_history_groups_each_call()
     {
@@ -287,6 +298,7 @@ private slots:
         trigger(w,"comprehensiveConfig");
         auto* config=child<QDialog>(w,"comprehensiveConfigDialog");
         QVERIFY(config->isVisible() && config->isWindow() && !config->isModal() && config->parentWidget()==&w);
+        check_preview_contrast(*config);
         trigger(w,"comprehensiveConfig");
         QCOMPARE(w.findChildren<QDialog*>("comprehensiveConfigDialog").size(),1);
         QCOMPARE(child<QTableWidget>(*config,"debugOutputs")->columnCount(),3);
@@ -313,6 +325,7 @@ private slots:
         trigger(w,"flowSettings");
         auto* flow=child<QDialog>(w,"workflowSettingsDialog");
         auto* settings=child<QTabWidget>(*flow,"flowConfigurationTabs");
+        check_preview_contrast(*flow);
         QCOMPARE(settings->count(),5);
         QCOMPARE(settings->tabText(2),QStringLiteral("调参分组"));
         QCOMPARE(child<QPushButton>(*flow,"debugExecute")->text(), QStringLiteral("运行本流程"));
@@ -546,6 +559,11 @@ private slots:
         child<QToolButton>(*panel,"imageCrosshair")->click();
         auto* dialog=child<QDialog>(*panel,"crosshairDialog");
         QVERIFY(dialog->isWindow() && dialog->isVisible());
+        const auto form = child<QDoubleSpinBox>(*dialog,"coordinateX")->palette();
+        QVERIFY(form.color(QPalette::Active, QPalette::Base).lightness()
+            - form.color(QPalette::Active, QPalette::Text).lightness() > 120);
+        QVERIFY(form.color(QPalette::Disabled, QPalette::Base).lightness()
+            - form.color(QPalette::Disabled, QPalette::Text).lightness() > 75);
         auto* a=child<QGroupBox>(*dialog,"crosshair1");
         auto* b=child<QGroupBox>(*dialog,"crosshair2");
         a->setChecked(true);

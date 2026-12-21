@@ -63,8 +63,10 @@ private slots:
     void geometry_value_summaries();
     void automatic_geometry_layers();
     void panels_float_and_redock();
+    void workspace_management_commands();
     void toolbar_icons_keep_transparent_margins();
     void remembers_and_resets_workspace_layout();
+    void migrates_legacy_toolbar_rows();
     void blob_analysis_workspace_layout();
     void condition_detection_history_and_overlay();
     void image_output_keeps_exact_history_and_result_fields();

@@ -12,21 +12,21 @@
 
 class QButtonGroup;
 class QFrame;
-class QGridLayout;
 class QLabel;
 class QLineEdit;
 class QMimeData;
+class QScrollArea;
+class QSlider;
 class QToolButton;
 
 namespace visionpro::ui {
-
-enum class ToolboxCategory;
 
 class WorkspaceToolbox final : public QWidget {
     Q_OBJECT
 public:
     explicit WorkspaceToolbox(const core::ToolRegistry& registry, QWidget* parent = nullptr);
-    static constexpr int rail_width = 76;
+    static constexpr int rail_width = 46;
+    QToolButton* make_search_button(QWidget* owner);
     QString selected_type() const;
     void filter(const QString& query);
     void attach_to_slot(QWidget& slot);
@@ -45,24 +45,30 @@ signals:
 
 private:
     bool eventFilter(QObject* watched, QEvent* event) override;
+    void resizeEvent(QResizeEvent* event) override;
+    void changeEvent(QEvent* event) override;
     struct Section {
-        ToolboxCategory category;
         QToolButton* header;
         QLabel* label;
-        QGridLayout* grid;
         std::vector<QToolButton*> tiles;
     };
+    void close_drawer();
     void update_sections();
     void position_drawer();
+    void place_panel();
     std::vector<Section> sections_;
     QButtonGroup* selection_;
+    QWidget* rail_;
     QWidget* drawer_;
-    QToolButton* search_button_;
+    QPointer<QToolButton> search_button_;
     QToolButton* pin_{};
     QPointer<QWidget> slot_;
     int drawer_width_{294};
     QLineEdit* search_;
+    QLabel* title_;
+    QLabel* hint_;
     QLabel* empty_;
+    QScrollArea* tools_;
     std::optional<std::size_t> category_;
     bool browsing_all_{};
 };
@@ -94,6 +100,8 @@ private:
     AddTool add_;
     std::optional<QRectF> pending_entry_;
     QFrame* zoom_controls_;
+    QSlider* zoom_slider_;
+    QToolButton* search_button_;
     CanvasOverview* overview_;
 };
 

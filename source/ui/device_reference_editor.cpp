@@ -1,4 +1,5 @@
 #include "device_reference_editor.hpp"
+#include "communication_workspace.hpp"
 #include "control_scene.hpp"
 #include <visionpro/infrastructure/camera.hpp>
 #include <visionpro/infrastructure/plc_address.hpp>
@@ -11,6 +12,7 @@
 #include <QLabel>
 #include <QListWidget>
 #include <QPushButton>
+#include <QScrollArea>
 #include <QVBoxLayout>
 #include <algorithm>
 #include <map>
@@ -84,11 +86,44 @@ void edit_device_removal(QWidget* parent,ControlGraphModel& model,ControlScene& 
     const auto uses=rewrite(scratch,id,id,{},&required);
     const auto old_addresses=table(*original);
     const auto adapter=std::get<DeviceResource>(original->location).adapter;
-    QDialog dialog(parent);dialog.setWindowTitle(QObject::tr("删除设备 · %1").arg(QString::fromStdString(original->name)));
-    auto* layout=new QVBoxLayout(&dialog);auto* list=new QListWidget;layout->addWidget(list);list->addItems(uses);
+    QDialog dialog(parent);
+    const bool communication = parent ? parent->window()->property("commWindow").toBool() : is_communication_adapter(adapter);
+    const auto title = QObject::tr("删除设备 · %1").arg(QString::fromStdString(original->name));
+    auto* frame = new QVBoxLayout(&dialog);
+    auto* layout = frame;
+    if (communication) {
+        frame->setContentsMargins(0, 0, 0, 0);
+        frame->setSpacing(0);
+        add_communication_title(dialog, *frame, dialog.fontMetrics().elidedText(title, Qt::ElideRight, 440));
+        layout = new QVBoxLayout;
+        layout->setContentsMargins(21, 17, 21, 17);
+        layout->setSpacing(10);
+        frame->addLayout(layout, 1);
+        dialog.resize(540, 390);
+    }
+    dialog.setWindowTitle(title);
+    auto* list = new QListWidget;
+    list->setObjectName("deviceReferences");
+    layout->addWidget(list, 1);
+    list->addItems(uses);
     if(uses.empty())list->addItem(QObject::tr("没有外部引用"));
     if(old_addresses)for(const auto& a:*old_addresses)list->addItem(QObject::tr("设备内地址 / ")+QString::fromStdString(a.name));
-    auto* targets=new QComboBox;targets->setObjectName("remapDevice");auto* form=new QFormLayout;layout->addLayout(form);
+    auto* targets=new QComboBox;targets->setObjectName("remapDevice");
+    auto* form = new QFormLayout;
+    if (communication && !uses.empty() && old_addresses && old_addresses->size() > 3) {
+        auto* scroll = new QScrollArea;
+        scroll->setWidgetResizable(true);
+        scroll->setFrameShape(QFrame::NoFrame);
+        auto* addressPanel = new QWidget;
+        addressPanel->setLayout(form);
+        form->setContentsMargins(0, 0, 4, 0);
+        form->setSizeConstraint(QLayout::SetMinimumSize);
+        scroll->setWidget(addressPanel);
+        layout->addWidget(scroll, 1);
+        dialog.resize(540, 490);
+    } else {
+        layout->addLayout(form);
+    }
     form->addRow(QObject::tr("现有引用改绑到"),targets);form->setRowVisible(targets,!uses.empty());
     std::vector<const ResourceDefinition*> candidates;
     for(const auto& r:scratch.resources){
@@ -111,8 +146,24 @@ void edit_device_removal(QWidget* parent,ControlGraphModel& model,ControlScene& 
     };
     QObject::connect(targets,&QComboBox::currentIndexChanged,&dialog,load);
     auto* error=new QLabel;error->setWordWrap(true);layout->addWidget(error);
-    auto* buttons=new QDialogButtonBox(QDialogButtonBox::Ok|QDialogButtonBox::Cancel);layout->addWidget(buttons);
+    error->setTextFormat(Qt::PlainText);
+    error->setProperty("commError", communication);
+    auto* buttons=new QDialogButtonBox(QDialogButtonBox::Ok|QDialogButtonBox::Cancel);
     buttons->button(QDialogButtonBox::Ok)->setText(QObject::tr("应用到草稿"));
+    if (communication) {
+        if (!uses.empty() && candidates.empty()) {
+            error->setText(QObject::tr("没有可改绑的同协议设备，请先解除上述引用或添加兼容设备。"));
+            targets->setEnabled(false);
+            buttons->button(QDialogButtonBox::Ok)->setEnabled(false);
+        }
+        auto* cancel = buttons->button(QDialogButtonBox::Cancel);
+        cancel->setText(QObject::tr("取消"));
+        add_communication_footer(*frame, buttons);
+        cancel->setDefault(true);
+        cancel->setFocus();
+    } else {
+        layout->addWidget(buttons);
+    }
     QObject::connect(buttons,&QDialogButtonBox::accepted,&dialog,[&]{
         if(!uses.empty() && targets->currentIndex()<0){error->setText(QObject::tr("请选择兼容设备，或取消并分别解除引用。"));return;}
         Mapping ids;

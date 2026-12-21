@@ -1,12 +1,16 @@
 #include "workspace_style.hpp"
+#include "workspace_appearance.hpp"
 
 #include <QFontDatabase>
+#include <QMenuBar>
 #include <QPainter>
 #include <QPalette>
 #include <QSplitter>
+#include <QStatusBar>
 #include <QStringList>
 #include <QTabBar>
 #include <QTabWidget>
+#include <QToolBar>
 
 #include <algorithm>
 
@@ -68,11 +72,54 @@ QFont workspace_font(WorkspaceText role)
     return font;
 }
 
+void style_workspace_bars(QMenuBar& menu, QToolBar& commands, QStatusBar& status)
+{
+    menu.setStyleSheet(QStringLiteral(R"(
+        QMenuBar { background: #202123; color: #d5d6d9; font-size: 13px; spacing: 2px; }
+        QMenuBar::item { background: transparent; padding: 4px 12px; }
+        QMenuBar::item:selected, QMenuBar::item:pressed { background: #424346; color: white; }
+        QToolButton, #documentRole {
+            color: #d5d6d9; background: transparent; border: 1px solid transparent;
+            padding: 2px 7px; font-size: 12px;
+        }
+        #documentRole { border-left-color: #515253; border-right-color: #515253; }
+        QToolButton:hover { background: #424346; }
+        QToolButton:focus { border-color: #ff9e56; }
+        #solutionName:disabled { color: #bfc1c4; }
+        #closeWorkspace:hover { background: #c83422; }
+    )"));
+    commands.setStyleSheet(QStringLiteral(R"(
+        QToolBar {
+            background: #202123; border: none; border-top: 1px solid #383838;
+            padding: 0 8px 0 4px; spacing: 2px;
+        }
+        QToolBar::separator { width: 1px; border-right: 1px dashed #69696a; margin: 10px 4px; }
+        QToolButton {
+            background: transparent; color: #f8f8f8; border: none; font-size: 13px;
+            border-radius: 1px; padding: 0 4px; height: 34px; min-width: 24px;
+        }
+        #guideButton { color: #f3b87b; padding: 0 8px; }
+        QToolButton:disabled { color: #979a9f; }
+        QToolButton:hover { background: #424346; }
+        QToolButton:pressed, QToolButton:checked { background: #44464a; border-bottom: 2px solid #ef8623; }
+        QToolButton:focus { outline: 1px solid #ff9e56; }
+    )"));
+    status.setStyleSheet(QStringLiteral(R"(
+        QStatusBar { background: #303235; color: #dedfe1; border-top: 1px solid #212225; }
+        QStatusBar::item { border: none; }
+        QLabel { color: #dedfe1; padding: 0 5px; }
+        QToolButton {
+            color: #dedfe1; background: transparent; border: 1px solid transparent; padding: 3px 7px;
+        }
+        QToolButton:hover, QToolButton:pressed { background: #4c4f53; }
+        QToolButton:focus { border-color: #ff9e56; }
+        QToolButton:disabled { color: #979a9f; }
+    )"));
+}
+
 void style_debug_workspace(QSplitter& workspace)
 {
-    // A fixed viewing background keeps the surround and the image contrast
-    // stable when the editor follows a light or dark system palette.
-    auto palette = workspace.palette();
+    auto palette = workbench_palette();
     palette.setColor(QPalette::Window, QColor(0x3c3d3f));
     palette.setColor(QPalette::Base, QColor(0x393a3c));
     palette.setColor(QPalette::AlternateBase, QColor(0x424345));
@@ -85,16 +132,13 @@ void style_debug_workspace(QSplitter& workspace)
     palette.setColor(QPalette::Accent, QColor(0xf47b20));
     palette.setColor(QPalette::HighlightedText, QColor(0xffffff));
     palette.setColor(QPalette::PlaceholderText, QColor(0xb2b5b8));
-    for (auto role : {QPalette::Text, QPalette::WindowText, QPalette::ButtonText}) {
-        palette.setColor(role, QColor(0xeeeeee));
-        palette.setColor(QPalette::Disabled, role, QColor(0x999b9d));
-    }
     workspace.setPalette(palette);
     workspace.setAutoFillBackground(true);
     workspace.setStyleSheet(QStringLiteral(R"(
         QSplitter#resultsSplitter::handle { background: #27282a; }
         QSplitter#resultsSplitter::handle:hover { background: #da742d; }
         QDockWidget#imagesDock, QDockWidget#moduleHistoryDock { border: none; }
+        #workspaceImagesSurface, #workspaceResultsSurface { background: #3c3d3f; color: #ededed; }
         #workspacePanelHeader { background: #393b3d; border-bottom: 1px solid #292b2d; }
         #workspaceOutputTabs::tab, #workspaceResultTabs::tab {
             color: #e7e7e7; background: #393b3d; border-right: 1px solid #303234;

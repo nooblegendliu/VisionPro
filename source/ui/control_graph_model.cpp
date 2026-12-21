@@ -94,8 +94,6 @@ ControlGraphModel::ControlGraphModel(Solution draft, std::optional<core::Workflo
     if (!workflow_id_ && !draft_.workflows.empty()) { workflow_id_ = draft_.workflows.front().id; }
     nodes_ = project_nodes(active_workflow());
     update_paint_style();
-    connect(&WorkspaceAppearance::instance(), &WorkspaceAppearance::colorsChanged,
-        this, &ControlGraphModel::update_paint_style);
 }
 
 void ControlGraphModel::update_paint_style()
@@ -104,10 +102,10 @@ void ControlGraphModel::update_paint_style()
     auto style = StyleCollection::nodeStyle();
     style.setBackgroundColor(colors.node);
     style.FontColor = colors.nodeText;
-    style.FontColorFaded = colors.secondary;
+    style.FontColorFaded = configuration_colors().secondary;
     style.NormalBoundaryColor = colors.nodeBorder;
     style.SelectedBoundaryColor = colors.selection;
-    style.ConnectionPointColor = colors.secondary;
+    style.ConnectionPointColor = configuration_colors().secondary;
     style.FilledConnectionPointColor = colors.nodePortFilled;
     style.ShadowEnabled = false;
     style.Opacity = 1.0f;

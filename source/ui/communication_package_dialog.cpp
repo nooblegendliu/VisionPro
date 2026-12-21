@@ -1,4 +1,5 @@
 #include "communication_package_dialog.hpp"
+#include "communication_workspace.hpp"
 #include "background_result.hpp"
 #include "control_scene.hpp"
 #include "camera_editor.hpp"
@@ -14,10 +15,8 @@
 #include <QFileDialog>
 #include <QHeaderView>
 #include <QLabel>
-#include <QInputDialog>
 #include <QLineEdit>
-#include <QMenu>
-#include <QMessageBox>
+#include <QAction>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QSaveFile>
@@ -54,25 +53,36 @@ public:
         :QDialog(parent),host_(host),package_(package)
     {
         setObjectName("communicationPackageReview");
-        setWindowTitle(tr("导入通信配置"));
-        auto* layout=new QVBoxLayout(this);
-        layout->addWidget(new QLabel(tr("核对设备、流程和公开输入。选中一行查看差异，确认后写入当前方案草稿。"),this));
+        auto* frame = new QVBoxLayout(this);
+        frame->setContentsMargins(0, 0, 0, 0);
+        frame->setSpacing(0);
+        add_communication_title(*this, *frame, tr("导入通信配置"));
+        auto* layout = new QVBoxLayout;
+        layout->setContentsMargins(21, 17, 21, 17);
+        layout->setSpacing(9);
+        frame->addLayout(layout, 1);
+        auto* note = new QLabel(tr("核对设备、流程和公开输入。选中一行查看差异，确认后写入当前方案草稿。"),this);
+        note->setWordWrap(true);
+        layout->addWidget(note);
         tree_=new QTreeWidget(this);
+        tree_->setObjectName("communicationImportItems");
         tree_->setHeaderLabels({tr("配置项"),tr("状态"),tr("导入方式")});
         tree_->setRootIsDecorated(false);
         tree_->setColumnWidth(0,260); tree_->setColumnWidth(1,85);
         layout->addWidget(tree_,2);
         details_=new QPlainTextEdit(this);
+        details_->setObjectName("communicationImportDetail");
         details_->setReadOnly(true);
         layout->addWidget(details_,1);
         auto* buttons=new QDialogButtonBox(QDialogButtonBox::Cancel,this);
+        buttons->button(QDialogButtonBox::Cancel)->setText(tr("取消"));
         apply_=buttons->addButton(tr("应用到草稿"),QDialogButtonBox::AcceptRole);
         connect(buttons,&QDialogButtonBox::accepted,this,&QDialog::accept);
         connect(buttons,&QDialogButtonBox::rejected,this,&QDialog::reject);
         connect(tree_,&QTreeWidget::currentItemChanged,this,[this](QTreeWidgetItem* item){
             details_->setPlainText(item?item->data(0,Qt::UserRole+1).toString():QString{});
         });
-        layout->addWidget(buttons);
+        add_communication_footer(*frame, buttons);
         resize(840,550);
         refresh();
     }
@@ -141,14 +151,13 @@ private:
                         return;
                     }
                     if(value==QStringLiteral("create")) {
-                        bool ok{};
-                        const auto title=QInputDialog::getText(this,tr("另建设备"),tr("新设备名称"),QLineEdit::Normal,q(name),&ok).trimmed();
-                        if(!ok || title.isEmpty()) return;
+                        const auto title = communication_name_dialog(this, tr("另建设备"), q(name));
+                        if (!title) return;
                         const auto busy=std::ranges::find(host_.resources,id,&ResourceDefinition::id)!=host_.resources.end();
                         const auto generated=busy?IdFactory::generate<ResourceId>():Result<ResourceId>{id};
-                        if(const auto* error=std::get_if<Diagnostic>(&generated)) { QMessageBox::warning(this,tr("另建失败"),q(error->message));return; }
+                        if(const auto* error=std::get_if<Diagnostic>(&generated)) { communication_notice(this,tr("另建失败"),q(error->message));return; }
                         choices.devices.erase(id);
-                        choices.new_devices.insert_or_assign(id,std::pair{std::get<ResourceId>(generated),title.toStdString()});
+                        choices.new_devices.insert_or_assign(id,std::pair{std::get<ResourceId>(generated),title->toStdString()});
                     } else {
                         choices.new_devices.erase(id);
                         set_uuid(choices.devices,id,value);
@@ -250,11 +259,13 @@ private:
 };
 }
 
-void add_communication_package_actions(QMenu& menu,QWidget* parent,ControlGraphModel& model,ControlScene& scene,bool editable)
+CommunicationPackageActions communication_package_actions(QWidget* parent,ControlGraphModel& model,ControlScene& scene,bool editable,
+    std::function<bool(bool importing)> prepare)
 {
-    menu.addAction(QObject::tr("导出通信配置…"),parent,[parent,&model]{
+    auto* save = new QAction(QObject::tr("导出通信配置…"),parent);
+    QObject::connect(save,&QAction::triggered,parent,[parent,&model,prepare]{
         const auto filename=QFileDialog::getSaveFileName(parent,QObject::tr("导出通信配置"),"communication.vpcomm",QString::fromUtf8(filter));
-        if(filename.isEmpty()) return;
+        if(filename.isEmpty() || !prepare(false)) return;
         on_worker(parent,[draft=model.draft(),filename]()->Result<std::monostate>{
             auto data=export_communication_package(draft);
             if(auto* error=std::get_if<Diagnostic>(&data)) return *error;
@@ -264,10 +275,11 @@ void add_communication_package_actions(QMenu& menu,QWidget* parent,ControlGraphM
                 return file_error(file);
             return std::monostate{};
         },[parent](Result<std::monostate> result){
-            if(auto* d=std::get_if<Diagnostic>(&result)) QMessageBox::warning(parent,QObject::tr("导出失败"),q(d->message));
+            if(auto* d=std::get_if<Diagnostic>(&result)) communication_notice(parent,QObject::tr("导出失败"),q(d->message));
         });
     });
-    auto* import=menu.addAction(QObject::tr("导入通信配置…"),parent,[parent,&model,&scene]{
+    auto* load = new QAction(QObject::tr("导入通信配置…"),parent);
+    QObject::connect(load,&QAction::triggered,parent,[parent,&model,&scene,prepare]{
         const auto filename=QFileDialog::getOpenFileName(parent,QObject::tr("导入通信配置"),{},QString::fromUtf8(filter));
         if(filename.isEmpty()) return;
         on_worker(parent,[filename]()->Result<CommunicationPackage>{
@@ -276,10 +288,11 @@ void add_communication_package_actions(QMenu& menu,QWidget* parent,ControlGraphM
             const auto bytes=file.readAll();
             if(file.error()!=QFileDevice::NoError) return file_error(file);
             return read_communication_package({bytes.constData(),static_cast<std::size_t>(bytes.size())});
-        },[parent,&model,&scene](Result<CommunicationPackage> loaded){
+        },[parent,&model,&scene,prepare](Result<CommunicationPackage> loaded){
             if(auto* d=std::get_if<Diagnostic>(&loaded)) {
-                QMessageBox::warning(parent,QObject::tr("导入失败"),q(d->message)); return;
+                communication_notice(parent,QObject::tr("导入失败"),q(d->message)); return;
             }
+            if (!prepare(true)) return;
             const auto& p=std::get<CommunicationPackage>(loaded);
             const auto host=model.draft();
             PackageReview review(parent,host,p);
@@ -291,6 +304,7 @@ void add_communication_package_actions(QMenu& menu,QWidget* parent,ControlGraphM
             });
         });
     });
-    import->setEnabled(editable);
+    load->setEnabled(editable);
+    return {load, save};
 }
 }

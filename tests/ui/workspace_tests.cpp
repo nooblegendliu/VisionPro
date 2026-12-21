@@ -36,10 +36,13 @@
 #include <QFileInfo>
 #include <QDir>
 #include <QGraphicsSimpleTextItem>
+#include <QInputDialog>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QMainWindow>
 #include <QMenu>
+#include <QPlainTextEdit>
 #include <QScrollArea>
 #include <QScopeGuard>
 #include <QScreen>
@@ -49,9 +52,11 @@
 #include <QSplitter>
 #include <QTabBar>
 #include <QTableView>
+#include <QTableWidget>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QTimer>
+#include <QToolBar>
 #include <QToolButton>
 #include <QTreeWidget>
 #include <QUndoStack>
@@ -87,6 +92,22 @@ template<class T> T* control(QObject& owner, const char* name)
     if (!found) { throw std::runtime_error(std::string("Missing UI control: ") + name); }
     return found;
 }
+
+void capture_toolbox(EditorWindow& window, const QString& category, const QString& path)
+{
+    auto* rail = control<QWidget>(window, "toolCategoryRail");
+    for (auto* button : rail->findChildren<QToolButton*>()) {
+        if (button->text() != category) { continue; }
+        button->click();
+        QTRY_VERIFY(control<QWidget>(window, "toolDrawer")->isVisible());
+        QCoreApplication::processEvents();
+        QVERIFY(window.grab().save(path));
+        button->click();
+        return;
+    }
+    QFAIL("Toolbox category not found");
+}
+
 const auto inspection_id = fixture_id<WorkflowId>("6910");
 
 QPoint node_position(QGraphicsView& view, const NodeId& node)
@@ -171,6 +192,15 @@ void NodeUiTests::initTestCase()
     QVERIFY(settings_directory_.isValid());
     const auto directory = qEnvironmentVariable("VISIONPRO_TEST_REOPEN_SETTINGS", settings_directory_.path());
     QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, settings_directory_.path());
+    QSettings::setPath(QSettings::IniFormat, QSettings::SystemScope, settings_directory_.path());
+    // Simulate an upgrade with a dark override left behind by an older release.
+    QSettings legacy(QSettings::IniFormat, QSettings::UserScope, "VisionPro", "VisionPro");
+    legacy.setValue("appearance/mode", "dark");
+    legacy.sync();
+    initialize_workspace_appearance();
+    QCOMPARE(QApplication::palette().window().color(), configuration_colors().window);
+    QCOMPARE(legacy.value("appearance/mode").toString(), QStringLiteral("dark"));
     QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, directory);
     QSettings::setPath(QSettings::IniFormat, QSettings::SystemScope, directory);
 }
@@ -185,6 +215,13 @@ void NodeUiTests::panels_float_and_redock()
     QVERIFY(QTest::qWaitForWindowExposed(&window));
     auto* history = control<QDockWidget>(window, "moduleHistoryDock");
     auto* diagnostics = control<QDockWidget>(window, "diagnosticsDock");
+    QVERIFY(!window.findChild<QAction*>("appearanceSystem"));
+    QVERIFY(!window.findChild<QAction*>("appearanceDark"));
+    QVERIFY(!window.findChild<QAction*>("appearanceLight"));
+    QCOMPARE(window.palette().window().color(), workspace_colors().window);
+    auto* log = control<QPlainTextEdit>(window, "workspaceEventHistory");
+    QCOMPARE(log->palette().base().color(), workspace_colors().surface);
+    QCOMPARE(log->palette().text().color(), workspace_colors().text);
     auto* image = control<QWidget>(window, "imagePanel");
     auto* canvas = control<QGraphicsView>(window, "workflowCanvas");
     auto* canvas_host = qobject_cast<QMainWindow*>(diagnostics->parentWidget());
@@ -196,6 +233,8 @@ void NodeUiTests::panels_float_and_redock()
     QVERIFY(undock && undock->isVisible());
     QTest::mouseClick(undock, Qt::LeftButton);
     QTRY_VERIFY(diagnostics->isFloating());
+    QCOMPARE(diagnostics->widget()->palette().base().color(), workspace_colors().surface);
+    QCOMPARE(diagnostics->widget()->palette().text().color(), workspace_colors().text);
     diagnostics->setFloating(false);
     diagnostics->raise();
     QTRY_VERIFY(!diagnostics->isFloating() && !diagnostics->visibleRegion().isEmpty());
@@ -206,6 +245,108 @@ void NodeUiTests::panels_float_and_redock()
     QTest::mouseClick(control<QToolButton>(window, "openDiagnostics"), Qt::LeftButton);
     QTRY_VERIFY(!history->visibleRegion().isEmpty() && !diagnostics->visibleRegion().isEmpty());
     QCOMPARE(window.size(), QSize(1280, 720));
+}
+
+void NodeUiTests::workspace_management_commands()
+{
+    const auto registry = take(app::make_production_tool_registry());
+    const auto sample = take(infrastructure::load_solution(fs::path(VISIONPRO_SAMPLES_DIRECTORY) / "s6-communication", registry));
+    EditorWindow window(sample.solution(), registry);
+    window.resize(1280, 720);
+    window.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&window));
+    auto* toolbar = control<QToolBar>(window, "workspaceToolbar");
+    auto* toggle = control<QToolButton>(window, "toggleWorkspaceToolbar");
+    auto* lock = control<QAction>(window, "lockWorkflowLayout");
+    auto* canvas = control<QGraphicsView>(window, "workflowCanvas");
+    auto* scene = dynamic_cast<ControlScene*>(canvas->scene());
+    auto* tabs = control<QTabBar>(window, "workflowSelector");
+    auto* local = control<QToolBar>(window, "workflowRunBar");
+    QVERIFY(scene && tabs->count() >= 2);
+    QVERIFY(!toolbar->actions().front()->icon().pixmap(31).isNull());
+    QCOMPARE(toolbar->actions().front()->objectName(), QStringLiteral("saveSolution"));
+    QCOMPARE(tabs->tabButton(tabs->currentIndex(), QTabBar::RightSide), local);
+    QVERIFY(toolbar->widgetForAction(lock) && !scene->layout_locked());
+    QTest::mouseClick(toolbar->widgetForAction(lock), Qt::LeftButton);
+    QVERIFY(scene->layout_locked() && !control<QAction>(window, "arrangeScope")->isEnabled());
+    const int initial = tabs->currentIndex();
+    tabs->setCurrentIndex(initial == 0 ? 1 : 0);
+    QTRY_COMPARE(tabs->tabButton(tabs->currentIndex(), QTabBar::RightSide), local);
+    QVERIFY(scene->layout_locked() && local->isVisible());
+    tabs->setCurrentIndex(initial);
+    lock->trigger();
+    QVERIFY(!scene->layout_locked() && control<QAction>(window, "arrangeScope")->isEnabled());
+    QVERIFY(!window.isWindowModified());
+    toggle->click();
+    QVERIFY(toolbar->isHidden());
+    toggle->click();
+    QVERIFY(toolbar->isVisible());
+
+    auto* name = control<QToolButton>(window, "solutionName");
+    QTimer::singleShot(0, &window, [&] {
+        auto* input = window.findChild<QInputDialog*>();
+        if (input) {
+            input->setTextValue(QStringLiteral("通信联调"));
+            input->accept();
+        }
+    });
+    name->click();
+    QCOMPARE(window.draft().name, std::string("通信联调"));
+    QVERIFY(name->text().contains(QStringLiteral("通信联调")) && window.isWindowModified());
+    auto* full = control<QToolButton>(window, "toggleWorkspaceFullScreen");
+    auto* close = control<QToolButton>(window, "closeWorkspace");
+    QVERIFY(close->isHidden());
+    QTRY_VERIFY(full->visibleRegion().contains(full->rect().center()));
+    full->click();
+    QTRY_VERIFY(window.isFullScreen() && close->isVisible());
+    QTRY_VERIFY(close->visibleRegion().contains(close->rect().center()));
+    full->click();
+    QTRY_VERIFY(!window.isFullScreen() && close->isHidden());
+    const auto screenshots = qEnvironmentVariable("VISIONPRO_COMM_SCREENSHOTS");
+    if (!screenshots.isEmpty()) {
+        QDir folder(screenshots);
+        QVERIFY(folder.mkpath(".") && window.grab().save(folder.filePath("workbench.png")));
+        capture_toolbox(window, QStringLiteral("通信"), folder.filePath("communication-tools.png"));
+    }
+
+    auto* triggers = toolbar->widgetForAction(control<QAction>(window, "globalTriggerManagement"));
+    QVERIFY(triggers && triggers->isVisible() && triggers->isEnabled());
+    bool saw_event = false;
+    QTimer::singleShot(0, &window, [&] {
+        auto* dialog = window.findChild<QDialog*>("globalTriggerDialog");
+        if (!dialog) { return; }
+        const auto close = qScopeGuard([dialog] { dialog->reject(); });
+        auto* table = control<QTableWidget>(*dialog, "globalTriggerList");
+        QVERIFY(table->currentRow() >= 0);
+        QVERIFY(control<QPushButton>(*dialog, "editGlobalTrigger")->isEnabled());
+        QVERIFY(!control<QPushButton>(*dialog, "removeStringTrigger")->isEnabled());
+        auto* trigger_tabs = control<QTabBar>(*dialog, "globalTriggerTabs");
+        QCOMPARE(trigger_tabs->currentIndex(), 0);
+        const int selected_rule = table->currentRow();
+        trigger_tabs->setCurrentIndex(1);
+        QVERIFY(table->isRowHidden(selected_rule));
+        QVERIFY(table->currentRow() < 0 || !table->isRowHidden(table->currentRow()));
+        QVERIFY(control<QPushButton>(*dialog, "addStringTrigger")->isVisible());
+        trigger_tabs->setCurrentIndex(0);
+        QCOMPARE(table->currentRow(), selected_rule);
+        QVERIFY(!table->isRowHidden(selected_rule));
+        QVERIFY(control<QPushButton>(*dialog, "addStringTrigger")->isHidden());
+        if (!screenshots.isEmpty()) QVERIFY(dialog->grab().save(QDir(screenshots).filePath("triggers.png")));
+        saw_event = true;
+    });
+    QTest::mouseClick(triggers, Qt::LeftButton);
+    QVERIFY(saw_event);
+    QVERIFY(!window.findChild<QDialog*>("communicationManagementDialog"));
+    QVERIFY(!control<RunController>(window, "runController")->communication_events_running());
+    control<QAction>(window, "undoDraft")->trigger();
+    QCOMPARE(window.draft().name, sample.solution().name);
+    QVERIFY(!window.isWindowModified());
+    auto* status = control<QToolButton>(window, "workspaceCommunicationStatus");
+    QVERIFY(status->isVisible());
+    status->click();
+    auto* manager = control<QDialog>(window, "communicationManagementDialog");
+    QVERIFY(manager->isVisible());
+    manager->close();
 }
 
 void NodeUiTests::toolbar_icons_keep_transparent_margins()
@@ -259,10 +400,8 @@ void NodeUiTests::toolbox_uses_declared_visual_ports()
     QCOMPARE(toolbox.selected_type(), QStringLiteral("test.processor"));
     logic->click();
     QTRY_VERIFY(!processor->isVisible() && addition->isVisible());
-    auto& appearance = WorkspaceAppearance::instance();
-    const auto restore = qScopeGuard([&appearance, mode = appearance.mode()] { appearance.setMode(mode); });
-    for (const auto mode : {AppearanceMode::Light, AppearanceMode::Dark}) {
-        appearance.setMode(mode);
+    for (const auto& palette : {configuration_palette(), workbench_palette()}) {
+        toolbox.setPalette(palette);
         QVERIFY(!processor->icon().isNull() && !addition->icon().isNull());
         QVERIFY(processor->icon().pixmap(32).toImage() != addition->icon().pixmap(32).toImage());
     }
@@ -305,6 +444,8 @@ void NodeUiTests::toolbox_shortcuts_avoid_existing_cards()
     EditorWindow window(take(make_empty_solution("Toolbox")), registry);
     window.show();
     QVERIFY(QTest::qWaitForWindowExposed(&window));
+    auto* guide = control<QWidget>(window, "emptyCanvasGuide");
+    QVERIFY(guide->isVisible() && !window.isWindowModified());
     auto& scene = dynamic_cast<ControlScene&>(*control<QGraphicsView>(window, "workflowCanvas")->scene());
     const auto& model = static_cast<const ControlGraphModel&>(scene.graphModel());
     control<QLineEdit>(window, "toolSearch")->setText("visionpro.logic.format");
@@ -318,6 +459,7 @@ void NodeUiTests::toolbox_shortcuts_avoid_existing_cards()
     for (std::size_t i = 1; i <= 3; ++i) {
         QTest::keyClick(tile, Qt::Key_Return);
         QTRY_COMPARE(window.draft().workflows.front().nodes.size(), count + i);
+        QVERIFY(!guide->isVisible());
         const auto added = model.canvas_id(window.draft().workflows.front().nodes.back().id);
         auto* card = scene.nodeGraphicsObject(added);
         QVERIFY(card);
@@ -357,8 +499,16 @@ void NodeUiTests::remembers_and_resets_workspace_layout()
             categories << button->text();
             if (button->text() == QStringLiteral("通信")) { communication = button; }
         }
-        QCOMPARE(categories, QStringList({"图像采集", "定位", "图像处理", "逻辑工具", "通信"}));
+        QCOMPARE(categories, QStringList({"采集", "定位", "测量", "识别", "缺陷检测", "深度学习", "标定",
+            "坐标转换", "图像处理", "颜色处理", "逻辑工具", "通信", "变量"}));
+        QCOMPARE(rail_width, 46);
         QVERIFY(communication);
+        QCOMPARE(communication->toolButtonStyle(), Qt::ToolButtonIconOnly);
+        QCOMPARE(communication->iconSize(), QSize(22, 22));
+        for (auto* button : rail->findChildren<QToolButton*>()) {
+            if (button->text() == QStringLiteral("测量")) button->click();
+        }
+        QVERIFY(control<QLabel>(first, "toolDrawerEmpty")->isVisible());
         communication->click();
         QStringList visible_tools;
         for (auto* button : control<QWidget>(first, "toolDrawer")->findChildren<QToolButton*>()) {
@@ -382,7 +532,17 @@ void NodeUiTests::remembers_and_resets_workspace_layout()
         QCOMPARE(first.size(), stored_size);
         QVERIFY(first.close());
     }
-    QCOMPARE(settings.value("workspace/layout/version").toInt(), 1);
+    QCOMPARE(settings.value("workspace/layout/version").toInt(), 2);
+    {
+        // A previously saved collapsed toolbox can have a wider rail, with no drawer pinned.
+        settings.setValue("workspace/layout/pinned", false);
+        EditorWindow legacy(sample.solution(), registry, nullptr, &settings);
+        legacy.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&legacy));
+        QCOMPARE(control<QSplitter>(legacy, "workspaceSplitter")->sizes().front(), 46);
+        QVERIFY(control<QDockWidget>(legacy, "moduleHistoryDock")->isHidden());
+        settings.setValue("workspace/layout/pinned", true);
+    }
     {
         EditorWindow reopened(sample.solution(), registry, nullptr, &settings);
         reopened.show();
@@ -399,13 +559,84 @@ void NodeUiTests::remembers_and_resets_workspace_layout()
         QVERIFY(!control<QAction>(reopened, "undoDraft")->isEnabled());
         QVERIFY(reopened.close());
     }
-    for (const int version : {1, 99}) {
+    for (const int version : {1, 2, 99}) {
         settings.setValue("workspace/layout/version", version);
         settings.setValue("workspace/layout/pinned", true);
         settings.setValue("workspace/layout/columns", QByteArray("corrupt"));
         EditorWindow recovered(sample.solution(), registry, nullptr, &settings);
         QVERIFY(!control<QToolButton>(recovered, "pinToolDrawer")->isChecked());
         QVERIFY(control<QAction>(recovered, "showResultPanel")->isChecked());
+    }
+}
+
+void NodeUiTests::migrates_legacy_toolbar_rows()
+{
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    QSettings settings(temp.filePath("legacy.ini"), QSettings::IniFormat);
+    const auto registry = take(app::make_production_tool_registry());
+    const auto empty = take(make_empty_solution("Untitled"));
+    // Capture ordinary preferences with geometry that fits the current test display.
+    QSize stored_size;
+    {
+        EditorWindow seed(empty, registry, nullptr, &settings);
+        seed.resize(QSize(1280, 720).boundedTo(seed.screen()->availableGeometry().size() - QSize(16, 48)));
+        seed.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&seed));
+        stored_size = seed.size();
+        control<QAction>(seed, "showResultPanel")->setChecked(false);
+        QVERIFY(seed.close());
+    }
+    // Version 1 used two dock rows above the canvas and a separate window toolbar.
+    QMainWindow old_window, old_canvas;
+    old_window.addToolBar("Commands")->setObjectName("workspaceToolbar");
+    old_canvas.addToolBar("Flows")->setObjectName("workflowBar");
+    old_canvas.addToolBarBreak();
+    old_canvas.addToolBar("Run")->setObjectName("workflowRunBar");
+    settings.setValue("workspace/layout/version", 1);
+    settings.setValue("workspace/layout/window", old_window.saveState(1));
+    settings.setValue("workspace/layout/canvasWindow", old_canvas.saveState(1));
+    settings.setValue("workspace/layout/showToolbar", true);
+    for (int launch = 0; launch < 3; ++launch) {
+        EditorWindow window(empty, registry, nullptr, &settings);
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        QCOMPARE(window.size(), stored_size);
+        QVERIFY(control<QDockWidget>(window, "moduleHistoryDock")->isHidden());
+        auto* toolbar = control<QToolBar>(window, "workspaceToolbar");
+        auto* toggle = control<QToolButton>(window, "toggleWorkspaceToolbar");
+        auto* strip = control<QToolBar>(window, "workflowBar");
+        auto* tabs = control<QTabBar>(window, "workflowSelector");
+        auto* run = control<QToolBar>(window, "workflowRunBar");
+        auto* canvas = control<QGraphicsView>(window, "workflowCanvas");
+        auto* split = control<QSplitter>(window, "workspaceSplitter");
+        auto* communication = toolbar->widgetForAction(control<QAction>(window, "communicationManagement"));
+        QVERIFY(communication);
+        QCOMPARE(toolbar->isHidden(), launch == 1);
+        if (toolbar->isHidden()) {
+            QVERIFY(toggle->toolTip().contains(QStringLiteral("展开")));
+            toggle->click();
+        }
+        QTRY_VERIFY(communication->isVisible() && !communication->visibleRegion().isEmpty());
+        QCOMPARE(split->y(), window.menuWidget()->geometry().bottom() + 1);
+        QCOMPARE(canvas->mapTo(&window, QPoint()).y(), strip->mapTo(&window, QPoint()).y() + strip->height());
+        QCOMPARE(tabs->tabButton(tabs->currentIndex(), QTabBar::RightSide), run);
+        QVERIFY(tabs->rect().contains(run->geometry().center()));
+        QTRY_VERIFY2(!run->visibleRegion().isEmpty(), qPrintable(
+            QStringLiteral("Launch %1: window %2, strip %3, tabs %4 (%5), run bar %6 (%7)")
+                .arg(launch).arg(window.width()).arg(strip->width()).arg(tabs->width()).arg(tabs->isVisible())
+                .arg(run->width()).arg(run->isVisible())));
+        QTest::mouseClick(communication, Qt::LeftButton);
+        auto* manager = control<QDialog>(window, "communicationManagementDialog");
+        QTRY_VERIFY(manager->isVisible());
+        manager->close();
+        if (launch == 0) {
+            const int expanded = split->y();
+            toggle->click();
+            QTRY_VERIFY(split->y() < expanded);
+        }
+        QVERIFY(window.close());
+        QCOMPARE(settings.value("workspace/layout/version").toInt(), 2);
     }
 }
 
@@ -423,6 +654,15 @@ void NodeUiTests::blob_analysis_workspace_layout()
     auto* canvas = control<QGraphicsView>(window, "workflowCanvas");
     auto* scene = dynamic_cast<ControlScene*>(canvas->scene());
     QVERIFY(scene && scene->select_workflow(flow.id) && scene->reveal_node(node->id));
+    const auto shots = qEnvironmentVariable("VISIONPRO_WORKSPACE_SCREENSHOTS");
+    if (!shots.isEmpty()) {
+        QDir folder(shots);
+        QVERIFY(folder.mkpath("."));
+        window.resize(1440, 800);
+        QCoreApplication::processEvents();
+        QVERIFY(window.grab().save(folder.filePath("canvas.png")));
+        capture_toolbox(window, QStringLiteral("逻辑工具"), folder.filePath("toolbox.png"));
+    }
     auto* strip = control<ImageSourceStrip>(window, "imageSourceStrip");
     QTRY_VERIFY(strip->isVisible());
     QVERIFY(!control<QPushButton>(*strip, "addSourceImages")->isVisible());
@@ -443,10 +683,7 @@ void NodeUiTests::blob_analysis_workspace_layout()
     QTRY_VERIFY(help->isVisible() && help->text().contains(QStringLiteral("Blob")));
     QVERIFY(help->text().contains(QStringLiteral("操作\n1.")));
     results->setCurrentIndex(0);
-    auto& appearance = WorkspaceAppearance::instance();
-    const auto restore = qScopeGuard([&appearance, mode = appearance.mode()] { appearance.setMode(mode); });
     for (const auto size : {QSize{1280,720}, QSize{1440,800}}) {
-        appearance.setMode(size.width() == 1280 ? AppearanceMode::Light : AppearanceMode::Dark);
         window.resize(size);
         QTRY_COMPARE(window.size(), size);
         auto* table = control<QTableView>(window, "blobResults");
@@ -455,7 +692,9 @@ void NodeUiTests::blob_analysis_workspace_layout()
         control<QAction>(window, "showProperties")->trigger();
         auto* dialog = visible_properties(window);
         QVERIFY(dialog && dialog->windowTitle().contains(QString::fromStdString(node->name)));
-        QCOMPARE(dialog->palette().window().color(), window.palette().window().color());
+        QCOMPARE(dialog->palette().window().color(), configuration_colors().window);
+        QCOMPARE(dialog->palette().windowText().color(), configuration_colors().text);
+        QCOMPARE(window.palette().window().color(), workspace_colors().window);
         auto* tabs = control<QTabBar>(*dialog, "moduleConfigTabs");
         tabs->setFocus();
         QTest::keyClick(tabs, Qt::Key_Right);
@@ -530,6 +769,11 @@ void NodeUiTests::condition_detection_history_and_overlay()
     QCOMPARE(model->index(0, 3).data().toString(), "3");
     QCOMPARE(model->index(1, 3).data().toString(), "62");
     QVERIFY(model->index(1, 7).data().toString().contains("total_area"));
+    const auto shots = qEnvironmentVariable("VISIONPRO_WORKSPACE_SCREENSHOTS");
+    if (!shots.isEmpty()) {
+        QDir folder(shots);
+        QVERIFY(folder.mkpath(".") && window.grab().save(folder.filePath("result.png")));
+    }
     show_module_results(window);
     auto* tree = control<QTreeWidget>(window, "moduleOutputTree");
     auto* root = tree->topLevelItem(0);
@@ -559,6 +803,17 @@ void NodeUiTests::condition_detection_history_and_overlay()
     };
     const auto caption = [&](const QString& text) { return find_caption(*pane, text); };
     QTRY_VERIFY(caption(QStringLiteral("结果：OK")));
+    if (!shots.isEmpty()) {
+        // The fixture image is only 40 x 30. Captions use image pixels.
+        QVERIFY(scene.edit_module_display(flow.id, node->id, [](ModuleDisplayConfig& display) {
+            auto& style = module_display::edit_text(display, module_display::condition_text);
+            style.font_size = 5;
+            style.text_x = 1;
+            style.text_y = 22;
+        }));
+        QTRY_VERIFY(caption(QStringLiteral("结果：OK")) && caption(QStringLiteral("结果：OK"))->font().pixelSize() == 5);
+        QVERIFY(window.grab().save(QDir(shots).filePath("inspection.png")));
+    }
     auto* comparison = control<QToolButton>(window, "flowImageComparison");
     QVERIFY(pane->isAncestorOf(sources) && pane->isAncestorOf(comparison));
     comparison->setChecked(true);
@@ -597,6 +852,12 @@ void NodeUiTests::condition_detection_history_and_overlay()
     QVERIFY(control<QLabel>(window, "resultContext")->text().contains(QStringLiteral("此前配置")));
     auto* banner = control<QLabel>(window, "workspaceBrowseContext");
     QVERIFY(banner->isVisible() && banner->text().contains(QStringLiteral("此前配置")));
+    // Both panels keep their dark surround even when the application palette is light.
+    for (auto* surface : {control<QWidget>(window, "workspaceImagesSurface"),
+                          control<QWidget>(window, "workspaceResultsSurface")}) {
+        const auto pixel = surface->grab(QRect(2, 2, 1, 1)).toImage().pixelColor(0, 0);
+        QCOMPARE(pixel, QColor(0x3c3d3f));
+    }
     run->trigger();
     QTRY_VERIFY_WITH_TIMEOUT(controller->can_start() && controller->runs().size() == 2, 10000);
     QTRY_COMPARE(model->index(0, 6).data().toString(), "NG");

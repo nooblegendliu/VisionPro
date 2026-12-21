@@ -90,6 +90,7 @@ public:
     bool can_start_communication_events() const;
     void set_switch_availability(std::function<bool()> available) { switch_available_=std::move(available); }
     QString communication_event_status() const;
+    std::optional<infrastructure::EventObservation> event_observation(core::CommunicationEventId) const;
     QString communication_observation(const workflow::CommunicationEventRule&) const;
     void clear_communication_observation(core::CommunicationEventId);
     core::Result<std::optional<SessionSharedPreview>> shared_preview() const;

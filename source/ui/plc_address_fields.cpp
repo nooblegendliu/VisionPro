@@ -1,4 +1,6 @@
 #include "plc_address_fields.hpp"
+#include "communication_workspace.hpp"
+#include "prototype_icons.hpp"
 #include <visionpro/core/id_factory.hpp>
 #include <visionpro/infrastructure/plc_address.hpp>
 #include <QCheckBox>
@@ -6,13 +8,18 @@
 #include <QDialogButtonBox>
 #include <QFormLayout>
 #include <QLineEdit>
-#include <QMessageBox>
+#include <QPainter>
 #include <QShortcut>
 #include <QComboBox>
 #include <QHeaderView>
 #include <QLabel>
 #include <QPushButton>
+#include <QScreen>
+#include <QScrollArea>
+#include <QSignalBlocker>
 #include <QSpinBox>
+#include <QStyle>
+#include <QStyledItemDelegate>
 #include <QTableWidget>
 #include <QVBoxLayout>
 #include <algorithm>
@@ -78,6 +85,8 @@ PlcAddressFields::PlcAddressFields(const PlcAddressTable& addresses, std::option
     table_->horizontalHeader()->moveSection(7, 3);
     table_->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
     table_->horizontalHeader()->setSectionResizeMode(4, QHeaderView::Stretch);
+    table_->horizontalHeader()->setMinimumSectionSize(80);
+    table_->verticalHeader()->setDefaultSectionSize(36);
     table_->setSelectionBehavior(QAbstractItemView::SelectRows);
     layout->addWidget(table_);
     auto* actions = new QHBoxLayout;
@@ -96,9 +105,18 @@ PlcAddressFields::PlcAddressFields(const PlcAddressTable& addresses, std::option
     actions->addWidget(expand);
     connect(expand,&QPushButton::clicked,this,[this] {
         QDialog dialog(this);
-        dialog.setWindowTitle(tr("PLC 地址空间"));
-        auto* layout=new QVBoxLayout(&dialog);
-        layout->addWidget(table_);
+        auto* layout = new QVBoxLayout(&dialog);
+        layout->setContentsMargins(0, 0, 0, 0);
+        layout->setSpacing(0);
+        add_communication_title(dialog, *layout, tr("PLC 地址空间"));
+        auto* body = new QVBoxLayout;
+        body->setContentsMargins(21, 17, 21, 17);
+        layout->addLayout(body, 1);
+        body->addWidget(table_);
+        auto* buttons = new QDialogButtonBox(QDialogButtonBox::Close);
+        buttons->button(QDialogButtonBox::Close)->setText(tr("关闭"));
+        add_communication_footer(*layout, buttons);
+        connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
         dialog.showMaximized();
         dialog.exec();
         static_cast<QVBoxLayout*>(this->layout())->insertWidget(2,table_);
@@ -107,10 +125,10 @@ PlcAddressFields::PlcAddressFields(const PlcAddressTable& addresses, std::option
     auto* clear=new QPushButton(tr("清空地址定义…"),this);
     actions->addWidget(clear);
     connect(clear,&QPushButton::clicked,this,[this]{
-        QStringList used;
-        for(auto& [id,names]:references_) used.append(names);
-        if(!used.empty()){QMessageBox::information(this,tr("地址仍有引用"),used.join("\n"));return;}
-        if(!table_->rowCount() || QMessageBox::question(this,tr("清空地址定义"),tr("从本次编辑中移除全部地址？"))!=QMessageBox::Yes)return;
+        const auto reason = removal_block(-1);
+        if (!reason.isEmpty()) { communication_notice(this, tr("地址仍有引用"), reason); return; }
+        if (!table_->rowCount() || communication_prompt(this, tr("清空地址定义"),
+            tr("从本次编辑中移除全部地址？")) != CommunicationAnswer::Accept) return;
         ids_.clear(); options_.clear(); table_->setRowCount(0); had_table_=true; update_poll_interval();
     });
     actions->addStretch();
@@ -130,10 +148,9 @@ PlcAddressFields::PlcAddressFields(const PlcAddressTable& addresses, std::option
     });
     connect(remove_, &QPushButton::clicked, this, [this] {
         const auto row = table_->currentRow();
-        if (row < 0 || references_.contains(ids_.at(row))) { return; }
-        for(const auto& other:options_) if(other.follows==ids_.at(row)){
-            QMessageBox::information(this,tr("地址被关联"),tr("请先改绑跟随此项的地址。"));return;
-        }
+        if (row < 0) return;
+        const auto reason = removal_block(row);
+        if (!reason.isEmpty()) { communication_notice(this, tr("地址被关联"), reason); return; }
         table_->clearSelection();
         table_->setCurrentCell(-1,-1);
         ids_.erase(ids_.begin()+row);
@@ -142,6 +159,18 @@ PlcAddressFields::PlcAddressFields(const PlcAddressTable& addresses, std::option
         update_poll_interval();
     });
     if (addresses) { for (const auto& item : *addresses) { append(item); } }
+}
+
+QString PlcAddressFields::removal_block(int row) const
+{
+    QStringList uses;
+    for (const auto& [id, paths] : references_) {
+        if (row < 0 || ids_.at(row) == id) uses.append(paths);
+    }
+    if (!uses.empty()) return tr("请先修改以下引用位置：\n%1").arg(uses.join('\n'));
+    if (row >= 0 && std::ranges::any_of(options_, [&](const auto& item) { return item.follows == ids_.at(row); }))
+        return tr("请先改绑跟随此项的地址。");
+    return {};
 }
 
 void PlcAddressFields::append(const PlcAddressItem& item)
@@ -225,65 +254,240 @@ void PlcAddressFields::show_options(int row)
     cell->setFlags(cell->flags() & ~Qt::ItemIsEditable);
     table_->setItem(row,8,cell);
 }
+namespace {
+QFormLayout* address_body(QVBoxLayout* layout)
+{
+    auto* scroll = new QScrollArea;
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    auto* page = new QWidget;
+    auto* form = new QFormLayout(page);
+    form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+    form->setRowWrapPolicy(QFormLayout::DontWrapRows);
+    form->setFormAlignment(Qt::AlignTop);
+    form->setLabelAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+    form->setHorizontalSpacing(5);
+    form->setVerticalSpacing(10);
+    form->setContentsMargins(4, 3, 10, 4);
+    scroll->setWidget(page);
+    scroll->viewport()->setAutoFillBackground(false);
+    page->setAutoFillBackground(false);
+    layout->addWidget(scroll, 1);
+    return form;
+}
+}
+
 void PlcAddressFields::edit_options(int row)
 {
-    if(row<0 || row>=table_->rowCount())return;
-    auto& a=options_[row];
+    if (row < 0 || row >= table_->rowCount()) return;
     QDialog dialog(this);
-    dialog.setWindowTitle(tr("地址选项 · %1").arg(table_->item(row,0)->text()));
-    auto* form=new QFormLayout(&dialog);
-    auto* station=new QSpinBox;station->setRange(-1,255);station->setSpecialValueText(tr("使用设备站号"));station->setValue(a.unit?int(*a.unit):-1);
-    form->addRow(tr("站号"),station);
-    auto* type=new QComboBox;type->addItems({"UInt16","Int16","UInt32","Int32","Float32","String"});type->setCurrentIndex(int(a.value_type));form->addRow(tr("数据类型"),type);
-    auto* order=new QComboBox;order->addItems({"ABCD","BADC","CDAB","DCBA"});order->setCurrentIndex(int(a.order));form->addRow(tr("数值字序"),order);
-    const bool logix=adapter_=="visionpro.logix.cip.tcp";
-    form->setRowVisible(station,!logix && !adapter_.starts_with("visionpro.melsec.3e."));
-    auto* area=new QComboBox;area->setEditable(logix);
-    if(logix)area->addItem(QString::fromStdString(a.area));
-    else if(adapter_.starts_with("visionpro.melsec.3") || adapter_.starts_with("visionpro.melsec.4"))area->addItems({"D","M"});
-    else if(adapter_.starts_with("visionpro.omron.fins."))area->addItems({"DM","WR"});
-    else if(adapter_.starts_with("visionpro.omron."))area->addItem("DM");
-    else if(adapter_.starts_with("visionpro.panasonic."))area->addItem("DT");
+    dialog.setObjectName("plcAddressOptions");
+    auto* layout = new QVBoxLayout(&dialog);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(0);
+    add_communication_title(dialog, *layout, tr("地址选项 · %1").arg(table_->item(row, 0)->text()));
+    auto* body = new QVBoxLayout;
+    body->setContentsMargins(21, 17, 21, 17);
+    layout->addLayout(body, 1);
+    const auto apply = address_form(address_body(body), row, false);
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    buttons->button(QDialogButtonBox::Ok)->setText(tr("确定"));
+    buttons->button(QDialogButtonBox::Cancel)->setText(tr("取消"));
+    add_communication_footer(*layout, buttons);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    dialog.resize(430, 462);
+    if (dialog.exec() == QDialog::Accepted) apply();
+}
+
+// Both entry points edit the same address row. The full form keeps the table's reference
+// restrictions and polling controls in sync while the modal editor owns the draft.
+std::function<void()> PlcAddressFields::address_form(QFormLayout* form, int row, bool complete)
+{
+    const auto& a = options_.at(row);
+    auto* function = qobject_cast<QComboBox*>(table_->cellWidget(row, 1));
+    auto* poll = qobject_cast<QCheckBox*>(table_->cellWidget(row, 5));
+    auto* dedup = qobject_cast<QCheckBox*>(table_->cellWidget(row, 6));
+    const auto field = [form](const QString& title, QWidget* widget) {
+        auto* label = new QLabel(title);
+        label->setFixedWidth(113);
+        label->setMinimumHeight(29);
+        label->setStyleSheet("color:#525862;");
+        label->setWordWrap(true);
+        label->setBuddy(widget);
+        widget->setAccessibleName(title);
+        form->addRow(label, widget);
+    };
+    const auto flag = [&](const QString& title, bool checked) {
+        auto* box = new QCheckBox;
+        box->setChecked(checked);
+        box->setProperty("commSwitch", true);
+        box->setFixedWidth(35);
+        field(title, box);
+        return box;
+    };
+    const auto spin = [&](const QString& title, QSpinBox* source) {
+        auto* control = new QSpinBox;
+        const auto sync = [control, source] {
+            control->setRange(source->minimum(), source->maximum());
+            control->setSpecialValueText(source->specialValueText());
+            control->setValue(source->value());
+            control->setEnabled(source->isEnabled());
+        };
+        control->setToolTip(source->toolTip());
+        sync();
+        field(title, control);
+        connect(control, &QSpinBox::valueChanged, source, &QSpinBox::setValue);
+        connect(source, &QSpinBox::valueChanged, control, sync);
+        return control;
+    };
+    const bool modbus = adapter_.starts_with("visionpro.modbus.");
+    const bool logix = adapter_ == "visionpro.logix.cip.tcp";
+    if (complete) {
+        auto* name = new QLineEdit(table_->item(row, 0)->text());
+        name->setObjectName("plcAddressName");
+        field(tr("设备名称"), name);
+        connect(name, &QLineEdit::textChanged, this, [this, row](const QString& value) { table_->item(row, 0)->setText(value); });
+        auto* heading = new QLabel(tr("通信参数"));
+        heading->setProperty("commHeading", true);
+        form->addRow(heading);
+        auto* mode = new QComboBox;
+        for (int i = 0; i < function->count(); ++i) mode->addItem(function->itemText(i), function->itemData(i));
+        mode->setCurrentIndex(function->currentIndex());
+        mode->setEnabled(function->isEnabled());
+        mode->setObjectName("plcAddressFunction");
+        field(tr("功能"), mode);
+        connect(mode, &QComboBox::currentIndexChanged, function, &QComboBox::setCurrentIndex);
+    }
+    auto* station = new QSpinBox;
+    station->setRange(-1, 255);
+    station->setSpecialValueText(tr("使用设备站号"));
+    station->setValue(a.unit ? int(*a.unit) : -1);
+    field(modbus ? tr("设备地址") : tr("站号"), station);
+    form->setRowVisible(station, !logix && !adapter_.starts_with("visionpro.melsec.3e."));
+    auto* area = new QComboBox;
+    area->setEditable(logix);
+    if (logix) area->addItem(QString::fromStdString(a.area));
+    else if (adapter_.starts_with("visionpro.melsec.3") || adapter_.starts_with("visionpro.melsec.4")) area->addItems({"D","M"});
+    else if (adapter_.starts_with("visionpro.omron.fins.")) area->addItems({"DM","WR"});
+    else if (adapter_.starts_with("visionpro.omron.")) area->addItem("DM");
+    else if (adapter_.starts_with("visionpro.panasonic.")) area->addItem("DT");
     else area->addItem("D");
-    if(!a.area.empty())area->setCurrentText(QString::fromStdString(a.area));
-    form->addRow(logix?tr("控制器原子标签名"):tr("存储区"),area);
-    form->setRowVisible(area,!adapter_.starts_with("visionpro.modbus."));
-    auto* serial=new QComboBox;serial->addItems({"RTU","ASCII"});serial->setCurrentIndex(int(a.serial_mode));form->addRow(tr("Modbus 串口编码"),serial);
-    form->setRowVisible(serial,adapter_=="visionpro.modbus.serial");
-    auto flag=[&](QString title,bool checked){auto* box=new QCheckBox(std::move(title));box->setChecked(checked);form->addRow(box);return box;};
-    auto* encoding=new QComboBox;encoding->addItems({"UTF-8","ASCII"});encoding->setCurrentIndex(int(a.encoding));form->addRow(tr("字符串编码"),encoding);
-    auto* nul=flag(tr("字符串末尾加 NUL"),a.string_nul);
-    const bool read=qobject_cast<QComboBox*>(table_->cellWidget(row,1))->currentData().toInt()==int(PlcFunction::ReadHolding);
-    auto* swap=flag(tr("发送字符串时交换相邻字节"),a.order==PlcByteOrder::BADC || a.order==PlcByteOrder::DCBA);
-    const auto update_text=[&]{const bool text=type->currentIndex()==int(PlcValueType::String);
-        form->setRowVisible(encoding,text);form->setRowVisible(nul,text);form->setRowVisible(order,!text);form->setRowVisible(swap,text&&!read);};
-    update_text();connect(type,&QComboBox::currentIndexChanged,&dialog,update_text);
-    auto* upload=flag(tr("数据上传"),a.upload);
-    auto* automatic=flag(tr("与相邻的轮询项自动合读"),a.auto_group);
-    form->setRowVisible(upload,read);form->setRowVisible(automatic,read);
-    auto* parent=new QComboBox;parent->addItem(tr("无"),-1);
-    for(int i=0;i<table_->rowCount();++i) if(i!=row && qobject_cast<QCheckBox*>(table_->cellWidget(i,5))->isChecked()){
-        parent->addItem(table_->item(i,0)->text(),i);
-        if(a.follows==ids_[i])parent->setCurrentIndex(parent->count()-1);
+    if (!a.area.empty()) area->setCurrentText(QString::fromStdString(a.area));
+    field(logix ? tr("标签名称") : tr("软元件类型"), area);
+    form->setRowVisible(area, !modbus);
+    auto* serial = new QComboBox;
+    serial->addItems({"RTU", "ASCII"});
+    serial->setCurrentIndex(int(a.serial_mode));
+    field(tr("协议类型"), serial);
+    form->setRowVisible(serial, adapter_ == "visionpro.modbus.serial");
+    auto* type = new QComboBox;
+    type->addItems({"UInt16", "Int16", "UInt32", "Int32", "Float32", "String"});
+    type->setCurrentIndex(int(a.value_type));
+    field(tr("数据类型"), type);
+    auto* order = new QComboBox;
+    order->addItems({"ABCD", "BADC", "CDAB", "DCBA"});
+    order->setCurrentIndex(int(a.order));
+    field(tr("发送顺序"), order);
+    auto* encoding = new QComboBox;
+    encoding->addItems({"UTF-8", "ASCII"});
+    encoding->setCurrentIndex(int(a.encoding));
+    field(tr("字符串编码"), encoding);
+    auto* nul = flag(tr("字符串末尾加 NUL"), a.string_nul);
+    auto* swap = flag(tr("交换相邻字节"), a.order == PlcByteOrder::BADC || a.order == PlcByteOrder::DCBA);
+    QSpinBox* quantity{};
+    if (complete) {
+        auto* start = spin(modbus ? tr("寄存器地址") : tr("软元件地址"), qobject_cast<QSpinBox*>(table_->cellWidget(row, 2)));
+        start->setObjectName("plcRegisterStart");
+        quantity = spin(modbus ? tr("寄存器个数") : tr("软元件点数"), qobject_cast<QSpinBox*>(table_->cellWidget(row, 7)));
+        spin(tr("超时时间(ms)"), qobject_cast<QSpinBox*>(table_->cellWidget(row, 3)));
     }
-    form->addRow(tr("跟随地址读取"),parent);form->setRowVisible(parent,read);
-    auto* buttons=new QDialogButtonBox(QDialogButtonBox::Ok|QDialogButtonBox::Cancel);
-    form->addRow(buttons);connect(buttons,&QDialogButtonBox::accepted,&dialog,&QDialog::accept);connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);
-    if(dialog.exec()!=QDialog::Accepted)return;
-    a.unit=station->value()<0?std::nullopt:std::optional{static_cast<std::uint8_t>(station->value())};
-    a.value_type=static_cast<PlcValueType>(type->currentIndex());a.order=static_cast<PlcByteOrder>(order->currentIndex());
-    if(a.value_type==PlcValueType::String && !read) a.order=swap->isChecked()?PlcByteOrder::BADC:PlcByteOrder::ABCD;
-    a.serial_mode=static_cast<PlcSerialMode>(serial->currentIndex());a.area=adapter_.starts_with("visionpro.modbus.")?"":area->currentText().trimmed().toStdString();
-    a.encoding=static_cast<PlcTextEncoding>(encoding->currentIndex());a.string_nul=nul->isChecked();a.upload=read&&upload->isChecked();a.auto_group=read&&automatic->isChecked();
-    int index=parent->currentData().toInt();a.follows=!read||index<0?std::nullopt:std::optional{ids_[index]};
-    auto* poll=qobject_cast<QCheckBox*>(table_->cellWidget(row,5));
-    if(a.follows){poll->setChecked(false);a.auto_group=false;}else if(a.auto_group)poll->setChecked(true);
-    qobject_cast<QCheckBox*>(table_->cellWidget(row,6))->setEnabled(poll->isChecked()||a.follows.has_value());
-    if(a.value_type==PlcValueType::UInt32||a.value_type==PlcValueType::Int32||a.value_type==PlcValueType::Float32){
-        auto* count=qobject_cast<QSpinBox*>(table_->cellWidget(row,7));
-        if(count->isEnabled() && count->value()==1) count->setValue(2);
+    auto* leader = new QComboBox;
+    leader->addItem(tr("无"), -1);
+    for (int i = 0; i < table_->rowCount(); ++i) {
+        if (i == row || !qobject_cast<QCheckBox*>(table_->cellWidget(i, 5))->isChecked()) continue;
+        leader->addItem(table_->item(i, 0)->text(), i);
+        if (a.follows == ids_[i]) leader->setCurrentIndex(leader->count() - 1);
     }
-    show_options(row);
+    field(tr("关联地址"), leader);
+    QCheckBox *polling{}, *unique{};
+    QSpinBox* interval{};
+    if (complete) {
+        polling = flag(tr("轮询读取"), poll->isChecked());
+        polling->setToolTip(poll->toolTip());
+        connect(polling, &QCheckBox::toggled, poll, &QCheckBox::setChecked);
+        connect(poll, &QCheckBox::toggled, polling, &QCheckBox::setChecked);
+        interval = spin(tr("轮询间隔(ms)"), interval_);
+        unique = flag(tr("轮询数据去重"), dedup->isChecked());
+        connect(unique, &QCheckBox::toggled, dedup, &QCheckBox::setChecked);
+        connect(dedup, &QCheckBox::toggled, unique, &QCheckBox::setChecked);
+    }
+    auto* upload = flag(tr("数据上传"), a.upload);
+    auto* automatic = flag(tr("相邻地址合读"), a.auto_group);
+    const auto reading = [function] { return function->currentData().toInt() == int(PlcFunction::ReadHolding); };
+    const auto update = [=, this] {
+        const bool text = type->currentIndex() == int(PlcValueType::String);
+        const bool read = reading();
+        form->setRowVisible(encoding, text);
+        form->setRowVisible(nul, text);
+        form->setRowVisible(order, !text);
+        form->setRowVisible(swap, text && !read);
+        form->setRowVisible(leader, read);
+        form->setRowVisible(upload, read);
+        form->setRowVisible(automatic, read);
+        if (complete) {
+            const auto* count = qobject_cast<QSpinBox*>(table_->cellWidget(row, 7));
+            quantity->setMaximum(count->maximum());
+            quantity->setEnabled(count->isEnabled());
+            polling->setEnabled(poll->isEnabled());
+            unique->setEnabled(poll->isChecked() || leader->currentIndex() > 0);
+            interval->setMinimum(interval_->minimum());
+            interval->setSpecialValueText(interval_->specialValueText());
+            form->setRowVisible(interval, read && poll->isChecked());
+            form->setRowVisible(polling, read);
+            form->setRowVisible(unique, read);
+        }
+    };
+    connect(function, &QComboBox::currentIndexChanged, form, update);
+    connect(type, &QComboBox::currentIndexChanged, form, update);
+    connect(leader, &QComboBox::currentIndexChanged, form, [=](int i) {
+        if (i > 0) { if (polling) polling->setChecked(false); automatic->setChecked(false); }
+        update();
+    });
+    if (polling) {
+        connect(polling, &QCheckBox::toggled, form, [=](bool enabled) {
+            if (enabled) leader->setCurrentIndex(0);
+            else automatic->setChecked(false);
+            update();
+        });
+        connect(automatic, &QCheckBox::toggled, form, [=](bool enabled) { if (enabled) polling->setChecked(true); });
+    }
+    update();
+    return [=, this] {
+        auto& item = options_.at(row);
+        item.unit = station->value() < 0 ? std::nullopt : std::optional{static_cast<std::uint8_t>(station->value())};
+        item.value_type = static_cast<PlcValueType>(type->currentIndex());
+        item.order = static_cast<PlcByteOrder>(order->currentIndex());
+        if (item.value_type == PlcValueType::String && !reading())
+            item.order = swap->isChecked() ? PlcByteOrder::BADC : PlcByteOrder::ABCD;
+        item.serial_mode = static_cast<PlcSerialMode>(serial->currentIndex());
+        item.area = modbus ? "" : area->currentText().trimmed().toStdString();
+        item.encoding = static_cast<PlcTextEncoding>(encoding->currentIndex());
+        item.string_nul = nul->isChecked();
+        item.upload = reading() && upload->isChecked();
+        item.auto_group = reading() && automatic->isChecked();
+        const int index = leader->currentData().toInt();
+        item.follows = !reading() || index < 0 ? std::nullopt : std::optional{ids_.at(index)};
+        if (item.follows) { poll->setChecked(false); item.auto_group = false; }
+        else if (item.auto_group) poll->setChecked(true);
+        dedup->setEnabled(poll->isChecked() || item.follows.has_value());
+        if (!dedup->isEnabled()) dedup->setChecked(false);
+        if (item.value_type == PlcValueType::UInt32 || item.value_type == PlcValueType::Int32 || item.value_type == PlcValueType::Float32) {
+            auto* count = qobject_cast<QSpinBox*>(table_->cellWidget(row, 7));
+            if (count->isEnabled() && count->value() == 1) count->setValue(2);
+        }
+        show_options(row);
+    };
 }
 void PlcAddressFields::update_poll_interval()
 {
@@ -318,6 +522,372 @@ PlcAddressTable PlcAddressFields::values() const
             options_[r].unit,options_[r].value_type,options_[r].order,options_[r].upload,options_[r].string_nul,
             options_[r].auto_group,options_[r].follows,options_[r].serial_mode,options_[r].area,options_[r].encoding});
     }
+    return result;
+}
+
+namespace {
+enum RegisterRole { AddressIndex = Qt::UserRole, AddressName, AddressColor };
+
+class RegisterDelegate final : public QStyledItemDelegate {
+public:
+    using QStyledItemDelegate::QStyledItemDelegate;
+    void paint(QPainter* painter, const QStyleOptionViewItem& option, const QModelIndex& index) const override
+    {
+        const bool header = !index.row() || !index.column();
+        const bool active = option.state & QStyle::State_Selected;
+        const auto box = option.rect;
+        painter->save();
+        painter->fillRect(box, header ? QColor("#e7e9ec") : active ? QColor("#fff5e8") : Qt::white);
+        auto body = box;
+        auto font = option.font;
+        if (!header) {
+            const auto name = index.data(AddressName).toString();
+            if (!name.isEmpty()) {
+                const auto color = index.data(AddressColor).value<QColor>();
+                const QRect strip(box.x() + 1, box.y() + 1, box.width() - 2, 15);
+                font.setPixelSize(11);
+                painter->setFont(font);
+                painter->fillRect(strip, color);
+                painter->setPen(color == QColor("#40a458") ? Qt::white : QColor("#442d00"));
+                painter->drawText(strip, Qt::AlignCenter, painter->fontMetrics().elidedText(name, Qt::ElideRight, strip.width() - 2));
+                body.setTop(strip.bottom() + 1);
+            }
+            font.setFamily("Consolas");
+            font.setPixelSize(12);
+        }
+        painter->setFont(font);
+        painter->setPen(QColor("#282c32"));
+        painter->drawText(body, Qt::AlignCenter, index.data().toString());
+        if (active) {
+            painter->setPen(QColor("#ea750b"));
+            painter->drawRect(box.adjusted(0, 0, -1, -1));
+        }
+        painter->restore();
+    }
+};
+}
+
+PlcRegisterPanel::PlcRegisterPanel(QWidget* parent, const core::ResourceDefinition& resource, const workflow::Solution& draft,
+    bool editable, std::function<void(core::ResourceDefinition)> save, std::function<void(bool sync)> command)
+    : QWidget(parent), draft_(draft), resource_(resource), save_(std::move(save))
+{
+    setObjectName("plcRegisterPanel");
+    auto* layout = new QVBoxLayout(this);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(9);
+    layout->setAlignment(Qt::AlignTop);
+    auto parsed = communication_endpoint(resource);
+    if (const auto* error = std::get_if<core::Diagnostic>(&parsed)) {
+        auto* label = new QLabel;
+        label->setTextFormat(Qt::PlainText);
+        label->setWordWrap(true);
+        label->setText(QString::fromStdString(error->message));
+        layout->addWidget(label);
+        return;
+    }
+    endpoint_ = std::get<CommunicationEndpoint>(std::move(parsed));
+    const auto count = endpoint_.addresses ? int(endpoint_.addresses->size()) : 0;
+    const bool writable = editable && bool(save_);
+    auto* border = new QFrame;
+    border->setStyleSheet("background:#d4d8dd;");
+    border->setFixedHeight(1);
+    layout->addWidget(border);
+    auto* top = new QHBoxLayout;
+    auto* title = new QLabel(tr("寄存器地址"));
+    title->setProperty("commHeading", true);
+    top->addWidget(title);
+    auto* first_label = new QLabel(tr("首地址"));
+    first_label->setProperty("commMuted", true);
+    top->addWidget(first_label);
+    first_ = new QSpinBox;
+    first_->setObjectName("plcFirstAddress");
+    first_->setRange(0, 65535);
+    first_->setFixedWidth(100);
+    first_->setKeyboardTracking(false);
+    first_label->setBuddy(first_);
+    if (count) {
+        first_->setValue(endpoint_.addresses->front().address);
+        selected_ = 0;
+        can_sync_ = std::ranges::any_of(*endpoint_.addresses, [](const auto& a) { return a.function == PlcFunction::ReadHolding; });
+    }
+    top->addWidget(first_);
+    top->addStretch();
+    const auto action = [this, writable](QHBoxLayout& row, const char* name, const QString& label, Action operation) {
+        auto* button = new QPushButton(label);
+        button->setObjectName(name);
+        button->setAutoDefault(false);
+        button->setEnabled(writable);
+        row.addWidget(button);
+        connect(button, &QPushButton::clicked, this, [this, operation] { edit(operation); });
+        return button;
+    };
+    auto* add = action(*top, "newPlcAddress", tr("新建地址"), Action::Add);
+    add->setIcon(prototype_icon("Plus", QColor("#46535e")));
+    add->setIconSize({14, 14});
+    auto* clear = action(*top, "clearPlcAddresses", tr("清空"), Action::Clear);
+    clear->setToolTip(tr("清空全部地址"));
+    clear->setEnabled(writable && count);
+    layout->addLayout(top);
+
+    grid_ = new QTableWidget(5, 11);
+    grid_->setObjectName("plcRegisterGrid");
+    grid_->setAccessibleName(title->text());
+    grid_->setItemDelegate(new RegisterDelegate(grid_));
+    grid_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    grid_->setSelectionMode(QAbstractItemView::SingleSelection);
+    grid_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    grid_->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    grid_->horizontalHeader()->hide();
+    grid_->verticalHeader()->hide();
+    grid_->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+    grid_->verticalHeader()->setMinimumSectionSize(20);
+    grid_->setMinimumWidth(470);
+    grid_->setStyleSheet("#plcRegisterGrid { border:1px solid #d4d8dd; gridline-color:#e2e4e7; background:white; }");
+    for (int row = 0; row < 5; ++row) {
+        grid_->setRowHeight(row, row ? 34 : 26);
+        for (int col = 0; col < 11; ++col) {
+            auto* cell = new QTableWidgetItem;
+            if (!row || !col) cell->setFlags(Qt::ItemIsEnabled);
+            if (!row) cell->setText(col ? QString::number(col - 1) : tr("地址"));
+            grid_->setItem(row, col, cell);
+        }
+    }
+    grid_->setFixedHeight(26 + 34 * 4 + 2);
+    layout->addWidget(grid_);
+
+    auto* bottom = new QHBoxLayout;
+    auto* total = new QLabel(tr("创建总数　%1").arg(count));
+    total->setObjectName("plcAddressCount");
+    total->setProperty("commMuted", true);
+    bottom->addWidget(total);
+    edit_ = action(*bottom, "editPlcAddress", tr("编辑地址"), Action::Edit);
+    remove_ = action(*bottom, "deletePlcAddress", {}, Action::Remove);
+    remove_->setIcon(prototype_icon("Trash2", QColor("#46535e")));
+    remove_->setIconSize({14, 14});
+    remove_->setToolTip(tr("删除选中地址"));
+    remove_->setAccessibleName(remove_->toolTip());
+    bottom->addStretch();
+    sync_ = new QPushButton(tr("数据同步"));
+    sync_->setObjectName("syncPlcRegisters");
+    test_ = new QPushButton(tr("发送测试"));
+    test_->setObjectName("testPlcRegisters");
+    for (auto* button : {sync_, test_}) {
+        button->setAutoDefault(false);
+        bottom->addWidget(button);
+        connect(button, &QPushButton::clicked, this, [command, sync = button == sync_] {
+            if (command) command(sync);
+        });
+    }
+    layout->addLayout(bottom);
+    connect(first_, &QSpinBox::valueChanged, this, [this] {
+        selected_ = -1;
+        update_grid();
+        grid_->setCurrentCell(1, 1);
+        update_selection();
+    });
+    connect(grid_, &QTableWidget::currentCellChanged, this, [this] { update_selection(); });
+    connect(grid_, &QTableWidget::cellDoubleClicked, this, [this](int row, int column) {
+        if (row && column && selected_ >= 0 && edit_->isEnabled()) edit(Action::Edit);
+    });
+    update_grid();
+    grid_->setCurrentCell(1, 1);
+    update_selection();
+    refresh({}, false);
+}
+
+void PlcRegisterPanel::update_selection()
+{
+    const auto* cell = grid_->currentItem();
+    selected_ = cell && cell->row() && cell->column() ? cell->data(AddressIndex).toInt() : -1;
+    edit_->setVisible(selected_ >= 0);
+    remove_->setVisible(selected_ >= 0);
+}
+
+void PlcRegisterPanel::select_address(const QString& id)
+{
+    if (!grid_ || !endpoint_.addresses) return;
+    const auto& addresses = *endpoint_.addresses;
+    const auto found = std::ranges::find_if(addresses, [&](const auto& a) { return QString::fromStdString(a.id.to_string()) == id; });
+    selected_ = found == addresses.end() ? -1 : int(found - addresses.begin());
+    const QSignalBlocker block(first_);
+    if (selected_ >= 0) first_->setValue(found->address);
+    update_grid();
+    grid_->setCurrentCell(selected_ < 0 ? -1 : 1, selected_ < 0 ? -1 : 1);
+    update_selection();
+}
+
+void PlcRegisterPanel::refresh(const std::vector<PlcPollStatus>& polls, bool online)
+{
+    if (!grid_) return;
+    sync_->setEnabled(online && can_sync_);
+    test_->setEnabled(online && endpoint_.addresses && !endpoint_.addresses->empty());
+    std::map<core::PlcAddressId, QByteArray> samples;
+    for (const auto& p : polls) {
+        if (!online || p.error || !p.sampled_at) continue;
+        if (!p.bytes.empty()) {
+            samples.emplace(p.id, QByteArray(reinterpret_cast<const char*>(p.bytes.data()), qsizetype(p.bytes.size())));
+        } else if (p.value) {
+            QByteArray bytes;
+            bytes.append(char(*p.value >> 8)).append(char(*p.value & 0xff));
+            samples.emplace(p.id, bytes);
+        }
+    }
+    if (samples == samples_) return;
+    samples_ = std::move(samples);
+    update_grid();
+}
+
+void PlcRegisterPanel::update_grid()
+{
+    const QSignalBlocker block(grid_);
+    for (int row = 1; row <= 4; ++row) {
+        const int start = first_->value() + 10 * (row - 1);
+        grid_->item(row, 0)->setText(start <= 65535 ? QString::number(start) : QString{});
+        for (int col = 1; col <= 10; ++col) {
+            const int point = start + col - 1;
+            auto* cell = grid_->item(row, col);
+            int index = -1;
+            if (endpoint_.addresses) {
+                const auto& addresses = *endpoint_.addresses;
+                const auto contains = [point](const PlcAddressItem& item) {
+                    return point >= item.address && point < int(item.address) + item.quantity;
+                };
+                if (selected_ >= 0 && contains(addresses.at(selected_))) index = selected_;
+                else if (const auto hit = std::ranges::find_if(addresses, contains); hit != addresses.end())
+                    index = int(hit - addresses.begin());
+            }
+            cell->setFlags(point > 65535 ? Qt::NoItemFlags : Qt::ItemIsEnabled | Qt::ItemIsSelectable);
+            cell->setData(AddressIndex, index);
+            cell->setData(AddressName, {});
+            if (index < 0) {
+                cell->setText({});
+                cell->setToolTip(point > 65535 ? QString{} : tr("选择地址 %1").arg(point));
+                continue;
+            }
+            const auto& item = endpoint_.addresses->at(index);
+            const int offset = 2 * (point - item.address);
+            if (!offset) {
+                cell->setData(AddressName, QString::fromStdString(item.name));
+                cell->setData(AddressColor, QColor(item.poll_interval_ms ? "#40a458" : item.follows ? "#a4d643" : "#f5b321"));
+            }
+            const auto it = samples_.find(item.id);
+            const bool read = it != samples_.end() && offset + 2 <= it->second.size();
+            cell->setText(read ? QString::fromLatin1(it->second.mid(offset, 2).toHex().toUpper()) : tr("—"));
+            cell->setToolTip(tr("%1 · %2 · 双击编辑").arg(QString::fromStdString(item.name)).arg(point));
+        }
+    }
+}
+
+void PlcRegisterPanel::edit(Action action)
+{
+    if (!save_) return;
+    // The owner may replace this panel synchronously when publishing a successful edit.
+    const auto save = save_;
+    if (auto changed = edit_dialog(action)) save(std::move(*changed));
+}
+
+std::optional<core::ResourceDefinition> PlcRegisterPanel::edit_dialog(Action action)
+{
+    const bool clear = action == Action::Clear;
+    const bool remove = action == Action::Remove;
+    const bool add = action == Action::Add;
+    if ((remove || action == Action::Edit) && selected_ < 0) return {};
+    QDialog dialog(this);
+    dialog.setObjectName("plcAddressEditor");
+    auto* layout = new QVBoxLayout(&dialog);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(0);
+    add_communication_title(dialog, *layout, clear ? tr("清空地址空间") :
+        remove ? tr("删除地址") : tr("设备管理"));
+    auto* body = new QVBoxLayout;
+    body->setContentsMargins(21, 17, 21, 17);
+    layout->addLayout(body, 1);
+    auto* fields = new PlcAddressFields(endpoint_.addresses, endpoint_.poll_interval_ms, &draft_, &resource_,
+        &dialog, std::get<core::DeviceResource>(resource_.location).adapter.text());
+    fields->hide();
+    auto* table = fields->table_;
+    int row = selected_;
+    if (add) {
+        auto id = core::IdFactory::generate<core::PlcAddressId>();
+        if (const auto* reason = std::get_if<core::Diagnostic>(&id)) {
+            communication_notice(this, dialog.windowTitle(), QString::fromStdString(reason->message));
+            return {};
+        }
+        row = table->rowCount();
+        const int point = first_->value() + std::max(0, grid_->currentRow() - 1) * 10 + std::max(0, grid_->currentColumn() - 1);
+        fields->append({std::get<core::PlcAddressId>(id), tr("地址项 %1").arg(row + 1).toStdString(),
+            PlcFunction::ReadHolding, static_cast<std::uint16_t>(std::min(point, 65535))});
+    }
+    if (row >= 0) {
+        table->setCurrentCell(row, 0);
+        table->scrollToItem(table->item(row, 0), QAbstractItemView::PositionAtCenter);
+    }
+    std::function<void()> apply;
+    if (!remove && !clear) {
+        auto* form = address_body(body);
+        apply = fields->address_form(form, row, true);
+        if (const auto uses = fields->references_.find(fields->ids_.at(row)); uses != fields->references_.end()) {
+            auto* refs = new QLabel(uses->second.join(tr("、")));
+            refs->setTextFormat(Qt::PlainText);
+            refs->setWordWrap(true);
+            form->addRow(tr("引用位置"), refs);
+        }
+    }
+    auto* error = new QLabel;
+    error->setObjectName("plcAddressError");
+    error->setStyleSheet("color:#b63c1e;");
+    error->setWordWrap(true);
+    error->setTextFormat(Qt::PlainText);
+    error->hide();
+    body->addWidget(error);
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    auto* ok = buttons->button(QDialogButtonBox::Ok);
+    ok->setText(clear ? tr("清空") : remove ? tr("删除") : tr("确定"));
+    buttons->button(QDialogButtonBox::Cancel)->setText(tr("取消"));
+    add_communication_footer(*layout, buttons);
+    if (clear || remove) {
+        fields->setEnabled(false);
+        const auto reason = fields->removal_block(clear ? -1 : row);
+        if (!reason.isEmpty()) {
+            error->setText(reason);
+            error->show();
+            ok->setEnabled(false);
+        } else {
+            auto* question = new QLabel(clear ? tr("清空该设备的全部地址？") :
+                tr("删除地址 “%1”？").arg(table->item(row, 0)->text()));
+            question->setTextFormat(Qt::PlainText);
+            body->addWidget(question);
+        }
+    }
+    std::optional<core::ResourceDefinition> result;
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, [&] {
+        if (!ok->isEnabled()) return;
+        if (apply) apply();
+        auto next = endpoint_;
+        next.addresses = fields->values();
+        if (clear && next.addresses) next.addresses->clear();
+        if (remove && next.addresses) next.addresses->erase(next.addresses->begin() + row);
+        next.poll_interval_ms = fields->poll_interval();
+        const auto valid = [&](const auto& value) {
+            if (const auto* failure = std::get_if<core::Diagnostic>(&value)) {
+                error->setText(QString::fromStdString(failure->message));
+                error->show();
+                return false;
+            }
+            return true;
+        };
+        auto config = communication_config(next);
+        if (!valid(config)) return;
+        auto changed = resource_;
+        std::get<core::DeviceResource>(changed.location).configuration = std::get<core::ConfigValue>(std::move(config));
+        if (!valid(communication_endpoint(changed))) return;
+        if (changed.location != resource_.location) result = std::move(changed);
+        dialog.accept();
+    });
+    if (clear || remove) dialog.setFixedWidth(430);
+    else dialog.resize(430, std::min(620, dialog.screen()->availableGeometry().height() - 50));
+    dialog.exec();
     return result;
 }
 }

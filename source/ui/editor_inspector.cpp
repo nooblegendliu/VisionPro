@@ -16,6 +16,7 @@
 #include <QSplitter>
 #include "data_type_text.hpp"
 #include "toolbox_catalog.hpp"
+#include "workspace_appearance.hpp"
 #include "workspace_icons.hpp"
 #include "workspace_style.hpp"
 #include "binary_editor.hpp"
@@ -697,7 +698,7 @@ std::optional<ConfigValue> point_constant(QWidget* owner, const Solution& soluti
         return std::nullopt;
     }
     QDialog dialog(owner);
-    dialog.setWindowTitle(QStringLiteral("Point constant"));
+    dialog.setWindowTitle(QStringLiteral("点常量"));
     auto* layout = new QVBoxLayout(&dialog);
     auto* form = new QFormLayout;
     auto* frame = new QComboBox(&dialog);
@@ -715,7 +716,7 @@ std::optional<ConfigValue> point_constant(QWidget* owner, const Solution& soluti
         x->setText(QString::number(point->x, 'g', 17));
         y->setText(QString::number(point->y, 'g', 17));
     }
-    form->addRow(QStringLiteral("Frame"), frame);
+    form->addRow(QStringLiteral("坐标系"), frame);
     form->addRow(QStringLiteral("X"), x);
     form->addRow(QStringLiteral("Y"), y);
     layout->addLayout(form);
@@ -726,7 +727,7 @@ std::optional<ConfigValue> point_constant(QWidget* owner, const Solution& soluti
     const auto x_value = x->text().toDouble(&x_ok);
     const auto y_value = y->text().toDouble(&y_ok);
     if (!x_ok || !y_ok) {
-        warn(owner, QStringLiteral("Point coordinates require numeric values."));
+        warn(owner, QStringLiteral("点坐标必须为数值。"));
         return std::nullopt;
     }
     const auto& selected = frames[static_cast<std::size_t>(frame->currentIndex())].second;
@@ -749,8 +750,8 @@ std::optional<ConfigValue> edit_constant(QWidget* owner, const RoiEditContext& c
         if (type.element_type()->kind() == TypeKind::String) {
             QInputDialog dialog(owner);
             dialog.setObjectName(QStringLiteral("stringListEditor"));
-            dialog.setWindowTitle(QStringLiteral("String list"));
-            dialog.setLabelText(QStringLiteral("Ordered JSON array of strings, for example [\"width\", \"height\"]"));
+            dialog.setWindowTitle(QStringLiteral("字符串列表"));
+            dialog.setLabelText(QStringLiteral("按顺序输入 JSON 字符串数组，例如 [\"width\", \"height\"]"));
             dialog.setTextValue(prior ? constant_text(*prior) : QStringLiteral("[]"));
             while (dialog.exec() == QDialog::Accepted) {
                 const auto document = QJsonDocument::fromJson(dialog.textValue().toUtf8());
@@ -1263,23 +1264,23 @@ std::optional<std::string> rename(QWidget* owner, const QString& title, const QS
 void edit_admission(const InspectorContext& context, WorkflowId id, WorkflowAdmission current)
 {
     QDialog dialog(context.owner);
-    dialog.setWindowTitle(QStringLiteral("Workflow admission"));
+    dialog.setWindowTitle(QStringLiteral("流程并发设置"));
     auto* layout = new QVBoxLayout(&dialog);
     auto* form = new QFormLayout;
     auto* in_flight = new QLineEdit(QString::number(current.max_in_flight), &dialog);
     in_flight->setObjectName(QStringLiteral("maxInFlight"));
-    in_flight->setToolTip(QStringLiteral("Started runs hold their slot until cleanup finishes."));
+    in_flight->setToolTip(QStringLiteral("运行结束并完成清理后释放并发名额。"));
     auto* waiting = new QLineEdit(QString::number(current.queue_capacity), &dialog);
     waiting->setObjectName(QStringLiteral("queueCapacity"));
-    waiting->setToolTip(QStringLiteral("Runs wait in submission order. Use 0 to disable waiting."));
+    waiting->setToolTip(QStringLiteral("按提交顺序等待，设为 0 时不排队。"));
     auto* overflow = new QComboBox(&dialog);
     overflow->setObjectName(QStringLiteral("admissionOverflow"));
-    overflow->addItem(QStringLiteral("Return Busy"));
-    overflow->addItem(QStringLiteral("Reject with diagnostic"));
+    overflow->addItem(QStringLiteral("返回忙状态"));
+    overflow->addItem(QStringLiteral("拒绝并报告原因"));
     overflow->setCurrentIndex(current.overflow == AdmissionOverflow::Busy ? 0 : 1);
-    form->addRow(QStringLiteral("Maximum in-flight runs"), in_flight);
-    form->addRow(QStringLiteral("Waiting queue capacity"), waiting);
-    form->addRow(QStringLiteral("When full"), overflow);
+    form->addRow(QStringLiteral("最大并发数"), in_flight);
+    form->addRow(QStringLiteral("等待队列容量"), waiting);
+    form->addRow(QStringLiteral("队列已满时"), overflow);
     layout->addLayout(form);
     close_buttons(dialog, *layout);
     while (dialog.exec() == QDialog::Accepted) {
@@ -1287,7 +1288,7 @@ void edit_admission(const InspectorContext& context, WorkflowId id, WorkflowAdmi
         const auto max_in_flight = in_flight->text().toUInt(&slots_ok);
         const auto queue_capacity = waiting->text().toUInt(&waiting_ok);
         if (!slots_ok || !max_in_flight || !waiting_ok) {
-            warn(&dialog, QStringLiteral("Enter a positive in-flight limit and a nonnegative queue capacity, each up to 4294967295."));
+            warn(&dialog, QStringLiteral("最大并发数需大于零，等待队列容量不能为负数，二者上限均为 4294967295。"));
             continue;
         }
         const WorkflowAdmission policy{max_in_flight, queue_capacity,
@@ -1374,33 +1375,33 @@ void edit_trigger(const InspectorContext& context, WorkflowId id)
 
 void workflow_properties(QVBoxLayout& panel, const InspectorContext& context, const Workflow& flow)
 {
-    auto* group = section(panel, QStringLiteral("Workflow"));
+    auto* group = section(panel, QStringLiteral("流程"));
     auto* form = new QFormLayout(group);
     const auto name = qtext(flow.name);
     const auto id = flow.id;
     auto* field = action(group, button_text(name), "renameWorkflow", [context, id, name] {
-        const auto updated = rename(context.owner, QStringLiteral("Rename workflow"), name);
+        const auto updated = rename(context.owner, QStringLiteral("重命名流程"), name);
         if (!updated) { return; }
-        context.edit_flow(id, QStringLiteral("Rename workflow"), [&](Solution&, Workflow& draft) -> Check {
+        context.edit_flow(id, QStringLiteral("重命名流程"), [&](Solution&, Workflow& draft) -> Check {
             draft.name = *updated;
             return std::monostate{};
         });
     });
     field->setToolTip(name);
-    form->addRow(QStringLiteral("Name"), field);
-    form->addRow(QStringLiteral("Enabled"), checkbox(group, flow.enabled, "workflowEnabled", [context, id](bool enabled) {
+    form->addRow(QStringLiteral("名称"), field);
+    form->addRow(QStringLiteral("启用"), checkbox(group, flow.enabled, "workflowEnabled", [context, id](bool enabled) {
         return context.edit_flow(id, QStringLiteral("Change workflow enablement"), [&](Solution&, Workflow& draft) -> Check {
             draft.enabled = enabled;
             return std::monostate{};
         });
     }));
     const auto policy = flow.admission;
-    const auto summary = QStringLiteral("%1 running · %2 waiting · %3").arg(policy.max_in_flight).arg(policy.queue_capacity)
-        .arg(policy.overflow == AdmissionOverflow::Busy ? QStringLiteral("Busy") : QStringLiteral("Reject"));
-    form->addRow(QStringLiteral("Admission"), action(group, summary, "editWorkflowAdmission",
+    const auto summary = QStringLiteral("并发 %1 · 等待 %2 · %3").arg(policy.max_in_flight).arg(policy.queue_capacity)
+        .arg(policy.overflow == AdmissionOverflow::Busy ? QStringLiteral("返回忙状态") : QStringLiteral("拒绝"));
+    form->addRow(QStringLiteral("并发设置"), action(group, summary, "editWorkflowAdmission",
         [context, id, policy] { edit_admission(context, id, policy); }));
-    const auto trigger = flow.trigger ? id_text(flow.trigger->source) : QStringLiteral("Manual only");
-    form->addRow(QStringLiteral("Trigger source"), action(group, trigger, "editWorkflowTrigger",
+    const auto trigger = flow.trigger ? id_text(flow.trigger->source) : QStringLiteral("仅手动");
+    form->addRow(QStringLiteral("触发源"), action(group, trigger, "editWorkflowTrigger",
         [context, id] { edit_trigger(context, id); }));
 }
 
@@ -2259,7 +2260,10 @@ void resource_row(QFormLayout& form, QWidget* owner, const InspectorContext& con
         if (open) {
             auto* manager = new QToolButton(owner);
             manager->setObjectName(QStringLiteral("openSourceCameraManager"));
-            manager->setIcon(workspace_icon(WorkspaceIcon::Camera));
+            manager->setIcon(workspace_icon(WorkspaceIcon::Camera, configuration_colors().secondary));
+            manager->setStyleSheet(QStringLiteral(
+                "QToolButton { background:transparent; border:1px solid transparent; padding:2px; }"
+                "QToolButton:hover:enabled, QToolButton:focus { background:#fff8ef; border-color:#e99546; }"));
             manager->setToolTip(QObject::tr("相机管理"));
             manager->setAccessibleName(manager->toolTip());
             QObject::connect(manager, &QToolButton::clicked, owner, [context, open, id = flow.id, selected = node.id, slot] {
@@ -2796,8 +2800,8 @@ SendDataEditor* send_settings(QVBoxLayout& layout, const InspectorContext& conte
     const auto ref = std::get<ToolConfiguration>(node.configuration).send_definition;
     {
         auto* choices = new QComboBox(layout.parentWidget());
-        choices->setAccessibleName(QObject::tr("方案发送定义"));
-        choices->addItem(QObject::tr("未选择设备发送定义"));
+        choices->setAccessibleName(QObject::tr("方案发送事件"));
+        choices->addItem(QObject::tr("未选择发送事件"));
         for (const auto& d : scheme.send_definitions) choices->addItem(QString::fromStdString(d.name),QString::fromStdString(d.id.to_string()));
         if (ref) choices->setCurrentIndex(choices->findData(QString::fromStdString(ref->to_string())));
         layout.addWidget(choices);
@@ -2852,7 +2856,8 @@ SendDataEditor* send_settings(QVBoxLayout& layout, const InspectorContext& conte
         const auto tool=specialize_tool(*desc,projected);
         const auto d=std::ranges::find(scheme.send_definitions,*ref,&SendDefinition::id);
         const auto target=std::ranges::find(scheme.resources,d->device,&ResourceDefinition::id);
-        auto* summary=new QLabel(QObject::tr("目标设备  %1\n发送格式  %2").arg(target==scheme.resources.end()?QObject::tr("缺失"):qtext(target->name),qtext(d->pattern)));
+        auto* summary=new QLabel(QObject::tr("发送事件  %1\n绑定设备  %2\n发送格式  %3").arg(qtext(d->name),
+            target==scheme.resources.end()?QObject::tr("缺失"):qtext(target->name),qtext(d->pattern)));
         summary->setTextFormat(Qt::PlainText); summary->setWordWrap(true);layout.addWidget(summary);
         auto* open=new QPushButton(QObject::tr("打开关联设备…"),layout.parentWidget());
         layout.addWidget(open);
@@ -4122,12 +4127,12 @@ void edit_loop(const InspectorContext& context, const WorkflowId& workflow, cons
     if (!group || !group->loop) { return; }
     const auto& loop = *group->loop;
     QDialog dialog(context.owner);
-    dialog.setWindowTitle(QStringLiteral("Loop settings"));
+    dialog.setWindowTitle(QStringLiteral("循环设置"));
     auto* layout = new QVBoxLayout(&dialog);
     auto* form = new QFormLayout;
     auto* step = new QLineEdit(QString::number(loop.step), &dialog);
     step->setObjectName(QStringLiteral("loopStep"));
-    auto* inclusive = new QCheckBox(QStringLiteral("Include end value"), &dialog);
+    auto* inclusive = new QCheckBox(QStringLiteral("包含结束值"), &dialog);
     inclusive->setObjectName(QStringLiteral("loopInclusiveEnd"));
     inclusive->setChecked(loop.inclusive_end);
     auto* interval = new QLineEdit(QString::number(loop.interval_ms), &dialog);
@@ -4135,17 +4140,17 @@ void edit_loop(const InspectorContext& context, const WorkflowId& workflow, cons
     auto* stop = new QComboBox(&dialog);
     stop->setObjectName(QStringLiteral("loopBreakSource"));
     std::vector<std::optional<NodeId>> stops{std::nullopt};
-    stop->addItem(QStringLiteral("None"));
+    stop->addItem(QStringLiteral("无"));
     for (const auto& node : flow->nodes) {
         if (parent_of(*flow, node.id) != scope) { continue; }
         stops.push_back(node.id);
         stop->addItem(QStringLiteral("%1 [%2]").arg(qtext(node.name), short_id(node.id)));
         if (loop.break_source == node.id) { stop->setCurrentIndex(stop->count() - 1); }
     }
-    form->addRow(QStringLiteral("Step"), step);
+    form->addRow(QStringLiteral("步长"), step);
     form->addRow(inclusive);
-    form->addRow(QStringLiteral("Interval (ms)"), interval);
-    form->addRow(QStringLiteral("Exit after node succeeds"), stop);
+    form->addRow(QStringLiteral("间隔（ms）"), interval);
+    form->addRow(QStringLiteral("节点执行成功后退出"), stop);
     layout->addLayout(form);
     close_buttons(dialog, *layout);
     while (dialog.exec() == QDialog::Accepted) {
@@ -4408,15 +4413,30 @@ EditorInspector::EditorInspector(ControlGraphModel& model, ControlScene& scene, 
     split_->setChildrenCollapsible(false);
     root->addWidget(split_);
     fields_ = new QWidget(split_);
+    // Only the form uses the light parameter surface. The sibling image and ROI views own their palettes.
+    auto form_palette = configuration_palette();
+    form_palette.setColor(QPalette::Window, QColor(0xf9fafb));
+    fields_->setPalette(form_palette);
+    fields_->setAutoFillBackground(true);
     right_ = new QVBoxLayout(fields_);
     right_->setContentsMargins(0, 0, 0, 0);
     tabs_ = make_workspace_tab_bar(fields_);
     tabs_->setObjectName(QStringLiteral("moduleConfigTabs"));
     tabs_->setAccessibleName(tr("模块配置页"));
     tabs_->setExpanding(false);
+    tabs_->setDrawBase(false);
+    tabs_->setStyleSheet(QStringLiteral(R"(
+        QTabBar#moduleConfigTabs { background:white; }
+        #moduleConfigTabs::tab { color:#4e545c; background:white; border:0; padding:5px 8px; }
+        #moduleConfigTabs::tab:hover { background:#fff8ef; }
+        #moduleConfigTabs::tab:selected { color:#292c30; background:#fff5e9; font-weight:600; }
+        #moduleConfigTabs::tab:disabled { color:#727881; }
+    )"));
     right_->addWidget(tabs_);
     scroll_->setWidgetResizable(true);
     scroll_->setFrameShape(QFrame::NoFrame);
+    scroll_->setPalette(form_palette);
+    scroll_->viewport()->setBackgroundRole(QPalette::Window);
     right_->addWidget(scroll_);
     connect(&scene_, &QGraphicsScene::selectionChanged, this, [this] { if (!pinned_) { queue_refresh(); } });
     connect(&model_, &QtNodes::AbstractGraphModel::modelReset, this, [this] { if (!pinned_) { queue_refresh(); } });
@@ -4643,6 +4663,7 @@ void EditorInspector::refresh()
     if (!same_node) { display_sections_ = {}; }
     displayed_node_ = node_id;
     auto content = std::make_unique<QWidget>();
+    content->setPalette(fields_->palette());
     auto* layout = new QVBoxLayout(content.get());
     const InspectorContext context{model_, scene_, registry_, this, preview_image_, hash_file_, refresh_pending_, pinned_, camera_manager_, communication_manager_, this};
     const auto flow_id = pinned_ ? std::optional{pinned_->workflow} : model_.workflow_id();

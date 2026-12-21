@@ -1,4 +1,5 @@
 #include "camera_editor.hpp"
+#include "workspace_appearance.hpp"
 #include "device_reference_editor.hpp"
 #include "camera_profile_editor.hpp"
 #include <QFileDialog>
@@ -66,10 +67,13 @@ std::optional<ResourceDefinition> edit_camera_device(QWidget* parent, const Reso
     std::shared_ptr<infrastructure::SolutionDevices> manager,const std::filesystem::path& solution_directory,bool show_properties)
 {
     QDialog dialog(parent);
+    dialog.setPalette(configuration_palette());
     dialog.setWindowTitle(existing ? QStringLiteral("编辑全局相机") : QStringLiteral("添加全局相机"));
     auto* page=new QVBoxLayout(&dialog);
     auto* scroll=new QScrollArea(&dialog); scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
     auto* body=new QWidget(scroll); auto* form=new QFormLayout(body);
+    body->setBackgroundRole(QPalette::Window);
     scroll->setWidget(body); page->addWidget(scroll); dialog.resize(590,640);
     auto* name = new QLineEdit(existing ? QString::fromStdString(existing->name) : QStringLiteral("相机"), &dialog);
     name->setObjectName(QStringLiteral("cameraDeviceName"));

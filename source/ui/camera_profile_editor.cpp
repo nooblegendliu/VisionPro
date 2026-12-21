@@ -1,4 +1,5 @@
 #include "camera_profile_editor.hpp"
+#include "workspace_appearance.hpp"
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDialogButtonBox>
@@ -69,11 +70,13 @@ QStringList camera_favorite_details(const CameraProfile& profile,const std::opti
 }
 bool edit_camera_properties(QWidget* parent,const CameraCapabilitiesReader& read_caps,CameraControlMode gain,CameraProfile& profile,bool editable_draft){
     PropertyDialog dialog(parent);dialog.setWindowTitle(QObject::tr("相机属性与收藏"));dialog.resize(760,500);
+    dialog.setPalette(configuration_palette());
     auto caps=read_caps().value_or(CameraCapabilities{});
     auto draft=profile;
     auto* layout=new QVBoxLayout(&dialog);
     auto* tree=new QTreeWidget(&dialog);
     tree->setObjectName("cameraPropertyTree");
+    tree->setAlternatingRowColors(true);
     tree->setHeaderLabels({QObject::tr("属性 / 收藏组"),QObject::tr("生效值"),QObject::tr("方案设置"),QObject::tr("可写范围")});
     tree->setSelectionMode(QAbstractItemView::ExtendedSelection);
     tree->header()->setSectionResizeMode(0,QHeaderView::Stretch);layout->addWidget(tree);

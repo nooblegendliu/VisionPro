@@ -1,4 +1,5 @@
 #include "device_migration_dialog.hpp"
+#include "communication_workspace.hpp"
 #include "control_scene.hpp"
 #include <visionpro/infrastructure/device_migration.hpp>
 
@@ -25,7 +26,17 @@ void review_device_migration(QWidget* parent, ControlGraphModel& model, ControlS
     QDialog dialog(parent);
     dialog.setObjectName("deviceMigrationPreview");
     dialog.setWindowTitle(QObject::tr("检查旧设备配置"));
-    auto* layout = new QVBoxLayout(&dialog);
+    auto* frame = new QVBoxLayout(&dialog);
+    auto* layout = frame;
+    if (scope == MigrationScope::Plc) {
+        frame->setContentsMargins(0, 0, 0, 0);
+        frame->setSpacing(0);
+        add_communication_title(dialog, *frame, dialog.windowTitle());
+        layout = new QVBoxLayout;
+        layout->setContentsMargins(21, 17, 21, 17);
+        layout->setSpacing(10);
+        frame->addLayout(layout, 1);
+    }
     auto* hint = new QLabel(&dialog);
     hint->setWordWrap(true);
     hint->setText(QObject::tr("可迁移 %1 项，待处理 %2 项。只有点击应用才修改草稿；原文件保持不变。")
@@ -62,7 +73,8 @@ void review_device_migration(QWidget* parent, ControlGraphModel& model, ControlS
     });
     QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
     QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
-    layout->addWidget(buttons);
+    if (scope == MigrationScope::Plc) add_communication_footer(*frame, buttons);
+    else layout->addWidget(buttons);
     dialog.resize(820, 430);
     if (dialog.exec() == QDialog::Accepted && apply->isEnabled()) {
         scene.edit_draft(QObject::tr("迁移方案设备配置"), [&](workflow::Solution& draft) -> core::Result<std::monostate> {

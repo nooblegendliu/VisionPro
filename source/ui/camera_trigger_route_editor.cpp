@@ -1,4 +1,5 @@
 #include "camera_trigger_route_editor.hpp"
+#include "workspace_appearance.hpp"
 #include "control_graph_model.hpp"
 #include "control_scene.hpp"
 #include <visionpro/core/id_factory.hpp>
@@ -23,6 +24,7 @@ void edit_camera_trigger_route(QWidget* parent, ControlGraphModel& model, Contro
     const auto resource = std::ranges::find(initial.resources, camera, &ResourceDefinition::id);
     if (resource == initial.resources.end()) { return; }
     QDialog dialog(parent);
+    dialog.setPalette(configuration_palette());
     dialog.setObjectName("cameraTriggerRouteDialog");
     dialog.setWindowTitle(QObject::tr("硬触发流程顺序 · %1").arg(QString::fromStdString(resource->name)));
     auto* layout = new QVBoxLayout(&dialog);

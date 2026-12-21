@@ -1,9 +1,12 @@
 #pragma once
+#include <functional>
 
-class QMenu;
+class QAction;
 class QWidget;
 namespace visionpro::ui {
 class ControlGraphModel;
 class ControlScene;
-void add_communication_package_actions(QMenu&,QWidget*,ControlGraphModel&,ControlScene&,bool editable);
+struct CommunicationPackageActions { QAction* load; QAction* save; };
+CommunicationPackageActions communication_package_actions(QWidget*,ControlGraphModel&,ControlScene&,bool editable,
+    std::function<bool(bool importing)> prepare);
 }

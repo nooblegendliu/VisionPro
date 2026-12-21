@@ -10,6 +10,7 @@
 #include <QFileInfo>
 #include <QMessageBox>
 #include <QSettings>
+#include <QTranslator>
 
 #include <stdexcept>
 
@@ -18,7 +19,9 @@ int main(int argc, char** argv)
     QApplication application(argc, argv);
     application.setFont(visionpro::ui::workspace_font());
     application.setApplicationName(QStringLiteral("VisionPro"));
-    visionpro::ui::WorkspaceAppearance::instance();
+    QTranslator qt_labels;
+    if (qt_labels.load(QStringLiteral(":/i18n/qtbase_zh_CN.qm"))) { application.installTranslator(&qt_labels); }
+    visionpro::ui::initialize_workspace_appearance();
     QCommandLineParser parser;
     parser.addHelpOption();
     parser.addPositionalArgument(QStringLiteral("solution"), QStringLiteral("要打开的方案目录或 solution.json"), QStringLiteral("[solution]"));

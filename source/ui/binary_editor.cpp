@@ -54,9 +54,9 @@ core::Result<std::vector<std::uint8_t>> parse_hex_bytes(QStringView text)
 std::optional<core::ConfigValue> edit_binary(QWidget* parent, const core::ConfigValue* previous)
 {
     QDialog dialog(parent);
-    dialog.setWindowTitle(QStringLiteral("Binary constant"));
+    dialog.setWindowTitle(QStringLiteral("二进制常量"));
     auto* layout = new QVBoxLayout(&dialog);
-    layout->addWidget(new QLabel(QStringLiteral("Hexadecimal bytes (for example, 41 00 42)"), &dialog));
+    layout->addWidget(new QLabel(QStringLiteral("十六进制字节（例如 41 00 42）"), &dialog));
     auto* editor = new QPlainTextEdit(&dialog);
     editor->setObjectName(QStringLiteral("binaryHexEditor"));
     editor->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
@@ -92,12 +92,12 @@ void show_binary(QWidget* parent, core::DataValue value)
     constexpr std::size_t page_size = 256;
     std::size_t offset = 0;
     QDialog dialog(parent);
-    dialog.setWindowTitle(QStringLiteral("Binary output"));
+    dialog.setWindowTitle(QStringLiteral("二进制输出"));
     auto* layout = new QVBoxLayout(&dialog);
     auto* row = new QHBoxLayout;
     auto* position = new QLabel(&dialog);
-    auto* previous = new QPushButton(QStringLiteral("Previous"), &dialog);
-    auto* next = new QPushButton(QStringLiteral("Next"), &dialog);
+    auto* previous = new QPushButton(QStringLiteral("上一页"), &dialog);
+    auto* next = new QPushButton(QStringLiteral("下一页"), &dialog);
     row->addWidget(position, 1);
     row->addWidget(previous);
     row->addWidget(next);

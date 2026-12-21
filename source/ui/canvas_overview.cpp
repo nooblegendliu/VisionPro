@@ -38,7 +38,6 @@ CanvasOverview::CanvasOverview(QtNodes::GraphicsView& view, QtNodes::BasicGraphi
     connect(&model, &Model::connectionCreated, this, &CanvasOverview::queue_geometry_update);
     connect(&model, &Model::connectionDeleted, this, &CanvasOverview::queue_geometry_update);
     const auto repaint = [this] { update(); };
-    connect(&WorkspaceAppearance::instance(), &WorkspaceAppearance::colorsChanged, this, repaint);
     connect(&view, &QtNodes::GraphicsView::scaleChanged, this, repaint);
     for (auto* bar : {view.horizontalScrollBar(), view.verticalScrollBar()}) {
         connect(bar, &QScrollBar::valueChanged, this, repaint);
@@ -127,23 +126,23 @@ QTransform CanvasOverview::map_transform() const
 
 void CanvasOverview::paintEvent(QPaintEvent*)
 {
-    const auto& colors = workspace_colors();
     QPainter painter(this);
     painter.setRenderHint(QPainter::Antialiasing);
-    painter.setPen(colors.border);
-    painter.setBrush(colors.surface);
-    painter.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), 3, 3);
+    painter.setPen(QColor(0x1b1c1e));
+    painter.setBrush(QColor(0x34, 0x36, 0x3a, 0xd4));
+    painter.drawRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5));
     painter.setClipRect(rect().adjusted(2, 2, -2, -2));
     const auto map = map_transform();
-    painter.setPen(QPen(colors.secondary, 1));
+    painter.setPen(QPen(workspace_colors().connection, 1));
     for (const auto& line : links_) { painter.drawLine(map.map(line)); }
-    painter.setPen(QPen(colors.nodeBorder, 1));
-    painter.setBrush(colors.node);
-    for (const auto& node : nodes_) { painter.drawRect(map.mapRect(node)); }
-    auto fill = colors.accent;
-    fill.setAlpha(28);
-    painter.setPen(QPen(colors.accent, 1.5));
-    painter.setBrush(fill);
+    for (const auto& node : nodes_) {
+        auto card = map.mapRect(node);
+        painter.fillRect(card, QColor(0xaaafae));
+        card.setWidth(std::min(2.0, card.width()));
+        painter.fillRect(card, QColor(0x56ad62));
+    }
+    painter.setPen(QPen(QColor(0xf68524), 1.5));
+    painter.setBrush(QColor(0xe4, 0x89, 0x12, 0x10));
     painter.drawRect(map.mapRect(visible_scene()));
 }
 

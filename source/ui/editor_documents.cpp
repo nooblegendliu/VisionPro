@@ -101,14 +101,14 @@ std::optional<PreviewSettings> image_settings(QWidget* owner, const Solution& so
     }
     if (frames.empty()) {
         frames.push_back(std::get<CoordinateSystemId>(SchemaIdFactory::parse<CoordinateSystemId>("visionpro.image.pixels")));
-        labels.push_back(QStringLiteral("Local preview pixels"));
+        labels.push_back(QStringLiteral("本地预览像素"));
     }
     bool accepted = true;
-    const auto frame = labels.size() == 1 ? labels.front() : QInputDialog::getItem(owner, QStringLiteral("Open Image"),
-        QStringLiteral("Pixel frame"), labels, initial, false, &accepted);
+    const auto frame = labels.size() == 1 ? labels.front() : QInputDialog::getItem(owner, QStringLiteral("打开图像"),
+        QStringLiteral("像素坐标系"), labels, initial, false, &accepted);
     if (!accepted) { return std::nullopt; }
-    const QStringList modes{QStringLiteral("Native UInt8 (gray or BGR)"), QStringLiteral("Grayscale UInt8")};
-    const auto mode = QInputDialog::getItem(owner, QStringLiteral("Open Image"), QStringLiteral("Image format"),
+    const QStringList modes{QStringLiteral("原始 UInt8（灰度或 BGR）"), QStringLiteral("灰度 UInt8")};
+    const auto mode = QInputDialog::getItem(owner, QStringLiteral("打开图像"), QStringLiteral("图像格式"),
         modes, 0, false, &accepted);
     if (!accepted) { return std::nullopt; }
     return PreviewSettings{frames[static_cast<std::size_t>(labels.indexOf(frame))], mode == modes.back()};
@@ -210,8 +210,8 @@ void EditorWindow::start_file_task(const QString& status, Task task, Apply apply
 
 void EditorWindow::choose_open()
 {
-    const auto selected = QFileDialog::getOpenFileName(this, QStringLiteral("Open Solution"),
-        directory_ ? path_text(*directory_) : QString{}, QStringLiteral("VisionPro solution (solution.json)"));
+    const auto selected = QFileDialog::getOpenFileName(this, QStringLiteral("打开方案"),
+        directory_ ? path_text(*directory_) : QString{}, QStringLiteral("VisionPro 方案 (solution.json)"));
     if (selected.isEmpty()) { return; }
     const QFileInfo file(selected);
     if (file.fileName().compare(QStringLiteral("solution.json"), Qt::CaseInsensitive) != 0) {
@@ -224,7 +224,7 @@ void EditorWindow::choose_open()
 
 void EditorWindow::open_document(const fs::path& directory)
 {
-    start_file_task(QStringLiteral("Opening solution…"),
+    start_file_task(QStringLiteral("正在打开方案…"),
         [directory, registry = registry_, roots = roots_] { return load_solution(directory, registry, roots); },
         [this](SolutionDocument source) { accept_opened(std::move(source)); });
 }
@@ -262,7 +262,7 @@ void EditorWindow::accept_opened(SolutionDocument source, bool station_switch)
     pending_baseline_.reset();
     file_notices_ = std::move(notices);
     render_diagnostics();
-    show_status(QStringLiteral("Opened %1.").arg(path_text(*directory_)));
+    show_status(QStringLiteral("已打开 %1").arg(path_text(*directory_)));
     if (!source_->offline_device_draft() && !close_when_idle_ && !close_confirmed_) {
         run_controller_->document_installed(*source_, workspace_image_selection_->edit_generation, station_switch);
     }
@@ -277,7 +277,7 @@ void EditorWindow::begin_save(Continuation after)
         choose_transfer(SolutionTransfer::SaveAs, std::move(after));
         return;
     }
-    start_file_task(QStringLiteral("Saving solution…"),
+    start_file_task(QStringLiteral("正在保存方案…"),
         [directory = *directory_, source = source_, baseline = pending_baseline_, candidate = draft(),
             registry = registry_, roots = roots_, dirty = !scene_->undoStack().isClean()]() mutable -> Result<CommittedDocument> {
             auto confirmed = current_baseline(std::move(source), directory, baseline, registry, roots);
@@ -308,7 +308,7 @@ void EditorWindow::choose_transfer(SolutionTransfer operation, Continuation afte
 {
     if (busy_ || !writable()) { return; }
     const auto title = operation == SolutionTransfer::SaveAs
-        ? QStringLiteral("Choose Folder for Solution") : QStringLiteral("Choose Folder for Independent Copy");
+        ? QStringLiteral("选择方案文件夹") : QStringLiteral("选择独立副本文件夹");
     const auto selected = QFileDialog::getExistingDirectory(this, title,
         directory_ ? path_text(directory_->parent_path()) : QString{});
     if (!selected.isEmpty()) { begin_transfer(file_path(selected), operation, std::move(after)); }
@@ -321,7 +321,7 @@ void EditorWindow::choose_subgraph_export(bool selected_group)
 {
     const auto selection = scene_->selected_nodes();
     if (selected_group && selection.size() != 1) { return; }
-    const auto target = QFileDialog::getExistingDirectory(this, QStringLiteral("Choose Folder for Subgraph Package"),
+    const auto target = QFileDialog::getExistingDirectory(this, QStringLiteral("选择子图包文件夹"),
         directory_ ? path_text(directory_->parent_path()) : QString{});
     if (!target.isEmpty()) {
         export_subgraph(file_path(target), selected_group ? std::optional{selection.front()} : std::nullopt);
@@ -330,7 +330,7 @@ void EditorWindow::choose_subgraph_export(bool selected_group)
 
 void EditorWindow::choose_subgraph_import()
 {
-    const auto target = QFileDialog::getExistingDirectory(this, QStringLiteral("Open Subgraph Package"),
+    const auto target = QFileDialog::getExistingDirectory(this, QStringLiteral("打开子图包"),
         directory_ ? path_text(directory_->parent_path()) : QString{});
     if (!target.isEmpty()) { import_subgraph(file_path(target)); }
 }
@@ -338,7 +338,7 @@ void EditorWindow::choose_subgraph_import()
 void EditorWindow::export_subgraph(const fs::path& directory, std::optional<NodeId> group)
 {
     if (busy_ || !writable() || !model_->workflow_id()) { return; }
-    start_file_task(QStringLiteral("Exporting subgraph…"),
+    start_file_task(QStringLiteral("正在导出子图…"),
         [directory, candidate = draft(), workflow = *model_->workflow_id(), group, registry = registry_, source = source_,
             current = directory_, expected = pending_baseline_, roots = roots_]() mutable -> Result<std::monostate> {
             auto ready = resolve_provenance(source, current, expected, registry, roots);
@@ -351,7 +351,7 @@ void EditorWindow::export_subgraph(const fs::path& directory, std::optional<Node
 void EditorWindow::import_subgraph(const fs::path& directory)
 {
     if (busy_ || !writable()) { return; }
-    start_file_task(QStringLiteral("Importing subgraph…"),
+    start_file_task(QStringLiteral("正在导入子图…"),
         [directory, candidate = draft(), workflow = model_->workflow_id(), parent = model_->scope(), registry = registry_,
             source = source_, current = directory_, expected = pending_baseline_, roots = roots_]() mutable -> Result<SubgraphImport> {
             auto ready = resolve_provenance(source, current, expected, registry, roots);
@@ -372,7 +372,7 @@ void EditorWindow::import_subgraph(const fs::path& directory)
 void EditorWindow::begin_transfer(const fs::path& directory, SolutionTransfer operation, Continuation after)
 {
     if (busy_ || !writable()) { return; }
-    start_file_task(QStringLiteral("Preparing solution files…"),
+    start_file_task(QStringLiteral("正在准备方案文件…"),
         [directory, operation, old_directory = directory_, source = source_, baseline = pending_baseline_,
             candidate = draft(), registry = registry_, roots = roots_]() mutable -> Result<CommittedDocument> {
             auto ready = resolve_provenance(source, old_directory, baseline, registry, roots);
@@ -415,7 +415,7 @@ void EditorWindow::accept_committed(CommittedDocument committed, bool replace, c
     if(first_install && source_ && !close_when_idle_ && !close_confirmed_) {
         run_controller_->document_installed(*source_,workspace_image_selection_->edit_generation);
     }
-    show_status(QStringLiteral("Saved %1.").arg(path_text(*directory_)));
+    show_status(QStringLiteral("已保存 %1").arg(path_text(*directory_)));
     if (after) { after(); }
 }
 
@@ -433,8 +433,8 @@ void EditorWindow::choose_resource_copy()
     }
     if (resources.empty()) { return; }
     bool accepted = false;
-    const auto selected = QInputDialog::getItem(this, QStringLiteral("Copy Resource Into Solution"),
-        QStringLiteral("External file"), labels, 0, false, &accepted);
+    const auto selected = QInputDialog::getItem(this, QStringLiteral("将资源复制到方案"),
+        QStringLiteral("外部文件"), labels, 0, false, &accepted);
     if (!accepted) { return; }
     const auto row = labels.indexOf(selected);
     if (row < 0) { return; }
@@ -476,7 +476,7 @@ void EditorWindow::choose_resource_root()
 {
     if (busy_) { return; }
     bool accepted = false;
-    const auto key = QInputDialog::getText(this, QStringLiteral("Set Named Resource Root"), QStringLiteral("Root ID"),
+    const auto key = QInputDialog::getText(this, QStringLiteral("设置命名资源根目录"), QStringLiteral("根目录 ID"),
         QLineEdit::Normal, {}, &accepted).trimmed();
     if (!accepted || key.isEmpty()) { return; }
     const auto parsed = SchemaIdFactory::parse<SchemaId>(key.toStdString());
@@ -484,7 +484,7 @@ void EditorWindow::choose_resource_root()
         report_error(QString::fromStdString(issue->message));
         return;
     }
-    const auto folder = QFileDialog::getExistingDirectory(this, QStringLiteral("Choose Resource Root"));
+    const auto folder = QFileDialog::getExistingDirectory(this, QStringLiteral("选择资源根目录"));
     if (folder.isEmpty()) { return; }
     auto mappings = roots_;
     const auto id = std::get<SchemaId>(parsed);
@@ -523,7 +523,7 @@ void EditorWindow::choose_preview_image()
 {
 #ifdef VISIONPRO_WITH_OPENCV
     if (busy_) { return; }
-    const auto path = QFileDialog::getOpenFileName(this, QStringLiteral("Open Image"), {},
+    const auto path = QFileDialog::getOpenFileName(this, QStringLiteral("打开图像"), {},
         QStringLiteral("Images (*.bmp *.png *.jpg *.jpeg *.tif *.tiff *.pgm *.ppm);;All files (*)"));
     if (path.isEmpty()) { return; }
     if (const auto settings = image_settings(this, draft(), images_->frame())) {

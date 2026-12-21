@@ -2,6 +2,12 @@
 
 在仓库根目录运行。`$buildDir` 填写[已配置的 Ninja 构建目录](../docs/development.md)。桌面与视觉专项需设置 Qt、OpenCV Release DLL 路径。Qt 用例可用 `QT_QPA_PLATFORM=offscreen`。以下设备测试使用模拟器、固定向量和本机回环。
 
+## 分区配色回归
+
+`visionpro_node_ui_tests` 在隔离目录中模拟旧版深色偏好，检查主工作台、日志、浮动诊断和属性表单。`visionpro_device_editor_tests` 检查通信弹窗、收发页签、心跳表头与响应配置的实际绘制。`visionpro_debug_configuration_tests` 和 `visionpro_runtime_view_tests` 检查图像视口、参数区、预览、禁用按钮和 OK／NG 状态的文字对比。
+
+发布前另从[安装目录](../docs/development.md#桌面版安装验证)启动 `visionpro_gui.exe`，不设置离屏平台或替换系统字体。检查「系统」菜单没有主题切换，进入「通信管理 → 设备管理 → ＋」确认“通信协议”“通信参数”“接收结束符”和“取消”完整可见。用停用的测试设备查看其他四个栏目，再检查相机管理、综合配置和模块属性。保留桌面实拍与离屏截图的来源标记。
+
 ## 分组回归
 
 在 PowerShell 7.2 或更高版本的 x64 MSVC 开发终端运行 [run_regression.ps1](run_regression.ps1)。先按开发指南配置 Ninja 目录并启用 `BUILD_TESTING`。全套回归需要 Python 3，桌面专项需要 Qt Test，MVS 运行库按开发指南设置。脚本构建选定目标，按 CMake 导入路径临时添加 Qt 和 OpenCV DLL 目录，并以 `offscreen` 平台执行 Qt 测试。
@@ -171,6 +177,12 @@ if ($LASTEXITCODE -ne 0) { throw '默认 CTest 失败' }
 | `visionpro_device_editor_tests`、`visionpro_device_runtime_tests` | `tests/ui`，无参数或 Qt 测试函数名 | Qt Test；设备编辑、保存重开、终端回环和相机。部分运行用例需 Python 3。可单独运行 `saves_and_discards_managed_device_intent`。 |
 | `visionpro_module_config_tests`、`visionpro_roi_editor_tests` | `tests/ui`，无参数 | Qt Test。前者需 OpenCV，覆盖 8 个正式节点，并以临时视觉工具验证自动页面、输入格式、预览切换、同名字段、批量重置、撤销及 ROI 模式切换。后者验证绘制手势、屏蔽区、局部撤销和取消。 |
 | `visionpro_node_ui_tests`、`visionpro_canvas_tests` | `tests/ui`，无参数 | Qt Test；节点 UI 另需 OpenCV，画布 Demo 来自测试夹具。[历史 T01–T14 场景](../docs/history/ui-workbench-scenarios.md) |
+
+将 `VISIONPRO_COMM_SCREENSHOTS` 设为可写目录后，运行 `visionpro_node_ui_tests`、`visionpro_device_editor_tests` 和 `visionpro_device_runtime_tests` 可留存工作台、全局触发、通信各栏目、协议表单和本机回环试发截图。未设置时不写截图。设备页可核对启用时的锁定状态、结束符展开和收发切换。事件页分别覆盖文本解析、比对、字节匹配、PLC 和发送组装。心跳和响应页验证行内编辑、切页校验和状态预览。
+
+将 `VISIONPRO_WORKSPACE_SCREENSHOTS` 设为可写目录后，运行 `visionpro_node_ui_tests` 中的 `blob_analysis_workspace_layout` 和 `condition_detection_history_and_overlay` 可留存工具箱、流程节点、执行状态和图像叠加截图。可配合 `QT_SCALE_FACTOR=1.25` 检查高分屏显示。
+
+`migrates_legacy_toolbar_rows` 用临时设置重建旧版双行停靠布局，检查无参启动时的快捷按钮可见区域、通信管理入口、流程栏下方空白和折叠后重启。窗口升级应同时验证旧版和全新设置，仅检查 `isVisible()` 无法发现被父控件裁掉的按钮。
 
 ```powershell
 cmake --build $buildDir --target visionpro_device_editor_tests visionpro_device_runtime_tests visionpro_communication_automation_tests

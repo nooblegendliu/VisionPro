@@ -21,8 +21,11 @@
 #include <QClipboard>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QDir>
 #include <QFile>
 #include <QGraphicsView>
+#include <QHeaderView>
+#include <QHeaderView>
 #include <QInputDialog>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -30,15 +33,19 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QMessageBox>
 #include <QMimeData>
+#include <QPixmap>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QProcess>
 #include <QPointer>
 #include <QScopeGuard>
+#include <QScrollArea>
 #include <QSpinBox>
 #include <QStatusBar>
 #include <QTabBar>
+#include <QTabWidget>
 #include <QTableWidget>
 #include <QTemporaryDir>
 #include <QTest>
@@ -77,6 +84,38 @@ ControlScene& scene(EditorWindow& window)
 }
 
 QAction& action(EditorWindow& window, const char* name) { return *window.findChild<QAction*>(QString::fromLatin1(name)); }
+
+bool communication_screenshot(QWidget& widget, const QString& file)
+{
+    const auto path = qEnvironmentVariable("VISIONPRO_COMM_SCREENSHOTS");
+    if (path.isEmpty()) { return true; }
+    QDir folder(path);
+    QApplication::processEvents();
+    return folder.mkpath(".") && widget.grab().save(folder.filePath(file));
+}
+
+// Grab the containing dialog so transparent labels and tab backgrounds are
+// measured as painted. A widget's own palette cannot reveal a QSS override.
+bool readable_control(QWidget* control, QRect region = {}, bool dark_bar = false)
+{
+    if (!control || !control->isVisible()) return false;
+    if (region.isNull()) region = control->rect();
+    region.adjust(3, 3, -3, -3);
+    if (region.isEmpty()) return false;
+    auto* window = control->window();
+    region.moveTopLeft(control->mapTo(window, region.topLeft()));
+    const auto image = window->grab(region).toImage().convertToFormat(QImage::Format_RGB32);
+    int background = 0, ink = 0;
+    for (int y = 0; y < image.height(); ++y) {
+        const auto* pixels = reinterpret_cast<const QRgb*>(image.constScanLine(y));
+        for (int x = 0; x < image.width(); ++x) {
+            const auto brightness = qGray(pixels[x]);
+            background += dark_bar ? brightness < 80 : brightness > 204;
+            ink += dark_bar ? brightness > 196 : brightness < 136;
+        }
+    }
+    return background > image.width() * image.height() / 2 && ink >= 8;
+}
 
 template<class Fill> bool submit_dialog(QAction& entry, const Fill& fill, QWidget* button = nullptr)
 {
@@ -122,6 +161,8 @@ class DeviceEditorTests final : public QObject {
     Q_OBJECT
 private slots:
     void device_removal_requires_explicit_address_and_undo_restores_it();
+    void creates_device_and_switches_communication_pages();
+    void edits_registers_and_controller_channels_offline();
     void configures_notifications_and_heartbeats_without_sending();
     void previews_text_fields_and_preserves_bindings_by_id();
     void edits_and_reopens_communication_event_rules_without_listening();
@@ -183,6 +224,324 @@ void DeviceEditorTests::device_removal_requires_explicit_address_and_undo_restor
         model.draft().send_definitions.front().address==address && model.draft().send_definitions.front().pattern=="{value:int}");
 }
 
+void DeviceEditorTests::creates_device_and_switches_communication_pages()
+{
+    using namespace infrastructure;
+    auto draft = editor_fixture();
+    CommunicationEndpoint original{"127.0.0.1", 7920, 1, CommunicationSettings{true, false}};
+    original.receive_mode = TcpReceiveMode::ReadChunk;
+    original.transport.upload = true;
+    draft.resources = {{id<ResourceId>(), "TCP客户端", ResourceKind::Device,
+        DeviceResource{key<SchemaId>("visionpro.tcp"), take(communication_config(original))}}};
+    EditorWindow window(draft, take(app::make_production_tool_registry()));
+    window.show();
+    action(window, "communicationManagement").trigger();
+    auto* panel = window.findChild<QDialog*>("communicationManagementDialog");
+    QVERIFY(panel && panel->isVisible());
+    auto* overview = panel->findChild<QWidget*>("communicationDevicesPage");
+    auto* add = panel->findChild<QToolButton*>("addCommunicationDevice");
+    QVERIFY(overview && overview->isVisible() && add && add->isVisible());
+    QVERIFY(overview->findChild<QToolButton*>("addCommunicationController")->isVisible());
+    QVERIFY(panel->findChild<QToolButton*>("importCommunication")->isVisible());
+    QVERIFY(panel->findChild<QToolButton*>("exportCommunication")->isVisible());
+    QVERIFY(!overview->findChild<QLineEdit*>("endpointHost")->isEnabled());
+    QVERIFY(!overview->findChild<QComboBox*>("tcpReceiveDelimiter")->isVisible());
+    auto* title = panel->findChild<QWidget*>("communicationHeader");
+    QVERIFY(title);
+    QTRY_VERIFY(std::ranges::any_of(title->findChildren<QLabel*>(), [](QLabel* label) {
+        return label->text() == "通信管理" && readable_control(label, {}, true);
+    }));
+    QVERIFY(readable_control(title->findChild<QToolButton*>("commClose"), {}, true));
+    QVERIFY(readable_control(overview->findChild<QLineEdit*>("endpointHost")));
+    QVERIFY(communication_screenshot(*panel, "devices.png"));
+    bool references_loaded = false;
+    QTimer::singleShot(0, panel, [&] {
+        auto* guide = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+        if (!guide) return;
+        auto* topics = guide->findChild<QComboBox*>();
+        auto* image = guide->findChild<QLabel*>("communicationReferenceImage");
+        references_loaded = topics && image && topics->count() && topics->currentData().toString() == "devices";
+        for (int index = 0; references_loaded && index < topics->count(); ++index) {
+            topics->setCurrentIndex(index);
+            references_loaded = !image->pixmap().isNull();
+        }
+        guide->reject();
+    });
+    panel->findChild<QToolButton*>("commHelp")->click();
+    QVERIFY(references_loaded);
+    QAction unused;
+    QVERIFY(submit_dialog(unused, [](QDialog& editor, QPushButton& ok) {
+        auto* protocol = editor.findChild<QComboBox*>("endpointProtocol");
+        auto* name = editor.findChild<QLineEdit*>("endpointName");
+        auto* error = editor.findChild<QLabel*>("endpointError");
+        if (!protocol || !protocol->isEnabled() || !name || !error || protocol->currentData().toString() != "visionpro.tcp"
+            || name->text().isEmpty() || name->text() == QStringLiteral("TCP客户端")) { return false; }
+        name->setText("TCP客户端");
+        ok.click();
+        if (!editor.isVisible() || !error->isVisible()) { return false; }
+        name->setText("定位工位");
+        protocol->setCurrentIndex(protocol->findData("visionpro.modbus.tcp"));
+        auto* plc_port = editor.findChild<QSpinBox*>("endpointPort");
+        auto* interval = editor.findChild<QSpinBox*>("plcPollInterval");
+        if (!plc_port || plc_port->value() != 502 || !interval || interval->value() != 10
+            || editor.findChild<QComboBox*>("tcpReceiveDelimiter") || editor.findChild<QTableWidget*>("plcAddressTable")) return false;
+        auto* transport = editor.findChild<QComboBox*>("endpointTransport");
+        if (!transport || !transport->isVisible() || transport->count() != 2) return false;
+        transport->setCurrentIndex(transport->findData("visionpro.modbus.serial"));
+        if (!editor.findChild<QLineEdit*>("endpointSerialPort") || !editor.findChild<QSpinBox*>("plcPollInterval")) return false;
+        protocol->setCurrentIndex(protocol->findData("visionpro.serial"));
+        if (!editor.findChild<QLineEdit*>("endpointSerialPort") || editor.findChild<QTableWidget*>("plcAddressTable")) { return false; }
+        protocol->setCurrentIndex(protocol->findData("visionpro.udp"));
+        if (!editor.findChild<QSpinBox*>("endpointLocalPort") || !editor.findChild<QSpinBox*>("endpointPort")) { return false; }
+        protocol->setCurrentIndex(protocol->findData("visionpro.tcp"));
+        auto* upload = editor.findChild<QCheckBox*>("endpointUpload");
+        auto* enabled = editor.findChild<QCheckBox*>("endpointEnabled");
+        auto* delimiter = editor.findChild<QComboBox*>("tcpReceiveDelimiter");
+        auto* port = editor.findChild<QSpinBox*>("endpointPort");
+        if (name->text() != QStringLiteral("定位工位") || !port || !upload || !enabled || !delimiter
+            || editor.findChild<QSpinBox*>("endpointLocalPort")) { return false; }
+        auto* ending = editor.findChild<QCheckBox*>("endpointUseDelimiter");
+        if (!ending || ending->isChecked() || delimiter->isVisible() || port->value() != 7920 ||
+            !upload->isChecked() || enabled->isVisible() || enabled->isChecked()) return false;
+        // A protocol change posts layout requests for both the dialog and the scroll viewport.
+        QApplication::processEvents();
+        auto* scroll = editor.findChild<QScrollArea*>();
+        auto* shade = editor.parentWidget()->window()->findChild<QWidget*>("communicationBackdrop");
+        if (!scroll || !ending->isVisible() || !shade || !shade->isVisible() ||
+            shade->geometry() != shade->parentWidget()->rect()) return false;
+        auto* viewport = scroll->viewport();
+        const auto fits = [=] {
+            return viewport->rect().contains(QRect(ending->mapTo(viewport, QPoint()), ending->size()));
+        };
+        if (!QTest::qWaitFor(fits, 500) || !communication_screenshot(editor, "endpoint.png")) return false;
+        auto* buttons = editor.findChild<QDialogButtonBox*>();
+        if (!buttons || !readable_control(buttons->button(QDialogButtonBox::Cancel)) || !readable_control(port)) return false;
+        name->setFocus();
+        name->selectAll();
+        if (!readable_control(name) || qGray(name->palette().highlightedText().color().rgb()) >= 136) return false;
+        ending->click();
+        return delimiter->isVisible() && delimiter->currentIndex() == 3;
+    }, add));
+    QVERIFY(!panel->findChild<QWidget*>("communicationBackdrop"));
+    QCOMPARE(window.draft().resources.size(), std::size_t{2});
+    const auto device = window.draft().resources.back();
+    const auto endpoint = take(communication_endpoint(device));
+    QVERIFY(endpoint.transport.kind == CommunicationTransportKind::TcpClient && endpoint.transport.upload);
+    QVERIFY(endpoint.settings && !endpoint.settings->enabled && endpoint.port == 7920);
+    QVERIFY(endpoint.receive_delimiter == std::vector<std::uint8_t>({13, 10}));
+    auto* tree = overview->findChild<QTreeWidget*>("solutionResourceTree");
+    const auto selected = QString::fromStdString(device.id.to_string());
+    QVERIFY(tree && tree->currentItem() && tree->currentItem()->toolTip(0) == selected);
+    auto* terminal = overview->findChild<QTabWidget*>("communicationDataTabs");
+    QVERIFY(terminal);
+    QTRY_VERIFY(terminal->isVisible());
+    auto* fields = overview->findChild<QWidget*>("endpointFields");
+    QVERIFY(fields && fields->isVisible());
+    auto* port = fields->findChild<QSpinBox*>("endpointPort");
+    QVERIFY(port && port->isEnabled() && port->value() == 7920);
+    QVERIFY(communication_screenshot(*panel, "device-ending.png"));
+    port->setValue(7921);
+    QTRY_COMPARE(take(communication_endpoint(window.draft().resources.back())).port, 7921);
+    QCoreApplication::processEvents();
+    auto* row = tree->itemWidget(tree->currentItem(), 1);
+    QVERIFY(row && row->findChild<QCheckBox*>("deviceEnabled"));
+    row->findChild<QCheckBox*>("deviceEnabled")->click();
+    QTRY_VERIFY(take(communication_endpoint(window.draft().resources.back())).settings->enabled);
+    QTRY_VERIFY(!overview->findChild<QSpinBox*>("endpointPort")->isEnabled());
+    scene(window).undoStack().undo();
+    scene(window).undoStack().undo();
+    QTRY_VERIFY(overview->findChild<QSpinBox*>("endpointPort")->isEnabled());
+    QCOMPARE(overview->findChild<QSpinBox*>("endpointPort")->value(), 7920);
+
+    const auto show_page = [&](const char* button_name, const char* page_name) -> QWidget* {
+        auto* button = panel->findChild<QToolButton*>(button_name);
+        if (!button || !button->isVisible()) { return nullptr; }
+        button->click();
+        auto* page = panel->findChild<QWidget*>(page_name);
+        return button->isChecked() && page && page->isVisible() && !page->isWindow() ? page : nullptr;
+    };
+    QVERIFY(show_page("manageCommunicationEvents", "communicationEventsPage"));
+    QPointer<QWidget> sends = show_page("manageCommunicationSends", "communicationSendsPage");
+    QVERIFY(sends && !overview->isVisible());
+    auto* name = sends->findChild<QLineEdit*>("sendDefinitionName");
+    auto* pattern = sends->findChild<QLineEdit*>("sendDefinitionPattern");
+    auto* target = sends->findChild<QComboBox*>("sendDefinitionDevice");
+    auto* apply = sends->findChild<QPushButton*>("applySendDefinition");
+    auto* error = sends->findChild<QLabel*>("sendDefinitionError");
+    QVERIFY(name && pattern && target && apply && error);
+    QCOMPARE(target->currentData().toString(), selected);
+    name->setText("定位结果");
+    pattern->setText("T1,{x:fixed2");
+    apply->click();
+    QVERIFY(!error->text().isEmpty() && window.draft().send_definitions.empty());
+    const auto format = QStringLiteral("T1,{x:fixed2},{y:fixed2},{angle:fixed2}\\r\\n");
+    pattern->setText(format);
+    auto* next = panel->findChild<QToolButton*>("manageCommunicationHeartbeats");
+    auto* current = panel->findChild<QToolButton*>("manageCommunicationSends");
+    QVERIFY(next && current);
+    bool prompted = false;
+    QTimer prompt;
+    prompt.setSingleShot(true);
+    QObject::connect(&prompt, &QTimer::timeout, [&] {
+        auto* box = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+        if (!box) return;
+        auto* buttons = box->findChild<QDialogButtonBox*>();
+        auto* cancel = buttons ? buttons->button(QDialogButtonBox::Cancel) : nullptr;
+        prompted = box->objectName() == "communicationPrompt" && cancel && buttons->button(QDialogButtonBox::Discard);
+        if (cancel) cancel->click(); else box->reject();
+    });
+    prompt.start(0);
+    next->click();
+    QVERIFY(prompted && sends && sends->isVisible() && current->isChecked() && !next->isChecked());
+    QVERIFY(pattern->text() == format && window.draft().send_definitions.empty());
+    apply->click();
+    QCOMPARE(window.draft().send_definitions.size(), std::size_t{1});
+    const auto& saved = window.draft().send_definitions.front();
+    QVERIFY(saved.device == device.id && saved.name == "定位结果" && saved.pattern == format.toStdString());
+    QVERIFY(communication_screenshot(*panel, "sends.png"));
+    auto* send_tabs = sends->findChild<QTabWidget*>("sendConfigurationTabs");
+    QVERIFY(send_tabs && send_tabs->isVisible() && send_tabs->count() == 2);
+    QTRY_VERIFY(readable_control(send_tabs->tabBar(), send_tabs->tabBar()->tabRect(0)));
+    QVERIFY(readable_control(send_tabs->tabBar(), send_tabs->tabBar()->tabRect(1)));
+    send_tabs->setCurrentIndex(1);
+    QVERIFY(communication_screenshot(*panel, "send-assembly.png"));
+    send_tabs->setCurrentIndex(0);
+    auto* add_send = sends->findChild<QPushButton*>("addSendDefinition");
+    auto* list = sends->findChild<QListWidget*>("sendDefinitionList");
+    QVERIFY(add_send && list);
+    bool created = false;
+    QTimer::singleShot(0, panel, [&] {
+        auto* create = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+        if (!create) return;
+        auto* kind = create->findChild<QComboBox*>("sendEventKind");
+        auto* ok = create->findChild<QPushButton*>("createSendEvent");
+        if (!kind || !ok) { create->reject(); return; }
+        kind->setCurrentIndex(1);
+        created = communication_screenshot(*create, "send-create.png");
+        ok->click();
+    });
+    add_send->click();
+    QVERIFY(created);
+    pattern->setText("{in1:fixed2},{in2:fixed2},{in3:fixed2}");
+    auto* last_input = sends->findChild<QLineEdit*>("sendInputName2");
+    QVERIFY(last_input && last_input->text() == "in3");
+    send_tabs->setCurrentIndex(1);
+    auto* subscription = sends->findChild<QComboBox*>("sendOutputSource2");
+    QVERIFY(subscription && subscription->currentData().toInt() == 2);
+    QVERIFY(communication_screenshot(*panel, "send-subscriptions.png"));
+    send_tabs->setCurrentIndex(0);
+    name->setText("就绪通知");
+    pattern->setText("READY");
+    apply->click();
+    QCOMPARE(list->currentRow(), 1);
+    name->setText("工位就绪");
+    QTimer::singleShot(0, panel, [] {
+        auto* box = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+        if (!box) return;
+        auto* buttons = box->findChild<QDialogButtonBox*>();
+        auto* apply = buttons ? buttons->button(QDialogButtonBox::Ok) : nullptr;
+        if (apply && apply->text() == "应用") apply->click(); else box->reject();
+    });
+    list->setCurrentRow(0);
+    QCOMPARE(list->currentRow(), 0);
+    QCOMPARE(name->text(), QStringLiteral("定位结果"));
+    QCOMPARE(list->item(1)->text(), QStringLiteral("1 工位就绪"));
+    QCOMPARE(window.draft().send_definitions.back().name, std::string("工位就绪"));
+    QVERIFY(show_page("manageCommunicationHeartbeats", "communicationHeartbeatsPage"));
+    QVERIFY(show_page("manageCommunicationNotifications", "communicationNotificationsPage"));
+    QCOMPARE(show_page("manageCommunicationDevices", "communicationDevicesPage"), overview);
+    QVERIFY(tree->currentItem() && tree->currentItem()->toolTip(0) == selected);
+    auto* tabs = overview->findChild<QTabWidget*>("communicationDataTabs");
+    auto* receive = overview->findChild<QPushButton*>("debugReceive");
+    auto* send = overview->findChild<QPushButton*>("debugExecute");
+    auto* payload = overview->findChild<QPlainTextEdit*>("debugPayload");
+    auto* wire = overview->findChild<QPlainTextEdit*>("debugWirePreview");
+    QVERIFY(tabs && receive && send && payload && wire);
+    auto* debug_options = overview->findChild<QAction*>("communicationDebugOptions");
+    QVERIFY(debug_options && !receive->isVisible());
+    debug_options->trigger();
+    QVERIFY(receive->isVisible() && !receive->isEnabled());
+    debug_options->trigger();
+    tabs->setCurrentIndex(1);
+    payload->setPlainText("T1");
+    QCOMPARE(wire->toPlainText(), QStringLiteral("54 31"));
+    QVERIFY(send->isVisible() && !send->isEnabled());
+    auto* refresh = panel->findChild<QPushButton*>("refreshResources");
+    QVERIFY(refresh);
+    refresh->click();
+    const auto* refreshed = overview->findChild<QPlainTextEdit*>("debugPayload");
+    QVERIFY(refreshed && refreshed->isVisible());
+    QCOMPARE(refreshed->toPlainText(), QStringLiteral("T1"));
+    auto* controller = window.findChild<RunController*>();
+    QVERIFY(controller && !controller->existing_device_manager() && !controller->communication_events_running());
+    panel->close();
+}
+
+void DeviceEditorTests::edits_registers_and_controller_channels_offline()
+{
+    using namespace infrastructure;
+    auto draft = editor_fixture();
+    const PlcAddressItem input{id<PlcAddressId>(), "入口", PlcFunction::ReadHolding, 16};
+    CommunicationEndpoint io{"127.0.0.1", 9000, 1, CommunicationSettings{false, false}};
+    io.transport.kind = CommunicationTransportKind::SimulatedController;
+    io.transport.controller.model = "VC4000";
+    draft.resources = {
+        {id<ResourceId>('1'), "ModBus通信", ResourceKind::Device,
+            DeviceResource{key<SchemaId>("visionpro.modbus.tcp"),
+                take(communication_config("127.0.0.1", 502, 1, CommunicationSettings{false, false}, std::vector{input}))}},
+        {id<ResourceId>('2'), "VC4000", ResourceKind::Device,
+            DeviceResource{key<SchemaId>("visionpro.controller.simulated"), take(communication_config(io))}}};
+    EditorWindow window(draft, take(app::make_production_tool_registry()));
+    window.show();
+    action(window, "communicationManagement").trigger();
+    auto* panel = window.findChild<QDialog*>("communicationManagementDialog");
+    QVERIFY(panel);
+    auto* interval = panel->findChild<QSpinBox*>("plcPollInterval");
+    QVERIFY(interval && interval->isEnabled());
+    interval->setValue(10);
+    QTRY_COMPARE(take(communication_endpoint(window.draft().resources.front())).poll_interval_ms.value_or(0), 10u);
+    QCoreApplication::processEvents();
+    auto* grid = panel->findChild<QTableWidget*>("plcRegisterGrid");
+    auto* first = panel->findChild<QSpinBox*>("plcFirstAddress");
+    auto* add = panel->findChild<QPushButton*>("newPlcAddress");
+    QVERIFY(grid && first && add && grid->isVisible());
+    QVERIFY(!panel->findChild<QPushButton*>("syncPlcRegisters")->isEnabled());
+    first->setValue(10);
+    QTRY_VERIFY(grid->item(1, 7) && grid->item(1, 7)->data(Qt::UserRole + 1).toString() == "入口");
+    QCOMPARE(grid->item(1, 7)->text(), QStringLiteral("—"));
+    QVERIFY(communication_screenshot(*panel, "registers.png"));
+    QAction unused;
+    QVERIFY(submit_dialog(unused, [](QDialog& dialog, QPushButton&) {
+        auto* table = dialog.findChild<QTableWidget*>("plcAddressTable");
+        if (!table || table->rowCount() != 2) return false;
+        auto* start = qobject_cast<QSpinBox*>(table->cellWidget(1, 2));
+        if (!start) return false;
+        start->setValue(17);
+        return true;
+    }, add));
+    const auto plc = take(communication_endpoint(window.draft().resources.front()));
+    QVERIFY(plc.addresses && plc.addresses->size() == 2);
+    QCOMPARE(plc.addresses->front().id, input.id);
+    QCOMPARE(plc.addresses->back().address, 17);
+    QCoreApplication::processEvents();
+    auto* list = panel->findChild<QTreeView*>("controllerResourceTree");
+    QVERIFY(list && list->isVisible());
+    list->setCurrentIndex(list->model()->index(0, 0, list->rootIndex()));
+    auto* tabs = panel->findChild<QTabWidget*>("controllerTabs");
+    QTRY_VERIFY(tabs && tabs->isVisible());
+    QCOMPARE(tabs->count(), 4);
+    QCOMPARE(tabs->tabText(1), QStringLiteral("光源参数"));
+    tabs->setCurrentIndex(1);
+    auto* brightness = tabs->findChild<QSpinBox*>("controllerBrightness1");
+    QVERIFY(brightness && brightness->isVisible());
+    brightness->setValue(85);
+    QTRY_COMPARE(take(communication_endpoint(window.draft().resources.back())).transport.controller.channels[0].brightness, 85u);
+    QCoreApplication::processEvents();
+    QCOMPARE(panel->findChild<QTabWidget*>("controllerTabs")->currentIndex(), 1);
+    QVERIFY(communication_screenshot(*panel, "controller.png"));
+    QVERIFY(!window.findChild<RunController*>()->existing_device_manager());
+}
+
 void DeviceEditorTests::configures_notifications_and_heartbeats_without_sending()
 {
     using namespace infrastructure;
@@ -210,63 +569,205 @@ void DeviceEditorTests::configures_notifications_and_heartbeats_without_sending(
     auto* panel = window.findChild<QDialog*>("communicationManagementDialog");
     QVERIFY(panel);
     for (bool beat : {false,true}) {
-        auto* entry = panel->findChild<QPushButton*>(beat ? "manageCommunicationHeartbeats" : "manageCommunicationNotifications");
+        auto* entry = panel->findChild<QToolButton*>(beat ? "manageCommunicationHeartbeats" : "manageCommunicationNotifications");
         QVERIFY(entry);
-        bool checked{};
-        QTimer::singleShot(0,panel,[&] {
-            auto* list = qobject_cast<QDialog*>(QApplication::activeModalWidget());
-            if (!list) { return; }
-            const auto close = qScopeGuard([&]{ list->reject(); });
-            auto* rows = list->findChild<QTableWidget*>("communicationSignalList");
-            auto* add = list->findChild<QPushButton*>("addCommunicationSignal");
-            if (!rows || rows->rowCount()!=0 || !add) { return; }
-            QAction unused;
-            if (!submit_dialog(unused,[&](QDialog& editor,QPushButton&) {
-                auto* on = editor.findChild<QCheckBox*>("signalEnabled");
-                auto* dev = editor.findChild<QComboBox*>("signalDevice");
-                if (!on || on->isChecked() || !dev) { return false; }
-                on->click();
-                dev->setCurrentIndex(dev->findData(QString::fromStdString((beat ? plc : tcp).to_string())));
-                if (beat) {
-                    editor.findChild<QLineEdit*>("signalDurationMs")->setText("230");
-                    editor.findChild<QCheckBox*>("signalAlternate")->click();
-                    editor.findChild<QSpinBox*>("signalPlcValue")->setValue(5);
-                    editor.findChild<QSpinBox*>("signalAlternateValue")->setValue(9);
-                    return editor.findChild<QComboBox*>("signalPlcAddress")->count()==1;
-                }
-                auto* kind = editor.findChild<QComboBox*>("signalCondition");
-                kind->setCurrentIndex(kind->findText(QStringLiteral("相机掉线")));
-                auto* camera = editor.findChild<QComboBox*>("signalCamera");
-                if (!camera->isVisible() || camera->currentData().toString()!=QString::fromStdString(cam.to_string())) { return false; }
-                editor.findChild<QLineEdit*>("signalWireId")->setText("314");
-                editor.findChild<QPlainTextEdit*>("signalBytes")->setPlainText("4F 46 46");
-                editor.findChild<QPlainTextEdit*>("signalSeparator")->setPlainText("23");
-                return !editor.findChild<QComboBox*>("signalTerminatorMode")->isVisible();
-            },add)) { return; }
-            if (!beat && !submit_dialog(unused,[&](QDialog& editor,QPushButton& okay) {
-                auto* dev=editor.findChild<QComboBox*>("signalDevice");
-                dev->setCurrentIndex(dev->findData(QString::fromStdString(tcp.to_string())));
-                auto* kind=editor.findChild<QComboBox*>("signalCondition");
-                kind->setCurrentIndex(kind->findText(QStringLiteral("流程变为忙碌")));
-                auto* wire=editor.findChild<QLineEdit*>("signalWireId");
-                auto* endings=editor.findChild<QComboBox*>("signalTerminatorMode");
-                if (!wire->isVisible() || !endings->isVisible()) { return false; }
-                okay.click();
-                if (!editor.isVisible() || editor.findChild<QLabel*>("signalError")->text().isEmpty()) { return false; }
-                wire->setText("0");
-                editor.findChild<QLineEdit*>("signalName")->setText("Busy");
-                editor.findChild<QPlainTextEdit*>("signalBytes")->setPlainText("42");
-                endings->setCurrentIndex(3);
-                return true;
-            },add)) { return; }
-            list->findChild<QPushButton*>("refreshCommunicationOutput")->click();
-            auto* status = list->findChild<QLabel*>("communicationOutputStatus");
-            checked = rows->rowCount()==(beat?1:2) && status && QTest::qWaitFor([&] {
-                return status->text().contains(QStringLiteral("发送 0 次，失败 0 次，跳过 0 次"));
-            }, 2000);
-        });
         entry->click();
-        QVERIFY(checked);
+        auto* list = panel->findChild<QWidget*>(beat ? "communicationHeartbeatsPage" : "communicationNotificationsPage");
+        QVERIFY(list && list->isVisible());
+        auto* add = list->findChild<QAction*>("addAdvancedCommunicationSignal");
+        auto* all = list->findChild<QAction*>("showCommunicationSignalRules");
+        QVERIFY(add && add->isEnabled() && all);
+        QVERIFY(submit_dialog(*add,[&](QDialog& editor,QPushButton&) {
+            auto* on = editor.findChild<QCheckBox*>("signalEnabled");
+            auto* dev = editor.findChild<QComboBox*>("signalDevice");
+            if (!on || on->isChecked() || !dev) { return false; }
+            on->click();
+            dev->setCurrentIndex(dev->findData(QString::fromStdString((beat ? plc : tcp).to_string())));
+            if (beat) {
+                editor.findChild<QLineEdit*>("signalDurationMs")->setText("230");
+                editor.findChild<QCheckBox*>("signalAlternate")->click();
+                editor.findChild<QSpinBox*>("signalPlcValue")->setValue(5);
+                editor.findChild<QSpinBox*>("signalAlternateValue")->setValue(9);
+                return editor.findChild<QComboBox*>("signalPlcAddress")->count()==1;
+            }
+            auto* kind = editor.findChild<QComboBox*>("signalCondition");
+            kind->setCurrentIndex(kind->findText(QStringLiteral("相机掉线")));
+            auto* camera = editor.findChild<QComboBox*>("signalCamera");
+            if (!camera->isVisible() || camera->currentData().toString()!=QString::fromStdString(cam.to_string())) { return false; }
+            editor.findChild<QLineEdit*>("signalWireId")->setText("314");
+            auto* bytes = editor.findChild<QPlainTextEdit*>("signalBytes");
+            auto* encoding = editor.findChild<QComboBox*>("signalEncoding");
+            if (!bytes || !encoding || encoding->currentIndex() != 0) { return false; }
+            bytes->setPlainText("4F 46 46");
+            encoding->setCurrentIndex(1);
+            if (encoding->currentIndex() != 1 || bytes->toPlainText() != QStringLiteral("OFF")) { return false; }
+            encoding->setCurrentIndex(0);
+            if (encoding->currentIndex() != 0 || bytes->toPlainText().remove(' ').toUpper() != QStringLiteral("4F4646")) { return false; }
+            editor.findChild<QPlainTextEdit*>("signalSeparator")->setPlainText("23");
+            return !editor.findChild<QComboBox*>("signalTerminatorMode")->isVisible();
+        }));
+        QVERIFY(beat || submit_dialog(*add,[&](QDialog& editor,QPushButton& okay) {
+            auto* dev=editor.findChild<QComboBox*>("signalDevice");
+            dev->setCurrentIndex(dev->findData(QString::fromStdString(tcp.to_string())));
+            auto* kind=editor.findChild<QComboBox*>("signalCondition");
+            kind->setCurrentIndex(kind->findText(QStringLiteral("流程变为忙碌")));
+            auto* wire=editor.findChild<QLineEdit*>("signalWireId");
+            auto* endings=editor.findChild<QComboBox*>("signalTerminatorMode");
+            if (!wire->isVisible() || !endings->isVisible()) { return false; }
+            okay.click();
+            if (!editor.isVisible() || editor.findChild<QLabel*>("signalError")->text().isEmpty()) { return false; }
+            wire->setText("0");
+            editor.findChild<QLineEdit*>("signalName")->setText("Busy");
+            editor.findChild<QPlainTextEdit*>("signalBytes")->setPlainText("42");
+            endings->setCurrentIndex(3);
+            return true;
+        }));
+        bool inspected = false;
+        QTimer::singleShot(0, list, [&] {
+            auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+            QVERIFY(dialog && dialog != panel);
+            const auto close = qScopeGuard([&] { dialog->reject(); });
+            auto* rows = dialog->findChild<QTableWidget*>("communicationSignalList");
+            auto* refresh = dialog->findChild<QPushButton*>("refreshCommunicationOutput");
+            auto* status = dialog->findChild<QLabel*>("communicationOutputStatus");
+            QVERIFY(rows && refresh && status);
+            QCOMPARE(rows->rowCount(), beat ? 1 : 2);
+            refresh->click();
+            QVERIFY(QTest::qWaitFor([&] {
+                return status->text().contains(QStringLiteral("发送 0 次，失败 0 次，跳过 0 次"));
+            }, 2000));
+            rows->setCurrentCell(0, 0);
+            auto* preview = dialog->findChild<QPlainTextEdit*>("communicationSignalPreview");
+            QVERIFY(preview && preview->isReadOnly());
+            if (beat) {
+                QVERIFY(preview->toPlainText().contains("写入 5") && preview->toPlainText().contains("写入 9"));
+            } else {
+                QVERIFY(preview->toPlainText().contains("OFF#314"));
+            }
+            inspected = true;
+        });
+        all->trigger();
+        QVERIFY(inspected);
+        const auto original = window.draft().communication_signals;
+        auto& undo = scene(window).undoStack();
+        const auto start = undo.index();
+        if (beat) {
+            auto* rows = list->findChild<QTableWidget*>("communicationSignalList");
+            auto* insert = list->findChild<QToolButton*>("addCommunicationSignal");
+            QVERIFY(rows && rows->rowCount() == 1 && insert && insert->isEnabled());
+            QCOMPARE(rows->findChild<QLineEdit*>("heartbeatFirst")->text(), QStringLiteral("5"));
+            QCOMPARE(rows->findChild<QLineEdit*>("heartbeatSecond")->text(), QStringLiteral("9"));
+            insert->click();
+            QCOMPARE(rows->rowCount(), 2);
+            auto* target = rows->cellWidget(1,1)->findChild<QComboBox*>("heartbeatTarget");
+            auto* mode = rows->cellWidget(1,2)->findChild<QComboBox*>("heartbeatMode");
+            auto* first = rows->cellWidget(1,3)->findChild<QLineEdit*>("heartbeatFirst");
+            auto* second = rows->cellWidget(1,3)->findChild<QLineEdit*>("heartbeatSecond");
+            auto* interval = rows->cellWidget(1,4)->findChild<QDoubleSpinBox*>("heartbeatInterval");
+            auto* enabled = rows->cellWidget(1,5)->findChild<QCheckBox*>("heartbeatEnabled");
+            auto* remove = rows->cellWidget(1,6)->findChild<QToolButton*>("removeCommunicationSignal");
+            QVERIFY(target && mode && first && second && interval && enabled && remove);
+            QCOMPARE(target->currentData().toString(), QString::fromStdString(tcp.to_string()));
+            QVERIFY(!enabled->isChecked() && second->isHidden());
+            mode->setCurrentIndex(1);
+            QVERIFY(!second->isHidden());
+            first->setText("A");
+            second->setText("B");
+            interval->setValue(1250);
+            enabled->click();
+            const auto updated = window.draft().communication_signals;
+            QCOMPARE(updated.size(), original.size() + 1);
+            QVERIFY(updated.back().enabled && updated.back().device == tcp);
+            QCOMPARE(std::get<HeartbeatSignal>(updated.back().source).interval_ms, 1250u);
+            QVERIFY((std::get<TcpSignalPayload>(updated.back().output) ==
+                TcpSignalPayload{{65},{},{},std::vector<std::uint8_t>{66}}));
+            mode->setCurrentIndex(0);
+            QVERIFY(second->isHidden());
+            QVERIFY(!std::get<TcpSignalPayload>(window.draft().communication_signals.back().output).alternate);
+            first->setText("HeartBeat0");
+            interval->setValue(1000);
+            enabled->click();
+            QVERIFY(!window.draft().communication_signals.back().enabled);
+            QVERIFY(communication_screenshot(*panel, "heartbeats.png"));
+            auto* header = rows->horizontalHeader();
+            for (int i = 0; i < header->count(); ++i) {
+                QTRY_VERIFY(readable_control(header->viewport(),
+                    QRect(header->sectionViewportPosition(i), 0, header->sectionSize(i), header->height())));
+            }
+            QTimer::singleShot(0, list, [] {
+                if (auto* box = qobject_cast<QDialog*>(QApplication::activeModalWidget())) {
+                    auto* buttons = box->findChild<QDialogButtonBox*>();
+                    auto* yes = buttons ? buttons->button(QDialogButtonBox::Ok) : nullptr;
+                    if (yes && !yes->isDefault() && box->objectName() == "communicationPrompt") yes->click(); else box->reject();
+                }
+            });
+            remove->click();
+            QCOMPARE(rows->rowCount(), 1);
+            QVERIFY(original == window.draft().communication_signals);
+        } else {
+            auto* load = list->findChild<QWidget*>("loadResponse");
+            auto* flow = list->findChild<QWidget*>("flowResponse");
+            auto* camera = list->findChild<QWidget*>("cameraResponse");
+            auto* preview = list->findChild<QWidget*>("cameraResponsePreview");
+            QVERIFY(load && flow && camera && preview);
+            QCOMPARE(preview->findChild<QLabel*>("responseSecondPreview")->text(), QStringLiteral("OFF#314"));
+            QCOMPARE(flow->findChild<QLineEdit*>("responseSecond")->text(), QStringLiteral("B"));
+            auto* on = load->findChild<QCheckBox*>("responseEnabled");
+            auto* device = load->findChild<QComboBox*>("responseDevice");
+            auto* delay = load->findChild<QDoubleSpinBox*>("responseDelay");
+            auto* text = load->findChild<QLineEdit*>("responseFirst");
+            auto* ending = load->findChild<QCheckBox*>("responseTerminatorEnabled");
+            QVERIFY(on && device && delay && text && ending && !on->isChecked() && !text->isEnabled());
+            QTRY_VERIFY(std::ranges::any_of(load->findChildren<QLabel*>(), [](QLabel* label) {
+                return label->text() == "方案加载" && readable_control(label);
+            }));
+            QVERIFY(readable_control(text));
+            on->click();
+            QVERIFY(text->isEnabled());
+            device->setCurrentIndex(device->findData(QString::fromStdString(tcp.to_string())));
+            delay->setValue(1.25);
+            text->setText("OK");
+            ending->click();
+            const auto updated = window.draft().communication_signals;
+            QCOMPARE(updated.size(), original.size() + 1);
+            QVERIFY(updated.back().enabled && updated.back().device == tcp);
+            QCOMPARE(std::get<SolutionLoadedSignal>(updated.back().source).delay_ms, 1250u);
+            QVERIFY((std::get<TcpSignalPayload>(updated.back().output) == TcpSignalPayload{{79,75},{},{13,10},{}}));
+
+            // Complete a busy-only and an offline-only rule without replacing either original identity.
+            flow->findChild<QCheckBox*>("responseEnabled")->click();
+            flow->findChild<QLineEdit*>("responseFirst")->setText("free");
+            flow->findChild<QLineEdit*>("responseSecond")->setText("busy");
+            flow->findChild<QLineEdit*>("responseSeparator")->setText(",");
+            flow->findChild<QCheckBox*>("responseTerminatorEnabled")->click();
+            camera->findChild<QLineEdit*>("responseFirst")->setText("connected");
+            camera->findChild<QLineEdit*>("responseSecond")->setText("offline");
+            auto* separator = camera->findChild<QLineEdit*>("responseSeparator");
+            separator->setText(",");
+            separator->editingFinished();
+            const auto paired = window.draft().communication_signals;
+            QCOMPARE(paired.size(), updated.size() + 2);
+            QVERIFY(paired[0].id == original[0].id && paired[1].id == original[1].id);
+            QVERIFY(paired[0].enabled && paired[1].enabled && paired[3].enabled && paired[4].enabled);
+            QVERIFY((std::get<WorkflowStateSignal>(paired[3].source) ==
+                WorkflowStateSignal{WorkflowSignalState::Idle,draft.workflows.front().id,0}));
+            QVERIFY((std::get<CameraStateSignal>(paired[4].source) ==
+                CameraStateSignal{CameraSignalState::Connected,cam,314}));
+            QCOMPARE(preview->findChild<QLabel*>("responseFirstPreview")->text(), QStringLiteral("connected,314"));
+            QCOMPARE(preview->findChild<QLabel*>("responseSecondPreview")->text(), QStringLiteral("offline,314"));
+            QVERIFY(communication_screenshot(*panel, "notifications.png"));
+            text->setText(QStringLiteral("\\xZZ"));
+            QTimer::singleShot(0, list, [] {
+                if (auto* box = qobject_cast<QDialog*>(QApplication::activeModalWidget())) box->reject();
+            });
+            panel->findChild<QToolButton*>("manageCommunicationHeartbeats")->click();
+            QVERIFY(entry->isChecked() && text->text() == QStringLiteral("\\xZZ"));
+            QVERIFY(paired == window.draft().communication_signals);
+            text->setText("OK");
+            text->editingFinished();
+        }
+        undo.setIndex(start);
+        QVERIFY(original == window.draft().communication_signals);
     }
     QCOMPARE(manager->output_status().sent, std::uint64_t{0});
     panel->close();
@@ -304,39 +805,167 @@ void DeviceEditorTests::previews_text_fields_and_preserves_bindings_by_id()
     action(window,"communicationManagement").trigger();
     auto* manager=window.findChild<QDialog*>("communicationManagementDialog");
     QVERIFY(manager);
-    bool verified=false;
-    QTimer::singleShot(0,manager,[&]{
-        auto* list=qobject_cast<QDialog*>(QApplication::activeModalWidget());if(!list){return;}
-        const auto close=qScopeGuard([&]{list->reject();});
-        QAction unused;
-        verified=submit_dialog(unused,[&](QDialog& rule,QPushButton&){
-            rule.findChild<QCheckBox*>("eventUseTextFields")->setChecked(true);
-            return submit_dialog(unused,[](QDialog& editor,QPushButton&){
-                auto* sample=editor.findChild<QPlainTextEdit*>("eventFieldSample");
-                auto* show=editor.findChild<QLabel*>("eventFieldPreview");
-                auto* cols=editor.findChild<QTableWidget*>("eventColumns");
-                auto* map=editor.findChild<QTableWidget*>("eventFieldMappings");
-                sample->setPlainText("ABC,2");
-                if (!show->text().contains("代号 = ABC") || !show->text().contains("序号 = 2")) {return false;}
-                sample->setPlainText("ABC,x"); if(!show->text().contains("序号") || !show->text().contains("整数")) {return false;}
-                qobject_cast<QCheckBox*>(map->cellWidget(0,0))->setChecked(true);
-                auto* n=qobject_cast<QComboBox*>(map->cellWidget(0,2)); auto* s=qobject_cast<QComboBox*>(map->cellWidget(1,2));
-                const auto number=cols->item(1,0)->data(Qt::UserRole),part=cols->item(0,0)->data(Qt::UserRole);
-                n->setCurrentIndex(n->findData(number));s->setCurrentIndex(s->findData(part));
-                cols->item(0,0)->setText("产品"); cols->setCurrentCell(1,0);editor.findChild<QPushButton*>("moveEventColumnUp")->click();
-                sample->setPlainText("3,DEF");
-                editor.findChild<QCheckBox*>("eventComposeReply")->setChecked(true);
-                editor.findChild<QLineEdit*>("eventReplyPattern")->setText("ACK,");
-                cols->setCurrentCell(1,0); editor.findChild<QPushButton*>("eventInsertReplyField")->click();
-                return show->text().contains("41434b2c444546",Qt::CaseInsensitive) && show->text().contains("产品 = DEF") && show->text().contains("序号 = 3") &&
-                    n->currentData()==number && s->currentData()==part;
-            },rule.findChild<QPushButton*>("editEventTextFields"));
-        },list->findChild<QPushButton*>("addCommunicationEvent"));
-    });
-    manager->findChild<QPushButton*>("manageCommunicationEvents")->click(); QVERIFY(verified);
+    auto* events = manager->findChild<QToolButton*>("manageCommunicationEvents");
+    QVERIFY(events);
+    events->click();
+    auto* list = manager->findChild<QWidget*>("communicationEventsPage");
+    QVERIFY(list && list->isVisible());
+    auto* add = list->findChild<QPushButton*>("addCommunicationEvent");
+    auto* advanced = list->findChild<QAction*>("addAdvancedCommunicationEvent");
+    QVERIFY(add && advanced);
+    QAction unused;
+    QVERIFY(submit_dialog(*advanced,[&](QDialog& rule,QPushButton&){
+        rule.findChild<QCheckBox*>("eventUseTextFields")->setChecked(true);
+        return submit_dialog(unused,[](QDialog& editor,QPushButton&){
+            auto* sample=editor.findChild<QPlainTextEdit*>("eventFieldSample");
+            auto* show=editor.findChild<QLabel*>("eventFieldPreview");
+            auto* cols=editor.findChild<QTableWidget*>("eventColumns");
+            auto* map=editor.findChild<QTableWidget*>("eventFieldMappings");
+            sample->setPlainText("ABC,2");
+            if (!show->text().contains("代号 = ABC") || !show->text().contains("序号 = 2")) {return false;}
+            sample->setPlainText("ABC,x"); if(!show->text().contains("序号") || !show->text().contains("整数")) {return false;}
+            qobject_cast<QCheckBox*>(map->cellWidget(0,0))->setChecked(true);
+            auto* n=qobject_cast<QComboBox*>(map->cellWidget(0,2)); auto* s=qobject_cast<QComboBox*>(map->cellWidget(1,2));
+            const auto number=cols->item(1,0)->data(Qt::UserRole),part=cols->item(0,0)->data(Qt::UserRole);
+            n->setCurrentIndex(n->findData(number));s->setCurrentIndex(s->findData(part));
+            cols->item(0,0)->setText("产品"); cols->setCurrentCell(1,0);editor.findChild<QPushButton*>("moveEventColumnUp")->click();
+            sample->setPlainText("3,DEF");
+            editor.findChild<QCheckBox*>("eventComposeReply")->setChecked(true);
+            editor.findChild<QLineEdit*>("eventReplyPattern")->setText("ACK,");
+            cols->setCurrentCell(1,0); editor.findChild<QPushButton*>("eventInsertReplyField")->click();
+            return show->text().contains("41434b2c444546",Qt::CaseInsensitive) && show->text().contains("产品 = DEF") && show->text().contains("序号 = 3") &&
+                n->currentData()==number && s->currentData()==part;
+        },rule.findChild<QPushButton*>("editEventTextFields"));
+    }));
+    auto names = list->findChildren<QLineEdit*>("eventColumnName");
+    QCOMPARE(names.size(), 2);
+    QCOMPARE(names[1]->text(), QStringLiteral("产品"));
+    QVERIFY(window.draft().communication_events.front().targets.front().fields.back().input == label);
+    const auto first_id = window.draft().communication_events.front().id;
+    const auto create = [&](int mode, int kind) {
+        return submit_dialog(unused, [=](QDialog& form, QPushButton& ok) {
+            auto* method = form.findChild<QComboBox*>("eventProcessingMode");
+            auto* type = form.findChild<QComboBox*>("eventProcessingKind");
+            if (!method || !type || ok.text() != "创建") return false;
+            method->setCurrentIndex(mode);
+            type->setCurrentIndex(kind);
+            return type->currentText() == (mode || kind ? "协议比对" : "协议解析") &&
+                (mode || kind || communication_screenshot(form, "event-create.png"));
+        }, add);
+    };
+    auto* tabs = list->findChild<QTabBar*>("eventConfigurationTabs");
+    auto* rows = list->findChild<QTableWidget*>("communicationEventList");
+    QVERIFY(tabs && rows && create(0, 0));
+    QCOMPARE(rows->currentRow(), 1);
+    QVERIFY(!tabs->isVisible());
+    auto* separator = list->findChild<QComboBox*>("eventFieldDelimiter");
+    QVERIFY(separator && separator->isEditable());
+    separator->setCurrentText(";");
+    separator->lineEdit()->editingFinished();
+    for (int i = 0; i < 4; ++i) {
+        auto* plus = list->findChild<QPushButton*>("addEventColumn");
+        QVERIFY(plus && plus->isVisible());
+        plus->click();
+        auto types = list->findChildren<QComboBox*>("eventColumnType");
+        QCOMPARE(types.size(), i + 1);
+        if (i) types[i]->setCurrentText("float");
+    }
+    QVERIFY(communication_screenshot(*manager, "event-parse.png"));
+    QVERIFY(create(0, 1));
+    QVERIFY(tabs->isVisible());
+    QCOMPARE(tabs->tabText(0), QStringLiteral("输入配置"));
+    QCOMPARE(tabs->tabText(1), QStringLiteral("组装配置"));
+    QTRY_VERIFY(readable_control(tabs, tabs->tabRect(0)));
+    QVERIFY(readable_control(tabs, tabs->tabRect(1)));
+    list->findChild<QPushButton*>("addEventColumn")->click();
+    auto* op = list->findChild<QComboBox*>("eventComparison");
+    QVERIFY(op);
+    op->setCurrentText("=");
+    auto* value = list->findChild<QLineEdit*>("eventCompareValue");
+    QVERIFY(value);
+    value->setText("T1");
+    QVERIFY(communication_screenshot(*manager, "events.png"));
+    // Clicking a tab can rebuild the form before the focused input emits editingFinished.
+    tabs->setCurrentIndex(1);
+    const auto& match = std::get<TcpFrameEvent>(window.draft().communication_events[2].source).parser;
+    QVERIFY(match && !match->columns.empty() && match->columns.front().condition);
+    QCOMPARE(std::get<std::string>(*match->columns.front().condition), std::string("T1"));
+    list->findChild<QPushButton*>("addEventColumn")->click();
+    const auto input_id = match->columns.front().id;
+    QVERIFY(scene(window).edit_draft("配置全局触发", [input_id, label](Solution& s) -> Result<std::monostate> {
+        s.communication_events[2].targets = {{s.workflows.front().id, {}, {{input_id, label}}}};
+        return std::monostate{};
+    }));
+    QCoreApplication::processEvents();
+    QCOMPARE(tabs->currentIndex(), 1);
+    tabs->setCurrentIndex(0);
+    auto* retained = list->findChild<QLineEdit*>("eventCompareValue");
+    QVERIFY(retained && retained->text() == "T1");
+    tabs->setCurrentIndex(1);
+    auto* reply = list->findChild<QCheckBox*>("eventReplyEnabled");
+    auto* subscription = list->findChild<QComboBox*>("eventOutputSource");
+    QVERIFY(reply && subscription && subscription->currentText() == "in1");
+    reply->click();
+    QVERIFY(communication_screenshot(*manager, "event-assembly.png"));
+    QVERIFY(create(1, 0));
+    QCOMPARE(tabs->tabText(0), QStringLiteral("解析配置"));
+    list->findChild<QPushButton*>("addEventColumn")->click();
+    auto* order = list->findChild<QComboBox*>("eventByteOrder");
+    QVERIFY(order);
+    order->setCurrentText("BADC");
+    list->findChild<QCheckBox*>("eventAscii")->click();
+    list->findChild<QComboBox*>("eventMatchLogic")->setCurrentIndex(1);
+    QVERIFY(communication_screenshot(*manager, "event-byte.png"));
+    auto* messages = list->findChild<QPlainTextEdit*>("communicationEventObservation");
+    QVERIFY(messages && !messages->isVisible());
+    list->findChild<QPushButton*>("toggleEventMessages")->click();
+    QVERIFY(messages->isVisible() && list->findChild<QCheckBox*>("eventHexDisplay")->isVisible());
+    rows->setCurrentCell(0, 0);
+    QVERIFY(window.draft().communication_events.front().id == first_id);
+    QVERIFY(!messages->isVisible());
+    rows->setCurrentCell(3, 0);
+    tabs->setCurrentIndex(1);
+    list->findChild<QPushButton*>("addEventColumn")->click();
+    auto* preview_name = list->findChild<QLineEdit*>("eventColumnName");
+    QVERIFY(preview_name);
+    preview_name->setText("未启用的组装");
+    preview_name->editingFinished();
+    auto* devices = manager->findChild<QToolButton*>("manageCommunicationDevices");
+    QVERIFY(devices);
+    devices->click();
+    events->click();
+    list = manager->findChild<QWidget*>("communicationEventsPage");
+    QVERIFY(list);
+    preview_name = list->findChild<QLineEdit*>("eventColumnName");
+    QVERIFY(preview_name && preview_name->text() == "未启用的组装");
+    QVERIFY(!window.draft().communication_events.back().reply);
+    // Removing the event while away must discard its preview even after undo restores the same ID.
+    devices->click();
+    QVERIFY(scene(window).edit_draft("删除事件", [](Solution& current) -> Result<std::monostate> {
+        current.communication_events.pop_back();
+        return std::monostate{};
+    }));
+    scene(window).undoStack().undo();
+    events->click();
+    list = manager->findChild<QWidget*>("communicationEventsPage");
+    QVERIFY(list);
+    list->findChild<QTableWidget*>("communicationEventList")->setCurrentCell(3, 0);
+    list->findChild<QTabBar*>("eventConfigurationTabs")->setCurrentIndex(1);
+    QVERIFY(!list->findChild<QLineEdit*>("eventColumnName"));
     manager->close();window.save_document();QTRY_VERIFY(!window.file_busy() && scene(window).undoStack().isClean());
     const auto reopened=take(load_solution(path,registry));
-    QCOMPARE(reopened.solution().communication_events.size(),std::size_t{1});
+    const auto& rules = reopened.solution().communication_events;
+    QCOMPARE(rules.size(),std::size_t{4});
+    const auto& parse = *std::get<TcpFrameEvent>(rules[1].source).parser;
+    QCOMPARE(parse.delimiter, std::string(";"));
+    QCOMPARE(parse.columns.size(), std::size_t{4});
+    QVERIFY(parse.columns[0].type == EventColumnType::Text && parse.columns[3].type == EventColumnType::Float64);
+    const auto& compare = *std::get<TcpFrameEvent>(rules[2].source).parser;
+    QVERIFY(compare.columns.front().condition && std::get<std::string>(*compare.columns.front().condition) == "T1");
+    QVERIFY(rules[2].reply && std::get<TcpEventReply>(*rules[2].reply).pattern);
+    const auto& bytes = *std::get<TcpFrameEvent>(rules[3].source).parser;
+    QVERIFY(bytes.options.format == EventInputFormat::HexText && bytes.options.match_any);
+    QVERIFY(bytes.columns[0].slice->swap_bytes && !bytes.columns[0].slice->reverse_words);
     const auto& rule=reopened.solution().communication_events.front();const auto& parser=*std::get<TcpFrameEvent>(rule.source).parser;
     QVERIFY(rule.reply && std::get<TcpEventReply>(*rule.reply).pattern);
     QCOMPARE(parser.columns[0].name,std::string("序号"));QCOMPARE(parser.columns[1].name,std::string("产品"));
@@ -371,57 +1000,59 @@ void DeviceEditorTests::edits_and_reopens_communication_event_rules_without_list
     action(window,"communicationManagement").trigger();
     auto* resources = window.findChild<QDialog*>("communicationManagementDialog");
     QVERIFY(resources);
-    auto* events = resources->findChild<QPushButton*>("manageCommunicationEvents");
+    auto* events = resources->findChild<QToolButton*>("manageCommunicationEvents");
     QVERIFY(events);
-    bool completed{};
-    QTimer::singleShot(0,resources,[&] {
-        auto* list = qobject_cast<QDialog*>(QApplication::activeModalWidget());
-        if (!list) { return; }
-        const auto close = qScopeGuard([&] { list->reject(); });
-        auto* add = list->findChild<QPushButton*>("addCommunicationEvent");
-        auto* edit = list->findChild<QPushButton*>("editCommunicationEvent");
-        auto* rules = list->findChild<QTableWidget*>("communicationEventList");
-        auto* start = list->findChild<QPushButton*>("startCommunicationEvents");
-        if (!add || !edit || !rules || !start || start->isEnabled()) { return; }
-        QAction unused;
-        for (const bool is_plc : {false,true}) {
-            if (!submit_dialog(unused,[&](QDialog& form,QPushButton&) {
-                auto* device = form.findChild<QComboBox*>("eventSourceDevice");
-                auto* targets = form.findChild<QTableWidget*>("eventFlowTargets");
-                if (!device || !targets || targets->rowCount() != 1) { return false; }
-                form.findChild<QLineEdit*>("eventRuleName")->setText(is_plc ? "PLC event" : "TCP event");
-                device->setCurrentIndex(device->findData(QString::fromStdString((is_plc ? plc : tcp).to_string())));
-                form.findChild<QCheckBox*>("eventExactMatch")->click();
-                form.findChild<QCheckBox*>("eventReplyEnabled")->click();
-                qobject_cast<QCheckBox*>(targets->cellWidget(0,0))->click();
-                auto* input = qobject_cast<QComboBox*>(targets->cellWidget(0,1));
-                const int index = input->findData(is_plc ? "delta" : "packet");
-                if (index < 0 || input->findData(is_plc ? "packet" : "delta") >= 0) { return false; }
-                input->setCurrentIndex(index);
-                if (is_plc) {
-                    auto* polling = form.findChild<QComboBox*>("eventPollAddress");
-                    auto* replies = form.findChild<QComboBox*>("eventReplyAddress");
-                    if (polling->count() != 1 || replies->count() != 1 || !replies->isVisible()) { return false; }
-                    form.findChild<QSpinBox*>("eventMatchRegister")->setValue(7);
-                    form.findChild<QSpinBox*>("eventReplyValue")->setValue(19);
-                } else {
-                    form.findChild<QPlainTextEdit*>("eventMatchBytes")->setPlainText("00 FF");
-                    form.findChild<QPlainTextEdit*>("eventReplyBytes")->setPlainText("41 0D");
-                }
-                return true;
-            },add)) { return; }
-        }
-        if (rules->rowCount() != 2) { return; }
-        rules->setCurrentCell(1,0);
-        completed = submit_dialog(unused,[](QDialog& form,QPushButton&) {
-            auto* enabled = form.findChild<QCheckBox*>("eventRuleEnabled");
-            if (!enabled || !enabled->isChecked() || form.findChild<QSpinBox*>("eventReplyValue")->value()!=19) { return false; }
-            enabled->setChecked(false);
-            return true;
-        },edit);
-    });
     events->click();
-    QVERIFY(completed);
+    auto* list = resources->findChild<QWidget*>("communicationEventsPage");
+    QVERIFY(list && list->isVisible());
+    auto* add = list->findChild<QAction*>("addAdvancedCommunicationEvent");
+    auto* edit = list->findChild<QAction*>("editCommunicationEvent");
+    auto* event_rows = list->findChild<QTableWidget*>("communicationEventList");
+    auto* start = list->findChild<QPushButton*>("startCommunicationEvents");
+    QVERIFY(add && edit && event_rows && start && !start->isEnabled());
+    for (const bool is_plc : {false,true}) {
+        QVERIFY(submit_dialog(*add,[&](QDialog& form,QPushButton&) {
+            auto* device = form.findChild<QComboBox*>("eventSourceDevice");
+            auto* targets = form.findChild<QTableWidget*>("eventFlowTargets");
+            if (!device || !targets || targets->rowCount() != 1) { return false; }
+            form.findChild<QLineEdit*>("eventRuleName")->setText(is_plc ? "PLC event" : "TCP event");
+            device->setCurrentIndex(device->findData(QString::fromStdString((is_plc ? plc : tcp).to_string())));
+            form.findChild<QCheckBox*>("eventExactMatch")->click();
+            form.findChild<QCheckBox*>("eventReplyEnabled")->click();
+            qobject_cast<QCheckBox*>(targets->cellWidget(0,0))->click();
+            auto* input = qobject_cast<QComboBox*>(targets->cellWidget(0,1));
+            const int index = input->findData(is_plc ? "delta" : "packet");
+            if (index < 0 || input->findData(is_plc ? "packet" : "delta") >= 0) { return false; }
+            input->setCurrentIndex(index);
+            if (is_plc) {
+                auto* polling = form.findChild<QComboBox*>("eventPollAddress");
+                auto* replies = form.findChild<QComboBox*>("eventReplyAddress");
+                if (polling->count() != 1 || replies->count() != 1 || !replies->isVisible()) { return false; }
+                form.findChild<QSpinBox*>("eventMatchRegister")->setValue(7);
+                form.findChild<QSpinBox*>("eventReplyValue")->setValue(19);
+            } else {
+                form.findChild<QPlainTextEdit*>("eventMatchBytes")->setPlainText("00 FF");
+                form.findChild<QPlainTextEdit*>("eventReplyBytes")->setPlainText("41 0D");
+            }
+            return true;
+        }));
+    }
+    QCOMPARE(event_rows->rowCount(), 2);
+    event_rows->setCurrentCell(1,0);
+    QVERIFY(submit_dialog(*edit,[](QDialog& form,QPushButton&) {
+        auto* enabled = form.findChild<QCheckBox*>("eventRuleEnabled");
+        if (!enabled || !enabled->isChecked() || form.findChild<QSpinBox*>("eventReplyValue")->value()!=19) { return false; }
+        enabled->setChecked(false);
+        return true;
+    }));
+    auto* address = list->findChild<QComboBox*>("eventPollAddress");
+    QVERIFY(address && address->currentText().contains("触发字"));
+    const auto& saved_plc = window.draft().communication_events.back();
+    QVERIFY(saved_plc.reply && std::get<PlcEventReply>(*saved_plc.reply).address == write);
+    QVERIFY(communication_screenshot(*resources, "event-plc.png"));
+    auto* overview = resources->findChild<QToolButton*>("manageCommunicationDevices");
+    QVERIFY(overview);
+    overview->click();
     auto* devices = resources->findChild<QTreeWidget*>("solutionResourceTree");
     auto* plc_row = devices->findItems("PLC",Qt::MatchExactly | Qt::MatchRecursive).value(0);
     QVERIFY(plc_row && plc_row->text(3).contains("接收事件 / PLC event"));
@@ -807,31 +1438,21 @@ void DeviceEditorTests::edits_plc_addresses_and_rebinds_by_id()
     QVERIFY(table[2].id != write && table[0].name == table[2].name && table[2].address == 42);
     const auto selected = [](const Solution& model) { return model.send_definitions.front().address; };
     QVERIFY(selected(window.draft()) == write);
-    QPushButton* definitions{};
-    for (auto* button : manager->findChildren<QPushButton*>()) {
-        if (button->text() == QStringLiteral("发送定义…")) { definitions = button; break; }
-    }
+    auto* definitions = manager->findChild<QToolButton*>("manageCommunicationSends");
     QVERIFY(definitions);
-    bool changed = false;
-    QTimer::singleShot(0, manager, [&] {
-        auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
-        if (!dialog) { return; }
-        const auto close = qScopeGuard([&]{ dialog->reject(); });
-        const auto current = QString::fromStdString(write.to_string());
-        const auto next = QString::fromStdString(table[2].id.to_string());
-        QComboBox* addresses{};
-        for (auto* combo : dialog->findChildren<QComboBox*>()) {
-            if (combo->currentData().toString() == current) { addresses = combo; break; }
-        }
-        if (!addresses || addresses->count() != 2 || addresses->findData(next) < 0) { return; }
-        addresses->setCurrentIndex(addresses->findData(next));
-        for (auto* button : dialog->findChildren<QPushButton*>()) {
-            if (button->text() == QStringLiteral("应用到草稿")) { button->click(); break; }
-        }
-        changed = selected(window.draft()) == table[2].id;
-    });
     definitions->click();
-    QVERIFY(changed);
+    auto* page = manager->findChild<QWidget*>("communicationSendsPage");
+    QVERIFY(page && page->isVisible());
+    auto* addresses = page->findChild<QComboBox*>("sendDefinitionAddress");
+    auto* apply = page->findChild<QPushButton*>("applySendDefinition");
+    const auto next = QString::fromStdString(table[2].id.to_string());
+    QVERIFY(addresses && addresses->isVisible() && apply);
+    QCOMPARE(addresses->currentData().toString(), QString::fromStdString(write.to_string()));
+    QCOMPARE(addresses->count(), 2);
+    QVERIFY(addresses->findData(next) >= 0);
+    addresses->setCurrentIndex(addresses->findData(next));
+    apply->click();
+    QVERIFY(selected(window.draft()) == table[2].id);
     manager->close();
     QTRY_VERIFY(!manager);
     window.save_document();
@@ -868,6 +1489,10 @@ void DeviceEditorTests::edits_camera_trigger_order_offline()
     QVERIFY(manager);
     auto* tree = manager->findChild<QTreeWidget*>("solutionResourceTree");
     QVERIFY(tree);
+    QTRY_VERIFY(tree->header()->length() <= tree->viewport()->width());
+    for (int column : {2, 3}) {
+        QVERIFY(tree->columnWidth(column) >= tree->header()->fontMetrics().horizontalAdvance(tree->headerItem()->text(column)));
+    }
     const auto rows = tree->findItems(QStringLiteral("模拟站相机"), Qt::MatchExactly | Qt::MatchRecursive, 0);
     QCOMPARE(rows.size(), 1);
     tree->setCurrentItem(rows.front());

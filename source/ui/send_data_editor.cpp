@@ -112,7 +112,7 @@ SendDataEditor::SendDataEditor(SendDraft draft, const Solution& solution, std::m
     layout->setContentsMargins(0, 0, 0, 0);
     auto* destination = new QComboBox(this);
     destination->setObjectName("sendDestination");
-    destination->addItems({tr("通信设备"), tr("数据队列"), tr("全局变量")});
+    destination->addItems({tr("发送事件"), tr("数据队列"), tr("全局变量")});
     destination->setCurrentIndex(static_cast<int>(draft_.settings.destination));
     auto* header = form(*layout);
     auto* modes = new QHBoxLayout;
@@ -135,7 +135,9 @@ SendDataEditor::SendDataEditor(SendDraft draft, const Solution& solution, std::m
 
     const auto& settings = draft_.settings;
     if (settings.destination == Destination::Device) {
-        header->addRow(new QLabel(tr("请在通信管理建立发送定义，再从上方选择。"),this));
+        auto* guide = new QLabel(tr("在「通信管理」的「发送事件」页创建事件，再从上方选择并订阅输出字段。"), this);
+        guide->setWordWrap(true);
+        header->addRow(guide);
         return;
     }
     else if (settings.destination == Destination::Queue) { queues(*layout, solution); }

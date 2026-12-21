@@ -13,6 +13,7 @@
 #include "run_controller.hpp"
 #include "run_panel.hpp"
 #include "toolbox_catalog.hpp"
+#include "workspace_appearance.hpp"
 #include "workspace_icons.hpp"
 #include "workspace_style.hpp"
 
@@ -265,9 +266,11 @@ DebugConfiguration::DebugConfiguration(EditorWindow& editor, std::optional<Workf
     right->setHandleWidth(3);
     right->setChildrenCollapsible(false);
     auto* image_area = new QWidget(right);
+    image_area->setPalette(workbench_palette());
+    image_area->setAutoFillBackground(true);
     auto* image_column = new QVBoxLayout(image_area);
     image_column->setContentsMargins(0, 0, 0, 0);
-    image_column->setSpacing(3);
+    image_column->setSpacing(0);
     image_context_ = new QLabel(image_area);
     image_context_->setObjectName("debugImageContext");
     image_context_->setTextFormat(Qt::PlainText);

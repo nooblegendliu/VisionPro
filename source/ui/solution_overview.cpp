@@ -31,7 +31,7 @@ void EditorWindow::set_overview_visible(bool visible)
     if (!view_) { return; }
     overview_action_->setChecked(visible);
     work_pages_->setCurrentWidget(visible ? overview_page_ : static_cast<QWidget*>(view_));
-    if (auto* bar = canvas_host_->findChild<QToolBar*>(QStringLiteral("workflowRunBar"))) { bar->setVisible(!visible); }
+    flow_commands_->setVisible(!visible && model_->workflow_id().has_value());
     if (visible) { rebuild_flow_cards(); refresh_overview(); }
     else {
         results_->set_resource(nullptr);
@@ -86,7 +86,7 @@ void EditorWindow::rebuild_flow_cards()
         connect(title, &QPushButton::clicked, this, select);
         const auto tool = [&](int col, WorkspaceIcon icon, const QString& label, auto invoke) {
             auto* b = new QToolButton(card);
-            b->setIcon(workspace_icon(icon));
+            b->setIcon(workspace_toolbar_icon(icon));
             b->setToolTip(label);
             b->setAccessibleName(label);
             b->setAutoRaise(true);
@@ -134,7 +134,7 @@ void EditorWindow::rebuild_flow_cards()
             enabled->setEnabled(writable() && !busy_ && !stop);
             once->setEnabled(writable() && !busy_ && run_controller_->can_submit(*current));
             repeat->setEnabled(stop || (writable() && !busy_ && run_controller_->can_arm_trigger(*current)));
-            repeat->setIcon(workspace_icon(stop ? WorkspaceIcon::Stop : WorkspaceIcon::Repeat));
+            repeat->setIcon(workspace_toolbar_icon(stop ? WorkspaceIcon::Stop : WorkspaceIcon::Repeat));
             const auto action = order.isEmpty() ? (stop ? tr("停止接收") : tr("启动触发"))
                 : (stop ? tr("撤防 %1").arg(name) : tr("布防 %1").arg(order));
             repeat->setText(fontMetrics().elidedText(action, Qt::ElideRight, 108));

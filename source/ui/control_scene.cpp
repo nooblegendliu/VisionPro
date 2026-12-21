@@ -4,19 +4,18 @@
 #include "workspace_appearance.hpp"
 #include "workspace_style.hpp"
 #include "run_panel.hpp"
+#include "prototype_icons.hpp"
 #include "toolbox_catalog.hpp"
 
 #include <QtNodes/ConnectionIdUtils>
 #include <QtNodes/DefaultNodePainter>
-#include <QtNodes/StyleCollection>
 #include <QtNodes/internal/ConnectionGraphicsObject.hpp>
 #include <QtNodes/internal/DefaultConnectionPainter.hpp>
 #include <QtNodes/internal/NodeGraphicsObject.hpp>
-#include <QtNodes/internal/NodeStyle.hpp>
 #include <QFontMetrics>
-#include <QJsonDocument>
 #include <QGraphicsSceneMouseEvent>
 #include <QGraphicsView>
+#include <QPainterPathStroker>
 #include <QSignalBlocker>
 #include <QTextDocument>
 
@@ -25,6 +24,7 @@
 #include <visionpro/workflow/copy.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <exception>
 #include <iterator>
 #include <set>
@@ -38,10 +38,20 @@ namespace {
 using EditResult = core::Result<std::monostate>;
 using namespace workflow;
 
-constexpr int title_flags = Qt::AlignLeft | Qt::AlignVCenter | Qt::TextSingleLine;
+constexpr int card_width = 117;
+constexpr int title_height = 31;
+constexpr int tile_width = 27;
+constexpr int icon_side = 17;
 
-// Control nodes have a title, one input and one or more execution outlets.
-// The geometry is also used by QtNodes for wire endpoints and hit testing.
+QFont card_font(int pixels, QFont::Weight weight)
+{
+    auto font = workspace_font();
+    font.setPixelSize(pixels);
+    font.setWeight(weight);
+    return font;
+}
+
+// The same geometry drives painting, wire endpoints and pointer hit testing.
 class ControlNodeGeometry final : public AbstractNodeGeometry {
 public:
     ControlNodeGeometry(AbstractGraphModel& graph, Qt::Orientation orientation)
@@ -49,30 +59,25 @@ public:
     {}
 
     QSize size(NodeId id) const override { return _graphModel.nodeData<QSize>(id, NodeRole::Size); }
-    QRectF boundingRect(NodeId id) const override { return QRectF(QPointF{}, size(id)).adjusted(-20, -20, 20, 20); }
+    QRectF boundingRect(NodeId id) const override { return QRectF(QPointF{}, size(id)).adjusted(-10, -20, 10, 20); }
     QPointF widgetPosition(NodeId) const override { return {}; }
     QRect resizeHandleRect(NodeId) const override { return {}; }
-
     void recomputeSize(NodeId id) const override { _graphModel.setNodeData(id, NodeRole::Size, measured_size(id)); }
 
-    QSize measured_size(NodeId id) const
-    {
-        return measured_size(_graphModel.nodeData<QString>(id, NodeRole::Caption), out_count(id), widest_label(id));
-    }
+    QSize measured_size(NodeId id) const { return measured_size(out_count(id), widest_label(id)); }
 
-    QSize measured_size(const QString& caption, int ports, int port_width) const
+    QSize measured_size(int ports, int port_width) const
     {
+        if (!port_width) return {card_width, title_height};
         const int width = vertical_ ? ports * slot_width(port_width) : port_width + 2 * padding;
-        const int port_height = vertical_ ? (port_width ? port_metrics_.height() + 3 : 0) : std::max(1, ports) * row_height();
-        const int name_width = title_metrics_.horizontalAdvance(caption);
-        const int title_width = std::clamp(name_width + 2 * padding + icon_space, 110, 134);
-        return {std::max(width, title_width), header_height() + 2 * padding + port_height};
+        return {std::max(width, card_width), title_height + (vertical_ ? 1 : ports) * row_height()};
     }
 
     QRectF captionRect(NodeId id) const override
     {
-        return {padding + icon_space, padding, qreal(size(id).width() - 2 * padding - icon_space),
-            qreal(title_metrics_.height())};
+        constexpr int inset = tile_width + 4;
+        return {inset, (title_height - title_metrics_.height()) / 2.0,
+            qreal(size(id).width() - inset - 4), qreal(title_metrics_.height())};
     }
     QPointF captionPosition(NodeId id) const override { return captionRect(id).topLeft() + QPointF(0, title_metrics_.ascent()); }
 
@@ -80,12 +85,24 @@ public:
     {
         const QSize node = size(id);
         if (!vertical_) {
-            const qreal y = padding + header_height() + (index + 0.5) * row_height();
+            const auto y = type == PortType::In || node.height() == title_height
+                ? title_height / 2.0 : title_height + (index + 0.5) * row_height();
             return {type == PortType::In ? 0.0 : qreal(node.width()), y};
         }
-        if (type == PortType::In) { return {node.width() / 2.0, 0.0}; }
-        const int step = slot_width(widest_label(id));
-        return {node.width() / 2.0 + (index - (out_count(id) - 1) / 2.0) * step, qreal(node.height())};
+        if (type == PortType::In) return {node.width() / 2.0, 0.0};
+        const auto step = qreal(node.width()) / std::max(out_count(id), 1);
+        return {(index + 0.5) * step, qreal(node.height())};
+    }
+
+    PortIndex checkPortHit(NodeId id, PortType type, QPointF point) const override
+    {
+        // QtNodes' default 16 px radius would make both ports active at the centre of a 31 px node.
+        const int count = type == PortType::Out ? out_count(id) : type == PortType::In ? 1 : 0;
+        for (int i = 0; i < count; ++i) {
+            const auto delta = point - portPosition(id, type, PortIndex(i));
+            if (QPointF::dotProduct(delta, delta) <= 9 * 9) return PortIndex(i);
+        }
+        return InvalidPortIndex;
     }
 
     QPointF portTextPosition(NodeId id, PortType type, PortIndex index) const override
@@ -93,18 +110,18 @@ public:
         const auto label = _graphModel.portData<QString>(id, type, index, PortRole::Caption);
         const int width = port_metrics_.horizontalAdvance(label);
         const QPointF port = portPosition(id, type, index);
-        if (vertical_) { return {port.x() - width / 2.0, port.y() - 5 - port_metrics_.descent()}; }
+        if (vertical_) return {port.x() - width / 2.0, port.y() - 5 - port_metrics_.descent()};
         return {type == PortType::In ? qreal(padding) : port.x() - padding - width,
             port.y() + (port_metrics_.ascent() - port_metrics_.descent()) / 2.0};
     }
 
-    const QFont title_font = workspace_font(WorkspaceText::NodeTitle);
+    const QFont title_font = card_font(12, QFont::Medium);
+    const QFont ordinal_font = card_font(12, QFont::DemiBold);
     const QFont port_font = workspace_font(WorkspaceText::Secondary);
+    const QFont status_font = card_font(11, QFont::Medium);
 
 private:
     static constexpr int padding = workspace_size::gap;
-    static constexpr int icon_space = workspace_size::toolbar_icon + workspace_size::small_gap;
-    int header_height() const { return title_metrics_.height() + port_metrics_.height(); }
     int out_count(NodeId id) const { return _graphModel.nodeData<int>(id, NodeRole::OutPortCount); }
     int widest_label(NodeId id) const
     {
@@ -128,124 +145,190 @@ public:
     void paint(QPainter* painter, NodeGraphicsObject& node) const override
     {
         const auto& scene = static_cast<const ControlScene&>(*node.nodeScene());
-        const bool show_ports = scene.show_available_ports(node);
-        const auto& colors = workspace_colors();
+        const auto& model = static_cast<const ControlGraphModel&>(node.graphModel());
         const auto id = node.nodeId();
         const auto& geometry = static_cast<const ControlNodeGeometry&>(scene.nodeGeometry());
-        drawNodeRect(painter, node);
-        if (node.isSelected()) {
-            painter->fillRect(QRect(1, 3, 3, geometry.size(id).height() - 6), colors.selection);
-        }
-        if (show_ports) { drawConnectionPoints(painter, node); }
-        drawFilledConnectionPoints(painter, node);
-        const auto& model = node.graphModel();
-        const NodeStyle style(QJsonDocument::fromVariant(model.nodeData(id, NodeRole::Style)).object());
-        painter->setPen(style.FontColor);
-        painter->setFont(geometry.title_font);
-        const auto caption = geometry.captionRect(id);
-        const auto name = model.nodeData<QString>(id, NodeRole::Caption);
-        const auto type = model.nodeData<QString>(id, NodeRole::Type);
-        if (dark_ != workspace_is_dark()) { icons_.clear(); dark_ = workspace_is_dark(); }
+        const auto& colors = workspace_colors();
+        const auto type = model.nodeData(id, NodeRole::Type).toString();
+        const auto name = model.nodeData(id, NodeRole::Caption).toString();
+        const auto ordinal = QString::number(model.display_number(id));
+        const auto badge = scene.node_badge(id);
+        const QRectF body(QPointF{}, geometry.size(id));
+        painter->save();
+        painter->setRenderHint(QPainter::Antialiasing);
+        paint_body(*painter, node, body, type == QStringLiteral("visionpro.image.source"));
         auto icon = icons_.find(type);
         if (icon == icons_.end()) {
-            const auto tools = static_cast<const ControlGraphModel&>(model).tool_registry().descriptors();
-            const auto key = type.toStdString();
-            const auto tool = std::ranges::find(tools, key, [](const auto& item) { return item.id.text(); });
-            const auto entry = tool == tools.end() ? toolbox_entry(key, {}) : toolbox_entry(*tool);
-            icon = icons_.insert(type, entry.icon);
+            const auto entry = toolbox_entry(type.toStdString(), {});
+            icon = icons_.insert(type, prototype_icon(entry.glyph, Qt::white));
         }
-        const int side = workspace_size::toolbar_icon;
-        icon->paint(painter, QRect(workspace_size::gap, int(caption.center().y()) - side / 2, side, side));
-        painter->drawText(caption, title_flags, QFontMetrics(geometry.title_font).elidedText(name, Qt::ElideMiddle, int(caption.width())));
-        painter->setFont(geometry.port_font);
-        const auto badge = scene.node_badge(id);
-        auto status_box = caption.translated(0, caption.height());
-        status_box.setHeight(QFontMetrics(geometry.port_font).height());
-        const auto ordinal = QString::number(static_cast<const ControlGraphModel&>(model).display_number(id));
-        painter->setPen(style.FontColorFaded);
-        painter->drawText(QRectF(2, status_box.top(), caption.left() - 4, status_box.height()),
-            Qt::AlignCenter, ordinal);
-        const QFontMetrics metrics(geometry.port_font);
-        QString detail = badge.text;
+        icon->paint(painter, QRect((tile_width - icon_side) / 2, (title_height - icon_side) / 2, icon_side, icon_side));
+        auto caption = geometry.captionRect(id);
+        constexpr int flags = Qt::AlignLeft | Qt::AlignVCenter | Qt::TextSingleLine;
+        painter->setPen(colors.nodeText);
+        painter->setFont(geometry.ordinal_font);
+        painter->drawText(caption, flags, ordinal);
+        caption.setLeft(caption.left() + painter->fontMetrics().horizontalAdvance(ordinal) + 2);
+        painter->setFont(geometry.title_font);
+        painter->drawText(caption, flags, painter->fontMetrics().elidedText(name, Qt::ElideRight, int(caption.width())));
+
+        auto detail = badge.text;
         if (badge.judgement != Judgement::NotEvaluated) {
-            const bool ng = badge.judgement == Judgement::NG;
-            const QString verdict = ng ? QStringLiteral("NG") : QStringLiteral("OK");
-            painter->setPen(ng ? colors.negative : colors.positive);
-            painter->drawText(status_box, Qt::AlignRight | Qt::AlignVCenter, verdict);
-            status_box.setRight(status_box.right() - metrics.horizontalAdvance(verdict) - workspace_size::small_gap);
-            detail += QStringLiteral(" · ") + verdict;
+            detail += badge.judgement == Judgement::NG ? QStringLiteral(" · NG") : QStringLiteral(" · OK");
         }
-        const bool failed = badge.status == ExecutionStatus::Failed || badge.status == ExecutionStatus::TimedOut;
-        painter->setPen(failed ? colors.error : badge.status == ExecutionStatus::Cancelled ? colors.warning : style.FontColor);
-        painter->drawText(status_box, title_flags, metrics.elidedText(badge.text, Qt::ElideRight, int(status_box.width())));
-        if (badge.completion) { detail += QObject::tr(" · 模块状态码 %1").arg(*badge.completion); }
+        if (badge.completion) detail += QObject::tr(" · 模块状态码 %1").arg(*badge.completion);
         node.setToolTip(Qt::convertFromPlainText(ordinal + QStringLiteral("  ") + name + u'\n' + detail + badge.elapsed));
-        painter->setPen(style.FontColor);
-        if (show_ports && badge.branch_ports.empty()) {
-            drawEntryLabels(painter, node);
-        } else {
-            const auto ports = static_cast<const ControlGraphModel&>(model).ports(id);
-            for (PortIndex port = 0; port < ports.size(); ++port) {
-                if (!ports[port].id) { continue; }
-                const auto recorded = badge.branch_ports.find(*ports[port].id);
-                if (!show_ports && recorded == badge.branch_ports.end() && model.connections(id, PortType::Out, port).empty()) { continue; }
-                auto label = ports[port].name;
-                auto font = geometry.port_font;
-                painter->setPen(style.FontColor);
-                if (recorded != badge.branch_ports.end()) {
-                    font.setUnderline(recorded->second.selected);
-                    painter->setPen(recorded->second.selected ? colors.accent : style.FontColorFaded);
-                    const QFontMetrics port_metrics(font);
-                    label = port_metrics.elidedText(recorded->second.name, Qt::ElideRight, port_metrics.horizontalAdvance(label));
-                }
-                painter->setFont(font);
-                painter->drawText(geometry.portTextPosition(id, PortType::Out, port), label);
+        if (badge.visible) paint_status(*painter, geometry.status_font, body, badge);
+
+        const bool reveal = scene.show_available_ports(node);
+        const auto draw_port = [&](PortType type, PortIndex index) {
+            painter->setPen(QPen(QColor(0x34373c), 1));
+            painter->setBrush(colors.nodePortFilled);
+            painter->drawEllipse(geometry.portPosition(id, type, index), 4, 4);
+        };
+        if (reveal) draw_port(PortType::In, 0);
+        const auto ports = model.ports(id);
+        for (PortIndex port = 0; port < ports.size(); ++port) {
+            if (reveal) draw_port(PortType::Out, port);
+            const auto& outlet = ports[port];
+            if (!outlet.id && ports.size() == 1) continue;
+            const auto recorded = outlet.id ? badge.branch_ports.find(*outlet.id) : badge.branch_ports.end();
+            if (!reveal && recorded == badge.branch_ports.end() && model.connections(id, PortType::Out, port).empty()) continue;
+            auto label = outlet.name;
+            auto font = geometry.port_font;
+            painter->setPen(colors.nodeText);
+            if (recorded != badge.branch_ports.end()) {
+                font.setUnderline(recorded->second.selected);
+                painter->setPen(recorded->second.selected ? QColor(0x9d4100) : QColor(0x575a5e));
+                const QFontMetrics metrics(font);
+                label = metrics.elidedText(recorded->second.name, Qt::ElideRight, metrics.horizontalAdvance(label));
             }
+            painter->setFont(font);
+            painter->drawText(geometry.portTextPosition(id, PortType::Out, port), label);
         }
         drawValidationIcon(painter, node);
+        painter->restore();
     }
+
 private:
+    static void paint_body(QPainter& painter, const NodeGraphicsObject& node, const QRectF& body, bool origin)
+    {
+        const qreal radius = origin ? title_height / 2.0 : 4.0;
+        QPainterPath card;
+        card.addRoundedRect(body, radius, radius);
+        painter.setPen(Qt::NoPen);
+        painter.fillPath(card.translated(0, 2), QColor(26, 26, 26, 100));
+        painter.fillPath(card.translated(0, 3), QColor(26, 26, 26, 36));
+        QLinearGradient surface(0, 0, 0, title_height);
+        surface.setColorAt(0, Qt::white);
+        surface.setColorAt(1, workspace_colors().node);
+        painter.fillPath(card, surface);
+        QLinearGradient tile(0, 0, tile_width, 0);
+        tile.setColorAt(0, QColor(0x0eb647));
+        tile.setColorAt(1, QColor(0x13c24d));
+        painter.save();
+        painter.setClipPath(card, Qt::IntersectClip);
+        painter.fillRect(QRectF(0, 0, tile_width, title_height), tile);
+        painter.restore();
+        if (body.height() > title_height) {
+            painter.setPen(QColor(0xd4d8dd));
+            painter.drawLine(QPointF(0, title_height), QPointF(body.width(), title_height));
+        }
+        painter.setBrush(Qt::NoBrush);
+        const bool highlight = node.isSelected() || node.nodeState().hovered();
+        painter.setPen(highlight ? QPen(node.isSelected() ? QColor(0xfc8415) : QColor(0xadb3b7), 2)
+                                 : QPen(QColor(34, 34, 34, 102), 1));
+        painter.drawPath(card);
+    }
+
+    static void paint_status(QPainter& painter, const QFont& font, const QRectF& body, const ControlScene::NodeBadge& badge)
+    {
+        // A run never changes the node geometry or displaces any wire endpoints.
+        QString label = badge.status == ExecutionStatus::Pending ? badge.text : execution_status_text(badge.status);
+        if (badge.judgement != Judgement::NotEvaluated) {
+            label += badge.judgement == Judgement::NG ? QStringLiteral(" NG") : QStringLiteral(" OK");
+        }
+        const bool failed = badge.status == ExecutionStatus::Failed || badge.status == ExecutionStatus::TimedOut;
+        const QColor ink = failed || badge.judgement == Judgement::NG ? QColor(0xa52321) :
+            badge.judgement == Judgement::OK ? QColor(0x126331) : QColor(0x303338);
+        painter.setFont(font);
+        const int width = painter.fontMetrics().horizontalAdvance(label) + 6;
+        const QRectF tag(body.center().x() + 8, -19, width, 16);
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(QColor(0xf7f8f9));
+        painter.drawRoundedRect(tag, 3, 3);
+        painter.setPen(ink);
+        painter.drawText(tag, Qt::AlignCenter, label);
+    }
+
     mutable QHash<QString, QIcon> icons_;
-    mutable bool dark_{};
 };
 
 class ControlConnectionPainter final : public DefaultConnectionPainter {
 public:
     void paint(QPainter* painter, const ConnectionGraphicsObject& edge) const override
     {
-        DefaultConnectionPainter::paint(painter, edge);
-        if (edge.connectionState().requiresPort()) { return; }
-        const auto [c1, c2] = edge.pointsC1C2();
-        QPainterPath path(edge.endPoint(PortType::Out));
-        path.cubicTo(c1, c2, edge.endPoint(PortType::In));
-        const auto tip = path.pointAtPercent(0.84);
-        const QLineF tangent(path.pointAtPercent(0.82), tip);
-        if (tangent.length() < 0.1) { return; }
-        const auto direction = tangent.unitVector().p2() - tangent.p1();
-        const QPointF perpendicular(-direction.y(), direction.x());
-        const auto base = tip - 8 * direction;
-        painter->save();
-        painter->setPen(Qt::NoPen);
         const auto& colors = workspace_colors();
-        painter->setBrush(edge.isSelected() ? colors.connectionSelected : colors.connection);
-        painter->drawPolygon(QPolygonF{tip, base + 4 * perpendicular, base - 4 * perpendicular});
+        const bool draft = edge.connectionState().requiresPort();
+        const bool highlight = edge.isSelected() || edge.connectionState().hovered();
+        const auto line = route(edge);
+        painter->save();
+        painter->setRenderHint(QPainter::Antialiasing);
+        painter->setBrush(Qt::NoBrush);
+        QPen pen(edge.isSelected() ? colors.connectionSelected : colors.connection, highlight ? 3.0 : 1.7);
+        pen.setCosmetic(true);
+        if (draft) pen.setStyle(Qt::DashLine);
+        painter->setPen(pen);
+        painter->drawPath(line);
+        if (!draft) {
+            const bool vertical = edge.nodeScene()->orientation() == Qt::Vertical;
+            const QPointF forward = vertical ? QPointF(0, 1) : QPointF(1, 0);
+            const QPointF side(forward.y(), forward.x());
+            const auto tip = edge.in() - forward;
+            const auto base = tip - 8 * forward;
+            painter->setPen(Qt::NoPen);
+            painter->setBrush(edge.isSelected() ? colors.connectionSelected : colors.nodePortFilled);
+            painter->drawPolygon(QPolygonF{tip, base + 6 * side, base - 6 * side});
+        }
         painter->restore();
     }
-};
 
-void apply_connection_colors()
-{
-    const auto& colors = workspace_colors();
-    auto style = StyleCollection::connectionStyle();
-    style.loadJson({{QStringLiteral("ConnectionStyle"), QJsonObject{
-        {QStringLiteral("NormalColor"), colors.connection.name()},
-        {QStringLiteral("ConstructionColor"), colors.connection.name()},
-        {QStringLiteral("SelectedColor"), colors.connectionSelected.name()},
-        {QStringLiteral("SelectedHaloColor"), colors.connectionSelected.darker(175).name()},
-        {QStringLiteral("HoveredColor"), colors.connection.darker(150).name()},
-        {QStringLiteral("UseDataDefinedColors"), false}}}});
-    StyleCollection::setConnectionStyle(style);
-}
+    QPainterPath getPainterStroke(const ConnectionGraphicsObject& edge) const override
+    {
+        QPainterPathStroker stroker;
+        stroker.setWidth(10.0);
+        return stroker.createStroke(route(edge));
+    }
+
+private:
+    static QPainterPath route(const ConnectionGraphicsObject& edge)
+    {
+        const bool vertical = edge.nodeScene()->orientation() == Qt::Vertical;
+        const auto axes = [vertical](QPointF point) { return vertical ? point.transposed() : point; };
+        const auto from = axes(edge.out());
+        const auto to = axes(edge.in());
+        QPainterPath path(edge.out());
+        if (to.x() - from.x() >= 20 || edge.connectionState().requiresPort()) {
+            const auto bend = (from.x() + to.x()) / 2;
+            path.lineTo(axes({bend, from.y()}));
+            path.lineTo(axes({bend, to.y()}));
+        } else {
+            // Return wires need a short lead at each port. Keep the detour within QtNodes' repaint bounds.
+            const auto bounds = edge.boundingRect().adjusted(4, 4, -4, -4);
+            const auto low = axes(bounds.topLeft());
+            const auto high = axes(bounds.bottomRight());
+            const auto lead = std::min(from.x() + 14, high.x());
+            const auto tail = std::max(to.x() - 14, low.x());
+            const auto lane = std::abs(to.y() - from.y()) < 16 ? high.y() : (from.y() + to.y()) / 2;
+            path.lineTo(axes({lead, from.y()}));
+            path.lineTo(axes({lead, lane}));
+            path.lineTo(axes({tail, lane}));
+            path.lineTo(axes({tail, to.y()}));
+        }
+        path.lineTo(edge.in());
+        return path;
+    }
+};
 
 core::Diagnostic edit_error(core::ErrorCode code, std::string message)
 {
@@ -348,12 +431,6 @@ ControlScene::ControlScene(ControlGraphModel& model, QObject* parent)
 {
     setNodePainter(std::make_unique<ControlNodePainter>());
     setConnectionPainter(std::make_unique<ControlConnectionPainter>());
-    apply_connection_colors();
-    connect(&WorkspaceAppearance::instance(), &WorkspaceAppearance::colorsChanged, this, [this] {
-        apply_connection_colors();
-        // QtNodes caches node pixels in device coordinates. Invalidate each item in place.
-        for (auto* item : items()) { item->update(); }
-    });
     onModelReset();
 }
 
@@ -474,7 +551,9 @@ ControlScene::NodeBadge ControlScene::node_badge(NodeId id) const
 {
     if (const auto entry = statuses_.find(*model_.domain_node(id)); entry != statuses_.end()) { return entry->second; }
     const auto& node = model_.active_workflow()->nodes[model_.nodes_.at(id).source_index];
-    return {node.enabled ? tr("未运行") : tr("已禁用")};
+    NodeBadge badge{node.enabled ? tr("未运行") : tr("已禁用")};
+    badge.visible = !node.enabled;
+    return badge;
 }
 
 bool ControlScene::report_edit(core::Result<bool> result)
@@ -530,6 +609,13 @@ void ControlScene::set_editing_enabled(bool enabled)
     }
 }
 
+void ControlScene::set_layout_locked(bool locked)
+{
+    if (layout_locked_ == locked) return;
+    layout_locked_ = locked;
+    if (locked && !drag_origins_.empty()) cancel_gesture();
+}
+
 bool ControlScene::show_available_ports(const NodeGraphicsObject& node) const
 {
     return editing_enabled_ && (node.nodeState().hovered() || wiring_target_ == node.nodeId());
@@ -579,7 +665,8 @@ QPointF ControlScene::available_position(const Node& node, QPointF center)
     const QFontMetrics metrics(geometry.port_font);
     int width = 0;
     for (const auto& port : ports) { width = std::max(width, metrics.horizontalAdvance(port.name)); }
-    const auto size = geometry.measured_size(QString::fromStdString(node.name), int(ports.size()), width);
+    const bool labelled = ports.size() > 1 || (!ports.empty() && ports.front().id.has_value());
+    const auto size = geometry.measured_size(int(ports.size()), labelled ? width : 0);
     // The node's scene bounds include the margin needed for wire handles.
     QRectF cell(QPointF{}, size);
     cell.moveCenter(center);
@@ -784,7 +871,7 @@ bool ControlScene::remove_control(ConnectionId connection)
 
 bool ControlScene::move_nodes(std::span<const CanvasMove> moves)
 {
-    if (!editing_enabled_) { return false; }
+    if (!editing_enabled_ || layout_locked_) { return false; }
     try {
         return model_.move_nodes(undoStack(), moves);
     } catch (const std::exception& error) {
@@ -795,7 +882,7 @@ bool ControlScene::move_nodes(std::span<const CanvasMove> moves)
 
 bool ControlScene::arrange_scope()
 {
-    if (!editing_enabled_ || !model_.active_workflow()) { return false; }
+    if (!editing_enabled_ || layout_locked_ || !model_.active_workflow()) { return false; }
     // Place a node only after every visible predecessor. Each edge contributes
     // one count even when two different branch outlets share a destination.
     std::map<NodeId, int> incoming;
@@ -918,7 +1005,7 @@ void ControlScene::mouseMoveEvent(QGraphicsSceneMouseEvent* event)
         BasicGraphicsScene::mouseMoveEvent(event);
         return;
     }
-    if (!editing_enabled_) {
+    if (!editing_enabled_ || layout_locked_) {
         event->accept();
         return;
     }

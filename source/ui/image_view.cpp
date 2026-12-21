@@ -1,4 +1,5 @@
 #include "image_view.hpp"
+#include "workspace_appearance.hpp"
 #include "workspace_style.hpp"
 #include <QCheckBox>
 #include <QColorDialog>
@@ -249,9 +250,11 @@ core::Result<QImage> to_display_image(const core::ImageHandle& image)
 ImageView::ImageView(QWidget* parent)
     : QGraphicsView(parent)
 {
+    // ROI editing, workbench and dialog previews share the same image surround.
+    setPalette(workbench_palette());
     auto* display_scene = new QGraphicsScene(this);
     setScene(display_scene);
-    setBackgroundBrush(QColor(25, 29, 36));
+    setBackgroundBrush(QColor(0x202225));
     setRenderHint(QPainter::Antialiasing);
     setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
@@ -291,10 +294,10 @@ void ImageView::enable_image_readout()
     setFrameShape(QFrame::NoFrame);
     setViewportUpdateMode(QGraphicsView::FullViewportUpdate);
     checkerboard_ = QPixmap(18, 18);
-    checkerboard_.fill(QColor(36, 37, 38));
+    checkerboard_.fill(QColor(0x26282a));
     QPainter tile(&checkerboard_);
-    tile.fillRect(0, 0, 9, 9, QColor(48, 49, 50));
-    tile.fillRect(9, 9, 9, 9, QColor(48, 49, 50));
+    tile.fillRect(0, 0, 9, 9, QColor(0x333537));
+    tile.fillRect(9, 9, 9, 9, QColor(0x333537));
     readout_ = new QLabel(viewport());
     readout_->setObjectName("viewportReadout");
     readout_->setTextFormat(Qt::PlainText);
@@ -796,6 +799,7 @@ void ImageView::configure_crosshairs()
     auto* dialog=findChild<QDialog*>("crosshairDialog");
     if (dialog) { dialog->show(); dialog->raise(); dialog->activateWindow(); return; }
     dialog=new QDialog(this);
+    dialog->setPalette(configuration_palette());
     dialog->setObjectName("crosshairDialog");
     dialog->setWindowTitle(tr("十字辅助线"));
     dialog->setWindowFlag(Qt::WindowContextHelpButtonHint,false);

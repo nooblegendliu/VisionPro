@@ -7,6 +7,7 @@ class ControlScene;
 class ControlGraphModel;
 class RunController;
 enum class SignalView { Notifications, Heartbeats };
-void edit_communication_signals(QWidget* parent,ControlGraphModel& model,ControlScene& scene,RunController& controller,
+QWidget* make_communication_signals_page(QWidget* parent,ControlGraphModel& model,ControlScene& scene,RunController& controller,
     SignalView view,bool writable,std::optional<core::ResourceId> selected);
+bool leave_communication_signals_page(QWidget* page);
 }

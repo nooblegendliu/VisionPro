@@ -169,8 +169,7 @@ void CanvasTests::initTestCase()
 
 void CanvasTests::repaints_existing_nodes_and_connections()
 {
-    auto& appearance = ui::WorkspaceAppearance::instance();
-    appearance.setMode(ui::AppearanceMode::Light);
+    ui::initialize_workspace_appearance();
     const Fixture fixture;
     ui::ControlGraphModel graph(fixture.solution(), fixture.workflow_id, fixture.registry);
     ui::ControlScene scene(graph);
@@ -201,23 +200,31 @@ void CanvasTests::repaints_existing_nodes_and_connections()
         }
         return false;
     };
-    const auto [c1, c2] = wire->pointsC1C2();
-    QPainterPath path(wire->out());
-    path.cubicTo(c1, c2, wire->in());
-    const auto wire_point = view.mapFromScene(wire->mapToScene(path.pointAtPercent(0.55)));
+    const QPointF elbow((wire->out().x() + wire->in().x()) / 2, wire->out().y());
+    QVERIFY(wire->shape().contains(elbow));
+    const auto wire_point = view.mapFromScene(wire->mapToScene(elbow));
     const QRect wire_rect(wire_point - QPoint(5, 5), QSize(11, 11));
-    const QPoint card_point = view.mapFromScene(card->mapToScene(QPointF(8, 6)));
+    const QPoint card_point = view.mapFromScene(card->mapToScene(QPointF(8, scene.nodeGeometry().size(group).height() - 10)));
     const QRect card_rect(card_point - QPoint(2, 2), QSize(5, 5));
+    const auto tile_point = view.mapFromScene(card->mapToScene(QPointF(3, 12)));
     QVERIFY(view.viewport()->rect().contains(card_rect) && view.viewport()->rect().contains(wire_rect));
-    for (const auto mode : {ui::AppearanceMode::Light, ui::AppearanceMode::Dark, ui::AppearanceMode::Light}) {
-        appearance.setMode(mode);
+    // Reparenting / palette changes must never recolor the canvas, overview or cached nodes.
+    for (const auto& palette : {ui::configuration_palette(), ui::workbench_palette(), ui::configuration_palette()}) {
+        view.setPalette(palette);
         const auto& colors = ui::workspace_colors();
         QTRY_VERIFY(contains_color(view.viewport()->grab(card_rect).toImage(), colors.node));
+        const auto tile = view.viewport()->grab(QRect(tile_point, QSize(1, 1))).toImage().pixelColor(0, 0);
+        QVERIFY(tile.green() >= 175 && tile.red() < 30 && tile.blue() < 90);
         QTRY_VERIFY(contains_color(view.viewport()->grab(wire_rect).toImage(), colors.connectionSelected));
         const auto background = view.viewport()->grab(QRect(3, 3, 72, 72)).toImage();
         QVERIFY(contains_color(background, colors.grid));
         QVERIFY(contains_color(background, colors.canvas));
-        QVERIFY(contains_color(overview->grab().toImage(), colors.surface));
+        // The translucent overview stays dark even when the surrounding forms switch to light.
+        const auto map = overview->grab().toImage();
+        const auto inset = qRound(4 * map.devicePixelRatio());
+        const auto surround = map.pixelColor(inset, inset);
+        QVERIFY(surround.alpha() >= 200 && surround.lightness() < 90);
+        QVERIFY(contains_color(map, QColor(0xf68524)));
         QCOMPARE(scene.nodeGraphicsObject(group), card);
         QCOMPARE(scene.connectionGraphicsObject(id), wire);
         QVERIFY(card->isSelected() && wire->isSelected());
@@ -226,7 +233,6 @@ void CanvasTests::repaints_existing_nodes_and_connections()
         QCOMPARE(view.view_center(), center);
         QCOMPARE(scene.undoStack().index(), 1);
     }
-    appearance.setMode(ui::AppearanceMode::System);
 }
 
 void CanvasTests::navigates_with_overview()
@@ -343,11 +349,21 @@ void CanvasTests::measures_chinese_titles_and_branch_labels()
     ui::ControlScene scene(graph);
     const auto node = graph.canvas_id(fixture.group);
     const auto title = graph.nodeData(node, QtNodes::NodeRole::Caption).toString();
-    const QFontMetrics title_font(ui::workspace_font(ui::WorkspaceText::NodeTitle));
+    auto title_style = ui::workspace_font();
+    title_style.setPixelSize(12);
+    title_style.setWeight(QFont::Medium);
+    const QFontMetrics title_font(title_style);
     const QFontMetrics branch_font(ui::workspace_font(ui::WorkspaceText::Secondary));
     for (const auto direction : {Qt::Horizontal, Qt::Vertical}) {
         scene.setOrientation(direction);
         const auto& geometry = scene.nodeGeometry();
+        const auto plain = graph.canvas_id(fixture.first);
+        QCOMPARE(geometry.size(plain), QSize(117, 31));
+        const auto centre = QRectF(QPointF{}, geometry.size(plain)).center();
+        for (const auto side : {QtNodes::PortType::In, QtNodes::PortType::Out}) {
+            QCOMPARE(geometry.checkPortHit(plain, side, centre), QtNodes::InvalidPortIndex);
+            QCOMPARE(geometry.checkPortHit(plain, side, geometry.portPosition(plain, side, 0)), QtNodes::PortIndex{0});
+        }
         const QRectF card(QPointF{}, geometry.size(node));
         const auto title_box = geometry.captionRect(node);
         QVERIFY(card.contains(title_box));
@@ -637,6 +653,22 @@ void CanvasTests::handles_mouse_gestures()
 
     const auto route = graph.canvas_id(fixture.route);
     const auto join = graph.canvas_id(fixture.join);
+    scene.set_layout_locked(true);
+    QVERIFY(scene.open_group(graph.canvas_id(fixture.group)));
+    QVERIFY(scene.parent_scope());
+    QVERIFY(scene.layout_locked());
+    const auto* item = scene.nodeGraphicsObject(join);
+    const auto original = item->pos();
+    const auto start = view.mapFromScene(item->mapToScene(item->boundingRect().center()));
+    const QPoint offset{50, 38};
+    drag(view, start, start + offset);
+    QVERIFY(item->isSelected());
+    QCOMPARE(item->pos(), original);
+    QVERIFY(!scene.move_nodes(std::array{ui::CanvasMove{join, original + QPointF(offset)}}));
+    QVERIFY(!scene.arrange_scope());
+    QCOMPARE(scene.undoStack().count(), 0);
+
+    // Layout locking protects positions while leaving wiring and selection available.
     const auto out = view_port_position(view, scene, route, QtNodes::PortType::Out, 2);
     const auto in = view_port_position(view, scene, join, QtNodes::PortType::In, 0);
     QVERIFY(view.viewport()->rect().contains(out));
@@ -648,10 +680,7 @@ void CanvasTests::handles_mouse_gestures()
     QCOMPARE(graph.connections(route, QtNodes::PortType::Out, 2).size(), std::size_t{2});
     QCOMPARE(graph.connections(join, QtNodes::PortType::In, 0).size(), std::size_t{3});
 
-    const auto* item = scene.nodeGraphicsObject(join);
-    const auto original = item->pos();
-    const auto start = view.mapFromScene(item->mapToScene(item->boundingRect().center()));
-    const QPoint offset{50, 38};
+    scene.set_layout_locked(false);
     drag(view, start, start + offset);
     QCOMPARE(item->pos(), original + QPointF(offset));
     QVERIFY(placement(graph, fixture.join));

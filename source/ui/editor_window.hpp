@@ -31,6 +31,7 @@ class QPushButton;
 class QStackedWidget;
 class QTreeWidget;
 class QTabBar;
+class QToolBar;
 class QTimer;
 class QToolButton;
 
@@ -85,7 +86,7 @@ private:
     void save_workspace_layout();
     void create_log_bar();
     void record_event(const QString& message);
-    void create_run_actions();
+    void create_run_actions(QMenu& menu);
     void create_run_dock();
     void add_workspace_tool(const QString& type, std::optional<QPointF> drop = {});
     void choose_control_connection();
@@ -173,6 +174,7 @@ private:
     ImagePanel* images_{};
     ImageSourceStrip* image_source_strip_{};
     WorkflowCanvas* view_{};
+    QWidget* empty_canvas_{};
     std::optional<core::WorkflowId> shown_workflow_;
     std::optional<core::NodeId> shown_scope_;
     struct CanvasView {
@@ -190,8 +192,15 @@ private:
     bool showing_run_image_{false};
 
     QTabBar* workflows_{};
+    QToolBar* toolbar_{};
+    QToolBar* flow_commands_{};
+    QAction* lock_layout_{};
+    QAction* trigger_stop_button_{};
+    QAction* route_status_widget_{};
+    QLabel* document_role_{};
     QLabel* route_status_{};
-    QLabel* solution_name_{};
+    QToolButton* solution_name_{};
+    QToolButton* listener_status_{};
     QLabel* last_event_{};
     QLabel* solution_run_status_{};
     QPlainTextEdit* event_history_{};
@@ -246,6 +255,7 @@ private:
     QAction* resources_{};
     QAction* cameras_{};
     QAction* communication_{};
+    QAction* global_triggers_{};
     QAction* resource_root_{};
     QAction* preview_image_{};
     QAction* preview_resource_{};

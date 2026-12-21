@@ -2,9 +2,12 @@
 
 #include <QFont>
 
+class QMenuBar;
 class QSplitter;
+class QStatusBar;
 class QTabBar;
 class QTabWidget;
+class QToolBar;
 class QWidget;
 
 namespace visionpro::ui {
@@ -26,6 +29,7 @@ inline constexpr int radius = 3;
 QFont workspace_font(WorkspaceText role = WorkspaceText::Body);
 QTabBar* make_workspace_tab_bar(QWidget* parent);
 QTabWidget* make_workspace_tab_widget(QWidget* parent);
+void style_workspace_bars(QMenuBar& menu, QToolBar& commands, QStatusBar& status);
 void style_debug_workspace(QSplitter& workspace);
 
 } // namespace visionpro::ui

@@ -2,6 +2,7 @@
 #include "background_result.hpp"
 #include "control_scene.hpp"
 #include "image_source_fields.hpp"
+#include "workspace_appearance.hpp"
 #include "../infrastructure/solution_images.hpp"
 #include <visionpro/core/id_factory.hpp>
 #include <QAction>
@@ -368,23 +369,34 @@ std::vector<ConfigValue> checked_indices(const QListWidget& list, int omit = -1)
 ImageSourceStrip::ImageSourceStrip(QWidget* parent) : QWidget(parent), watcher_(new QFileSystemWatcher(this))
 {
     setObjectName(QStringLiteral("imageSourceStrip"));
+    setPalette(workbench_palette());
     setAttribute(Qt::WA_StyledBackground);
-    setStyleSheet(QStringLiteral(
-        "QWidget#imageSourceStrip { background: #2d2e30; border-top: 1px solid #202123; }"
-        "QLabel#imageSourceCount { color: #d4d5d6; background: transparent; border: none; }"
-        "QListWidget#imageSourceThumbnails { background: #2d2e30; border: none; outline: none; }"
-        "QScrollBar:horizontal { background: #242527; height: 6px; margin: 0; }"
-        "QScrollBar::handle:horizontal { background: #67686b; min-width: 24px; }"
-        "QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0px; }"
-        "QComboBox#imageSourceRange { color: #e1e1e2; background: #1c1d1e; border: 1px solid #414245; padding: 1px 5px; }"
-        "QComboBox#imageSourceRange::drop-down { width: 15px; border: none; }"
-        "QComboBox#imageSourceRange:disabled { color: #999a9c; }"
-        "QComboBox QAbstractItemView, QMenu { color: #e1e1e2; background: #313234; selection-background-color: #565759; }"
-        "QPushButton, QToolButton { color: #c5c6c8; border: none; padding: 0; background: transparent; }"
-        "QToolButton#firstSourceImage { background: #3d3e40; }"
-        "QToolButton::menu-indicator { image: none; }"
-        "QPushButton:hover, QToolButton:hover, QToolButton#firstSourceImage:hover { background: #505154; }"
-        "QPushButton:focus, QToolButton:focus, QComboBox#imageSourceRange:focus { border: 1px solid #ed812f; }"));
+    // File pickers opened from this strip remain light. Scope rules to the strip's own controls.
+    setStyleSheet(QStringLiteral(R"(
+        QWidget#imageSourceStrip { background:#2d2f31; border-top:1px solid #252729; }
+        #imageSourceCount, #imageSourceTitle { color:#d4d5d6; background:transparent; border:none; }
+        #imageSourceThumbnails { background:#2d2f31; border:none; outline:none; }
+        #imageSourceThumbnails QScrollBar:horizontal { background:#242527; height:6px; margin:0; }
+        #imageSourceThumbnails QScrollBar::handle:horizontal { background:#74777b; min-width:24px; }
+        #imageSourceThumbnails QScrollBar::add-line:horizontal,
+        #imageSourceThumbnails QScrollBar::sub-line:horizontal { width:0; }
+        #imageSourceRange { color:#d8dbdf; background:#222427; border:1px solid #515358; padding:1px 5px; }
+        #imageSourceRange::drop-down { width:15px; border:none; }
+        #imageSourceRange:disabled { color:#a8abaf; }
+        #imageSourceRange QAbstractItemView, QMenu#imageSourceMenu {
+            color:#e1e1e2; background:#313234; selection-background-color:#565759; selection-color:white;
+        }
+        QMenu#imageSourceMenu::item:disabled { color:#a0a3a7; }
+        #imageSourceStrip > QPushButton, #imageSourceStrip > QToolButton, QToolButton#firstSourceImage {
+            color:#c5c6c8; border:none; padding:0; background:transparent;
+        }
+        QToolButton#firstSourceImage { background:#3d3e40; }
+        #imageSourceOptions::menu-indicator { image:none; }
+        #imageSourceStrip > QPushButton:hover:enabled, #imageSourceStrip > QToolButton:hover:enabled,
+        QToolButton#firstSourceImage:hover:enabled { background:#505154; }
+        #imageSourceStrip > QPushButton:focus, #imageSourceStrip > QToolButton:focus,
+        #firstSourceImage:focus, #imageSourceRange:focus { border:1px solid #ed812f; }
+    )"));
     auto* layout = new QVBoxLayout(this);
     layout->setContentsMargins(6, 2, 4, 3);
     layout->setSpacing(1);
@@ -420,6 +432,8 @@ ImageSourceStrip::ImageSourceStrip(QWidget* parent) : QWidget(parent), watcher_(
     more_->setFixedSize(22, 23);
     more_->setPopupMode(QToolButton::InstantPopup);
     auto* menu = new QMenu(more_);
+    menu->setObjectName("imageSourceMenu");
+    menu->setPalette(workbench_palette());
     more_->setMenu(menu);
     const auto menu_button = [&](const QString& label, auto fn) {
         return menu->addAction(label, this, std::move(fn));

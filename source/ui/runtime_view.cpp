@@ -33,6 +33,7 @@
 #include <QMenu>
 #include <QMessageBox>
 #include <QPainter>
+#include <QPalette>
 #include <QPushButton>
 #include <QSaveFile>
 #include <QScreen>
@@ -64,14 +65,29 @@ QByteArray stored_layout(const std::map<SolutionId, QByteArray>& layouts, QSetti
     return settings ? settings->value(setting_key(id)).toByteArray() : QByteArray{};
 }
 
+void set_runtime_ink(QLabel& label, const QColor& color)
+{
+    auto colors = label.palette();
+    colors.setColor(QPalette::Active, label.foregroundRole(), color);
+    colors.setColor(QPalette::Inactive, label.foregroundRole(), color);
+    label.setPalette(colors);
+}
+
 class Cell final : public QLabel {
 public:
-    explicit Cell(QWidget* parent) : QLabel(parent)
+    Cell(Kind kind, QWidget* parent) : QLabel(parent)
     {
         setAlignment(Qt::AlignCenter);
         setTextFormat(Qt::PlainText);
         setWordWrap(true);
         setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
+        if (kind == Kind::Image) {
+            auto colors = palette();
+            colors.setColor(QPalette::Base, workspace_colors().canvas);
+            setPalette(colors);
+            setBackgroundRole(QPalette::Base);
+            setAutoFillBackground(true);
+        }
     }
     void display(Visual visual)
     {
@@ -84,7 +100,6 @@ protected:
     {
         if (image_.isNull()) { QLabel::paintEvent(event); return; }
         QPainter painter(this);
-        painter.fillRect(rect(), workspace_colors().canvas);
         QRect target(QPoint{}, image_.size().scaled(size(), Qt::KeepAspectRatio));
         target.moveCenter(rect().center());
         painter.drawImage(target, image_);
@@ -111,6 +126,8 @@ public:
     {
         const bool preview = mode == ViewMode::Preview;
         const bool trial = mode == ViewMode::Trial;
+        setPalette(workbench_palette());
+        setAutoFillBackground(true);
         setObjectName(preview ? QStringLiteral("runtimePreviewWindow")
             : trial ? QStringLiteral("runtimeTrialWindow") : QStringLiteral("runtimeWindow"));
         setWindowTitle(preview ? tr("布局预览 · 只读") : trial ? tr("试运行 · 真实执行") : tr("运行模式"));
@@ -130,6 +147,7 @@ public:
         const int missing = layout.missing_sources();
         auto* badge = new QLabel(preview ? tr("只读预览") : trial ? tr("试运行 · 真实执行") :
             missing ? tr("布局草稿 · 禁止启动") : controls && writable ? tr("运行模式") : tr("仅监看 · 返回编辑控制"), this);
+        badge->setObjectName(QStringLiteral("runtimeBadge"));
         badge->setFont(workspace_font(WorkspaceText::Heading));
         badge->setContentsMargins(10, 5, 10, 5);
         badge->setBackgroundRole(QPalette::Highlight);
@@ -186,9 +204,11 @@ public:
         status_->setWordWrap(true);
         status_->setText(preview ? tr("仅显示已有结果。运行控件已禁用。") :
             trial ? tr("点击运行控件会执行当前方案，可能触发设备、通信或归档。") : QString{});
+        if (trial) { set_runtime_ink(*status_, workspace_colors().warning); }
         if (missing && !preview) {
             auto* row = new QHBoxLayout;
             auto* reason = new QLabel(tr("有 %1 个控件待绑定。请补齐来源或移除未使用的控件，再启动运行。").arg(missing), this);
+            set_runtime_ink(*reason, workspace_colors().warning);
             reason->setWordWrap(true);
             row->addWidget(reason, 1);
             if (writable) {
@@ -263,7 +283,11 @@ public:
                 }
                 grid->addWidget(frame, rect.top(), rect.left(), rect.height(), rect.width());
                 if (!item.channel) {
-                    if (item.needs_source()) { box->addWidget(new QLabel(item.unresolved ? tr("来源失效") : tr("待绑定"), frame)); }
+                    if (item.needs_source()) {
+                        auto* reason = new QLabel(item.unresolved ? tr("来源失效") : tr("待绑定"), frame);
+                        set_runtime_ink(*reason, item.unresolved ? workspace_colors().error : workspace_colors().warning);
+                        box->addWidget(reason);
+                    }
                     continue;
                 }
                 title->setToolTip(item.channel->label);
@@ -276,12 +300,15 @@ public:
                         button->setAutoDefault(false);
                         button->setMinimumHeight(workspace_size::control_height + 6);
                         button->setFont(workspace_font(WorkspaceText::Heading));
+                        const auto& ink = workspace_colors();
                         button->setStyleSheet(QStringLiteral(R"(
-                            QPushButton { border: 1px solid palette(midlight); border-radius: 3px; background: palette(button); }
-                            QPushButton:hover, QPushButton:pressed { background: palette(highlight); color: palette(highlighted-text); }
-                            QPushButton:focus { border: 2px solid %1; }
-                        )").arg(workspace_colors().selection.name()));
-                        button->setIcon(workspace_icon(repeat ? WorkspaceIcon::Repeat : WorkspaceIcon::Run));
+                            QPushButton { border: 1px solid %1; border-radius: 3px; background: %2; color: %3; }
+                            QPushButton:disabled { color: %4; }
+                            QPushButton:enabled:hover, QPushButton:pressed { background: %5; color: %6; }
+                            QPushButton:focus { border: 2px solid %7; }
+                        )").arg(ink.border.name(), ink.button.name(), ink.text.name(), ink.disabled.name(),
+                                ink.highlight.name(), ink.highlightedText.name(), ink.selection.name()));
+                        button->setIcon(workspace_toolbar_icon(repeat ? WorkspaceIcon::Repeat : WorkspaceIcon::Run));
                         button->setObjectName(repeat ? QStringLiteral("runtimeContinuous") : QStringLiteral("runtimeSingle"));
                         button->setToolTip(item.channel->label);
                         buttons->addWidget(button);
@@ -311,7 +338,7 @@ public:
                                                                           : controller_.solution_continuous());
                             if (repeat && was_stopping != stopping) {
                                 was_stopping = stopping;
-                                button->setIcon(workspace_icon(stopping ? WorkspaceIcon::Stop : WorkspaceIcon::Repeat));
+                                button->setIcon(workspace_toolbar_icon(stopping ? WorkspaceIcon::Stop : WorkspaceIcon::Repeat));
                             }
                             if (missing && !stopping) { button->setToolTip(tr("请先绑定所有显示控件的来源")); }
                             button->setEnabled(writable && mode_ != ViewMode::Preview && enabled && (!missing || stopping));
@@ -323,7 +350,7 @@ public:
                         }
                     }
                 } else {
-                    auto* cell = new Cell(frame);
+                    auto* cell = new Cell(item.kind, frame);
                     cell->setAccessibleName(caption);
                     cell->setObjectName(QStringLiteral("runtimeDisplay"));
                     auto font = workspace_font(WorkspaceText::Heading);
@@ -360,10 +387,12 @@ public:
         connect(&controller_, &RunController::operation_failed, this, [this](const Diagnostic& failure) {
             const auto hint = run_diagnostic_hint(failure, &context_.editor.draft());
             const auto raw = run_diagnostic_text(failure);
+            set_runtime_ink(*status_, workspace_colors().error);
             status_->setText(hint.isEmpty() ? raw : hint);
             status_->setToolTip(raw);
         });
         connect(&controller_, &RunController::trigger_notice, this, [this](const QString& message) {
+            set_runtime_ink(*status_, workspace_colors().text);
             status_->setToolTip({});
             status_->setText(message);
         });
@@ -462,6 +491,9 @@ private:
         if (report) {
             task += tr(" · 最近方案报告 #%1 · 执行%2").arg(report->sequence).arg(execution_status_text(report->status));
         }
+        const QColor activity_ink = controller_.station_phase() == StationPhase::Faulted
+            ? workspace_colors().error : workspace_colors().text;
+        if (activity_->palette().windowText().color() != activity_ink) { set_runtime_ink(*activity_, activity_ink); }
         activity_->setText(task);
 
         // A stand-alone workflow run must never be paired with a previous product report.
@@ -541,8 +573,8 @@ private:
             }
             display.displayed.reset();
             display.cell->display({keys[i].identity ? tr("读取中") : keys[i].message});
-            if (display.source.kind == Kind::Product) { display.cell->parentWidget()->setPalette(QPalette{}); }
-            display.cell->setPalette(QPalette{});
+            if (display.source.kind == Kind::Product) { display.cell->parentWidget()->setPalette(palette()); }
+            if (display.source.kind == Kind::Judgement) { display.cell->setPalette(palette()); }
             display.cell->setToolTip(display.source.label);
             display.cell->setAccessibleDescription(keys[i].origin);
             display.detail->setText(keys[i].origin);
@@ -561,7 +593,10 @@ private:
         }, [this, keys = std::move(keys)](Result<std::vector<Visual>> result) {
             converting_ = false;
             const auto* failure = std::get_if<Diagnostic>(&result);
-            if (failure) { status_->setText(run_diagnostic_text(*failure)); }
+            if (failure) {
+                set_runtime_ink(*status_, workspace_colors().error);
+                status_->setText(run_diagnostic_text(*failure));
+            }
             for (std::size_t i = 0; i < cells_.size(); ++i) {
                 auto& display = cells_[i];
                 if (!keys[i].identity || keys[i].identity != requested_[i].identity || display.displayed == keys[i].identity) { continue; }
@@ -575,15 +610,14 @@ private:
                     && (value.text == QStringLiteral("OK") || value.text == QStringLiteral("NG"))) {
                     const auto& scheme = workspace_colors();
                     const auto tone = value.text == QStringLiteral("OK") ? scheme.positive : scheme.negative;
-                    QPalette colors;
                     if (display.source.kind == Kind::Product) {
+                        auto colors = palette();
                         colors.setColor(QPalette::Base, tone);
                         colors.setColor(QPalette::Text, scheme.surface);
                         colors.setColor(QPalette::WindowText, scheme.surface);
                         display.cell->parentWidget()->setPalette(colors);
                     } else {
-                        colors.setColor(QPalette::WindowText, tone);
-                        display.cell->setPalette(colors);
+                        set_runtime_ink(*display.cell, tone);
                     }
                 }
                 display.cell->display(std::move(value));
@@ -605,8 +639,8 @@ private:
     bool pending_{};
 };
 
-// A selected control can span most of the canvas. Keep its boundary visible
-// and resolve the brushes at paint time so open layouts follow scheme changes.
+// A selected control can span most of the canvas. Keep the selection boundary
+// visible while preserving the text color of an unresolved binding.
 class DesignerCellDelegate final : public QStyledItemDelegate {
 public:
     using QStyledItemDelegate::QStyledItemDelegate;
@@ -628,17 +662,14 @@ protected:
     {
         QStyledItemDelegate::initStyleOption(option, index);
         if (option->state & QStyle::State_Selected) {
-            // The view has already painted its default selection below the delegate.
-            const auto base = option->palette.color(QPalette::Base);
-            const auto ink = option->palette.color(QPalette::Accent);
-            const QColor tint((6 * base.red() + ink.red()) / 7, (6 * base.green() + ink.green()) / 7,
-                (6 * base.blue() + ink.blue()) / 7);
-            option->palette.setColor(QPalette::Highlight, tint);
+            option->palette.setColor(QPalette::Highlight, configuration_colors().highlight);
+            option->palette.setColor(QPalette::HighlightedText, configuration_colors().highlightedText);
         }
         if (!index.data(Qt::DisplayRole).isValid()) { return; }
         option->backgroundBrush = option->palette.alternateBase();
         if (index.data(Qt::UserRole).toBool()) {
-            option->palette.setColor(QPalette::Text, workspace_colors().negative);
+            option->palette.setColor(QPalette::Text, configuration_colors().negative);
+            option->palette.setColor(QPalette::HighlightedText, configuration_colors().negative);
         }
     }
 };
@@ -689,6 +720,8 @@ public:
           controller_(context.controller), save_(std::move(save))
     {
         setObjectName(QStringLiteral("runtimeDesignerWindow"));
+        setPalette(configuration_palette());
+        setAutoFillBackground(true);
         setWindowTitle(tr("运行界面设计"));
         setWindowModality(Qt::WindowModal);
         setAttribute(Qt::WA_DeleteOnClose);

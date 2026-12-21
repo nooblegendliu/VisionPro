@@ -1643,7 +1643,7 @@ void NodeUiTests::edits_and_reloads_workflow_admission()
     window.show();
     auto& inspector = properties(window);
     auto* edit = inspector.findChild<QPushButton*>(QStringLiteral("editWorkflowAdmission"));
-    QVERIFY(edit && edit->text().contains(QStringLiteral("1 running · 0 waiting · Busy")));
+    QVERIFY(edit && edit->text().contains(QStringLiteral("并发 1 · 等待 0 · 返回忙状态")));
     const auto changed = exercise_dialog(inspector, *edit, {[](QDialog& dialog) -> QPushButton* {
         auto* in_flight = dialog.findChild<QLineEdit*>(QStringLiteral("maxInFlight"));
         auto* capacity = dialog.findChild<QLineEdit*>(QStringLiteral("queueCapacity"));
@@ -1672,7 +1672,7 @@ void NodeUiTests::edits_and_reloads_workflow_admission()
     reopened.open_document(directory);
     QTRY_VERIFY(!reopened.file_busy() && reopened.draft().workflows.front().admission == configured);
     const auto* saved = properties(reopened).findChild<QPushButton*>(QStringLiteral("editWorkflowAdmission"));
-    QVERIFY(saved && saved->text().contains(QStringLiteral("2 running · 3 waiting · Reject")));
+    QVERIFY(saved && saved->text().contains(QStringLiteral("并发 2 · 等待 3 · 拒绝")));
 }
 
 void NodeUiTests::edits_loop_settings_and_collects_a_selected_field()

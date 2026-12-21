@@ -1,4 +1,6 @@
 #include "communication_field_editor.hpp"
+#include "communication_automation_editor.hpp"
+#include "communication_workspace.hpp"
 #include "binary_editor.hpp"
 #include <visionpro/core/text.hpp>
 #include <QSpinBox>
@@ -16,6 +18,8 @@
 #include <QLineEdit>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QScreen>
+#include <QScrollArea>
 #include <QSignalBlocker>
 #include <QTableWidget>
 #include <QUuid>
@@ -31,11 +35,23 @@ QString new_key() { return "field_"+QUuid::createUuid().toString(QUuid::WithoutB
 bool edit_field_options(QWidget* parent,EventColumn& column,bool plc)
 {
     QDialog dialog(parent);
-    dialog.setWindowTitle(QObject::tr("字段配置 · %1").arg(text(column.name)));
-    auto* form=new QFormLayout(&dialog);
+    dialog.setObjectName("eventFieldOptionsDialog");
+    auto* shell = new QVBoxLayout(&dialog);
+    shell->setContentsMargins(0, 0, 0, 0);
+    shell->setSpacing(0);
+    const auto title = QObject::tr("字段配置 · %1").arg(text(column.name));
+    add_communication_title(dialog, *shell, dialog.fontMetrics().elidedText(title, Qt::ElideRight, 360));
+    dialog.setWindowTitle(title);
+    auto* form = new QFormLayout;
+    form->setContentsMargins(16, 10, 16, 12);
+    form->setHorizontalSpacing(16);
+    form->setVerticalSpacing(8);
+    form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+    shell->addLayout(form);
     QSpinBox *begin=nullptr,*end=nullptr;
     QCheckBox *swap=nullptr,*reverse=nullptr;
     if (plc) {
+        form->addRow(event_ui::section(QObject::tr("字节范围")));
         begin=new QSpinBox; end=new QSpinBox;
         begin->setRange(0,65535); end->setRange(0,65535);
         const auto s=column.slice.value_or(PlcByteSlice{0,2});
@@ -49,6 +65,7 @@ bool edit_field_options(QWidget* parent,EventColumn& column,bool plc)
         swap->setChecked(ordered && s.swap_bytes); reverse->setChecked(ordered && s.reverse_words);
         form->addRow(swap); form->addRow(reverse);
     }
+    form->addRow(event_ui::section(QObject::tr("匹配条件")));
     auto* enable=new QCheckBox(QObject::tr("比较此字段"));
     enable->setChecked(column.condition.has_value() || column.comparison!=EventComparison::Equal); form->addRow(enable);
     auto* comparison=new QComboBox;
@@ -83,8 +100,11 @@ bool edit_field_options(QWidget* parent,EventColumn& column,bool plc)
     QObject::connect(comparison,&QComboBox::currentIndexChanged,&dialog,refresh);
     QObject::connect(enable,&QCheckBox::toggled,&dialog,refresh);refresh();
     auto* error=new QLabel;form->addRow(error);
-    auto* buttons=new QDialogButtonBox(QDialogButtonBox::Ok|QDialogButtonBox::Cancel);
-    form->addRow(buttons);
+    error->setWordWrap(true);
+    error->setProperty("commError", true);
+    shell->addStretch();
+    auto* buttons = event_ui::editor_buttons(*shell);
+    dialog.resize(440, plc ? 450 : 276);
     QObject::connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);
     QObject::connect(buttons,&QDialogButtonBox::accepted,&dialog,[&]{
         auto next=column;
@@ -115,33 +135,59 @@ bool edit_field_options(QWidget* parent,EventColumn& column,bool plc)
 std::optional<EventFieldSetup> edit_event_fields(QWidget* parent,const Solution& solution,const EventFieldSetup* saved,bool plc,const TcpEventReply* fixed_reply)
 {
     QDialog dialog(parent);
-    dialog.setWindowTitle(QObject::tr("接收正文解析与流程输入"));
     dialog.setObjectName("eventFieldEditor");
-    auto* layout=new QVBoxLayout(&dialog);
+    auto* shell = new QVBoxLayout(&dialog);
+    shell->setContentsMargins(0, 0, 0, 0);
+    shell->setSpacing(0);
+    add_communication_title(dialog, *shell, QObject::tr("接收正文解析与流程输入"));
+    auto* scroll = new QScrollArea;
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    auto* body = new QWidget;
+    auto* layout = new QVBoxLayout(body);
+    layout->setContentsMargins(16, 10, 16, 10);
+    layout->setSpacing(7);
+    layout->setSizeConstraint(QLayout::SetMinAndMaxSize);
+    scroll->setWidget(body);
+    scroll->viewport()->setAutoFillBackground(false);
+    body->setAutoFillBackground(false);
+    shell->addWidget(scroll, 1);
+    layout->addWidget(event_ui::section(QObject::tr("基本配置")));
+    auto* settings = new QHBoxLayout;
+    settings->setSpacing(24);
+    layout->addLayout(settings);
     auto* form=new QFormLayout;
-    layout->addLayout(form);
+    auto* limits = new QFormLayout;
+    for (auto* group : {form, limits}) {
+        group->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+        group->setHorizontalSpacing(12);
+        group->setVerticalSpacing(7);
+        settings->addLayout(group, 1);
+    }
     auto* delimiter=new QLineEdit(saved ? text(saved->parser.delimiter) : QStringLiteral(","),&dialog);
     delimiter->setObjectName("eventFieldDelimiter");
     delimiter->setToolTip(QObject::tr("匹配列之间的完整文本，不改变设备的收包结束符。文本不去空格，整数须为有符号 64 位十进制数。"));
-    form->addRow(QObject::tr("正文字段分隔符"),delimiter);
     auto* format=new QComboBox(&dialog);
     if(!plc) format->addItem(QObject::tr("分隔文本"),int(EventInputFormat::Text));
     format->addItem(QObject::tr("原始字节"),int(EventInputFormat::Bytes));
     format->addItem(QObject::tr("十六进制文本转字节"),int(EventInputFormat::HexText));
     if(saved) format->setCurrentIndex(std::max(0,format->findData(int(saved->parser.options.format))));
     form->addRow(QObject::tr("报文格式"),format);
+    form->addRow(QObject::tr("正文字段分隔符"),delimiter);
     const auto binary=[&]{return format->currentData().toInt()!=int(EventInputFormat::Text);};
     auto* length=new QSpinBox;length->setRange(-1,65536);length->setSpecialValueText(QObject::tr("不限"));
     length->setValue(saved && saved->parser.options.length?int(*saved->parser.options.length):-1);
-    form->addRow(QObject::tr("报文长度（文本按字符，含分隔符）"),length);
-    auto* any=new QCheckBox(QObject::tr("满足任一比较条件即匹配"));any->setChecked(saved && saved->parser.options.match_any);form->addRow(any);
+    limits->addRow(QObject::tr("报文长度（文本按字符，含分隔符）"),length);
+    auto* any=new QCheckBox(QObject::tr("满足任一比较条件即匹配"));any->setChecked(saved && saved->parser.options.match_any);limits->addRow(any);
     form->setRowVisible(delimiter,!binary());
     std::map<FieldId,EventColumn> options;
     if (saved) for (const auto& c:saved->parser.columns) options.emplace(c.id,c);
+    layout->addWidget(event_ui::section(QObject::tr("字段配置")));
     auto* columns=new QTableWidget(0,3,&dialog);
     columns->setObjectName("eventColumns");
     columns->setHorizontalHeaderLabels({QObject::tr("字段名称（按报文顺序）"),QObject::tr("数据类型"),QObject::tr("匹配条件／字节范围")});
-    columns->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+    event_ui::format_table(columns);
+    columns->setMinimumHeight(106);
     columns->setSelectionBehavior(QAbstractItemView::SelectRows);
     layout->addWidget(columns,1);
     auto* edits=new QHBoxLayout; layout->addLayout(edits);
@@ -163,19 +209,28 @@ std::optional<EventFieldSetup> edit_event_fields(QWidget* parent,const Solution&
     auto* reply_row=new QHBoxLayout;reply_row->addWidget(reply_edit);reply_row->addWidget(insert_field);layout->addLayout(reply_row);
     auto show_reply=[&]{reply_edit->setVisible(!plc && compose->isChecked());insert_field->setVisible(!plc && compose->isChecked());};
     QObject::connect(compose,&QCheckBox::toggled,&dialog,show_reply);show_reply();
-    auto* sample=new QPlainTextEdit(&dialog); sample->setMaximumHeight(52);
+    layout->addWidget(event_ui::section(QObject::tr("解析预览")));
+    auto* sample=new QPlainTextEdit(&dialog); sample->setFixedHeight(52);
+    sample->setStyleSheet("QPlainTextEdit { border:1px solid #c4c8ce; border-radius:3px; background:white; }"
+                          "QPlainTextEdit:focus { border-color:#ea750b; }");
     sample->setObjectName("eventFieldSample");sample->setPlaceholderText(QObject::tr("粘贴完整正文，例如 ABC,2。预览不连接设备。"));
     if (plc) sample->setPlaceholderText(QObject::tr("PLC 应答数据区（十六进制），例如 00 5C 41 44"));
     layout->addWidget(sample);
     auto* preview=new QLabel(&dialog); preview->setTextFormat(Qt::PlainText);preview->setWordWrap(true);
     preview->setObjectName("eventFieldPreview");preview->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    preview->setProperty("commMuted", true);
     layout->addWidget(preview);
+    layout->addWidget(event_ui::section(QObject::tr("流程输入")));
     auto* entries=new QTableWidget(0,3,&dialog);entries->setObjectName("eventFieldMappings");
     entries->setHorizontalHeaderLabels({QObject::tr("匹配时运行"),QObject::tr("流程公开输入"),QObject::tr("使用哪个报文字段")});
-    entries->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+    event_ui::format_table(entries);
+    entries->setMinimumHeight(106);
     entries->setEditTriggers(QAbstractItemView::NoEditTriggers);entries->verticalHeader()->hide();
     layout->addWidget(entries,1);
-    auto* error=new QLabel(&dialog);error->setTextFormat(Qt::PlainText);error->setWordWrap(true);layout->addWidget(error);
+    auto* error=new QLabel(&dialog);error->setTextFormat(Qt::PlainText);error->setWordWrap(true);
+    error->setProperty("commError", true);
+    error->setContentsMargins(16, 0, 16, 4);
+    shell->addWidget(error);
     struct InputRow { InputId input; std::optional<DataType> type; QComboBox* choice; };
     struct TargetRow { WorkflowId id; QCheckBox* use; std::vector<InputRow> inputs; bool removed{}; };
     std::vector<TargetRow> targets;
@@ -333,7 +388,7 @@ std::optional<EventFieldSetup> edit_event_fields(QWidget* parent,const Solution&
     QObject::connect(any,&QCheckBox::toggled,&dialog,update);
     QObject::connect(delimiter,&QLineEdit::textChanged,&dialog,update);
     QObject::connect(sample,&QPlainTextEdit::textChanged,&dialog,update);update();
-    auto* buttons=new QDialogButtonBox(QDialogButtonBox::Ok|QDialogButtonBox::Cancel,&dialog);layout->addWidget(buttons);
+    auto* buttons = event_ui::editor_buttons(*shell);
     std::optional<EventFieldSetup> result;
     QObject::connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);
     QObject::connect(buttons,&QDialogButtonBox::accepted,&dialog,[&]{
@@ -359,7 +414,7 @@ std::optional<EventFieldSetup> edit_event_fields(QWidget* parent,const Solution&
         }}
         result=std::move(s);dialog.accept();
     });
-    dialog.resize(690,550);
+    dialog.resize(QSize(806, 710).boundedTo(dialog.screen()->availableGeometry().size() - QSize(48, 64)));
     dialog.exec();
     return result;
 }

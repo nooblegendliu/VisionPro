@@ -1,8 +1,11 @@
 #include "send_composition.hpp"
+#include "communication_automation_editor.hpp"
+#include "communication_workspace.hpp"
 #include <visionpro/core/send_pattern.hpp>
 #include <QComboBox>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QFormLayout>
 #include <QHeaderView>
 #include <QHBoxLayout>
 #include <QLabel>
@@ -10,6 +13,7 @@
 #include <QPushButton>
 #include <QPlainTextEdit>
 #include <QRegularExpression>
+#include <QScreen>
 #include <QTableWidget>
 #include <QVBoxLayout>
 #include <map>
@@ -56,11 +60,25 @@ std::optional<QString> edit_send_composition(QWidget* parent,const QString& orig
     const std::optional<PlcAddressItem>& target,std::optional<std::string>* direct_separator)
 {
     QDialog dlg(parent);
-    dlg.setWindowTitle(QObject::tr("发送格式与样本预览"));
-    auto* layout=new QVBoxLayout(&dlg);
+    dlg.setObjectName("sendCompositionDialog");
+    auto* shell = new QVBoxLayout(&dlg);
+    shell->setContentsMargins(0, 0, 0, 0);
+    shell->setSpacing(0);
+    add_communication_title(dlg, *shell, QObject::tr("发送格式与样本预览"));
+    auto* layout = new QVBoxLayout;
+    layout->setContentsMargins(16, 10, 16, 12);
+    layout->setSpacing(8);
+    shell->addLayout(layout, 1);
+    layout->addWidget(event_ui::section(QObject::tr("基本配置")));
+    auto* settings = new QFormLayout;
+    settings->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+    settings->setHorizontalSpacing(16);
+    settings->setVerticalSpacing(8);
+    layout->addLayout(settings);
     auto* mode=new QComboBox(&dlg);
+    mode->setFixedWidth(236);
     mode->addItems({QObject::tr("直接输出 · 按入参顺序"),QObject::tr("组装输出 · 按表格顺序")});
-    layout->addWidget(mode);
+    settings->addRow(QObject::tr("输出方式"), mode);
     auto* separators=new QHBoxLayout;
     auto* separator_label=new QLabel(QObject::tr("相邻参数分隔符"),&dlg);
     auto* separator=new QComboBox(&dlg);
@@ -78,10 +96,17 @@ std::optional<QString> edit_send_composition(QWidget* parent,const QString& orig
         if(index<0) custom->setText(saved);
     }
     const auto delimiter=[&]{return (separator->currentIndex()==custom_index ? custom->text() : separator->currentData().toString()).toStdString();};
-    separators->addWidget(separator_label); separators->addWidget(separator);separators->addWidget(custom,1); layout->addLayout(separators);
+    separator->setFixedWidth(236);
+    separators->addWidget(separator);
+    separators->addWidget(custom, 1);
+    settings->addRow(separator_label, separators);
+    layout->addWidget(event_ui::section(QObject::tr("输入参数")));
     auto* table=new QTableWidget(0,3,&dlg);
     table->setHorizontalHeaderLabels({QObject::tr("类型"),QObject::tr("字段 ID 或固定内容"),QObject::tr("预览样本（bytes 填十六进制）")});
-    table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);layout->addWidget(table);
+    event_ui::format_table(table);
+    table->setObjectName("sendCompositionFields");
+    table->setSelectionBehavior(QAbstractItemView::SelectRows);
+    layout->addWidget(table, 1);
     const QString literal=QObject::tr("固定内容 / 分隔符");
     const auto row=[&](const QString& type,const QString& value){
         int i=table->rowCount();table->insertRow(i);
@@ -104,6 +129,10 @@ std::optional<QString> edit_send_composition(QWidget* parent,const QString& orig
             const auto& field=saved->fields.at(i);row(field_type(field),QString::fromStdString(std::string(field.id.text())));
         }
     }
+    if (table->rowCount()) {
+        table->setCurrentCell(0, 1);
+        table->scrollToTop();
+    }
     if(direct_separator && !plc && !original.isEmpty()) direct=direct_separator->has_value();
     mode->setCurrentIndex(direct?0:1);mode->setEnabled(editable&&!plc);
     auto* controls=new QHBoxLayout;layout->addLayout(controls);
@@ -114,7 +143,8 @@ std::optional<QString> edit_send_composition(QWidget* parent,const QString& orig
     const auto update=[&]{
         const bool direct=mode->currentIndex()==0 && !plc;
         constant->setEnabled(!direct&&!plc);
-        separator_label->setVisible(direct);separator->setVisible(direct);separator->setEnabled(editable);
+        settings->setRowVisible(separators, direct);
+        separator->setEnabled(editable);
         custom->setVisible(direct && separator->currentIndex()==custom_index);custom->setReadOnly(!editable);
     };
     QObject::connect(separator,&QComboBox::currentIndexChanged,&dlg,update);
@@ -130,8 +160,12 @@ std::optional<QString> edit_send_composition(QWidget* parent,const QString& orig
         table->setCurrentCell(b,1);
     };
     QObject::connect(up,&QPushButton::clicked,&dlg,[&]{move(-1);});QObject::connect(down,&QPushButton::clicked,&dlg,[&]{move(1);});
+    controls->addStretch();
     auto* preview=button(QObject::tr("预览"));auto* clear=button(QObject::tr("清空显示"));
-    auto* result=new QPlainTextEdit(&dlg);result->setReadOnly(true);result->setMaximumHeight(110);layout->addWidget(result);
+    layout->addWidget(event_ui::section(QObject::tr("样本预览")));
+    auto* result=new QPlainTextEdit(&dlg);result->setReadOnly(true);result->setFixedHeight(100);
+    result->setStyleSheet("QPlainTextEdit { background:white; color:#282c32; border:1px solid #c4c8ce; border-radius:3px; }");
+    layout->addWidget(result);
     QObject::connect(clear,&QPushButton::clicked,result,&QPlainTextEdit::clear);
     const auto format=[&]() -> Result<std::string>{
         QString text;std::set<QString> unique;
@@ -181,13 +215,16 @@ std::optional<QString> edit_send_composition(QWidget* parent,const QString& orig
         auto text=QString::fromUtf8(bytes);text.replace('\r',"\\r").replace('\n',"\\n").replace(QChar(0),"\\0");
         result->setPlainText(QObject::tr("%1（%2 字节）\n文本　%3\nHEX　%4").arg(plc?QObject::tr("寄存器数据"):QObject::tr("报文正文")).arg(bytes.size()).arg(text,QString::fromLatin1(bytes.toHex(' ').toUpper())));
     });
-    auto* bars=new QDialogButtonBox(editable?QDialogButtonBox::Ok|QDialogButtonBox::Cancel:QDialogButtonBox::Close,&dlg);layout->addWidget(bars);
+    auto* bars = event_ui::editor_buttons(*shell, editable);
     std::optional<QString> out;
     QObject::connect(bars,&QDialogButtonBox::accepted,&dlg,[&]{auto encoded=format();if(auto* e=std::get_if<Diagnostic>(&encoded)){result->setPlainText(QString::fromStdString(e->message));return;}
         out=QString::fromStdString(std::get<std::string>(encoded));
         if(direct_separator) *direct_separator=!plc && mode->currentIndex()==0 ? std::optional{delimiter()} : std::nullopt;
         dlg.accept();});
     QObject::connect(bars,&QDialogButtonBox::rejected,&dlg,&QDialog::reject);
-    dlg.resize(820,480);dlg.exec();return out;
+    // Three inputs with separators occupy five rows. Keep all five visible at normal DPI.
+    dlg.resize(QSize(820, 610).boundedTo(dlg.screen()->availableGeometry().size() - QSize(48, 48)));
+    dlg.exec();
+    return out;
 }
 }

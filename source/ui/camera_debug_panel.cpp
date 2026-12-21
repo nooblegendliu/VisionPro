@@ -1,6 +1,7 @@
 #include "camera_debug_panel.hpp"
 #include "background_result.hpp"
 #include "image_view.hpp"
+#include "workspace_appearance.hpp"
 #include <QDateTime>
 #include <QHBoxLayout>
 #include <QHideEvent>
@@ -19,6 +20,7 @@ using namespace std::chrono_literals;
 
 CameraDebugPanel::CameraDebugPanel(QWidget* parent) : QWidget(parent)
 {
+    setPalette(configuration_palette());
     auto* layout = new QVBoxLayout(this);
     layout->setContentsMargins(0,0,0,0);
     auto* controls = new QHBoxLayout;
@@ -39,6 +41,7 @@ CameraDebugPanel::CameraDebugPanel(QWidget* parent) : QWidget(parent)
     connect(pulse_,&QPushButton::clicked,this,[this]{control_device(2);});
     acquisition->addStretch();layout->addLayout(acquisition);
     acquisition_status_=new QLabel(tr("尚未连接"),this);acquisition_status_->setObjectName("cameraAcquisitionStatus");layout->addWidget(acquisition_status_);
+    acquisition_status_->setWordWrap(true);
     save_=new QPushButton(tr("将当前参数保存到相机用户集 1"),this);
     save_->setObjectName("cameraSaveUserSet"); layout->addWidget(save_,0,Qt::AlignLeft);
     connect(save_,&QPushButton::clicked,this,&CameraDebugPanel::save_user_set);
@@ -46,15 +49,24 @@ CameraDebugPanel::CameraDebugPanel(QWidget* parent) : QWidget(parent)
     status_ = new QLabel(this); status_->setWordWrap(true); status_->setObjectName("cameraPreviewStatus"); layout->addWidget(status_);
     image_ = new QLabel(this); image_->setObjectName("cameraPreviewImage"); image_->setAlignment(Qt::AlignCenter);
     viewport_=new QScrollArea(this); viewport_->setAlignment(Qt::AlignCenter);
+    viewport_->setObjectName("cameraPreviewViewport");
+    viewport_->setFrameShape(QFrame::NoFrame);
+    auto surround = workbench_palette();
+    surround.setColor(QPalette::Window, QColor(0x202225));
+    surround.setColor(QPalette::Base, QColor(0x202225));
+    viewport_->setPalette(surround);
+    viewport_->viewport()->setPalette(surround);
+    viewport_->viewport()->setAutoFillBackground(true);
     viewport_->setMinimumSize(100,100); viewport_->setWidget(image_); layout->addWidget(viewport_,1);
+    // setWidget enables background filling even when there is no frame yet.
+    image_->setPalette(surround);
+    image_->setAutoFillBackground(false);
     frame_info_ = new QLabel(viewport_->viewport());
     frame_info_->setObjectName("cameraFrameOrigin");
     frame_info_->setTextFormat(Qt::PlainText);
     frame_info_->setWordWrap(true);
     frame_info_->setMargin(4);
-    frame_info_->setAutoFillBackground(true);
-    frame_info_->setBackgroundRole(QPalette::ToolTipBase);
-    frame_info_->setForegroundRole(QPalette::ToolTipText);
+    frame_info_->setStyleSheet("QLabel#cameraFrameOrigin { background:#303439; color:#f1f2f4; border:none; }");
     frame_info_->setAttribute(Qt::WA_TransparentForMouseEvents);
     viewport_->viewport()->installEventFilter(this);
     QScroller::grabGesture(viewport_->viewport(),QScroller::LeftMouseButtonGesture);

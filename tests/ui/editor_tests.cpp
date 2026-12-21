@@ -10,6 +10,7 @@
 #include <QApplication>
 #include <QInputDialog>
 #include <QLineEdit>
+#include <QSlider>
 #include <QTest>
 #include <QToolButton>
 #include <QMimeData>
@@ -91,7 +92,8 @@ void NodeUiTests::canvas_zoom_controls_stay_visible_when_scrolling()
     QVERIFY(QTest::qWaitForWindowExposed(&window));
     auto* canvas = window.findChild<QtNodes::GraphicsView*>(QStringLiteral("workflowCanvas"));
     auto* zoom_in = window.findChild<QToolButton*>(QStringLiteral("canvasZoomIn"));
-    QVERIFY(canvas && zoom_in);
+    auto* slider = window.findChild<QSlider*>(QStringLiteral("canvasZoomSlider"));
+    QVERIFY(canvas && zoom_in && slider);
     auto* bar = zoom_in->parentWidget();
     const auto verify_corner = [&] {
         const QRect viewport(canvas->viewport()->mapTo(canvas, QPoint{}), canvas->viewport()->size());
@@ -111,6 +113,10 @@ void NodeUiTests::canvas_zoom_controls_stay_visible_when_scrolling()
         const qreal before = canvas->getScale();
         QTest::mouseClick(zoom_in, Qt::LeftButton);
         QVERIFY(canvas->getScale() > before);
+        QCOMPARE(slider->value(), qRound(100 * canvas->getScale()));
+        QVERIFY(slider->isVisible());
+        slider->setValue(95);
+        QCOMPARE(canvas->getScale(), 0.95);
         verify_corner();
     }
 }

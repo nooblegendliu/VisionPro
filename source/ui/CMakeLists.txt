@@ -1,5 +1,6 @@
 add_library(visionpro_ui STATIC
     camera_debug_panel.cpp camera_debug_panel.hpp communication_debug.cpp communication_debug.hpp
+    communication_workspace.cpp communication_workspace.hpp
     named_send_editor.cpp named_send_editor.hpp send_composition.cpp send_composition.hpp
     communication_package_dialog.cpp communication_package_dialog.hpp
     communication_field_editor.cpp communication_field_editor.hpp
@@ -25,6 +26,8 @@ add_library(visionpro_ui STATIC
     workspace_style.cpp workspace_style.hpp
     workspace_appearance.cpp workspace_appearance.hpp
     workspace_icons.cpp workspace_icons.hpp
+    prototype_icons.cpp prototype_icons.hpp
+    workspace_ribbon.cpp workspace_ribbon.hpp
     toolbox_catalog.cpp toolbox_catalog.hpp
     editor_inspector.cpp editor_inspector.hpp
     binding_result_tree.cpp binding_result_tree.hpp binding_picker.hpp
@@ -56,15 +59,41 @@ endif()
 target_include_directories(visionpro_ui PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>")
 target_link_libraries(visionpro_ui
     PUBLIC visionpro_workflow Qt6::Widgets QtNodes::QtNodes
-    PRIVATE visionpro_build_options visionpro_infrastructure visionpro_product_tools
+    PRIVATE visionpro_build_options visionpro_infrastructure visionpro_product_tools Qt6::Svg
+)
+qt_add_resources(visionpro_ui workspace_icons
+    PREFIX "/workspace"
+    FILES
+        icons/save.png icons/open.png icons/undo.png icons/redo.png icons/lock.png
+        icons/camera.png icons/variables.png icons/communication.png icons/trigger.png
+        icons/comm-on.svg icons/comm-off.svg icons/down.svg icons/up.svg
+        icons/script.png icons/clear.png icons/run.png icons/repeat.png
+        icons/configure.png icons/designer.png
+        communication_reference/devices.png communication_reference/create.png
+        communication_reference/parse.png communication_reference/compare.png
+        communication_reference/bytes.png communication_reference/registers.png
+        communication_reference/send.png communication_reference/heartbeat.png communication_reference/response.png
 )
 if(VISIONPRO_WITH_OPENCV)
     target_compile_definitions(visionpro_ui PRIVATE VISIONPRO_WITH_OPENCV)
     target_link_libraries(visionpro_ui PRIVATE visionpro_visual_preview)
 endif()
 
+if(WIN32)
+    target_link_libraries(visionpro_ui PRIVATE dwmapi)
+endif()
+
 qt_add_executable(visionpro_gui WIN32 main.cpp)
 target_link_libraries(visionpro_gui PRIVATE visionpro_ui visionpro_product_catalog visionpro_build_options)
+
+# Standard buttons and context menus must also be translated in a portable install.
+set(qt_zh_cn "${QT6_INSTALL_PREFIX}/${QT6_INSTALL_TRANSLATIONS}/qtbase_zh_CN.qm")
+if(EXISTS "${qt_zh_cn}")
+    qt_add_resources(visionpro_gui standard_dialog_translations
+        PREFIX "/i18n" BASE "${QT6_INSTALL_PREFIX}/${QT6_INSTALL_TRANSLATIONS}" FILES "${qt_zh_cn}")
+else()
+    message(WARNING "Qt Simplified Chinese translation unavailable: ${qt_zh_cn}")
+endif()
 
 include(GNUInstallDirs)
 install(TARGETS visionpro_gui RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}" COMPONENT VisionProGui)

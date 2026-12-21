@@ -32,6 +32,7 @@
 #include <QDebug>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QDir>
 #include <QDoubleSpinBox>
 #include <QElapsedTimer>
 #include <QFile>
@@ -39,6 +40,7 @@
 #include <QInputDialog>
 #include <QLineEdit>
 #include <QLabel>
+#include <QPixmap>
 #include <QProcess>
 #include <QPlainTextEdit>
 #include <QPushButton>
@@ -325,9 +327,9 @@ void check_debug_wire_bytes(Solution draft, const ToolRegistry& registry)
     auto* open=manager->findChild<QPushButton*>("openCommunicationDebug");
     require(QTest::qWaitFor([&]{return open->isEnabled();}),"Connected endpoint never became available for manual I/O.");
     open->click();
-    QDialog* dialog=nullptr;
-    require(QTest::qWaitFor([&]{dialog=manager->findChild<QDialog*>("communicationDebugDialog");return dialog && dialog->isVisible();}),
-        "The device manager did not open its debug tab.");
+    QWidget* dialog=nullptr;
+    require(QTest::qWaitFor([&]{dialog=manager->findChild<QWidget*>("communicationDebugDialog");return dialog && dialog->isVisible();}),
+        "The device manager did not show its communication console.");
     auto* payload = dialog->findChild<QPlainTextEdit*>("debugPayload");
     auto* encoding = dialog->findChild<QComboBox*>("debugEncoding");
     auto* ending = dialog->findChild<QComboBox*>("debugEnding");
@@ -335,18 +337,42 @@ void check_debug_wire_bytes(Solution draft, const ToolRegistry& registry)
     auto* clear = dialog->findChild<QPushButton*>("debugClear");
     auto* preview = dialog->findChild<QPlainTextEdit*>("debugWirePreview");
     auto* result = dialog->findChild<QLabel*>("debugCommandResult");
+    auto* tabs = dialog->findChild<QTabWidget*>("communicationDataTabs");
     require(payload && encoding && ending && execute && clear && preview && result, "Live send controls unavailable.");
+    require(tabs && execute->isVisible() && execute->isEnabled(), "Manual send did not open on the connected endpoint.");
     encoding->setCurrentIndex(1);
-    payload->setPlainText("00 ZZ"); execute->click(); clear->click();
+    payload->setPlainText("00 ZZ"); execute->click();
+    tabs->setCurrentIndex(0);
+    require(clear->isVisible(), "The receive monitor did not expose its clear action.");
+    clear->click();
     require(result->text().contains(QStringLiteral("十六进制")), "Invalid hex was accepted by the console.");
-
+    tabs->setCurrentIndex(1);
     ending->setCurrentIndex(3); encoding->setCurrentIndex(0);
     payload->setPlainText(QStringLiteral("工件=甲"));
+    auto* sent = dialog->findChild<QPlainTextEdit*>("debugSentRecords");
+    require(sent && sent->toPlainText().isEmpty(), "A preview or rejected input appeared as an actual send.");
     require(preview->toPlainText() == QStringLiteral("E5 B7 A5 E4 BB B6 3D E7 94 B2 0D 0A"),
         "Raw UTF-8 preview did not match the requested bytes.");
     execute->click();
     require(QTest::qWaitFor([&] { return result->text().contains(QStringLiteral("已发送 12")); }), "Raw console write failed.");
+    require(QTest::qWaitFor([&] { return sent->toPlainText().contains(QStringLiteral("工件=甲\\r\\n")); }),
+        "The device send history did not show the actual payload with its line ending.");
+    auto* hex = dialog->findChild<QCheckBox*>("debugSentHex");
+    require(hex && hex->isVisible(), "Missing send display format.");
+    hex->click();
+    require(sent->toPlainText().contains(preview->toPlainText()) && encoding->currentIndex() == 0,
+        "The display format changed the send encoding or did not match the bytes sent.");
+    hex->click();
+    const auto screenshots = qEnvironmentVariable("VISIONPRO_COMM_SCREENSHOTS");
+    if (!screenshots.isEmpty()) {
+        QDir folder(screenshots);
+        require(folder.mkpath(".") && manager->grab().save(folder.filePath("debug.png")), "Could not save the debug screenshot.");
+    }
     // In raw mode the supplied four prefix bytes are part of the typed message.
+    auto* clear_sent = dialog->findChild<QPushButton*>("debugClearSent");
+    require(clear_sent && clear_sent->isVisible(), "Missing send history clear command.");
+    clear_sent->click();
+    require(sent->toPlainText().isEmpty() && payload->toPlainText() == QStringLiteral("工件=甲"), "Clear changed the send draft.");
     ending->setCurrentIndex(0); encoding->setCurrentIndex(1);
     payload->setPlainText(QStringLiteral("00 00 00 08 e5 b7 a5 e4 bb b6 3D 00"));
     require(preview->toPlainText() == QStringLiteral("00 00 00 08 E5 B7 A5 E4 BB B6 3D 00"),
@@ -887,6 +913,9 @@ void DeviceRuntimeTests::displays_background_plc_polling_without_extra_reads()
         QVERIFY(peer.counts() == json::array({1,1}));
         auto* debug=dialog->findChild<QPushButton*>("openCommunicationDebug");
         QVERIFY(debug && debug->isEnabled());debug->click();
+        auto* tabs = dialog->findChild<QTabWidget*>("communicationDataTabs");
+        QVERIFY(tabs && tabs->currentIndex() == 1);
+        tabs->setCurrentIndex(0);
         QTRY_VERIFY(dialog->findChild<QTreeWidget*>("debugRecords"));
         auto* records=dialog->findChild<QTreeWidget*>("debugRecords");
         QVERIFY(QTest::qWaitFor([&] { return peer.counts() == json::array({1,2}); }, 6000));
@@ -1192,58 +1221,59 @@ void DeviceRuntimeTests::starts_and_stops_plc_event_replies_from_management()
         action(window,"communicationManagement").trigger();
         auto* panel = window.findChild<QDialog*>("communicationManagementDialog");
         QVERIFY(panel);
-        auto* open = panel->findChild<QPushButton*>("manageCommunicationEvents");
+        auto* open = panel->findChild<QToolButton*>("manageCommunicationEvents");
         auto* controller = window.findChild<RunController*>();
+        auto* listener = window.findChild<QToolButton*>("workspaceCommunicationStatus");
         QVERIFY(open && controller);
-        bool finished{};
-        QTimer::singleShot(0,panel,[&] {
-            auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
-            if (!dialog) { return; }
-            const auto close = qScopeGuard([&]{ dialog->reject(); });
-            auto* arm = dialog->findChild<QPushButton*>("startCommunicationEvents");
-            auto* stop = dialog->findChild<QPushButton*>("stopCommunicationEvents");
-            QVERIFY(arm && arm->isEnabled() && stop && !stop->isEnabled());
-            QTRY_VERIFY(controller->existing_device_manager());
-            const auto manager = controller->existing_device_manager();
-            auto sampled = [&]() -> PlcPollStatus {
-                const auto cached = manager->poll_status(*endpoint);
-                return cached.empty() ? PlcPollStatus{read} : cached.front();
-            };
-            const auto diagnostic = [&] {
-                const auto sample = sampled();
-                return controller->communication_event_status() + QStringLiteral(" · 轮询读取 %1 次 · 连接/请求 ").arg(sample.reads)
-                    + QString::fromStdString(peer.counts().dump());
-            };
-            const bool baseline = QTest::qWaitFor([&] { return sampled().value == std::uint16_t{0}; },6000);
-            QVERIFY2(baseline,qPrintable(diagnostic()));
-            const auto lease = take(manager->communication(*endpoint));
-            take(lease->write_register(16,7,std::chrono::milliseconds{1000}));
-            QTRY_COMPARE(sampled().value, std::optional<std::uint16_t>{7});
-            const auto before_arming = sampled().reads;
-            QTRY_VERIFY(sampled().reads >= before_arming + 2);
-            QCOMPARE(sampled().value, std::optional<std::uint16_t>{7});
-            QVERIFY(!controller->communication_events_running());
-            arm->click();
-            QTRY_VERIFY(controller->communication_events_running() && stop->isEnabled());
-            QCOMPARE(controller->existing_device_manager(), manager);
-            take(lease->write_register(16,0,std::chrono::milliseconds{1000}));
-            QTRY_COMPARE(sampled().value, std::optional<std::uint16_t>{0});
-            take(lease->write_register(16,7,std::chrono::milliseconds{1000}));
-            const bool acknowledged = QTest::qWaitFor([&] { return sampled().value == std::uint16_t{321}; },6000);
-            QVERIFY2(acknowledged,qPrintable(diagnostic()));
-            QVERIFY(peer.counts()[0] == 1);
-            stop->click();
-            QTRY_VERIFY(!controller->communication_events_running());
-            // Polling belongs to the device and continues. Restoring the matching
-            // value after stopping must not produce another reply.
-            take(lease->write_register(16,7,std::chrono::milliseconds{1000}));
-            const auto before = sampled().reads;
-            QTRY_VERIFY_WITH_TIMEOUT(sampled().reads >= before + 3,4000);
-            QVERIFY(sampled().value == std::uint16_t{7});
-            finished = true;
-        });
+        QVERIFY(listener && listener->isVisible());
+        QTRY_COMPARE(listener->text(), QStringLiteral("通信未监听"));
         open->click();
-        QVERIFY(finished);
+        auto* dialog = panel->findChild<QWidget*>("communicationEventsPage");
+        QVERIFY(dialog && dialog->isVisible());
+        auto* arm = dialog->findChild<QPushButton*>("startCommunicationEvents");
+        auto* stop = dialog->findChild<QPushButton*>("stopCommunicationEvents");
+        // The file can finish loading before the asynchronous device installation completes.
+        QTRY_VERIFY(controller->can_start_communication_events());
+        QVERIFY(arm && arm->isEnabled() && stop && !stop->isEnabled());
+        QTRY_VERIFY(controller->existing_device_manager());
+        const auto manager = controller->existing_device_manager();
+        auto sampled = [&]() -> PlcPollStatus {
+            const auto cached = manager->poll_status(*endpoint);
+            return cached.empty() ? PlcPollStatus{read} : cached.front();
+        };
+        const auto diagnostic = [&] {
+            const auto sample = sampled();
+            return controller->communication_event_status() + QStringLiteral(" · 轮询读取 %1 次 · 连接/请求 ").arg(sample.reads)
+                + QString::fromStdString(peer.counts().dump());
+        };
+        const bool baseline = QTest::qWaitFor([&] { return sampled().value == std::uint16_t{0}; },6000);
+        QVERIFY2(baseline,qPrintable(diagnostic()));
+        const auto lease = take(manager->communication(*endpoint));
+        take(lease->write_register(16,7,std::chrono::milliseconds{1000}));
+        QTRY_COMPARE(sampled().value, std::optional<std::uint16_t>{7});
+        const auto before_arming = sampled().reads;
+        QTRY_VERIFY(sampled().reads >= before_arming + 2);
+        QCOMPARE(sampled().value, std::optional<std::uint16_t>{7});
+        QVERIFY(!controller->communication_events_running());
+        arm->click();
+        QTRY_VERIFY(controller->communication_events_running() && stop->isEnabled());
+        QTRY_COMPARE(listener->text(), QStringLiteral("通信监听中"));
+        QCOMPARE(controller->existing_device_manager(), manager);
+        take(lease->write_register(16,0,std::chrono::milliseconds{1000}));
+        QTRY_COMPARE(sampled().value, std::optional<std::uint16_t>{0});
+        take(lease->write_register(16,7,std::chrono::milliseconds{1000}));
+        const bool acknowledged = QTest::qWaitFor([&] { return sampled().value == std::uint16_t{321}; },6000);
+        QVERIFY2(acknowledged,qPrintable(diagnostic()));
+        QVERIFY(peer.counts()[0] == 1);
+        stop->click();
+        QTRY_VERIFY(!controller->communication_events_running());
+        QTRY_COMPARE(listener->text(), QStringLiteral("通信未监听"));
+        // Polling belongs to the device and continues. Restoring the matching
+        // value after stopping must not produce another reply.
+        take(lease->write_register(16,7,std::chrono::milliseconds{1000}));
+        const auto before = sampled().reads;
+        QTRY_VERIFY_WITH_TIMEOUT(sampled().reads >= before + 3,4000);
+        QVERIFY(sampled().value == std::uint16_t{7});
     } catch (const std::exception& e) { QFAIL(e.what()); }
 #endif
 }

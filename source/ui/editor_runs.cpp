@@ -185,9 +185,8 @@ std::optional<EnteredRunInputs> choose_delivered_frame(QWidget* parent, std::spa
 }
 } // namespace
 
-void EditorWindow::create_run_actions()
+void EditorWindow::create_run_actions(QMenu& menu)
 {
-    auto& menu = *menuBar()->addMenu(QStringLiteral("运行(&R)"));
     solution_actions_ = add_solution_run_actions(menu, *run_controller_, [this] {
         return model_ && !busy_ && !close_confirmed_ && writable() ? &draft() : nullptr;
     }, [this] { return RunDocument{source_, directory_, roots_, workspace_image_selection_->edit_generation}; });
@@ -237,12 +236,12 @@ void EditorWindow::create_run_actions()
         const auto id = model_->workflow_id();
         if (!id || !run_controller_->can_send_frame(*id)) { return; }
         bool accepted{};
-        const auto entered = QInputDialog::getText(this, QStringLiteral("External frame"), QStringLiteral("Frame number"),
+        const auto entered = QInputDialog::getText(this, QStringLiteral("外部帧"), QStringLiteral("帧号"),
             QLineEdit::Normal, {}, &accepted);
         if (!accepted) { return; }
         bool valid{};
         const auto frame = entered.toLongLong(&valid);
-        if (!valid) { report_error(QStringLiteral("Enter a 64-bit integer frame number.")); return; }
+        if (!valid) { report_error(QStringLiteral("请输入 64 位整数帧号。")); return; }
         run_controller_->send_frame(*id, frame);
     });
     drain_trigger_ = action(menu, QStringLiteral("停止触发并等待在途运行"), "drainWorkflowTrigger", [this] {
@@ -265,7 +264,7 @@ void EditorWindow::show_shared_preview()
     }
     auto* dialog = new QDialog(this);
     dialog->setObjectName(QStringLiteral("sharedDataDialog"));
-    dialog->setWindowTitle(QStringLiteral("Shared Data"));
+    dialog->setWindowTitle(QStringLiteral("共享数据"));
     dialog->setWindowModality(Qt::WindowModal);
     dialog->setAttribute(Qt::WA_DeleteOnClose);
     auto* layout = new QVBoxLayout(dialog);
@@ -285,11 +284,11 @@ void EditorWindow::show_shared_preview()
         const auto& configuration = live ? live->snapshot.solution() : draft();
         auto report = std::make_shared<QString>();
         refresh->setEnabled(false);
-        details->setPlainText(QStringLiteral("Reading shared data…"));
+        details->setPlainText(QStringLiteral("正在读取共享数据…"));
         auto* worker = QThread::create([report, live, variables = configuration.variables, queues = configuration.queues] {
             try { *report = shared_report(live, variables, queues); }
             catch (const std::exception& error) { *report = QString::fromUtf8(error.what()); }
-            catch (...) { *report = QStringLiteral("Could not read shared data."); }
+            catch (...) { *report = QStringLiteral("无法读取共享数据。"); }
         });
         connect(worker, &QThread::finished, dialog, [report, details, refresh] {
             details->setPlainText(*report);
@@ -846,18 +845,18 @@ void EditorWindow::show_selected_run_image()
 void EditorWindow::choose_run_limits()
 {
     QDialog dialog(this);
-    dialog.setWindowTitle(QStringLiteral("History and Notifications"));
+    dialog.setWindowTitle(QStringLiteral("历史记录和通知"));
     auto* layout = new QFormLayout(&dialog);
     auto* history = new QSpinBox(&dialog);
     history->setObjectName(QStringLiteral("runHistoryLimit"));
     history->setRange(0, 256);
     history->setValue(static_cast<int>(run_controller_->history_limit()));
-    layout->addRow(QStringLiteral("Completed runs"), history);
+    layout->addRow(QStringLiteral("保留的运行记录数"), history);
     auto* capacity = new QSpinBox(&dialog);
     capacity->setObjectName(QStringLiteral("runNotificationCapacity"));
     capacity->setRange(1, 512);
     capacity->setValue(static_cast<int>(run_controller_->observation_capacity()));
-    layout->addRow(QStringLiteral("Buffered notifications"), capacity);
+    layout->addRow(QStringLiteral("通知缓冲容量"), capacity);
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
     layout->addRow(buttons);
     connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);

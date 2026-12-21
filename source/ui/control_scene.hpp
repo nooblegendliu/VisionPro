@@ -23,6 +23,8 @@ public:
     bool edit_module_display(core::WorkflowId flow, core::NodeId node, const std::function<void(workflow::ModuleDisplayConfig&)>& change);
     bool edit_upstream_display(core::WorkflowId flow, core::NodeId node, const std::function<void(workflow::UpstreamDisplay&)>& change);
     void set_editing_enabled(bool enabled);
+    void set_layout_locked(bool locked);
+    bool layout_locked() const noexcept { return layout_locked_; }
     bool show_available_ports(const QtNodes::NodeGraphicsObject& node) const;
     bool add_workflow(std::string name);
     bool remove_workflow(core::WorkflowId workflow);
@@ -51,6 +53,7 @@ public:
             bool operator==(const BranchPort&) const = default;
         };
         std::map<core::ControlOutputId, BranchPort> branch_ports;
+        bool visible{true};
         bool operator==(const NodeBadge&) const = default;
     };
     NodeBadge node_badge(QtNodes::NodeId id) const;
@@ -86,6 +89,7 @@ private:
     std::optional<Clipboard> clipboard_;
     QtNodes::NodeId wiring_target_{QtNodes::InvalidNodeId};
     bool editing_enabled_{true};
+    bool layout_locked_{};
     std::map<core::NodeId, NodeBadge> statuses_;
     std::optional<workflow::RunIdentity> finished_run_;
     std::optional<core::ExecutionScopeId> display_scope_;

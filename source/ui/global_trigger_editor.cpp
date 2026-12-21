@@ -1,4 +1,6 @@
 #include "global_trigger_editor.hpp"
+#include "communication_workspace.hpp"
+#include "prototype_icons.hpp"
 #include "control_scene.hpp"
 #include "run_controller.hpp"
 #include <visionpro/core/communication_adapter.hpp>
@@ -15,6 +17,9 @@
 #include <QLineEdit>
 #include <QListWidget>
 #include <QPushButton>
+#include <QSignalBlocker>
+#include <QScreen>
+#include <QTabBar>
 #include <QTableWidget>
 #include <QVBoxLayout>
 #include <algorithm>
@@ -28,6 +33,12 @@ using namespace workflow;
 QString q(const std::string &value)
 {
     return QString::fromStdString(value);
+}
+bool is_trigger_device(const ResourceDefinition &resource)
+{
+    const auto *device = std::get_if<DeviceResource>(&resource.location);
+    return device && (is_byte_communication_adapter(device->adapter.text()) ||
+                      is_plc_communication_adapter(device->adapter.text()));
 }
 QString label(const Solution &s, const CommunicationEventTarget &t)
 {
@@ -45,8 +56,15 @@ std::optional<CommunicationEventTarget> choose_target(QWidget *parent, const Con
                                                       const CommunicationEventTarget *prior)
 {
     QDialog dialog(parent);
-    dialog.setWindowTitle(QObject::tr("配置触发目标和本次输入"));
-    auto *layout = new QFormLayout(&dialog);
+    auto* frame = new QVBoxLayout(&dialog);
+    frame->setSpacing(0);
+    frame->setContentsMargins(0, 0, 0, 0);
+    add_communication_title(dialog, *frame, QObject::tr("配置触发目标和本次输入"));
+    auto* layout = new QFormLayout;
+    layout->setContentsMargins(21, 17, 21, 17);
+    layout->setHorizontalSpacing(16);
+    layout->setVerticalSpacing(9);
+    frame->addLayout(layout, 1);
     auto *flow_box = new QComboBox(&dialog);
     auto *target_box = new QComboBox(&dialog);
     auto *action = new QComboBox(&dialog);
@@ -56,6 +74,8 @@ std::optional<CommunicationEventTarget> choose_target(QWidget *parent, const Con
     layout->addRow(QObject::tr("目标"), target_box);
     layout->addRow(QObject::tr("动作"), action);
     auto *table = new QTableWidget(0, 2, &dialog);
+    table->setObjectName("triggerInputTable");
+    table->verticalHeader()->setDefaultSectionSize(36);
     table->setHorizontalHeaderLabels({QObject::tr("本次输入"), QObject::tr("取值来源")});
     table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
     layout->addRow(table);
@@ -162,9 +182,13 @@ std::optional<CommunicationEventTarget> choose_target(QWidget *parent, const Con
     QObject::connect(action, &QComboBox::currentIndexChanged, &dialog, fill_inputs);
     fill_nodes();
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
-    layout->addRow(buttons);
+    buttons->button(QDialogButtonBox::Ok)->setText(QObject::tr("确定"));
+    buttons->button(QDialogButtonBox::Cancel)->setText(QObject::tr("取消"));
     auto *warning = new QLabel(&dialog);
+    warning->setProperty("commError", true);
     layout->addRow(warning);
+    add_communication_footer(*frame, buttons);
+    dialog.resize(610, 440);
     QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, [&] {
         int raw_inputs{};
         for (int i = 0; i < table->rowCount(); ++i)
@@ -206,8 +230,15 @@ std::optional<CommunicationEventRule> edit_binding(QWidget *parent, const Contro
                                                    const CommunicationEventRule *prior)
 {
     QDialog d(parent);
-    d.setWindowTitle(QObject::tr("全局触发配置"));
-    auto *form = new QFormLayout(&d);
+    auto* shell = new QVBoxLayout(&d);
+    shell->setSpacing(0);
+    shell->setContentsMargins(0, 0, 0, 0);
+    add_communication_title(d, *shell, QObject::tr("全局触发配置"));
+    auto* form = new QFormLayout;
+    form->setContentsMargins(21, 17, 21, 17);
+    form->setHorizontalSpacing(16);
+    form->setVerticalSpacing(9);
+    shell->addLayout(form, 1);
     const auto *frame = prior ? std::get_if<TcpFrameEvent>(&prior->source) : nullptr;
     const bool raw = !prior || (frame && frame->uploaded);
     auto *name = new QLineEdit(prior ? q(prior->name) : QObject::tr("字符串触发"), &d);
@@ -221,15 +252,14 @@ std::optional<CommunicationEventRule> edit_binding(QWidget *parent, const Contro
     {
         for (const auto &r : model.draft().resources)
         {
-            const auto *device = std::get_if<DeviceResource>(&r.location);
-            if (!device || (!is_byte_communication_adapter(device->adapter.text()) &&
-                            !is_plc_communication_adapter(device->adapter.text())))
+            if (!is_trigger_device(r))
                 continue;
+            const auto &device = std::get<DeviceResource>(r.location);
             devices.push_back(r.id);
             const auto parsed=infrastructure::communication_endpoint(r);
             const auto* endpoint=std::get_if<infrastructure::CommunicationEndpoint>(&parsed);
             QString status;
-            if(endpoint && is_plc_communication_adapter(device->adapter.text())) {
+            if(endpoint && is_plc_communication_adapter(device.adapter.text())) {
                 const auto count=endpoint->addresses?std::ranges::count(*endpoint->addresses,true,&infrastructure::PlcAddressItem::upload):0;
                 status=QObject::tr(" · %1 个地址上传").arg(count);
             } else if(endpoint) {
@@ -267,6 +297,7 @@ std::optional<CommunicationEventRule> edit_binding(QWidget *parent, const Contro
     all->setChecked(prior && prior->all_workflows);
     form->addRow(all);
     auto *list = new QListWidget(&d);
+    list->setObjectName("triggerTargets");
     form->addRow(QObject::tr("指定目标"), list);
     auto targets = prior ? prior->targets : std::vector<CommunicationEventTarget>{};
     auto redraw = [&] {
@@ -276,6 +307,7 @@ std::optional<CommunicationEventRule> edit_binding(QWidget *parent, const Contro
     };
     redraw();
     auto *ops = new QHBoxLayout;
+    ops->setSpacing(8);
     auto *add = new QPushButton(QObject::tr("添加目标"), &d);
     auto *edit = new QPushButton(QObject::tr("编辑输入和动作"), &d);
     auto *remove = new QPushButton(QObject::tr("删除目标"), &d);
@@ -311,6 +343,7 @@ std::optional<CommunicationEventRule> edit_binding(QWidget *parent, const Contro
     auto *path = new QLineEdit(prior && prior->switch_solution ? q(*prior->switch_solution) : QString{}, &d);
     auto *browse = new QPushButton(QObject::tr("选择方案"), &d);
     auto *file = new QHBoxLayout;
+    file->setSpacing(8);
     file->addWidget(path);
     file->addWidget(browse);
     form->addRow(QObject::tr("切换至方案"), file);
@@ -321,10 +354,14 @@ std::optional<CommunicationEventRule> edit_binding(QWidget *parent, const Contro
             path->setText(chosen);
     });
     auto *warning = new QLabel(&d);
+    warning->setProperty("commError", true);
     warning->setWordWrap(true);
     form->addRow(warning);
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &d);
-    form->addRow(buttons);
+    buttons->button(QDialogButtonBox::Ok)->setText(QObject::tr("确定"));
+    buttons->button(QDialogButtonBox::Cancel)->setText(QObject::tr("取消"));
+    add_communication_footer(*shell, buttons);
+    d.resize(580, raw ? 565 : 435);
     std::optional<CommunicationEventRule> result;
     QObject::connect(buttons, &QDialogButtonBox::accepted, &d, [&] {
         if (raw && (name->text().trimmed().isEmpty() || dev->currentIndex() < 0))
@@ -382,30 +419,123 @@ std::optional<CommunicationEventRule> edit_binding(QWidget *parent, const Contro
     return result;
 }
 } // namespace
-void edit_global_triggers(QWidget *parent, ControlGraphModel &model, ControlScene &scene, RunController &,
+void edit_global_triggers(QWidget *parent, ControlGraphModel &model, ControlScene &scene, RunController &controller,
                           bool editable, std::optional<core::CommunicationEventId> selected)
 {
     QDialog dialog(parent);
-    dialog.setWindowTitle(QObject::tr("全局触发"));
     dialog.setObjectName("globalTriggerDialog");
     auto *layout = new QVBoxLayout(&dialog);
-    auto *table = new QTableWidget(0, 2, &dialog);
-    table->setHorizontalHeaderLabels({QObject::tr("来源"), QObject::tr("执行目标")});
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(0);
+    add_communication_title(dialog, *layout, QObject::tr("全局触发"));
+    auto* tabs = new QTabBar(&dialog);
+    tabs->setObjectName("globalTriggerTabs");
+    tabs->setExpanding(false);
+    tabs->setDrawBase(false);
+    tabs->addTab(QObject::tr("事件触发"));
+    tabs->addTab(QObject::tr("字符串触发"));
+    layout->addWidget(tabs);
+    const auto is_string = [](const CommunicationEventRule& r) {
+        const auto* tcp = std::get_if<TcpFrameEvent>(&r.source);
+        return tcp && tcp->uploaded;
+    };
+    const auto& initial = model.draft().communication_events;
+    const auto first = std::ranges::find_if(initial, [&](const auto& r) { return r.id == selected; });
+    if (first != initial.end() ? is_string(*first) : !initial.empty() && std::ranges::all_of(initial, is_string))
+        tabs->setCurrentIndex(1);
+    auto *hint = new QLabel(&dialog);
+    hint->setWordWrap(true);
+    hint->setProperty("commMuted", true);
+    auto *table = new QTableWidget(0, 7, &dialog);
+    table->setObjectName("globalTriggerList");
+    table->setAccessibleName(QObject::tr("全局触发来源与目标"));
+    table->setStyleSheet(QStringLiteral(R"(
+        QTableWidget#globalTriggerList { border:0; background:#f1f2f4; padding:9px 16px; outline:0; }
+        #globalTriggerList QHeaderView::section { background:#f1f2f4; border:0; font-weight:600; padding:7px; }
+        #globalTriggerList::item { padding:4px 7px; }
+    )"));
+    table->setShowGrid(false);
+    table->horizontalHeader()->setDefaultAlignment(Qt::AlignLeft | Qt::AlignVCenter);
     table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+    table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+    table->horizontalHeader()->setSectionResizeMode(6, QHeaderView::ResizeToContents);
+    table->verticalHeader()->setDefaultSectionSize(36);
+    table->verticalHeader()->hide();
     table->setSelectionBehavior(QAbstractItemView::SelectRows);
+    table->setSelectionMode(QAbstractItemView::SingleSelection);
     table->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    layout->addWidget(table);
+    layout->addWidget(table, 1);
+    auto *bar = new QDialogButtonBox(QDialogButtonBox::Close, &dialog);
+    bar->button(QDialogButtonBox::Close)->setText(QObject::tr("关闭"));
+    auto *add = bar->addButton(QObject::tr("新建字符串触发"), QDialogButtonBox::ActionRole);
+    add->setIcon(prototype_icon("Plus", QColor("#58616c")));
+    auto *edit = bar->addButton(QObject::tr("配置所选触发"), QDialogButtonBox::ActionRole);
+    auto *remove = bar->addButton(QObject::tr("移除字符串触发"), QDialogButtonBox::ActionRole);
+    add->setObjectName("addStringTrigger");
+    edit->setObjectName("editGlobalTrigger");
+    remove->setObjectName("removeStringTrigger");
+    const bool has_device = std::ranges::any_of(model.draft().resources, is_trigger_device);
+    add->setEnabled(editable && has_device);
+    const auto update_actions = [&] {
+        const int row = table->currentRow();
+        const auto &rules = model.draft().communication_events;
+        const bool valid = row >= 0 && static_cast<std::size_t>(row) < rules.size() && !table->isRowHidden(row);
+        const auto *source = valid ? std::get_if<TcpFrameEvent>(&rules[row].source) : nullptr;
+        edit->setEnabled(editable && valid);
+        remove->setEnabled(editable && source && source->uploaded);
+    };
+    QObject::connect(table, &QTableWidget::currentCellChanged, &dialog, update_actions);
+    const auto update_hint = [&] {
+        if (!editable)
+            hint->setText(QObject::tr("当前方案只读。可查看通信设备与执行目标的关联。"));
+        else if (!has_device)
+            hint->setText(QObject::tr("请先在「通信管理」中添加设备，再配置接收事件或字符串触发。"));
+        else if (controller.communication_events_running())
+            hint->setText(QObject::tr("通信监听中。当前修改将在下次启动监听时生效。"));
+        else if (tabs->currentIndex() == 1)
+            hint->setText(QObject::tr("字符串触发依赖设备的“数据上传”。完全匹配要求收到的整条字符串与触发字符相同。"));
+        else
+            hint->setText(QObject::tr("双击接收事件配置执行目标和输入参数。在「通信管理 → 接收事件」中添加事件或启动监听。"));
+    };
+    update_hint();
+    QObject::connect(&controller, &RunController::changed, &dialog, update_hint);
     auto refresh = [&] {
+        const QSignalBlocker guard(table);
         table->setRowCount(0);
+        const bool strings = tabs->currentIndex() == 1;
+        add->setVisible(strings);
+        remove->setVisible(strings);
+        table->setHorizontalHeaderLabels({QObject::tr("序号"), strings ? QObject::tr("触发字符") : QObject::tr("触发事件"),
+            QObject::tr("匹配模式"), QObject::tr("触发命令类型"), QObject::tr("触发配置"), QObject::tr("设备"), QObject::tr("启用")});
+        table->setColumnHidden(2, !strings);
+        int visible = 0;
+        int preferred = -1;
         for (const auto &r : model.draft().communication_events)
         {
             int row = table->rowCount();
             table->insertRow(row);
+            // Keep table indices aligned with the draft, including the other tab's rules.
+            table->setRowHidden(row, is_string(r) != strings);
+            if (table->isRowHidden(row)) continue;
+            if (preferred < 0 || selected == r.id) preferred = row;
             const auto *text = std::get_if<TcpFrameEvent>(&r.source);
-            table->setItem(
-                row, 0,
-                new QTableWidgetItem((text && text->uploaded ? QObject::tr("字符串 · ") : QObject::tr("事件 · ")) +
-                                     q(r.name)));
+            const auto &devices = model.draft().resources;
+            const auto device = std::ranges::find(devices, r.device, &ResourceDefinition::id);
+            const auto cell = [&](int column, const QString &value) {
+                auto *item = new QTableWidgetItem(value);
+                item->setToolTip(value);
+                table->setItem(row, column, item);
+            };
+            cell(0, QString::number(++visible));
+            cell(5, device != devices.end() ? q(device->name) : QObject::tr("设备已移除"));
+            cell(6, r.enabled ? QObject::tr("是") : QObject::tr("否"));
+            if (strings) {
+                cell(1, text->equals ? QString::fromUtf8(reinterpret_cast<const char*>(text->equals->data()),
+                    text->equals->size()) : QStringLiteral("—"));
+                table->item(row, 1)->setToolTip(q(r.name) + "\n" + table->item(row, 1)->text());
+                cell(2, *text->uploaded == TcpFrameEvent::StringMatch::Exact ? QObject::tr("完全匹配") :
+                    *text->uploaded == TcpFrameEvent::StringMatch::Contains ? QObject::tr("部分匹配") : QObject::tr("不匹配"));
+            } else cell(1, q(r.name));
             QStringList names;
             if (r.all_workflows)
                 names << QObject::tr("所有启用流程");
@@ -413,19 +543,24 @@ void edit_global_triggers(QWidget *parent, ControlGraphModel &model, ControlScen
                 names << label(model.draft(), t);
             if (r.switch_solution)
                 names << q(*r.switch_solution);
-            if(names.empty()) names << (r.reply ? QObject::tr("仅回复") : QObject::tr("仅观察"));
-            table->setItem(row, 1, new QTableWidgetItem(names.join(QStringLiteral("、"))));
-            if (selected == r.id)
-                table->setCurrentCell(row, 0);
+            QStringList commands;
+            if (r.all_workflows) commands << QObject::tr("执行流程");
+            for (const auto& target : r.targets) {
+                const auto command = target.reset_state ? QObject::tr("重置模块状态")
+                    : target.node ? QObject::tr("执行模块") : QObject::tr("执行流程");
+                if (!commands.contains(command)) commands << command;
+            }
+            if (r.switch_solution) commands << QObject::tr("切换方案");
+            if (commands.isEmpty()) commands << (r.reply ? QObject::tr("仅回复") : QObject::tr("仅观察"));
+            cell(3, commands.join(QStringLiteral("、")));
+            cell(4, names.isEmpty() ? QStringLiteral("—") : names.join(QStringLiteral("、")));
         }
+        if (preferred >= 0) table->setCurrentCell(preferred, 0);
+        update_actions();
+        update_hint();
     };
+    QObject::connect(tabs, &QTabBar::currentChanged, &dialog, refresh);
     refresh();
-    auto *bar = new QDialogButtonBox(QDialogButtonBox::Close, &dialog);
-    auto *add = bar->addButton(QObject::tr("新建字符串触发"), QDialogButtonBox::ActionRole);
-    auto *edit = bar->addButton(QObject::tr("配置所选触发"), QDialogButtonBox::ActionRole);
-    auto *remove = bar->addButton(QObject::tr("移除字符串触发"), QDialogButtonBox::ActionRole);
-    for (auto *b : {add, edit, remove})
-        b->setEnabled(editable);
     auto change = [&](bool create) {
         const int row = table->currentRow();
         if (!create && row < 0)
@@ -433,18 +568,20 @@ void edit_global_triggers(QWidget *parent, ControlGraphModel &model, ControlScen
         const auto out = edit_binding(&dialog, model, create ? nullptr : &model.draft().communication_events[row]);
         if (!out)
             return;
-        scene.edit_draft(QObject::tr("编辑全局触发"), [&](Solution &s) -> Result<std::monostate> {
+        if (scene.edit_draft(QObject::tr("编辑全局触发"), [&](Solution &s) -> Result<std::monostate> {
             const auto it = std::ranges::find(s.communication_events, out->id, &CommunicationEventRule::id);
             if (it == s.communication_events.end())
                 s.communication_events.push_back(*out);
             else
                 *it = *out;
             return std::monostate{};
-        });
+        }))
+            selected = out->id;
         refresh();
     };
     QObject::connect(add, &QPushButton::clicked, &dialog, [&] { change(true); });
     QObject::connect(edit, &QPushButton::clicked, &dialog, [&] { change(false); });
+    QObject::connect(table, &QTableWidget::cellDoubleClicked, edit, &QPushButton::click);
     QObject::connect(remove, &QPushButton::clicked, &dialog, [&] {
         const int row = table->currentRow();
         if (row < 0)
@@ -460,8 +597,10 @@ void edit_global_triggers(QWidget *parent, ControlGraphModel &model, ControlScen
         refresh();
     });
     QObject::connect(bar, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
-    layout->addWidget(bar);
-    dialog.resize(700, 430);
+    hint->setContentsMargins(14, 4, 14, 4);
+    layout->addWidget(hint);
+    add_communication_footer(*layout, bar);
+    dialog.resize(QSize(1120, 500).boundedTo(dialog.screen()->availableGeometry().size() - QSize(48, 48)));
     dialog.exec();
 }
 } // namespace visionpro::ui

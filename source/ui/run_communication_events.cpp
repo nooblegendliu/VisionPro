@@ -22,9 +22,14 @@ bool RunController::set_machine_switches(std::vector<MachineSwitchRule> rules)
 QString RunController::communication_event_status() const
 { return communication_status_.isEmpty() ? tr("未监听") : communication_status_; }
 
+std::optional<EventObservation> RunController::event_observation(CommunicationEventId id) const
+{
+    return communication_events_ ? communication_events_->observation(id) : std::nullopt;
+}
+
 QString RunController::communication_observation(const CommunicationEventRule& rule) const
 {
-    auto record=communication_events_ ? communication_events_->observation(rule.id) : std::nullopt;
+    auto record = event_observation(rule.id);
     if(!record) return tr("等待新报文");
     const auto& e=record->event;
     QStringList lines{tr("连接 %1 · 对端 %2 · 报文 %3 · %4").arg(e.generation).arg(e.peer_identity).arg(e.sequence)

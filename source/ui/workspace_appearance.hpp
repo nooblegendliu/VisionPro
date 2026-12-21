@@ -1,44 +1,24 @@
 #pragma once
 
 #include <QColor>
-#include <QObject>
+#include <QPalette>
 
 namespace visionpro::ui {
 
-enum class AppearanceMode { System, Light, Dark };
-
 struct WorkspaceColors {
     QColor window, surface, text, secondary, button, border, highlight, highlightedText, accent;
-    QColor canvas, grid, node, nodeText, nodeBorder, nodePortFilled, selection, connection, connectionSelected;
-    QColor positive, negative, disabled, warning, error;
+    QColor selection, positive, negative, disabled, warning, error;
+
+    // Fixed canvas and node colors, including in configuration previews.
+    QColor canvas = 0x3c3e42, grid = 0x373a3e, node = 0xeeeeee, nodeText = 0x202328;
+    QColor nodeBorder = 0x818387, nodePortFilled = 0xefa12d, connection = 0xef9a26, connectionSelected = 0xffe4c5;
 };
 
-// Shared by all windows. Only the user's choice is persisted.
-class WorkspaceAppearance final : public QObject {
-    Q_OBJECT
-public:
-    static WorkspaceAppearance& instance();
-    AppearanceMode mode() const { return mode_; }
-    bool isDark() const { return dark_; }
-    void setMode(AppearanceMode mode);
-
-signals:
-    void modeChanged(AppearanceMode mode);
-    void colorsChanged();
-
-private:
-    explicit WorkspaceAppearance(QObject* parent);
-    void initialize();
-    void requestScheme();
-    void applyScheme(Qt::ColorScheme scheme);
-
-    AppearanceMode mode_{AppearanceMode::System};
-    bool dark_{};
-    bool paletteApplied_{};
-    bool platformDefaultDark_{};
-};
-
+// Dialogs start with the configuration palette. Work surfaces opt into dark colors locally.
+void initialize_workspace_appearance();
+const WorkspaceColors& configuration_colors();
 const WorkspaceColors& workspace_colors();
-bool workspace_is_dark();
+QPalette configuration_palette();
+QPalette workbench_palette();
 
 } // namespace visionpro::ui
