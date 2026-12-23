@@ -197,6 +197,7 @@ private slots:
             {"visionpro.image.source", 1, true}, {"visionpro.image.threshold", 3, true},
             {"visionpro.locate.blob_analysis", 4, true}, {"visionpro.image.output", 4, true},
             {"visionpro.logic.condition_detection", 2}, {"visionpro.logic.branch", 1},
+            {"visionpro.logic.condition_branch", 1},
             {"visionpro.logic.format", 2}, {"visionpro.communication.send_data", 2, false, true}};
         for (const auto& entry : expected) {
             const auto id = f.add(entry.type);

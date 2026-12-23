@@ -313,6 +313,8 @@ Result<ToolExecutionConfiguration> ToolExecutionConfiguration::create(const Tool
             return fail(error(ErrorCode::MissingRequiredValue, "Every SnapshotBuild parameter must already be fixed, including defaults."));
         }
     }
+    if (auto checked = validate_control_targets(data.tool, data.parameters, data.control_targets);
+        const auto* failure = std::get_if<Diagnostic>(&checked)) { return fail(*failure); }
     std::set<SchemaId> slots;
     for (const auto& binding : data.resources) {
         const auto found = std::ranges::find(data.tool.resources, binding.slot, &ResourceRequirement::slot);

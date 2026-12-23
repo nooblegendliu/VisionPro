@@ -1,6 +1,7 @@
 #include "condition_result_model.hpp"
 #include "image_source_fields.hpp"
 #include "run_panel.hpp"
+#include "workspace_appearance.hpp"
 
 namespace visionpro::ui {
 namespace {
@@ -21,6 +22,23 @@ QString string_field(const DataValue& item, std::string_view name)
     return value && value->as_string() ? QString::fromStdString(*value->as_string()) : QString{};
 }
 } // namespace
+
+QString condition_value_text(const DataValue& value)
+{
+    if (value.type().kind() == TypeKind::Optional) {
+        return value.optional_value() ? condition_value_text(*value.optional_value()) : QStringLiteral("—");
+    }
+    if (const auto* list = value.elements()) {
+        QStringList entries;
+        constexpr std::size_t limit = 64;
+        for (std::size_t i = 0; i < std::min(list->size(), limit); ++i) {
+            entries.append(shared_value_text((*list)[i]));
+        }
+        if (list->size() > limit) { entries.append(QStringLiteral("…")); }
+        return u'[' + entries.join(QStringLiteral(", ")) + u']';
+    }
+    return value.as_string() ? QString::fromStdString(*value.as_string()) : shared_value_text(value);
+}
 
 void ConditionResultModel::set_result(std::optional<NodeResult> result, const RunHandle* run)
 {
@@ -59,6 +77,17 @@ QString ConditionResultModel::condition_id(int row) const
     return rows_ && row >= 0 && row < rowCount() ? string_field((*rows_)[row], "condition_id") : QString{};
 }
 
+QStringList ConditionResultModel::history_values(int row) const
+{
+    const auto text = [&](int column) { return index(row, column).data().toString(); };
+    const auto comment = text(Comment);
+    const auto name = comment.isEmpty() ? text(Name) : comment;
+    const auto verdict = text(Verdict);
+    return {QStringLiteral("[%1]  %2 · %3").arg(row).arg(name, text(Origin)), text(Actual),
+        QStringLiteral("[%1, %2]").arg(text(Minimum), text(Maximum)),
+        verdict == "OK" ? QStringLiteral("OK · 1") : QStringLiteral("NG · 0")};
+}
+
 int ConditionResultModel::rowCount(const QModelIndex& parent) const
 {
     return rows_ && !parent.isValid() ? static_cast<int>(rows_->size()) : 0;
@@ -77,6 +106,12 @@ QVariant ConditionResultModel::headerData(int section, Qt::Orientation orientati
 
 QVariant ConditionResultModel::data(const QModelIndex& index, int role) const
 {
+    if (index.isValid() && index.column() == Verdict && role == Qt::ForegroundRole) {
+        const auto verdict = string_field((*rows_)[index.row()], "result");
+        if (verdict == "OK") { return workspace_colors().positive; }
+        if (verdict == "NG") { return workspace_colors().negative; }
+        return {};
+    }
     if (!index.isValid() || (role != Qt::DisplayRole && role != Qt::ToolTipRole && role != Qt::UserRole)) { return {}; }
     const auto& row = (*rows_)[index.row()];
     const int column = index.column();

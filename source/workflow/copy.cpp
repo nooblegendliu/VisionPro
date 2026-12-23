@@ -1,4 +1,5 @@
 #include <visionpro/workflow/copy.hpp>
+#include "model_shape.hpp"
 #include <visionpro/core/id_factory.hpp>
 
 #include <algorithm>
@@ -320,6 +321,9 @@ Result<SubgraphCopy> clone_subgraph(const Workflow& workflow, std::span<const No
     }
     for (const auto& link : workflow.control_links) {
         if (!collect_unique(link.id, reserved_links)) { return error(ErrorCode::DuplicateIdentity, "Copy source repeats a control-link identity."); }
+    }
+    if (auto checked = detail::validate_branch_links(workflow); const auto* invalid = std::get_if<Diagnostic>(&checked)) {
+        return *invalid;
     }
     // Validate containment through the hierarchy API before expanding any Group.
     if (const auto roots = children(workflow); const auto* invalid = std::get_if<Diagnostic>(&roots)) { return *invalid; }

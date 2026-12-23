@@ -24,12 +24,15 @@
 #include <QAction>
 #include <QAbstractButton>
 #include <QApplication>
+#include <QFontDatabase>
+#include "workspace_style.hpp"
 #include <QCheckBox>
 #include <QClipboard>
 #include <QComboBox>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QPushButton>
+#include <QRadioButton>
 #include <QDockWidget>
 #include <QFile>
 #include <QFileDialog>
@@ -37,6 +40,7 @@
 #include <QDir>
 #include <QGraphicsSimpleTextItem>
 #include <QInputDialog>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
@@ -44,6 +48,7 @@
 #include <QMenu>
 #include <QPlainTextEdit>
 #include <QScrollArea>
+#include <QScrollBar>
 #include <QScopeGuard>
 #include <QScreen>
 #include <QSettings>
@@ -127,8 +132,10 @@ QRect workspace_rect(const QWidget& widget, const QWidget& window)
 
 QDialog* visible_properties(EditorWindow& window)
 {
-    auto* dialog = window.findChild<QDialog*>(QStringLiteral("propertiesDialog"));
-    return dialog && dialog->isVisible() ? dialog : nullptr;
+    for (auto* dialog : window.findChildren<QDialog*>(QStringLiteral("propertiesDialog"))) {
+        if (dialog->isVisible()) { return dialog; }
+    }
+    return nullptr;
 }
 
 void show_module_results(EditorWindow& window)
@@ -189,6 +196,10 @@ bool edit_mapping(EditorWindow& window, const QString& field, VariableScope scop
 
 void NodeUiTests::initTestCase()
 {
+    if (const auto font = qEnvironmentVariable("VISIONPRO_CAPTURE_FONT"); !font.isEmpty()) {
+        QVERIFY(QFontDatabase::addApplicationFont(font) >= 0);
+        qApp->setFont(workspace_font());
+    }
     QVERIFY(settings_directory_.isValid());
     const auto directory = qEnvironmentVariable("VISIONPRO_TEST_REOPEN_SETTINGS", settings_directory_.path());
     QSettings::setDefaultFormat(QSettings::IniFormat);
@@ -733,6 +744,59 @@ void NodeUiTests::blob_analysis_workspace_layout()
     QVERIFY(area != window.draft().variables.end() && area->type == DataType::real());
 }
 
+void NodeUiTests::condition_branch_history()
+{
+    const auto registry = take(app::make_production_tool_registry());
+    const auto document = take(infrastructure::load_solution(
+        fs::path(VISIONPRO_SAMPLES_DIRECTORY) / "condition-branch", registry));
+    const auto& flow = document.solution().workflows.front();
+    const auto& decision = flow.nodes.at(2);
+    QVERIFY(is_condition_branch(&decision));
+    EditorWindow window(document.solution(), registry);
+    window.show();
+    auto& scene = dynamic_cast<ControlScene&>(*control<QGraphicsView>(window, "workflowCanvas")->scene());
+    const auto& model = static_cast<const ControlGraphModel&>(scene.graphModel());
+    const auto id = model.canvas_id(decision.id);
+    QVERIFY(scene.reveal_node(decision.id));
+    auto& controller = *window.findChild<RunController*>();
+    auto& history = *window.findChild<ModuleHistoryPanel*>();
+    const auto submit = [&](int count) {
+        controller.start(window.draft(), {}, {WorkflowTarget{flow.id},
+            {{source_key<InputId>("circle"), DataValue::integer(count)},
+             {source_key<InputId>("line"), DataValue::integer(count)}},
+            {TriggerKind::Manual, source_key<SchemaId>("test.manual")}}, {});
+    };
+    submit(1);
+    QTRY_VERIFY(controller.can_start() && history.current_result().contains(QStringLiteral("分支路线 4,5")));
+    const auto first = controller.runs().front();
+    const auto selected = [&](const char* outlet) {
+        return scene.node_badge(id).branch_ports.at(source_key<ControlOutputId>(outlet)).selected;
+    };
+    QVERIFY(selected("circle") && selected("line"));
+    const auto shots = qEnvironmentVariable("VISIONPRO_CONDITION_SCREENSHOTS");
+    scene.nodeDoubleClicked(id);
+    QTRY_VERIFY(window.findChild<QWidget*>("branchTitle"));
+    auto* dialog = window.findChild<QWidget*>("branchTitle")->window();
+    auto* form = control<QWidget>(*dialog, "branchForm");
+    auto* scroll = dialog->findChild<QScrollArea*>();
+    QTRY_VERIFY(scroll && !scroll->verticalScrollBar()->isVisible());
+    QVERIFY(form->width() <= scroll->viewport()->width());
+    QCOMPARE(form->findChildren<QComboBox*>("branchTarget").size(), 2);
+    if (!shots.isEmpty()) {
+        QVERIFY(dialog->grab().save(QDir(shots).filePath("condition-branch-sample.png")));
+    }
+    dialog->close();
+    submit(0);
+    QTRY_VERIFY(controller.can_start() && history.current_result().contains(QStringLiteral("未匹配分路 · 模块状态 OK")));
+    QVERIFY(!selected("circle") && !selected("line"));
+    for (const auto index : {3, 4}) {
+        QCOMPARE(scene.node_badge(model.canvas_id(flow.nodes.at(index).id)).status, ExecutionStatus::Skipped);
+    }
+    history.browse_run(first);
+    QTRY_VERIFY(history.current_result().contains(QStringLiteral("分支路线 4,5")));
+    QTRY_VERIFY(selected("circle") && selected("line"));
+}
+
 void NodeUiTests::condition_detection_history_and_overlay()
 {
     const auto original = fs::path(VISIONPRO_SAMPLES_DIRECTORY) / "condition-detection";
@@ -769,6 +833,12 @@ void NodeUiTests::condition_detection_history_and_overlay()
     QCOMPARE(model->index(0, 3).data().toString(), "3");
     QCOMPARE(model->index(1, 3).data().toString(), "62");
     QVERIFY(model->index(1, 7).data().toString().contains("total_area"));
+    const auto condition_shots = qEnvironmentVariable("VISIONPRO_CONDITION_SCREENSHOTS");
+    if (!condition_shots.isEmpty()) {
+        QVERIFY(QDir(condition_shots).mkpath("."));
+        auto* canvas = control<QGraphicsView>(window, "workflowCanvas");
+        QVERIFY(canvas->grab().save(QDir(condition_shots).filePath("condition-canvas-ok.png")));
+    }
     const auto shots = qEnvironmentVariable("VISIONPRO_WORKSPACE_SCREENSHOTS");
     if (!shots.isEmpty()) {
         QDir folder(shots);
@@ -778,7 +848,12 @@ void NodeUiTests::condition_detection_history_and_overlay()
     auto* tree = control<QTreeWidget>(window, "moduleOutputTree");
     auto* root = tree->topLevelItem(0);
     QVERIFY(root && root->childCount() == 6);
+    QCOMPARE(root->child(1)->text(1), "1");
     QCOMPARE(root->child(2)->text(1), "OK");
+    QCOMPARE(root->child(3)->text(1), "1");
+    for (int i = 1; i <= 3; ++i) { QCOMPARE(root->child(i)->foreground(1).color(), workspace_colors().positive); }
+    QCOMPARE(root->child(4)->text(1), "[OK, OK]");
+    QCOMPARE(root->child(5)->text(1), "[1, 1]");
     root->child(4)->setExpanded(true);
     QCOMPARE(root->child(4)->childCount(), 2);
     QCOMPARE(root->child(4)->child(1)->text(1), "OK");
@@ -828,8 +903,23 @@ void NodeUiTests::condition_detection_history_and_overlay()
     (*text_layer)->setChecked(true);
     QVERIFY(find_caption(*compare_image, QStringLiteral("结果：OK")));
     comparison->setChecked(false);
+    const auto producer = std::ranges::find_if(flow.nodes, [](const Node& n) { return is_blob_analysis(&n); });
+    QVERIFY(producer != flow.nodes.end());
+    QVERIFY(scene.edit_module_display(flow.id, node->id, [&](ModuleDisplayConfig& display) {
+        auto& style = module_display::edit_text(display, module_display::condition_text);
+        style.append_judgement = false;
+        style.caption = "{状态} / {面积} / {状态} / {逐项}";
+        style.fields = {
+            {"{状态}", {flow.id, node->id, source_key<OutputId>("module_status"), {}}},
+            {"{面积}", {flow.id, producer->id, source_key<OutputId>("total_area"), {}}},
+            {"{逐项}", {flow.id, node->id, source_key<OutputId>("condition_results"), {}}}
+        };
+    }));
+    QTRY_VERIFY(caption(QStringLiteral("1 / 62 / 1 / [OK, OK]")));
     QVERIFY(scene.edit_module_display(flow.id, node->id, [](ModuleDisplayConfig& display) {
         auto& style = module_display::edit_text(display, module_display::condition_text);
+        style.fields.clear();
+        style.append_judgement = true;
         style.caption = "检测 ";
         style.layer.style.ng_color = "#C03365";
         style.font_size = 23;
@@ -846,8 +936,14 @@ void NodeUiTests::condition_detection_history_and_overlay()
     QTRY_VERIFY(visible_properties(window));
     auto* edit = control<QTableView>(*visible_properties(window), "conditionTable");
     QCOMPARE(edit->currentIndex().data(Qt::UserRole).toString(), "condition_area");
+    const auto area_source = edit->model()->index(edit->currentIndex().row(), 2);
+    QCOMPARE(area_source.data().toString(), QStringLiteral("2 Blob分析.总面积 (px²)"));
+    QCOMPARE(area_source.data(Qt::ToolTipRole).toString(), QStringLiteral("Blob分析 → 总面积 (px²)"));
+    QVERIFY(edit->indexWidget(area_source));
+    QCOMPARE(edit->indexWidget(area_source)->objectName(), "conditionSubscribe");
     QVERIFY(edit->model()->setData(edit->model()->index(edit->currentIndex().row(), 4), "61", Qt::EditRole));
-    visible_properties(window)->close();
+    control<QPushButton>(*visible_properties(window), "conditionConfirm")->click();
+    QTRY_VERIFY(!visible_properties(window));
     QCOMPARE(model->index(0, 5).data().toString(), "65");
     QVERIFY(control<QLabel>(window, "resultContext")->text().contains(QStringLiteral("此前配置")));
     auto* banner = control<QLabel>(window, "workspaceBrowseContext");
@@ -873,10 +969,22 @@ void NodeUiTests::condition_detection_history_and_overlay()
     QCOMPARE(ng->brush().color(), QColor("#C03365"));
     QCOMPARE(ng->font().pixelSize(), 23);
     QCOMPARE(ng->pos(), QPointF(6.5, 8.5));
+    if (!condition_shots.isEmpty()) {
+        // The sample frame is 40 x 30 pixels, so scale the caption in image coordinates.
+        QVERIFY(scene.edit_module_display(flow.id, node->id, [](ModuleDisplayConfig& display) {
+            auto& style = module_display::edit_text(display, module_display::condition_text);
+            style.font_size = 5;
+            style.text_x = 1;
+            style.text_y = 22;
+        }));
+        QTRY_VERIFY(caption(QStringLiteral("检测 NG")) && caption(QStringLiteral("检测 NG"))->font().pixelSize() == 5);
+        QVERIFY(window.grab().save(QDir(condition_shots).filePath("condition-image.png")));
+    }
     const auto& graph = dynamic_cast<const ControlGraphModel&>(scene.graphModel());
     const auto badge = scene.node_badge(graph.canvas_id(node->id));
     QCOMPARE(badge.status, ExecutionStatus::Succeeded);
     QCOMPARE(badge.judgement, Judgement::NG);
+    QVERIFY(badge.completion && *badge.completion == 0);
     QCOMPARE(badge.text, QStringLiteral("成功"));
     control<QToolButton>(window, "openRunDetails")->click();
     auto* locate = control<QPushButton>(window, "locateRunIssue2");
@@ -887,6 +995,17 @@ void NodeUiTests::condition_detection_history_and_overlay()
     control<QDockWidget>(window, "runDock")->close();
 
     show_module_results(window);
+    root = tree->topLevelItem(0);
+    QVERIFY(root && root->childCount() == 6);
+    QCOMPARE(root->child(1)->text(1), "0");
+    QCOMPARE(root->child(2)->text(1), "NG");
+    QCOMPARE(root->child(3)->text(1), "0");
+    for (int i = 1; i <= 3; ++i) { QCOMPARE(root->child(i)->foreground(1).color(), workspace_colors().negative); }
+    QCOMPARE(root->child(4)->text(1), "[OK, NG]");
+    QCOMPARE(root->child(5)->text(1), "[1, 0]");
+    root->child(5)->setExpanded(true);
+    QCOMPARE(root->child(5)->childCount(), 2);
+    QCOMPARE(root->child(5)->child(1)->text(1), "0");
     history->browse_run(first);
     QTRY_VERIFY(mapping_button(window, "result_int") && !mapping_button(window, "result_int")->isEnabled());
     QCOMPARE(take(globals->data->read(mapped)).revision, 1U);
@@ -894,6 +1013,31 @@ void NodeUiTests::condition_detection_history_and_overlay()
     QCOMPARE(rows->topLevelItemCount(), 2);
     QCOMPARE(rows->headerItem()->text(2), QStringLiteral("模块数据"));
     QVERIFY(rows->topLevelItem(0)->text(1).contains('.'));
+    QVERIFY(rows->isColumnHidden(4));
+    auto* ng_row = rows->topLevelItem(0)->text(4) == "NG" ? rows->topLevelItem(0) : rows->topLevelItem(1);
+    QVERIFY(ng_row->text(2).startsWith("NG · 0") && ng_row->text(2).contains("[1, 0]"));
+    QCOMPARE(ng_row->foreground(2).color(), workspace_colors().negative);
+    QCOMPARE(model->index(0, 5).data().toString(), "65");
+    QCOMPARE(model->index(0, 6).data().toString(), "OK");
+    ng_row->setExpanded(true);
+    QTRY_COMPARE(ng_row->childCount(), 3);
+    auto* area_row = ng_row->child(2);
+    QCOMPARE(area_row->data(0, Qt::UserRole).toString(), "condition_area");
+    QVERIFY(area_row->toolTip(0).contains("total_area") && area_row->toolTip(0).contains("61]"));
+    QTRY_COMPARE(model->index(0, 5).data().toString(), "61");
+    if (!condition_shots.isEmpty()) {
+        rows->scrollToItem(area_row);
+        QApplication::processEvents();
+        QVERIFY(window.grab().save(QDir(condition_shots).filePath("condition-results.png")));
+    }
+    rows->setCurrentItem(area_row);
+    rows->setFocus();
+    QTest::keyClick(rows, Qt::Key_Return);
+    QTRY_VERIFY(visible_properties(window));
+    QCOMPARE(control<QTableView>(*visible_properties(window), "conditionTable")->currentIndex().data(Qt::UserRole).toString(), "condition_area");
+    control<QPushButton>(*visible_properties(window), "conditionConfirm")->click();
+    QTRY_VERIFY(!visible_properties(window));
+    history->browse_run(first);
     auto* heading = control<QWidget>(window, "historyHeading");
     auto* details = control<QAction>(window, "showResultDetails");
     QVERIFY(heading->isHidden() && rows->isColumnHidden(3));
@@ -976,6 +1120,154 @@ void NodeUiTests::condition_detection_history_and_overlay()
     QVERIFY(!controller->displayed_workflow(flow.id));
     QVERIFY(!history->selected_run() && !history->selected_invocation());
     QCOMPARE(scene.node_badge(graph.canvas_id(node->id)).text, QStringLiteral("未运行"));
+
+    // Isolated trials must consume the selected run's measurements without dispatching the producer or downstream output.
+    controller->set_limits(8, controller->observation_capacity());
+    run->trigger();
+    QTRY_VERIFY_WITH_TIMEOUT(controller->can_start() && history->selected_invocation() && !controller->runs().empty(), 10000);
+    const auto source_run = controller->runs().back();
+    history->browse_run(source_run);
+    const auto count = controller->runs().size();
+    const auto before_trial = take(controller->shared_preview());
+    QVERIFY(before_trial);
+    const auto revision = take(before_trial->data->read(mapped)).revision;
+    control<QAction>(window, "showProperties")->trigger();
+    QTRY_VERIFY(visible_properties(window));
+    auto* dialog = visible_properties(window);
+    auto* tabs = control<QTabBar>(*dialog, "moduleConfigTabs");
+    if (!condition_shots.isEmpty()) {
+        QApplication::processEvents();
+        QVERIFY(dialog->grab().save(QDir(condition_shots).filePath("condition-basic.png")));
+    }
+    bool previewed = false;
+    bool manual_limit = false;
+    QTimer::singleShot(100, dialog, [&] {
+        auto* picker = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+        if (!picker) { return; }
+        auto* tree = picker->findChild<QTreeWidget*>("bindingResultTree");
+        if (tree) {
+            auto* manual = picker->findChild<QRadioButton*>("conditionUnsubscribe");
+            auto* type = picker->findChild<QLabel*>("pickerType");
+            auto* confirm = picker->findChild<QPushButton*>("confirmSource");
+            auto* cancel = picker->findChild<QPushButton*>("cancelSource");
+            manual_limit = tree->isColumnHidden(1) && manual && manual->isChecked()
+                && manual->text() == QStringLiteral("直接输入数值") && type && type->text() == "float"
+                && confirm && cancel && confirm->x() > cancel->x()
+                && picker->windowTitle() == QStringLiteral("数据订阅 · Float0 / 范围下限");
+            QTreeWidgetItemIterator it(tree);
+            while (*it) {
+                previewed |= (*it)->text(2).toDouble() == 62.;
+                ++it;
+            }
+        }
+        if (!condition_shots.isEmpty()) {
+            previewed &= picker->grab().save(QDir(condition_shots).filePath("condition-picker.png"));
+        }
+        picker->reject();
+    });
+    dialog->findChildren<QPushButton*>("conditionLowLink").at(1)->click();
+    QVERIFY(previewed && manual_limit);
+    bool restored = false;
+    QTimer::singleShot(100, dialog, [&] {
+        auto* picker = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+        if (!picker) { return; }
+        auto* tree = picker->findChild<QTreeWidget*>("bindingResultTree");
+        auto* manual = picker->findChild<QRadioButton*>("conditionUnsubscribe");
+        auto* search = picker->findChild<QLineEdit*>("bindingSearch");
+        auto* item = tree ? tree->currentItem() : nullptr;
+        restored = item && item->text(0).contains(QStringLiteral("总面积")) && item->checkState(0) == Qt::Checked
+            && manual && !manual->isChecked() && manual->text() == QStringLiteral("取消订阅") && search;
+        if (restored) {
+            if (!condition_shots.isEmpty()) {
+                restored &= picker->grab().save(QDir(condition_shots).filePath("condition-picker-bound.png"));
+            }
+            search->setText(QStringLiteral("总面积"));
+            QCoreApplication::processEvents();
+            restored &= !item->isHidden() && tree->topLevelItem(0)->isHidden();
+            const auto center = tree->visualItemRect(item).center();
+            QTest::mouseClick(tree->viewport(), Qt::LeftButton, Qt::NoModifier, center);
+            QTest::mouseDClick(tree->viewport(), Qt::LeftButton, Qt::NoModifier, center);
+            restored &= picker->result() == QDialog::Accepted;
+        }
+        if (picker->isVisible()) { picker->reject(); }
+    });
+    dialog->findChildren<QPushButton*>("conditionSubscribe").at(1)->click();
+    QVERIFY(restored);
+    tabs->setCurrentIndex(1);
+    auto* prefix = control<QLineEdit>(*dialog, "conditionPrefix");
+    QTRY_VERIFY(prefix->isVisible());
+    QVERIFY(prefix->text().contains(QStringLiteral("{结果（STRING）}")));
+    QVERIFY(control<QCheckBox>(*dialog, "conditionText")->isChecked());
+    if (!condition_shots.isEmpty()) {
+        QApplication::processEvents();
+        QVERIFY(dialog->grab().save(QDir(condition_shots).filePath("condition-display.png")));
+    }
+    const auto x_field = [&] { return control<QLineEdit>(*dialog, "conditionTextX"); };
+    const auto x_menu = [&] { return control<QMenu>(*dialog, "conditionTextXFields"); };
+    const auto previous_x = x_field()->text();
+    control<QAction>(*x_field(), "conditionTextX.source")->trigger();
+    QTRY_VERIFY(x_menu()->isVisible());
+    auto* positions = control<QLineEdit>(*x_menu(), "conditionTextXFieldsSearch");
+    if (!condition_shots.isEmpty()) {
+        QVERIFY(x_menu()->grab().save(QDir(condition_shots).filePath("condition-position-fields.png")));
+    }
+    positions->setText(QStringLiteral("结果（INT）"));
+    QTest::keyClick(positions, Qt::Key_Return);
+    QTRY_VERIFY(x_field()->isReadOnly() && x_field()->text().contains(QStringLiteral("结果（INT）")));
+    control<QAction>(*x_field(), "conditionTextX.source")->trigger();
+    QTRY_VERIFY(x_menu()->isVisible());
+    auto* list = x_menu()->findChild<QTreeWidget*>();
+    QVERIFY(list && list->topLevelItem(0)->text(0) == QStringLiteral("手动输入"));
+    QTest::mouseClick(list->viewport(), Qt::LeftButton, Qt::NoModifier, list->visualItemRect(list->topLevelItem(0)).center());
+    QTRY_VERIFY(!x_field()->isReadOnly() && x_field()->text() == previous_x);
+    prefix = control<QLineEdit>(*dialog, "conditionPrefix");
+    prefix->setFocus();
+    prefix->end(false);
+    QKeyEvent brace(QEvent::KeyPress, Qt::Key_BraceLeft, Qt::ShiftModifier, "{");
+    QApplication::sendEvent(prefix, &brace);
+    auto* fields = control<QMenu>(*dialog, "conditionFields");
+    QTRY_VERIFY(fields->isVisible());
+    auto* field_search = control<QLineEdit>(*fields, "conditionFieldsSearch");
+    QVERIFY(field_search->isVisible());
+    if (!condition_shots.isEmpty()) {
+        QVERIFY(fields->grab().save(QDir(condition_shots).filePath("condition-text-fields.png")));
+    }
+    field_search->setText(QStringLiteral("模块状态"));
+    const auto options = fields->actions();
+    const auto status = std::ranges::find_if(options, [](QAction* field) {
+        return field->data().toString() == QStringLiteral("{模块状态}");
+    });
+    QVERIFY(status != options.end());
+    fields->setActiveAction(*status);
+    QTest::keyClick(fields, Qt::Key_Return);
+    QApplication::processEvents();
+    prefix = control<QLineEdit>(*dialog, "conditionPrefix");
+    QVERIFY(prefix->text().endsWith(QStringLiteral("{结果（STRING）}{模块状态}")));
+    QCOMPARE(prefix->cursorPosition(), prefix->text().size());
+    tabs->setCurrentIndex(0);
+    control<QPushButton>(*dialog, "conditionExecute")->click();
+    QTRY_VERIFY_WITH_TIMEOUT(controller->can_start() && controller->runs().size() == count + 1, 10000);
+    const auto trial = controller->runs().back();
+    const auto* target = std::get_if<NodeTarget>(&trial.request().target());
+    QVERIFY(target && target->node == node->id && target->workflow == flow.id);
+    QCOMPARE(trial.request().debug_state(), DebugStatePolicy::Isolated);
+    const auto progress = take(trial.inspect());
+    QCOMPARE(progress.status, ExecutionStatus::Succeeded);
+    QCOMPARE(progress.call_order.size(), 1U);
+    QCOMPARE(progress.call_order.front(), node->id);
+    const auto invocation = std::ranges::find(progress.nodes, node->id, &RunNodeProgress::node);
+    QVERIFY(invocation != progress.nodes.end() && invocation->invocation);
+    const auto result = take(trial.lookup(*invocation->invocation));
+    QVERIFY(result && result->data().judgement == Judgement::NG);
+    const auto* state = result->output(source_key<OutputId>("module_status"));
+    const auto* judgement = state ? std::get_if<DataValue>(&state->content) : nullptr;
+    QVERIFY(judgement && judgement->as_int64() && *judgement->as_int64() == 0);
+    QCOMPARE(take(before_trial->data->read(mapped)).revision, revision);
+    control<QPushButton>(*dialog, "conditionConfirm")->click();
+    QTRY_VERIFY(!visible_properties(window));
+    const auto* saved_display = find_placement(window.draft(), flow.id, node->id);
+    QVERIFY(saved_display && !saved_display->display.texts.empty());
+    QCOMPARE(saved_display->display.texts.front().fields.size(), 2U);
 }
 
 void NodeUiTests::image_output_keeps_exact_history_and_result_fields()

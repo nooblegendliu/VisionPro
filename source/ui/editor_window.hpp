@@ -40,6 +40,7 @@ namespace visionpro::ui {
 enum class ResourceView { All, Cameras, Communication };
 class ControlGraphModel;
 class ControlScene;
+class ConditionDialog;
 class EditorInspector;
 class ImagePanel;
 class ImageSourceStrip;
@@ -129,6 +130,9 @@ private:
     std::optional<workflow::RunHandle> workspace_cancel_target() const;
     void start_run(std::optional<workflow::DebugStatePolicy> debug = {},
         std::optional<workflow::NodeTarget> configured = {}, std::optional<core::WorkflowId> specific_flow = {});
+    void open_condition_editor(workflow::NodeTarget target);
+    bool debug_condition(workflow::NodeTarget target);
+    void refresh_condition_preview();
     void show_selected_run_image();
     void show_shared_preview();
     void choose_run_limits();
@@ -221,6 +225,8 @@ private:
     WorkspaceResults* results_{};
     std::unique_ptr<WorkspaceImageSelection> workspace_image_selection_;
     QDialog* properties_dialog_{};
+    QPointer<ConditionDialog> condition_dialog_;
+    QPointer<QDialog> branch_dialog_;
     QPushButton* configured_debug_{};
     QLabel* configured_status_{};
     QAction* overview_action_{};

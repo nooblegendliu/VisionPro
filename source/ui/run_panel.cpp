@@ -394,6 +394,16 @@ QString node_execution_text(const workflow::RunNodeProgress& call)
     return execution_status_text(call.status);
 }
 
+QString condition_branch_result_text(const workflow::NodeResult& result)
+{
+    if (result.data().status != workflow::ExecutionStatus::Succeeded) { return {}; }
+    const auto* output = result.output(source_key<core::OutputId>("branch_route"));
+    const auto* value = output ? std::get_if<core::DataValue>(&output->content) : nullptr;
+    if (!value || !value->as_string()) { return {}; }
+    return value->as_string()->empty() ? QObject::tr("未匹配分路 · 模块状态 OK")
+        : QObject::tr("分支路线 %1 · 模块状态 OK").arg(QString::fromUtf8(*value->as_string()));
+}
+
 QString integer_branch_result_text(const workflow::NodeResult& result, const workflow::Workflow& flow,
     const workflow::Node& branch, bool include_ids)
 {
@@ -405,22 +415,27 @@ QString integer_branch_result_text(const workflow::NodeResult& result, const wor
     if (!flag_value || !flag_value->as_int64() || !route_value || !route_value->as_string()) { return {}; }
     const auto& selected = result.data().selected_control_outputs;
     const auto choice = selected.empty() ? QObject::tr("未匹配分路")
-        : QObject::tr("选中「%1」").arg(QString::fromUtf8(*route_value->as_string()));
+        : route_value->as_string()->empty() ? QObject::tr("仅选中公开出口")
+        : QObject::tr("选中模块 %1").arg(QString::fromUtf8(*route_value->as_string()));
     using tools::integer_branch::Mode;
     const auto* configured = source_value(branch, "mode");
     const auto mode = configured ? tools::integer_branch::decode_mode(*configured) : core::Result<Mode>{Mode::Value};
     if (const auto* error = std::get_if<core::Diagnostic>(&mode)) { return run_diagnostic_text(*error); }
     const auto mode_label = std::get<Mode>(mode) == Mode::Bit ? QObject::tr("按位索引") : QObject::tr("按值索引");
     const QString summary = QObject::tr("%1 · 传输标志 %2 · %3").arg(choice, QString::number(*flag_value->as_int64()), mode_label);
-    if (selected.empty()) { return summary; }
+    if (selected.empty() || route_value->as_string()->empty()) { return summary; }
 
-    const std::set<core::ControlOutputId> outlets(selected.begin(), selected.end());
-    std::set<core::NodeId> displayed;
-    QStringList targets;
+    std::map<core::ControlOutputId, core::NodeId> destinations;
     for (const auto& link : flow.control_links) {
-        if (link.source != branch.id || !link.output || !outlets.contains(*link.output) || !displayed.insert(link.target).second) { continue; }
-        if (const auto* target = workflow::find_node(flow, link.target)) {
-            targets.append(include_ids ? QObject::tr("%1（%2）").arg(text(target->name), id_text(target->id)) : text(target->name));
+        if (link.source == branch.id && link.output) { destinations.emplace(*link.output, link.target); }
+    }
+    QStringList targets;
+    for (const auto& outlet : selected) {
+        const auto hit = destinations.find(outlet);
+        if (hit == destinations.end()) { continue; }
+        if (const auto* target = workflow::find_node(flow, hit->second)) {
+            const auto number = 1 + (target - flow.nodes.data());
+            targets.append(include_ids ? QObject::tr("%1（模块ID:%2）").arg(text(target->name)).arg(number) : text(target->name));
         }
     }
     return summary + QObject::tr(" · 目标模块 %1").arg(targets.isEmpty() ? QObject::tr("未连接") : targets.join(QStringLiteral("、")));
@@ -1068,8 +1083,9 @@ void RunPanel::refresh_call()
                     lines.append(tr("格式化结果 · %1 字节\n%2").arg(raw->size()).arg(visible_format_text(QString::fromUtf8(*raw))));
                 }
             }
-            if (is_integer_branch(definition)) {
-                const auto choice = integer_branch_result_text(*displayed_result_, *flow, *definition);
+            if (is_integer_branch(definition) || is_condition_branch(definition)) {
+                const auto choice = is_condition_branch(definition) ? condition_branch_result_text(*displayed_result_)
+                    : integer_branch_result_text(*displayed_result_, *flow, *definition);
                 if (!choice.isEmpty()) { lines.append(choice); }
             }
             const bool camera = is_image_source(definition) && source_enum(*definition, "source_type", "Local") == "Camera";

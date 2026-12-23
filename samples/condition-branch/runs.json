@@ -1,0 +1,6 @@
+[
+  {"workflow": "771a75f3-8138-4c89-8b34-000000000010", "inputs": {"circle": "1", "line": "1"}},
+  {"workflow": "771a75f3-8138-4c89-8b34-000000000010", "inputs": {"circle": "0", "line": "0"}},
+  {"workflow": "771a75f3-8138-4c89-8b34-000000000010", "inputs": {"circle": "1", "line": "0"}},
+  {"workflow": "771a75f3-8138-4c89-8b34-000000000010", "inputs": {"circle": "0", "line": "1"}}
+]

@@ -1,14 +1,20 @@
 #include "control_graph_model.hpp"
 #include "control_scene.hpp"
+#include "image_source_fields.hpp"
+#include "prototype_icons.hpp"
 #include "simulation.hpp"
+#include "toolbox_catalog.hpp"
 #include "workspace_appearance.hpp"
 #include "workspace_style.hpp"
 #include "workspace_toolbox.hpp"
 
+#include <condition_branch.hpp>
+#include <integer_branch.hpp>
 #include <visionpro/core/id_factory.hpp>
 #include <visionpro/core/schema_id_factory.hpp>
 
 #include <QtNodes/GraphicsView>
+#include <QtNodes/internal/AbstractNodePainter.hpp>
 #include <QtNodes/internal/ConnectionGraphicsObject.hpp>
 #include <QtNodes/internal/NodeGraphicsObject.hpp>
 
@@ -149,12 +155,16 @@ private Q_SLOTS:
     void initTestCase();
     void projects_control_graph();
     void repaints_existing_nodes_and_connections();
+    void keeps_status_in_tooltip_at_any_zoom();
     void navigates_with_overview();
     void overview_tracks_graph_edits_and_scope();
     void measures_chinese_titles_and_branch_labels();
     void arranges_current_scope_as_one_edit();
     void preserves_layout_when_order_is_cyclic();
     void reveals_unused_branch_when_wiring();
+    void wires_condition_branch_by_target();
+    void wires_integer_branch_by_target();
+    void keeps_exported_integer_routes();
     void replays_edits_across_group_scopes();
     void protects_existing_links_with_shared_endpoints();
     void handles_mouse_gestures();
@@ -233,6 +243,44 @@ void CanvasTests::repaints_existing_nodes_and_connections()
         QCOMPARE(view.view_center(), center);
         QCOMPARE(scene.undoStack().index(), 1);
     }
+}
+
+void CanvasTests::keeps_status_in_tooltip_at_any_zoom()
+{
+    const Fixture fixture;
+    auto draft = fixture.solution();
+    auto& nodes = draft.workflows.front().nodes;
+    std::ranges::find(nodes, fixture.spare, &workflow::Node::id)->enabled = false;
+    ui::ControlGraphModel graph(std::move(draft), fixture.workflow_id, fixture.registry);
+    ui::ControlScene scene(graph);
+    const auto id = graph.canvas_id(fixture.spare);
+    auto* card = scene.nodeGraphicsObject(id);
+    QVERIFY(card);
+    QCOMPARE(scene.node_badge(id).text, QStringLiteral("已禁用"));
+    const auto& geometry = scene.nodeGeometry();
+    const auto bounds = geometry.boundingRect(id);
+    QVERIFY(bounds.top() >= -10 && bounds.bottom() <= geometry.size(id).height() + 10);
+    for (const double scale : {0.5, 1., 2.25}) {
+        // Paint directly, without the item's clipping region hiding an out-of-bounds callout.
+        QImage image(480, 200, QImage::Format_ARGB32_Premultiplied);
+        image.fill(Qt::transparent);
+        QPainter painter(&image);
+        painter.scale(scale, scale);
+        painter.translate(12., 24.);
+        scene.nodePainter().paint(&painter, *card);
+        painter.end();
+        QVERIFY(card->toolTip().contains(QStringLiteral("已禁用")));
+        QVERIFY(image.pixelColor(qRound(20 * scale), qRound(36 * scale)).alpha() > 0);
+        for (int y = 0; y < qRound(18 * scale); ++y) {
+            for (int x = 0; x < image.width(); ++x) {
+                if (image.pixelColor(x, y).alpha() != 0) { QFAIL("Unexpected status label above the node."); }
+            }
+        }
+    }
+    const auto entry = ui::toolbox_entry("visionpro.logic.condition_detection", {});
+    const auto condition = ui::prototype_icon(entry.glyph, Qt::white).pixmap(48).toImage();
+    QVERIFY(!condition.isNull());
+    QVERIFY(condition != ui::prototype_icon("Check", Qt::white).pixmap(48).toImage());
 }
 
 void CanvasTests::navigates_with_overview()
@@ -520,6 +568,237 @@ void CanvasTests::reveals_unused_branch_when_wiring()
     scene.undoStack().undo();
     QVERIFY(!scene.connectionGraphicsObject(added));
     QCOMPARE(label_pixels(), unused);
+}
+
+void CanvasTests::wires_condition_branch_by_target()
+{
+    using QtNodes::PortType;
+    namespace branch = tools::condition_branch;
+    const Fixture fixture;
+    auto registrations = tools::simulation_registrations();
+    registrations.push_back(branch::registration());
+    const auto registry = take(core::ToolRegistry::create(registrations));
+    auto solution = fixture.solution();
+    auto& flow = solution.workflows.front();
+    flow.nodes.front() = {fixture.route, "条件分支", workflow::ToolConfiguration{key<core::ToolTypeId>(branch::tool_id), 1}};
+    std::erase_if(flow.control_links, [&](const auto& link) { return link.source == fixture.route; });
+    ui::ControlGraphModel graph(std::move(solution), fixture.workflow_id, registry);
+    ui::ControlScene scene(graph);
+    QtNodes::GraphicsView view(&scene);
+    view.resize(1000, 550);
+    view.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&view));
+    view.resetTransform();
+    view.centerOn(scene.itemsBoundingRect().center());
+    auto& history = scene.undoStack();
+    const auto source = graph.canvas_id(fixture.route);
+    const QtNodes::ConnectionId left{source, 0, graph.canvas_id(fixture.first), 0};
+    const QtNodes::ConnectionId right{source, 0, graph.canvas_id(fixture.second), 0};
+    const auto declared = [&] { return ui::control_ports(draft_workflow(graph).nodes.front(), registry); };
+    QVERIFY(declared().empty());
+    QCOMPARE(graph.ports(source).size(), std::size_t{1});
+    drag(view, view_port_position(view, scene, source, PortType::Out, 0),
+        view_port_position(view, scene, left.inNodeId, PortType::In, 0));
+    QVERIFY(scene.connectionGraphicsObject(left));
+    QVERIFY(!scene.connect_control(left));
+    QVERIFY(!scene.connect_control({source, 0, graph.canvas_id(fixture.inside), 0}));
+    QCOMPARE(history.count(), 1);
+    const auto original = draft_workflow(graph).control_links.back();
+    QVERIFY(original.output);
+    QCOMPARE(declared().size(), std::size_t{1});
+    QVERIFY(declared().front().id == original.output);
+    history.undo();
+    QVERIFY(declared().empty());
+    QVERIFY(!graph.connectionExists(left));
+    history.redo();
+    QVERIFY(draft_workflow(graph).control_links.back().id == original.id);
+    QVERIFY(draft_workflow(graph).control_links.back().output == original.output);
+    QVERIFY(scene.connect_control(right));
+    const auto other = draft_workflow(graph).control_links.back().output;
+    QVERIFY(other && other != original.output);
+    QCOMPARE(graph.connections(source, PortType::Out, 0).size(), std::size_t{2});
+
+    const std::array rows{branch::Row{key<core::InputId>("count"), "int0", core::IntegerRange{1, 3}, true, original.output}};
+    QVERIFY(scene.edit_draft("Configure rule", [&](workflow::Solution& draft) -> core::Result<std::monostate> {
+        ui::set_source_value(draft.workflows.front().nodes.front(), "rows", take(branch::encode_rows(rows)));
+        return std::monostate{};
+    }));
+    QVERIFY(scene.remove_control(left));
+    QCOMPARE(declared().size(), std::size_t{1});
+    QVERIFY(declared().front().id == other);
+    QVERIFY(graph.connectionExists(right));
+    QVERIFY(scene.connect_control(left));
+    QVERIFY(draft_workflow(graph).control_links.back().output != original.output);
+    const auto* saved = ui::source_value(draft_workflow(graph).nodes.front(), "rows");
+    QVERIFY(saved && take(branch::decode_rows(*saved)).front().outlet == original.output);
+    history.undo();
+    history.undo();
+    QVERIFY(graph.connectionExists(left));
+    QVERIFY(declared().front().id == original.output);
+
+    QVERIFY(scene.reveal_node(fixture.first));
+    QVERIFY(scene.remove_selected_nodes());
+    QVERIFY(declared().size() == 1 && declared().front().id == other);
+    history.undo();
+    QVERIFY(scene.reveal_node(fixture.route));
+    scene.nodeGraphicsObject(left.inNodeId)->setSelected(true);
+    QVERIFY(scene.copy_selected_nodes());
+    QVERIFY(scene.paste_nodes());
+    const auto& copied = draft_workflow(graph).control_links.back();
+    QVERIFY(copied.source != fixture.route && copied.target != fixture.first && copied.output == original.output);
+    const auto* copy = workflow::find_node(draft_workflow(graph), copied.source);
+    QVERIFY(copy && ui::control_ports(*copy, registry).size() == 1);
+    QVERIFY(graph.connectionExists({graph.canvas_id(copied.source), 0, graph.canvas_id(copied.target), 0}));
+
+    const auto fault = key<core::ControlOutputId>("fault");
+    QVERIFY(scene.edit_draft(QStringLiteral("Add error outlet"), [&](workflow::Solution& draft) -> core::Result<std::monostate> {
+        draft.workflows.front().nodes.front().execution_policy.error_output = fault;
+        return std::monostate{};
+    }));
+    const QtNodes::ConnectionId error_link{source, 1, graph.canvas_id(fixture.spare), 0};
+    QVERIFY(scene.connect_control(error_link));
+    QVERIFY(draft_workflow(graph).control_links.back().output == fault);
+    QCOMPARE(graph.connections(source, PortType::Out, 0).size(), std::size_t{2});
+    QCOMPARE(graph.connections(source, PortType::Out, 1).size(), std::size_t{1});
+    QVERIFY(scene.remove_control(error_link));
+    QVERIFY(graph.connectionExists(left) && graph.connectionExists(right));
+}
+
+void CanvasTests::wires_integer_branch_by_target()
+{
+    using QtNodes::PortType;
+    namespace branch = tools::integer_branch;
+    const Fixture fixture;
+    auto registrations = tools::simulation_registrations();
+    registrations.push_back(branch::registration());
+    const auto registry = take(core::ToolRegistry::create(registrations));
+    auto solution = fixture.solution();
+    auto& flow = solution.workflows.front();
+    flow.nodes.front() = {fixture.route, "分支模块", workflow::ToolConfiguration{key<core::ToolTypeId>(branch::tool_id), 1}};
+    std::erase_if(flow.control_links, [&](const auto& link) { return link.source == fixture.route; });
+    ui::ControlGraphModel graph(std::move(solution), fixture.workflow_id, registry);
+    ui::ControlScene scene(graph);
+    QtNodes::GraphicsView view(&scene);
+    view.resize(1000, 550);
+    view.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&view));
+    view.resetTransform();
+    view.centerOn(scene.itemsBoundingRect().center());
+    auto& history = scene.undoStack();
+    const auto source = graph.canvas_id(fixture.route);
+    const QtNodes::ConnectionId a{source, 0, graph.canvas_id(fixture.first), 0};
+    const QtNodes::ConnectionId b{source, 0, graph.canvas_id(fixture.second), 0};
+    const auto entries = [&] {
+        const auto* configured = ui::source_value(draft_workflow(graph).nodes.front(), "routes");
+        return configured ? take(branch::decode_routes(*configured)) : std::vector<branch::Route>{};
+    };
+    QCOMPARE(graph.ports(source).size(), std::size_t{1});
+    QVERIFY(graph.ports(source).front().direct_target);
+    QVERIFY(entries().empty());
+    const auto wire = [&] {
+        drag(view, view_port_position(view, scene, source, PortType::Out, 0),
+            view_port_position(view, scene, a.inNodeId, PortType::In, 0));
+    };
+    wire();
+    QVERIFY(scene.connectionGraphicsObject(a));
+    const auto original = draft_workflow(graph).control_links.back();
+    wire();
+    QCOMPARE(history.count(), 1);
+    QVERIFY(!scene.connect_control(a));
+    QVERIFY(!scene.connect_control({source, 0, graph.canvas_id(fixture.inside), 0}));
+    QVERIFY(scene.connect_control(b));
+    QCOMPARE(graph.connections(source, PortType::Out, 0).size(), std::size_t{2});
+    auto rows = entries();
+    QCOMPARE(rows.size(), std::size_t{2});
+    QVERIFY(rows[0].id == original.output && rows[0].value == 0 && rows[0].configured);
+    QVERIFY(rows[1].id == draft_workflow(graph).control_links.back().output && rows[1].value == 1);
+    QVERIFY(rows[0].id != rows[1].id);
+
+    std::ranges::reverse(rows);
+    rows.back().value = 63;
+    QVERIFY(scene.edit_draft("Reorder routes", [&](workflow::Solution& draft) -> core::Result<std::monostate> {
+        auto& node = draft.workflows.front().nodes.front();
+        ui::set_source_value(node, "routes", take(branch::encode_routes(rows)));
+        node.execution_policy.error_output = key<core::ControlOutputId>("fault");
+        return std::monostate{};
+    }));
+    const QtNodes::ConnectionId fault{source, 1, graph.canvas_id(fixture.spare), 0};
+    QVERIFY(!scene.connect_control({source, 1, a.inNodeId, 0}));
+    QVERIFY(scene.connect_control(fault));
+    QVERIFY(!scene.connect_control({source, 0, fault.inNodeId, 0}));
+    const auto before = history.index();
+    QSignalSpy failed(&scene, &ui::ControlScene::edit_failed);
+    QVERIFY(!scene.edit_draft("Duplicate edge", [&](workflow::Solution& draft) -> core::Result<std::monostate> {
+        draft.workflows.front().control_links.push_back({uuid<core::ControlLinkId>('d'), fixture.route,
+            key<core::ControlOutputId>("fault"), fixture.first});
+        return std::monostate{};
+    }));
+    QCOMPARE(failed.count(), 1);
+    QCOMPARE(history.index(), before);
+    QVERIFY(entries() == rows);
+    QVERIFY(scene.remove_control(a));
+    QVERIFY(entries() == std::vector<branch::Route>{rows.front()});
+    QVERIFY(graph.connectionExists(b) && graph.connectionExists(fault));
+    QVERIFY(scene.connect_control(a));
+    QVERIFY(entries().back().value == 0 && entries().back().id != original.output);
+    history.undo();
+    history.undo();
+    QVERIFY(entries() == rows);
+    QVERIFY(std::ranges::find(draft_workflow(graph).control_links, original.id, &workflow::ControlLink::id)
+        != draft_workflow(graph).control_links.end());
+    QVERIFY(scene.reveal_node(fixture.second));
+    QVERIFY(scene.remove_selected_nodes());
+    QVERIFY(entries() == std::vector<branch::Route>{rows.back()});
+    history.undo();
+    QVERIFY(entries() == rows);
+    QVERIFY(scene.reveal_node(fixture.route));
+    scene.nodeGraphicsObject(a.inNodeId)->setSelected(true);
+    QVERIFY(scene.copy_selected_nodes() && scene.paste_nodes());
+    const auto& copied = draft_workflow(graph).control_links.back();
+    QVERIFY(copied.source != fixture.route && copied.target != fixture.first && copied.output == original.output);
+    const auto* copy = workflow::find_node(draft_workflow(graph), copied.source);
+    QVERIFY(copy && ui::source_value(*copy, "routes"));
+    QVERIFY(take(branch::decode_routes(*ui::source_value(*copy, "routes"))) == std::vector<branch::Route>{rows.back()});
+}
+
+void CanvasTests::keeps_exported_integer_routes()
+{
+    namespace branch = tools::integer_branch;
+    const Fixture fixture;
+    auto registrations = tools::simulation_registrations();
+    registrations.push_back(branch::registration());
+    const auto registry = take(core::ToolRegistry::create(registrations));
+    auto solution = fixture.solution();
+    auto& flow = solution.workflows.front();
+    auto& inside = *std::ranges::find(flow.nodes, fixture.inside, &workflow::Node::id);
+    inside = {fixture.inside, "分支模块", workflow::ToolConfiguration{key<core::ToolTypeId>(branch::tool_id), 1}};
+    const std::vector<branch::Route> expected{{fixture.left, "内部出口", 15}};
+    ui::set_source_value(inside, "routes", take(branch::encode_routes(expected)));
+    flow.control_links.back().output = fixture.left;
+    auto& group = *std::ranges::find(flow.nodes, fixture.group, &workflow::Node::id);
+    std::get<workflow::GroupConfiguration>(group.configuration).control_exports.front().source_output = fixture.left;
+    ui::ControlGraphModel graph(std::move(solution), fixture.workflow_id, registry);
+    ui::ControlScene scene(graph);
+    QVERIFY(scene.open_group(graph.canvas_id(fixture.group)));
+    QVERIFY(scene.remove_control({graph.canvas_id(fixture.inside), 0, graph.canvas_id(fixture.nested), 0}));
+    const auto* branch_node = workflow::find_node(draft_workflow(graph), fixture.inside);
+    QVERIFY(branch_node && ui::source_value(*branch_node, "routes"));
+    QVERIFY(take(branch::decode_routes(*ui::source_value(*branch_node, "routes"))) == expected);
+    QVERIFY(scene.reveal_node(fixture.inside));
+    QVERIFY(scene.copy_selected_nodes() && scene.paste_nodes());
+    QVERIFY(ui::control_ports(draft_workflow(graph).nodes.back(), registry).empty());
+    scene.undoStack().undo();
+    QVERIFY(scene.parent_scope() && scene.reveal_node(fixture.group));
+    QVERIFY(scene.copy_selected_nodes() && scene.paste_nodes());
+    const auto& current = draft_workflow(graph);
+    QCOMPARE(scene.selected_nodes().size(), std::size_t{1});
+    const auto* clone = workflow::find_node(current, scene.selected_nodes().front());
+    QVERIFY(clone && clone->id != fixture.group);
+    const auto& mapping = std::get<workflow::GroupConfiguration>(clone->configuration).control_exports.front();
+    QVERIFY(mapping.source != fixture.inside && mapping.source_output == fixture.left);
+    const auto* cloned_branch = workflow::find_node(current, mapping.source);
+    QVERIFY(cloned_branch && ui::source_value(*cloned_branch, "routes"));
+    QVERIFY(take(branch::decode_routes(*ui::source_value(*cloned_branch, "routes"))) == expected);
 }
 
 void CanvasTests::replays_edits_across_group_scopes()

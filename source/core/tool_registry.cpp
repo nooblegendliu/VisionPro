@@ -67,7 +67,8 @@ bool same_contract(const ToolDescriptor& left, const ToolDescriptor& right)
 {
     const auto same_parameter = [](const ParameterDescriptor& a, const ParameterDescriptor& b) {
         return same_target(a, b) && a.subscribable == b.subscribable && a.structural == b.structural
-            && a.validate_value == b.validate_value && a.role == b.role;
+            && a.validate_value == b.validate_value && a.role == b.role
+            && a.validate_with_inputs == b.validate_with_inputs;
     };
     const auto same_resource = [](const ResourceRequirement& a, const ResourceRequirement& b) {
         return a.slot == b.slot && a.kind == b.kind && a.required == b.required && a.exclusive == b.exclusive;
@@ -91,7 +92,8 @@ bool same_contract(const ToolDescriptor& left, const ToolDescriptor& right)
         && left.state_in_admission_order == right.state_in_admission_order
         && left.module_status_output == right.module_status_output
         && left.uses_display_item_styles == right.uses_display_item_styles
-        && left.named_success_only == right.named_success_only;
+        && left.named_success_only == right.named_success_only
+        && left.validate_control_targets == right.validate_control_targets;
 }
 
 } // namespace

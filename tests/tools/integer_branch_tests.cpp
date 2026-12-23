@@ -105,9 +105,27 @@ struct Fixture {
         return {solution, "Branch tests", 1, 1, {std::move(workflow)}};
     }
 
-    ConfigSnapshot capture(bool gate = false)
+    Solution direct_model() const
     {
-        return take(ConfigSnapshot::capture(model(gate), tools.descriptors(),
+        auto configured = model();
+        auto& workflow = configured.workflows.front();
+        workflow.control_links = {{fresh<ControlLinkId>(), choose, a, left}, {fresh<ControlLinkId>(), choose, b, right}};
+        workflow.containment.push_back({group, left});
+        workflow.containment.push_back({group, right});
+        for (const auto& route : routes) {
+            if (route.id == a || route.id == b) { continue; }
+            auto target = workflow.nodes.back();
+            target.id = fresh<NodeId>();
+            workflow.control_links.push_back({fresh<ControlLinkId>(), choose, route.id, target.id});
+            workflow.containment.push_back({group, target.id});
+            workflow.nodes.push_back(std::move(target));
+        }
+        return configured;
+    }
+
+    ConfigSnapshot capture(const Solution& configured)
+    {
+        return take(ConfigSnapshot::capture(configured, tools.descriptors(),
             {engine->session(), take(RuntimeIdFactory::from_value<ConfigSnapshotId>(++revision))}));
     }
 
@@ -153,8 +171,8 @@ void verify(const Fixture& f, const RunHandle& run, std::int64_t expected, const
           && record.data().judgement == Judgement::NotEvaluated && record.data().status == ExecutionStatus::Succeeded,
           "Branch status or selected control output differs from this call.");
     check(*output(record, "transfer_flag").as_int64() == expected && *output(record, "module_status").as_int64() == 1
-          && *output(record, "branch_route").as_string() == (route ? route->name : ""),
-          "The branch data outputs differ from the selected value and name.");
+          && output(record, "branch_route").as_string()->empty(),
+          "A Group export without a direct target must not report a local module number.");
     check(record.data().elapsed && *output(record, "elapsed_ms").as_float64() ==
           std::chrono::duration<double, std::milli>(*record.data().elapsed).count(), "Elapsed output mismatch.");
     for (auto target : {f.left, f.right}) {
@@ -171,7 +189,7 @@ void verify(const Fixture& f, const RunHandle& run, std::int64_t expected, const
 
 void execution(Fixture& f)
 {
-    const auto snapshot = f.capture();
+    const auto snapshot = f.capture(f.model());
     const auto previous = f.routes.front();
     auto first = f.start(snapshot, previous.value);
     verify(f, first, previous.value, &previous);
@@ -186,7 +204,7 @@ void execution(Fixture& f)
 
     std::ranges::reverse(f.routes);
     f.routes.back().name = "已复验合格";
-    const auto concurrent = f.capture(true);
+    const auto concurrent = f.capture(f.model(true));
     auto second = f.start(concurrent, f.routes.front().value);
     auto third = f.start(concurrent, previous.value);
     verify(f, second, f.routes.front().value, &f.routes.front());
@@ -211,11 +229,14 @@ void config_contract(const Fixture& f)
               ConversionKind::Exact)), "Non-integer input was accepted.");
     }
     auto routes = f.routes;
-    routes.back().value = routes.front().value;
-    auto duplicate = validate_parameter_value(configuration, take(branch::encode_routes(routes)));
-    const auto& issue = std::get<Diagnostic>(duplicate);
-    check(issue.code == ErrorCode::ConstraintViolation && issue.location.path ==
-          std::vector<DiagnosticPathStep>{DiagnosticElementIndex{1}, key<FieldId>("value")}, "Duplicate match value must identify its row.");
+    routes.back().value = 0;
+    routes.back().configured = false;
+    const auto partial = take(branch::encode_routes(routes));
+    check(take(branch::decode_routes(partial)) == routes, "An unconfigured row became a configured zero.");
+    const auto missing = validate_parameter_value(configuration, partial);
+    const auto& issue = std::get<Diagnostic>(missing);
+    check(issue.code == ErrorCode::MissingRequiredValue && issue.location.path ==
+          std::vector<DiagnosticPathStep>{DiagnosticElementIndex{1}, key<FieldId>("value")}, "An empty value must identify its row.");
     check(std::get<Diagnostic>(validate_parameter_value(configuration, take(branch::encode_routes({})))).code ==
           ErrorCode::MissingRequiredValue, "Empty route table must be diagnosed.");
     const auto repeated = take(ConfigValue::list(*config.type().element_type(), {config.elements()->front(), config.elements()->front()}));
@@ -225,6 +246,37 @@ void config_contract(const Fixture& f)
     std::get<GroupConfiguration>(invalid.workflows.front().nodes.front().configuration).control_exports.front().source_output.reset();
     check(std::get<Diagnostic>(validate_solution(invalid, f.tools.descriptors())).code == ErrorCode::InvalidControlLink,
           "Unnamed Group success export bypassed chosen-only branch routing.");
+    invalid = f.direct_model();
+    auto& links = invalid.workflows.front().control_links;
+    links.back().target = f.left;
+    check(std::get<Diagnostic>(validate_solution(invalid, f.tools.descriptors())).code == ErrorCode::InvalidControlLink,
+          "Multiple connections to the same direct target were accepted.");
+    links.back().target = f.right;
+    links.back().output = f.a;
+    check(std::get<Diagnostic>(validate_solution(invalid, f.tools.descriptors())).code == ErrorCode::InvalidControlLink,
+          "A single outlet cannot represent multiple rows after migration.");
+}
+
+void shared_setting()
+{
+    Fixture f;
+    f.routes = {{f.b, "尺寸", 0}, {f.a, "外观", 0}};
+    const auto verify_both = [&](const RunHandle& run, std::string_view numbers) {
+        const auto progress = wait(run);
+        check(progress.status == ExecutionStatus::Succeeded && node(progress, f.left).invocation &&
+              node(progress, f.right).invocation, "Equal settings must activate both direct successors.");
+        const auto decision = *take(run.lookup(*node(progress, f.choose).invocation));
+        check(decision.data().selected_control_outputs == std::vector{f.b, f.a} &&
+              *output(decision, "branch_route").as_string() == numbers, "Route numbers must follow row order in the run snapshot.");
+    };
+    const auto first = f.start(f.capture(f.direct_model()), 0);
+    verify_both(first, "4,3");
+    f.mode = branch::Mode::Bit;
+    auto renumbered = f.direct_model();
+    auto& nodes = renumbered.workflows.front().nodes;
+    std::swap(nodes[2], nodes[3]);
+    verify_both(f.start(f.capture(renumbered), 1), "3,4");
+    verify_both(first, "4,3");
 }
 
 void indexing_modes()
@@ -232,7 +284,7 @@ void indexing_modes()
     Fixture f;
     f.routes = {{f.a, "通过", 1}, {f.b, "复核", 0}};
     f.mode = branch::Mode::Value;
-    const auto value = f.capture();
+    const auto value = f.capture(f.model());
     verify(f, f.start(value, 1), 1, &f.routes[0]);
     verify(f, f.start(value, 0), 0, &f.routes[1]);
     verify(f, f.start(value, 2), 2, nullptr);
@@ -240,7 +292,7 @@ void indexing_modes()
     f.mode = branch::Mode::Bit;
     const auto bit1 = key<ControlOutputId>("route_bit1"), sign = key<ControlOutputId>("route_sign");
     f.routes = {{f.b, "位二", 2}, {f.a, "位零", 0}, {bit1, "位一", 1}, {sign, "符号位", 63}};
-    const auto bits = f.capture();
+    const auto bits = f.capture(f.direct_model());
     const auto expect = [&](std::int64_t flag, std::vector<ControlOutputId> selected, std::string_view summary) {
         const auto run = f.start(bits, flag);
         const auto finished = wait(run);
@@ -253,13 +305,13 @@ void indexing_modes()
               result.data().judgement == Judgement::NotEvaluated, "Bit indexing changed the input flag or completion semantics.");
     };
     expect(0, {}, "");
-    expect(1, {f.a}, "位零");
-    expect(2, {bit1}, "位一");
-    expect(5, {f.b, f.a}, "位二、位零");
-    expect(7, {f.b, f.a, bit1}, "位二、位零、位一");
+    expect(1, {f.a}, "3");
+    expect(2, {bit1}, "5");
+    expect(5, {f.b, f.a}, "4,3");
+    expect(7, {f.b, f.a, bit1}, "4,3,5");
     expect(8, {}, "");
-    expect(std::numeric_limits<std::int64_t>::min(), {sign}, "符号位");
-    expect(-1, {f.b, f.a, bit1, sign}, "位二、位零、位一、符号位");
+    expect(std::numeric_limits<std::int64_t>::min(), {sign}, "6");
+    expect(-1, {f.b, f.a, bit1, sign}, "4,3,5,6");
     const auto failure = wait(f.start(bits, {}));
     check(failure.status == ExecutionStatus::Failed && !node(failure, f.choose).invocation,
           "A missing bit mask must not be treated as zero.");
@@ -291,6 +343,7 @@ int main()
         Fixture f;
         config_contract(f);
         execution(f);
+        shared_setting();
         indexing_modes();
         std::cout << "Integer branch value and bit selection, Group exports and run isolation passed.\n";
     } catch (const std::exception& error) {

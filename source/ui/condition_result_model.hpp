@@ -7,12 +7,15 @@
 
 namespace visionpro::ui {
 
+QString condition_value_text(const core::DataValue& value);
+
 class ConditionResultModel final : public QAbstractTableModel {
 public:
     explicit ConditionResultModel(QObject* parent) : QAbstractTableModel(parent) {}
     void set_result(std::optional<workflow::NodeResult> result, const workflow::RunHandle* run);
     const std::optional<workflow::NodeResult>& result() const { return result_; }
     QString condition_id(int row) const;
+    QStringList history_values(int row) const;
     int rowCount(const QModelIndex& parent = {}) const override;
     int columnCount(const QModelIndex& parent = {}) const override;
     QVariant headerData(int section, Qt::Orientation orientation, int role) const override;

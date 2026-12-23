@@ -25,6 +25,7 @@ struct ToolExecutionConfigurationData {
     std::vector<ToolResourceBinding> resources;
     std::vector<SharedTargetId> shared_targets{};
     std::optional<SendDefinitionId> send_definition{};
+    std::vector<ControlTarget> control_targets{};
 };
 class ToolExecutionConfiguration final {
 public:

@@ -432,10 +432,14 @@ std::vector<GlobalVariableDefinition> read_locals(const Reader& reader)
                                               : std::vector<GlobalVariableDefinition>{};
 }
 
+constexpr std::string_view condition_detection_type = "visionpro.logic.condition_detection";
+constexpr std::uint32_t condition_status_version = 2;
+
 Json encode_configuration(const std::variant<ToolConfiguration, GroupConfiguration>& configuration)
 {
     if (const auto* tool = std::get_if<ToolConfiguration>(&configuration)) {
         Json result{{"kind", "tool"}, {"type", write_id(tool->type)}, {"config_version", tool->config_version}};
+        if (tool->type.text() == condition_detection_type) { result["condition_status_version"] = condition_status_version; }
         if (tool->send_definition) result["send_definition"] = write_id(*tool->send_definition);
         if (!tool->shared_targets.empty()) {
             result["shared_targets"] = write_array(tool->shared_targets, [](const SharedTargetId& target) {
@@ -459,8 +463,12 @@ std::variant<ToolConfiguration, GroupConfiguration> decode_configuration(const R
 {
     const auto kind = reader.field("kind");
     if (kind.text() == "tool") {
-        reader.object({"kind", "type", "config_version", "shared_targets", "send_definition"});
+        reader.object({"kind", "type", "config_version", "shared_targets", "send_definition", "condition_status_version"});
         ToolConfiguration tool{read_id<ToolTypeId>(reader.field("type")), reader.field("config_version").u32()};
+        if (reader.contains("condition_status_version") &&
+            (tool.type.text() != condition_detection_type || reader.field("condition_status_version").u32() != condition_status_version)) {
+            reader.field("condition_status_version").fail(ErrorCode::UnsupportedSolutionContent, "不支持此工具的条件检测模块状态版本。");
+        }
         if (reader.contains("send_definition")) tool.send_definition = read_id<SendDefinitionId>(reader.field("send_definition"));
         if (reader.contains("shared_targets")) {
             tool.shared_targets = read_array<SharedTargetId>(reader.field("shared_targets"), [](const Reader& item) -> SharedTargetId {
@@ -626,7 +634,7 @@ Json encode_workflow(const Workflow& flow)
     return result;
 }
 
-Workflow decode_workflow(const Reader& reader)
+Workflow decode_workflow(const Reader& reader, LegacyToolNodes* legacy_conditions)
 {
     reader.object({"id", "name", "interface", "nodes", "control_links", "containment", "entries", "outputs", "enabled", "control_exports", "admission", "trigger", "local_variables"});
     WorkflowAdmission admission;
@@ -654,8 +662,18 @@ Workflow decode_workflow(const Reader& reader)
                 shared ? 1000u : camera.field("timeout_ms").u32(), shared};
         }
     }
-    return {read_id<WorkflowId>(reader.field("id")), std::string{reader.field("name").text()}, decode_interface(reader.field("interface")),
-        read_array<Node>(reader.field("nodes"), decode_node), read_array<ControlLink>(reader.field("control_links"), decode_control_link),
+    const auto workflow_id = read_id<WorkflowId>(reader.field("id"));
+    const auto read_node = [&](const Reader& entry) {
+        auto node = decode_node(entry);
+        const auto* tool = std::get_if<ToolConfiguration>(&node.configuration);
+        if (legacy_conditions && tool && tool->type.text() == condition_detection_type &&
+            !entry.field("configuration").contains("condition_status_version")) {
+            legacy_conditions->emplace(std::pair{workflow_id, node.id}, node.name);
+        }
+        return node;
+    };
+    return {workflow_id, std::string{reader.field("name").text()}, decode_interface(reader.field("interface")),
+        read_array<Node>(reader.field("nodes"), read_node), read_array<ControlLink>(reader.field("control_links"), decode_control_link),
         read_array<Containment>(reader.field("containment"), decode_containment), read_array<NodeId>(reader.field("entries"), read_id<NodeId>),
         read_array<OutputMapping>(reader.field("outputs"), decode_output_mapping), reader.field("enabled").boolean(),
         read_array<ControlOutputMapping>(reader.field("control_exports"), decode_control_mapping), admission, trigger, read_locals(reader)};
@@ -722,6 +740,12 @@ Json encode_module_display(const ModuleDisplayConfig& display)
         source("text_x_source", entry.text_x_source);
         source("text_y_source", entry.text_y_source);
         source("caption_source", entry.caption_source);
+        if (!entry.fields.empty()) {
+            row["fields"] = write_array(entry.fields, [](const DisplayTextField& field) {
+                return Json{{"token", field.token},
+                    {"source", encode_output_reference(std::get<OutputReference>(index_binding_source(field.source)))}};
+            });
+        }
         return row;
     });
     const auto upstream = write_array(display.upstream, [](const UpstreamDisplayItem& entry) {
@@ -768,7 +792,7 @@ ModuleDisplayConfig decode_module_display(const Reader& reader)
     });
     display.texts = read_array<TextDisplayItem>(reader.field("texts"), [](const Reader& row) {
         row.object({"item", "layer", "caption", "font_size", "text_x", "text_y",
-            "text_x_source", "text_y_source", "caption_source", "append_judgement"});
+            "text_x_source", "text_y_source", "caption_source", "append_judgement", "fields"});
         TextDisplayItem entry{read_id<SchemaId>(row.field("item")), decode_layer(row.field("layer")),
             std::string{row.field("caption").text()}, display_integer(row.field("font_size")),
             display_integer(row.field("text_x")), display_integer(row.field("text_y"))};
@@ -779,6 +803,13 @@ ModuleDisplayConfig decode_module_display(const Reader& reader)
         source("text_y_source", entry.text_y_source);
         source("caption_source", entry.caption_source);
         entry.append_judgement = row.field("append_judgement").boolean();
+        if (row.contains("fields")) {
+            entry.fields = read_array<DisplayTextField>(row.field("fields"), [](const Reader& item) {
+                item.object({"token", "source"});
+                return DisplayTextField{std::string{item.field("token").text()},
+                    decode_output_reference<FixedSelectionStep>(item.field("source"))};
+            });
+        }
         return entry;
     });
     display.upstream = read_array<UpstreamDisplayItem>(reader.field("upstream"), [](const Reader& row) {
@@ -1174,7 +1205,7 @@ Json encode_solution(const workflow::Solution& solution)
     return result;
 }
 
-workflow::Solution decode_solution(const Reader& reader)
+workflow::Solution decode_solution(const Reader& reader, LegacyToolNodes* legacy_conditions)
 {
     reader.object({"format", "format_version", "device_format_version", "id", "name", "revision", "workflows", "resources", "variables", "queues", "coordinates", "layouts", "graph", "image_archive", "communication_events", "communication_signals", "camera_trigger_routes", "send_definitions"});
     if(reader.contains("device_format_version") && reader.field("device_format_version").u32()!=2)
@@ -1189,7 +1220,9 @@ workflow::Solution decode_solution(const Reader& reader)
         version.fail(core::ErrorCode::UnsupportedSolutionFormat, "Unsupported solution manifest version.");
     }
     workflow::Solution solution{read_id<core::SolutionId>(reader.field("id")), std::string{reader.field("name").text()}, number, reader.field("revision").u64(),
-        read_array<workflow::Workflow>(reader.field("workflows"), decode_workflow),
+        read_array<workflow::Workflow>(reader.field("workflows"), [legacy_conditions](const Reader& flow) {
+            return decode_workflow(flow, legacy_conditions);
+        }),
         read_array<core::ResourceDefinition>(reader.field("resources"), decode_resource),
         read_array<core::GlobalVariableDefinition>(reader.field("variables"), decode_variable),
         read_array<core::DataQueueDefinition>(reader.field("queues"), decode_queue),

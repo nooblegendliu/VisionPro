@@ -29,6 +29,16 @@ if(VISIONPRO_WITH_OPENCV)
         $<TARGET_FILE:visionpro_cli> "${PROJECT_SOURCE_DIR}/samples/image-binarization")
     set_tests_properties(app.image_binarization_save PROPERTIES TIMEOUT 90
         ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:opencv_core>")
+    add_test(NAME app.condition_branch COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/condition_branch_tests.py"
+        $<TARGET_FILE:visionpro_cli> "${PROJECT_SOURCE_DIR}/samples/condition-branch")
+    set_tests_properties(app.condition_branch PROPERTIES TIMEOUT 90
+        ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:opencv_core>")
+    add_test(NAME app.condition_status_migration COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/condition_status_migration_tests.py"
+        $<TARGET_FILE:visionpro_cli> "${PROJECT_SOURCE_DIR}/samples/integer-branch")
+    set_tests_properties(app.condition_status_migration PROPERTIES TIMEOUT 90
+        ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:opencv_core>")
 endif()
 
 foreach(check IN ITEMS camera_route_tests camera_stream_tests device_migration_fixture)

@@ -10,6 +10,7 @@ struct Route {
     core::ControlOutputId id;
     std::string name;
     std::int64_t value;
+    bool configured{true};
     bool operator==(const Route&) const = default;
 };
 

@@ -19,6 +19,7 @@
 #include "run_panel.hpp"
 #include "toolbox_catalog.hpp"
 #include "workspace_icons.hpp"
+#include "workspace_appearance.hpp"
 
 #include <visionpro/core/schema_id_factory.hpp>
 #include <visionpro/core/shared_data.hpp>
@@ -36,11 +37,14 @@
 #include <QLabel>
 #include <QMenu>
 #include <QMessageBox>
+#include <QPainter>
 #include <QPlainTextEdit>
 #include <QScrollArea>
 #include <QSignalBlocker>
 #include <QPushButton>
 #include <QStackedWidget>
+#include <QStyle>
+#include <QStyledItemDelegate>
 #include <QSpinBox>
 #include <QTabBar>
 #include <QTableView>
@@ -62,7 +66,37 @@ using namespace workflow;
 enum ImageTab { ImageTabView, OutputTab };
 enum ImagePage { ModuleImage, FlowImage, Outputs, ResourceImage };
 enum ResultPage { CurrentPage, HistoryPage, HelpPage, ResourcePage, ResourceHistory };
-enum OutputRole { PortIdRole = Qt::UserRole + 3 };
+enum OutputRole { PortIdRole = Qt::UserRole + 3, TypeLabelRole };
+
+class OutputValueDelegate final : public QStyledItemDelegate {
+public:
+    using QStyledItemDelegate::QStyledItemDelegate;
+
+    void paint(QPainter* painter, const QStyleOptionViewItem& option, const QModelIndex& index) const override
+    {
+        const auto type = index.data(TypeLabelRole).toString();
+        if (type.isEmpty()) { QStyledItemDelegate::paint(painter, option, index); return; }
+        QStyleOptionViewItem cell(option);
+        initStyleOption(&cell, index);
+        const auto value = cell.text;
+        cell.text.clear();
+        auto* style = cell.widget ? cell.widget->style() : QApplication::style();
+        style->drawControl(QStyle::CE_ItemViewItem, &cell, painter, cell.widget);
+        const auto rect = cell.rect.adjusted(6, 0, -7, 0);
+        const auto type_width = cell.fontMetrics.horizontalAdvance(type);
+        painter->save();
+        const bool show_type = rect.width() >= type_width + 52;
+        if (show_type) {
+            painter->setPen(workspace_colors().secondary);
+            painter->drawText(rect, Qt::AlignRight | Qt::AlignVCenter, type);
+        }
+        painter->setPen(index.data(Qt::ForegroundRole).isValid()
+            ? index.data(Qt::ForegroundRole).value<QBrush>().color() : workspace_colors().text);
+        const auto available = rect.width() - (show_type ? type_width + 8 : 0);
+        painter->drawText(rect, Qt::AlignLeft | Qt::AlignVCenter, cell.fontMetrics.elidedText(value, Qt::ElideRight, available));
+        painter->restore();
+    }
+};
 
 QString output_path(const QTreeWidgetItem* item)
 {
@@ -274,6 +308,7 @@ WorkspaceResults::WorkspaceResults(QDockWidget& upper, QDockWidget& lower, Image
     outputs_->setObjectName(QStringLiteral("moduleOutputTree"));
     outputs_->setAccessibleName(tr("模块输出数据"));
     outputs_->setHeaderLabels({tr("结果名称"), tr("当前值"), tr("变量管理")});
+    outputs_->setItemDelegateForColumn(1, new OutputValueDelegate(outputs_));
     outputs_->setUniformRowHeights(true);
     outputs_->setAlternatingRowColors(true);
     outputs_->setIndentation(15);
@@ -488,12 +523,15 @@ WorkspaceResults::WorkspaceResults(QDockWidget& upper, QDockWidget& lower, Image
     blob_controls_->hide();
     condition_table_ = new QTableView(output_page);
     condition_table_->setObjectName("conditionResults");
+    connect(&history_, &ModuleHistoryPanel::condition_requested, this, &WorkspaceResults::condition_requested);
     condition_table_->setAccessibleName(tr("所选调用的逐项条件结果"));
     condition_table_->setToolTip(tr("双击或按 Enter 定位当前配置中的条件"));
     condition_table_->setSelectionBehavior(QAbstractItemView::SelectRows);
     condition_table_->setSelectionMode(QAbstractItemView::SingleSelection);
     condition_table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    condition_table_->setWordWrap(false);
     condition_table_->verticalHeader()->hide();
+    condition_table_->verticalHeader()->setDefaultSectionSize(27);
     condition_model_ = new ConditionResultModel(condition_table_);
     auto* condition_sort = new QSortFilterProxyModel(condition_table_);
     condition_sort->setSortRole(Qt::UserRole);
@@ -501,7 +539,8 @@ WorkspaceResults::WorkspaceResults(QDockWidget& upper, QDockWidget& lower, Image
     condition_table_->setModel(condition_sort);
     condition_table_->setSortingEnabled(true);
     condition_table_->sortByColumn(-1, Qt::AscendingOrder);
-    condition_table_->horizontalHeader()->setDefaultSectionSize(80);
+    constexpr int widths[] = {72, 87, 55, 74, 65, 65, 85};
+    for (int col = 0; col < 7; ++col) { condition_table_->setColumnWidth(col, widths[col]); }
     condition_table_->horizontalHeader()->setStretchLastSection(true);
     connect(condition_table_, &QTableView::activated, this, [this, condition_sort](const QModelIndex& index) {
         const auto id = condition_model_->condition_id(condition_sort->mapToSource(index).row());
@@ -754,7 +793,7 @@ void WorkspaceResults::update(const Solution& draft, const Workflow* draft_flow,
     const bool blob = is_blob_analysis(node);
     const bool condition = is_condition_detection(node);
     const bool formatting = is_formatting(node);
-    const bool branch = is_integer_branch(node);
+    const bool branch = is_integer_branch(node) || is_condition_branch(node);
     const bool send = is_send_data(node);
     const bool has_current = tool_config && !image_source && !image_output && !condition && !formatting && !branch;
     show_pages(inspect_flow_, has_current ? tr("当前结果") : QString{});
@@ -767,6 +806,12 @@ void WorkspaceResults::update(const Solution& draft, const Workflow* draft_flow,
     }
     blob_model_->set_result(blob ? detail_result : std::nullopt);
     condition_model_->set_result(condition ? detail_result : std::nullopt, run ? &*run : nullptr);
+    if (condition) {
+        const auto row_height = condition_table_->verticalHeader()->defaultSectionSize();
+        const auto content_height = condition_table_->horizontalHeader()->sizeHint().height()
+            + std::clamp(condition_model_->rowCount(), 1, 6) * row_height + 2 * condition_table_->frameWidth();
+        condition_table_->setMaximumHeight(content_height);
+    }
     blob_controls_->setVisible(blob);
     blob_fields_->setVisible(blob);
     branch_detail_->setVisible(branch);
@@ -1344,6 +1389,13 @@ void WorkspaceResults::update_outputs(const Node* node, const ToolDescriptor* to
     if (source_page_) {
         const auto status = result ? tr("第 %1 轮").arg(result->data().identity.run.run.value()) : missing;
         root = new QTreeWidgetItem(outputs_, {QString::fromStdString(node->name), status});
+        if (condition_outputs_ && result) {
+            const auto& data = result->data();
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(data.recorded_at.time_since_epoch()).count();
+            const auto time = QDateTime::fromMSecsSinceEpoch(ms).toString("HH:mm:ss.zzz");
+            root->setText(1, tr("第 %1 次　%2").arg(data.identity.run.run.value()).arg(time));
+            root->setTextAlignment(1, Qt::AlignRight | Qt::AlignVCenter);
+        }
     }
     const auto* editable_flow = source_node_ ? find_workflow(draft, source_node_->workflow) : nullptr;
     const auto* editable_node = editable_flow ? find_node(*editable_flow, source_node_->node) : nullptr;
@@ -1403,8 +1455,18 @@ void WorkspaceResults::update_outputs(const Node* node, const ToolDescriptor* to
                 row->setText(1, visible_format_text(QString::fromUtf8(*value->as_string())));
                 row->setToolTip(1, tr("可见字符 · %1 个 UTF-8 字节").arg(value->as_string()->size()));
             }
+            if (condition_outputs_ && (key == "module_status" || key == "result_text" || key == "result_int")) {
+                const auto verdict = result->data().judgement;
+                if (verdict == Judgement::OK) { row->setForeground(1, workspace_colors().positive); }
+                if (verdict == Judgement::NG) { row->setForeground(1, workspace_colors().negative); }
+            }
+            if (condition_outputs_ && (key == "condition_results" || key == "condition_statuses")) {
+                row->setText(1, condition_value_text(*value));
+                row->setToolTip(1, row->text(1));
+            }
             if (source_page_ && key == "elapsed_ms" && value->as_float64()) {
-                row->setText(1, tr("%1 ms").arg(*value->as_float64(), 0, 'f', 3));
+                row->setText(1, condition_outputs_ ? QString::number(*value->as_float64(), 'f', 4)
+                                                  : tr("%1 ms").arg(*value->as_float64(), 0, 'f', 3));
                 row->setToolTip(1, tr("%1 ms").arg(*value->as_float64(), 0, 'g', 16));
             }
             if ((is_image_output(node) || is_image_threshold(node) || is_blob_analysis(node)) && key == "module_status" && result) {
@@ -1445,11 +1507,16 @@ void WorkspaceResults::update_outputs(const Node* node, const ToolDescriptor* to
             if (diagnostic.isEmpty() && result && !result->data().diagnostics.empty()) {
                 diagnostic = run_diagnostic_text(result->data().diagnostics.front());
             }
-            row = new QTreeWidgetItem({name, reason});
+            row = new QTreeWidgetItem({name, condition_outputs_ ? QStringLiteral("—") : reason});
             row->setData(1, Qt::UserRole, diagnostic);
             row->setToolTip(1, diagnostic.isEmpty() ? reason : tr("%1\n双击或按 Enter 查看诊断").arg(diagnostic));
         }
         const auto id = QString::fromUtf8(port.id.text());
+        if (condition_outputs_) {
+            const auto label = key == "elapsed_ms" ? "float" : key == "result_text" ? "string"
+                : key == "condition_results" ? "string[]" : key == "condition_statuses" ? "int[]" : "int";
+            row->setData(1, TypeLabelRole, QString::fromLatin1(label));
+        }
         row->setData(0, Qt::UserRole, id);
         auto description = id + QStringLiteral(" · ") + type_text(port.type);
         if (port.semantics.unit != MeasurementUnit::Unspecified) { description += QStringLiteral(" · ") + unit_symbol(port.semantics.unit); }

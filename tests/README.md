@@ -151,6 +151,7 @@ if ($LASTEXITCODE -ne 0) { throw '默认 CTest 失败' }
 | 节点 | 目标 | 功能开关与参数 |
 | --- | --- | --- |
 | 图像源 | `visionpro_image_source_tests` | 基础；启用 OpenCV 时另测本地图像 |
+| 条件分支 | `visionpro_condition_branch_tests` | 基础 |
 | 条件检测 | `visionpro_condition_detection_tests` | 基础 |
 | 分支 | `visionpro_integer_branch_tests` | 基础 |
 | 格式化 | `visionpro_formatting_tests` | 基础 |
@@ -175,12 +176,18 @@ if ($LASTEXITCODE -ne 0) { throw '默认 CTest 失败' }
 | `visionpro_concurrency_tests` | `tests/workflow`，如 `parallel_dispatch`、`bounded_admission`、`queued_file_snapshots` | 调度、在途限制和排队快照 |
 | `visionpro_send_composition_tests` | `tests/ui`，无参数 | 文本、原始字节、重复字段和 PLC 浮点字节序的预览与保存 |
 | `visionpro_device_editor_tests`、`visionpro_device_runtime_tests` | `tests/ui`，无参数或 Qt 测试函数名 | Qt Test；设备编辑、保存重开、终端回环和相机。部分运行用例需 Python 3。可单独运行 `saves_and_discards_managed_device_intent`。 |
-| `visionpro_module_config_tests`、`visionpro_roi_editor_tests` | `tests/ui`，无参数 | Qt Test。前者需 OpenCV，覆盖 8 个正式节点，并以临时视觉工具验证自动页面、输入格式、预览切换、同名字段、批量重置、撤销及 ROI 模式切换。后者验证绘制手势、屏蔽区、局部撤销和取消。 |
+| `visionpro_module_config_tests`、`visionpro_roi_editor_tests` | `tests/ui`，无参数 | Qt Test。前者需 OpenCV，覆盖 9 个正式节点，并以临时视觉工具验证自动页面、输入格式、预览切换、同名字段、批量重置、撤销及 ROI 模式切换。后者验证绘制手势、屏蔽区、局部撤销和取消。 |
 | `visionpro_node_ui_tests`、`visionpro_canvas_tests` | `tests/ui`，无参数 | Qt Test；节点 UI 另需 OpenCV，画布 Demo 来自测试夹具。[历史 T01–T14 场景](../docs/history/ui-workbench-scenarios.md) |
 
 将 `VISIONPRO_COMM_SCREENSHOTS` 设为可写目录后，运行 `visionpro_node_ui_tests`、`visionpro_device_editor_tests` 和 `visionpro_device_runtime_tests` 可留存工作台、全局触发、通信各栏目、协议表单和本机回环试发截图。未设置时不写截图。设备页可核对启用时的锁定状态、结束符展开和收发切换。事件页分别覆盖文本解析、比对、字节匹配、PLC 和发送组装。心跳和响应页验证行内编辑、切页校验和状态预览。
 
 将 `VISIONPRO_WORKSPACE_SCREENSHOTS` 设为可写目录后，运行 `visionpro_node_ui_tests` 中的 `blob_analysis_workspace_layout` 和 `condition_detection_history_and_overlay` 可留存工具箱、流程节点、执行状态和图像叠加截图。可配合 `QT_SCALE_FACTOR=1.25` 检查高分屏显示。
+
+普通分支使用 `visionpro_integer_branch_tests` 和 `visionpro_solution_save_tests branch-subgraph` 验证选路与迁移。画布用例 `wires_integer_branch_by_target`、`keeps_exported_integer_routes` 覆盖判重、断线、撤销、复制和公开出口。节点界面用例 `edits_integer_branch_routes`、`replays_integer_branch_choices_by_run` 检查试跑、提交与历史回看。设置 `VISIONPRO_CONDITION_SCREENSHOTS` 可留存两种模式的参数窗截图。
+
+条件分支的画布测试为 `wires_condition_branch_by_target`。节点界面测试 `edits_condition_branch_rules`、`condition_branch_history` 覆盖编辑与历史回看。命令行运行 `python -B tests/app/condition_branch_tests.py $cli samples/condition-branch` 验证生产样例、保存重载、重新编号和断线诊断。
+
+将 `VISIONPRO_CONDITION_SCREENSHOTS` 设为可写目录后，`condition_detection_history_and_overlay` 留存条件检测的范围和条件订阅弹窗、结果显示、内容与位置字段下拉列表，以及运行结果。`debugs_dynamic_condition_inputs` 留存默认及 508 宽的参数窗。`edits_and_subscribes_condition_rows` 验证数组下标、取消修改及恢复手填值。Windows 下用 `QT_QPA_PLATFORM=windows` 复核系统字体和控件外观。
 
 `migrates_legacy_toolbar_rows` 用临时设置重建旧版双行停靠布局，检查无参启动时的快捷按钮可见区域、通信管理入口、流程栏下方空白和折叠后重启。窗口升级应同时验证旧版和全新设置，仅检查 `isVisible()` 无法发现被父控件裁掉的按钮。
 

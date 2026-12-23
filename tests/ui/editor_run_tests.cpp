@@ -30,12 +30,16 @@
 #include <QGraphicsView>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QScopeGuard>
 #include <QSpinBox>
 #include <QStatusBar>
 #include <QTest>
+#include <QDir>
+#include <QTabBar>
+#include "image_source_fields.hpp"
 #include <QTimer>
 #include <QTreeWidget>
 #include <QUndoStack>
@@ -309,29 +313,138 @@ void NodeUiTests::debugs_dynamic_condition_inputs()
     const auto integer = key<InputId>("part_count"), real = key<InputId>("area");
     const std::vector<tools::condition_detection::Row> rows{
         {integer, "Int0", {}, IntegerRange{3, 3}}, {real, "Float0", {}, RealRange{60, 65}}};
-    Node condition{node, "条件检测", ToolConfiguration{key<ToolTypeId>(tools::condition_detection::tool_id), 1},
-        {{key<ParameterId>("conditions"), {take(tools::condition_detection::encode_rows(rows))}}}};
+    Node condition{node, "条件检测1", ToolConfiguration{key<ToolTypeId>(tools::condition_detection::tool_id), 1},
+        {{key<ParameterId>("conditions"), {take(tools::condition_detection::encode_rows(rows))}},
+         {integer, {ConfigValue::integer(3)}, BindingCardinality::SingleSource, ConversionKind::WrapOptional},
+         {real, {take(ConfigValue::real(65.00000000000001))}, BindingCardinality::SingleSource, ConversionKind::WrapOptional}}};
     Workflow flow{id<WorkflowId>(), "Debug", {key<SchemaId>("test.condition.debug"), 1}, {condition}, {}, {}, {node}};
     Solution draft{id<SolutionId>(), "Debug", infrastructure::solution_format_version, 1, {std::move(flow)}};
     EditorWindow window(draft, take(app::make_production_tool_registry()));
     window.show();
     QVERIFY(scene(window).reveal_node(node));
-    QVERIFY(submit_dialog(action(window, "debugSelectedNode"), [](QDialog& dialog, QPushButton&) {
-        auto* count = dialog.findChild<QLineEdit*>("runInputValue.part_count");
-        auto* area = dialog.findChild<QLineEdit*>("runInputValue.area");
-        if (!count || !area) { return false; }
-        count->setText(QStringLiteral("3"));
-        area->setText(QStringLiteral("65.00000000000001"));
-        return true;
-    }));
+    action(window, "debugSelectedNode").trigger();
     auto& controller = *window.findChild<RunController*>();
     QTRY_VERIFY(controller.can_start() && controller.runs().size() == 1);
     const auto run = controller.runs().front();
     QVERIFY(run.request().debug_state() == DebugStatePolicy::Isolated);
     const auto result = take(run.inspect());
     QVERIFY(result.status == ExecutionStatus::Succeeded && result.call_order == std::vector{node});
-    QCOMPARE(integer_output(run, node, key<OutputId>("module_status")), 1);
+    QCOMPARE(integer_output(run, node, key<OutputId>("module_status")), 0);
     QCOMPARE(integer_output(run, node, key<OutputId>("result_int")), 0);
+
+    action(window, "showProperties").trigger();
+    auto* editor = window.findChild<QDialog*>("propertiesDialog");
+    QVERIFY(editor && editor->isVisible());
+    auto* tabs = editor->findChild<QTabBar*>("moduleConfigTabs");
+    auto* bar = editor->findChild<QWidget*>("conditionBar");
+    QVERIFY(tabs && bar);
+    QCOMPARE(tabs->count(), 2);
+    QCOMPARE(bar->findChildren<QPushButton*>().size(), 3);
+    auto* confirm = bar->findChild<QPushButton*>("conditionConfirm");
+    auto* continuous = bar->findChild<QPushButton*>("conditionContinuous");
+    auto* once = bar->findChild<QPushButton*>("conditionExecute");
+    QVERIFY(confirm && continuous && once);
+    auto* mode = editor->findChild<QComboBox*>("conditionMode");
+    QCOMPARE(mode->currentIndex(), 0);
+    const auto shots = qEnvironmentVariable("VISIONPRO_CONDITION_SCREENSHOTS");
+    const auto capture = [&](const QString& name) {
+        QCoreApplication::processEvents();
+        if (!shots.isEmpty()) { QVERIFY(editor->grab().save(QDir(shots).filePath(name + ".png"))); }
+        QVERIFY(continuous->isVisible() && confirm->isVisible() && once->isVisible());
+        QCOMPARE(bar->mapTo(editor, QPoint()).y() + bar->height(), editor->height());
+        if (tabs->currentIndex() == 0) {
+            auto* table = editor->findChild<QTableView*>("conditionTable");
+            QVERIFY(table && table->isVisible());
+            const auto source = table->model()->index(0, 2);
+            auto* button = table->indexWidget(source);
+            QVERIFY(button);
+            QCOMPARE(button->geometry(), table->visualRect(source));
+            const auto remove = table->visualRect(table->model()->index(0, 5));
+            QVERIFY(table->viewport()->rect().contains(remove));
+            QCOMPARE(mode->height(), 32);
+            QCOMPARE(mode->mapTo(editor, QPoint()).y(), 124);
+            QCOMPARE(table->viewport()->mapTo(editor, QPoint()).y(), 210);
+        }
+    };
+    capture("basic");
+    tabs->setCurrentIndex(1);
+    capture("display");
+    editor->resize(508, 408);
+    capture("display-narrow");
+    tabs->setCurrentIndex(0);
+    capture("basic-narrow");
+    editor->resize(694, 542);
+    mode->setCurrentIndex(1);
+    QCoreApplication::processEvents();
+    const auto saved_mode = [&] { return source_enum(window.draft().workflows.front().nodes.front(), "judge_mode", "All"); };
+    QCOMPARE(saved_mode(), std::string_view("All"));
+    editor->activateWindow();
+    QVERIFY(QTest::qWaitForWindowActive(editor));
+    QTest::keyClick(editor, Qt::Key_F5);
+    QTRY_VERIFY(controller.can_start() && controller.runs().size() == 2);
+    QCOMPARE(integer_output(controller.runs().back(), node, key<OutputId>("module_status")), 1);
+    QTest::keyClick(editor, Qt::Key_F5, Qt::ControlModifier);
+    QTRY_VERIFY(controller.can_start() && controller.runs().size() == 3);
+    QVERIFY(std::holds_alternative<NodeTarget>(controller.runs().back().request().target()));
+    QTest::keyClick(editor, Qt::Key_F6);
+    QTRY_VERIFY(controller.runs().size() >= 5);
+    QCOMPARE(continuous->text(), QStringLiteral("停止执行"));
+    QVERIFY(continuous->isChecked());
+    continuous->click();
+    QVERIFY(!continuous->isChecked());
+    QTRY_VERIFY(controller.can_start());
+    const auto count = controller.runs().size();
+    QTest::qWait(280);
+    QCOMPARE(controller.runs().size(), count);
+    const int before = scene(window).undoStack().index();
+    confirm->click();
+    QCOMPARE(scene(window).undoStack().index(), before + 1);
+    QCOMPARE(saved_mode(), std::string_view("Any"));
+    scene(window).undoStack().undo();
+    QCOMPARE(saved_mode(), std::string_view("All"));
+    window.activateWindow();
+    QVERIFY(QTest::qWaitForWindowActive(&window));
+    auto* canvas = window.findChild<QGraphicsView*>("workflowCanvas");
+    QVERIFY(canvas);
+    canvas->setFocus();
+    QTRY_VERIFY(canvas->hasFocus() && action(window, "runWorkflow").isEnabled());
+    QTest::keyClick(canvas, Qt::Key_F5);
+    QTRY_VERIFY(controller.can_start() && controller.runs().size() == count + 1);
+    QVERIFY(std::holds_alternative<WorkflowTarget>(controller.runs().back().request().target()));
+    QCOMPARE(integer_output(controller.runs().back(), node, key<OutputId>("module_status")), 0);
+
+    QVERIFY(scene(window).reveal_node(node));
+    action(window, "showProperties").trigger();
+    auto* discard = window.findChild<QDialog*>("propertiesDialog");
+    QVERIFY(discard && discard->isVisible());
+    auto* table = discard->findChild<QTableView*>("conditionTable");
+    QVERIFY(table->model()->setData(table->model()->index(0, 3), "4"));
+    QCoreApplication::processEvents();
+    discard->findChild<QPushButton*>("conditionConfirm")->click();
+    QVERIFY(discard->isVisible());
+    QVERIFY(discard->findChild<QLabel*>("conditionError")->text().contains(QStringLiteral("Int0")));
+    QTimer::singleShot(0, discard, [] {
+        auto* prompt = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+        if (!prompt) { return; }
+        for (auto* button : prompt->buttons()) {
+            if (prompt->buttonRole(button) == QMessageBox::DestructiveRole) { button->click(); return; }
+        }
+        prompt->reject();
+    });
+    QVERIFY(discard->close());
+    QCOMPARE(scene(window).undoStack().index(), before);
+
+    draft.workflows.front().nodes.front().bindings.pop_back();
+    EditorWindow incomplete(draft, take(app::make_production_tool_registry()));
+    incomplete.show();
+    QVERIFY(scene(incomplete).reveal_node(node));
+    action(incomplete, "showProperties").trigger();
+    auto* bad = incomplete.findChild<QDialog*>("propertiesDialog");
+    bad->findChild<QPushButton*>("conditionContinuous")->click();
+    QVERIFY(bad->findChild<QLabel*>("conditionError")->text().contains(QStringLiteral("Float0")));
+    QCOMPARE(bad->findChild<QPushButton*>("conditionContinuous")->text(), QStringLiteral("连续执行"));
+    QVERIFY(!QApplication::activeModalWidget());
+    QVERIFY(incomplete.findChild<RunController*>()->runs().empty());
 }
 
 void NodeUiTests::debugs_named_tcp_send()
@@ -587,7 +700,7 @@ void NodeUiTests::replays_integer_branch_choices_by_run()
 {
     namespace branch = tools::integer_branch;
     const auto flow = id<WorkflowId>();
-    const auto choose = id<NodeId>(), accept = id<NodeId>('2'), inspect = id<NodeId>('3'), shared = id<NodeId>('4');
+    const auto choose = id<NodeId>(), accept = id<NodeId>('2'), inspect = id<NodeId>('3');
     const auto flags = key<InputId>("flags");
     const auto pass = key<ControlOutputId>("pass"), review = key<ControlOutputId>("review");
     std::vector<branch::Route> routes{{pass, "合格", 0}, {review, "复核", 2}};
@@ -599,9 +712,8 @@ void NodeUiTests::replays_integer_branch_choices_by_run()
     const std::vector<Binding> bindings;
     Workflow workflow{flow, "Inspection", {key<SchemaId>("test.branch.history"), 1,
         {{flags, "Flags", DataType::list(DataType::integer())}}},
-        {decision, {accept, "Accept", check, bindings}, {inspect, "Inspect", check, bindings}, {shared, "Shared", check, bindings}},
-        {{id<ControlLinkId>(), choose, pass, accept}, {id<ControlLinkId>('2'), choose, review, inspect},
-         {id<ControlLinkId>('3'), choose, pass, shared}, {id<ControlLinkId>('4'), choose, review, shared}}, {}, {choose}};
+        {decision, {accept, "Accept", check, bindings}, {inspect, "Inspect", check, bindings}},
+        {{id<ControlLinkId>(), choose, pass, accept}, {id<ControlLinkId>('2'), choose, review, inspect}}, {}, {choose}};
     Solution draft{id<SolutionId>(), "Inspection", infrastructure::solution_format_version, 1, {std::move(workflow)}};
     const auto registry = take(app::make_production_tool_registry());
     EditorWindow window(std::move(draft), registry);
@@ -619,11 +731,13 @@ void NodeUiTests::replays_integer_branch_choices_by_run()
     };
     QVERIFY(badge(choose).branch_ports.empty());
     submit(window.draft(), {DataValue::integer(5)});
-    QTRY_VERIFY(controller.can_start() && history.current_result().contains(QStringLiteral("选中「合格、复核」 · 传输标志 5 · 按位索引")));
+    QTRY_VERIFY(controller.can_start() && history.current_result().contains(QStringLiteral("选中模块 2,3 · 传输标志 5 · 按位索引")));
     const auto first = controller.runs().front();
     const auto first_summary = table->currentItem()->text(2);
-    for (const auto& [name, node] : std::vector<std::pair<QString, NodeId>>{{"Accept", accept}, {"Inspect", inspect}, {"Shared", shared}}) {
-        QCOMPARE(first_summary.count(QStringLiteral("%1（%2）").arg(name, QString::fromStdString(node.to_string()))), 1);
+    for (const auto& [name, node] : std::vector<std::pair<QString, NodeId>>{{"Accept", accept}, {"Inspect", inspect}}) {
+        const auto module = node == accept ? 2 : 3;
+        QCOMPARE(first_summary.count(QStringLiteral("%1（模块ID:%2）").arg(name).arg(module)), 1);
+        QVERIFY(!first_summary.contains(QString::fromStdString(node.to_string())));
         QCOMPARE(badge(node).status, ExecutionStatus::Succeeded);
     }
     QVERIFY(badge(choose).branch_ports.at(pass).selected);
@@ -653,14 +767,13 @@ void NodeUiTests::replays_integer_branch_choices_by_run()
         current.nodes[0].bindings[0].sources = {take(branch::encode_routes(routes))};
         current.nodes[0].bindings[1].sources = {branch::mode_value(branch::Mode::Value)};
         current.nodes[2].name = "Review station";
-        current.control_links.pop_back(); // The review route no longer points to the shared module.
         return std::monostate{};
     }));
     QVERIFY(canvas.reveal_node(choose));
     submit(window.draft(), {DataValue::integer(2)});
-    QTRY_VERIFY(controller.can_start() && history.current_result().contains(QStringLiteral("选中「人工检验」 · 传输标志 2 · 按值索引")));
+    QTRY_VERIFY(controller.can_start() && history.current_result().contains(QStringLiteral("选中模块 3 · 传输标志 2 · 按值索引")));
     QVERIFY(history.current_result().contains(QStringLiteral("Review station")));
-    QVERIFY(!history.current_result().contains(QStringLiteral("Shared")));
+    QVERIFY(!history.current_result().contains(QStringLiteral("人工检验")));
     QVERIFY(!badge(choose).branch_ports.at(pass).selected);
     QVERIFY(badge(choose).branch_ports.at(review).selected);
     QCOMPARE(badge(accept).text, QStringLiteral("已跳过（分路未选中）"));
@@ -675,7 +788,28 @@ void NodeUiTests::replays_integer_branch_choices_by_run()
     QCOMPARE(table->topLevelItemCount(), 4);
     history.browse_run(failed);
     QTRY_VERIFY(badge(choose).branch_ports.empty());
-    QVERIFY(!history.current_result().contains(QStringLiteral("选中「")));
+    QVERIFY(!history.current_result().contains(QStringLiteral("选中模块")));
+
+    // A failed input is never replaced with an earlier success. Choosing an
+    // actual invocation in history makes its traced integer available again.
+    action(window, "showProperties").trigger();
+    auto* dialog = window.findChild<QDialog*>("propertiesDialog");
+    auto* execute = dialog->findChild<QPushButton*>("conditionExecute");
+    QVERIFY(execute);
+    execute->click();
+    QVERIFY(dialog->findChild<QLabel*>("conditionError")->text().contains(QStringLiteral("整数条件输入")));
+    QCOMPARE(controller.runs().size(), std::size_t{4});
+    dialog->reject();
+    history.browse_run(first);
+    QTRY_COMPARE(table->currentItem()->text(2), first_summary);
+    action(window, "showProperties").trigger();
+    dialog = window.findChild<QDialog*>("propertiesDialog");
+    dialog->findChild<QPushButton*>("conditionExecute")->click();
+    QTRY_VERIFY(controller.can_start() && controller.runs().size() == 5);
+    const auto trial = controller.runs().back();
+    QCOMPARE(integer_output(trial, choose, key<OutputId>("transfer_flag")), 5);
+    QVERIFY(take(trial.inspect()).call_order == std::vector{choose});
+    dialog->reject();
 }
 
 void NodeUiTests::replays_formatting_text_and_previews_current_rules()

@@ -25,8 +25,14 @@ using DraftEdit = std::function<core::Result<std::monostate>(workflow::Solution&
 struct ControlPort {
     std::optional<core::ControlOutputId> id;
     QString name;
+    // A single canvas handle creates a distinct named outlet per direct successor.
+    bool direct_target{};
 };
-std::vector<ControlPort> control_ports(const workflow::Node& node, const core::ToolRegistry& registry);
+enum class PortView { Declared, Canvas };
+std::vector<ControlPort> control_ports(const workflow::Node& node, const core::ToolRegistry& registry,
+    PortView view = PortView::Declared);
+[[nodiscard]] core::Result<std::monostate> update_branch_outlets(workflow::Node& node,
+    const workflow::Workflow& flow, std::optional<core::ControlOutputId> added = {});
 
 // Canvas IDs are stable view addresses within this draft, including when a
 // workflow is hidden or a node is brought back by undo.
@@ -59,6 +65,7 @@ public:
         QtNodes::PortIndex index) const override;
     bool nodeExists(QtNodes::NodeId node) const override;
     bool connectionExists(QtNodes::ConnectionId connection) const override;
+    bool connection_conflicts(QtNodes::ConnectionId connection) const;
     bool connectionPossible(QtNodes::ConnectionId connection) const override;
     QVariant nodeData(QtNodes::NodeId node, QtNodes::NodeRole role) const override;
     QVariant portData(QtNodes::NodeId node, QtNodes::PortType type, QtNodes::PortIndex index,

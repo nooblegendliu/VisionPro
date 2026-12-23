@@ -1,6 +1,7 @@
 #include "image_panel.hpp"
 #include "preview_image.hpp"
 #include "formatting_text.hpp"
+#include "condition_result_model.hpp"
 #include "module_display.hpp"
 #include "workspace_appearance.hpp"
 #include "workspace_style.hpp"
@@ -14,6 +15,7 @@
 #include <QStyledItemDelegate>
 #include <QStyle>
 #include <QSignalBlocker>
+#include <QRegularExpression>
 
 #include <visionpro/core/schema_id_factory.hpp>
 #include <visionpro/core/geometry_display.hpp>
@@ -62,6 +64,23 @@ QString result_caption(const workflow::TextDisplayItem& display, bool ok, const 
 {
     auto fixed = QString::fromStdString(display.caption);
     if (formatted) { fixed.replace(QStringLiteral("{text}"), *formatted); }
+    else if (!display.fields.empty()) {
+        // Only scan the template. A string returned by a producer can itself contain braces.
+        static const QRegularExpression placeholder(QStringLiteral(R"(\{[^{}]+\})"));
+        QString caption;
+        qsizetype cursor = 0;
+        auto matches = placeholder.globalMatch(fixed);
+        while (matches.hasNext()) {
+            const auto match = matches.next();
+            const auto field = std::ranges::find(display.fields, match.captured().toStdString(), &workflow::DisplayTextField::token);
+            if (field == display.fields.end()) { continue; }
+            caption += QStringView(fixed).sliced(cursor, match.capturedStart() - cursor);
+            const auto value = read ? read(field->source, {}) : std::nullopt;
+            caption += value ? condition_value_text(*value) : QStringLiteral("—");
+            cursor = match.capturedEnd();
+        }
+        return caption + fixed.mid(cursor);
+    }
     else if (display.append_judgement) { fixed += ok ? QStringLiteral("OK") : QStringLiteral("NG"); }
     return display_text(display.caption_source, read, fixed);
 }

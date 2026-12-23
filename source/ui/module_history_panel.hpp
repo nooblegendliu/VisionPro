@@ -59,6 +59,7 @@ public:
 signals:
     void selection_changed();
     void browse_requested();
+    void condition_requested(core::WorkflowId flow, core::NodeId node, QString condition_id);
     void records_saved(QString path, qsizetype count);
 
 private:
@@ -74,7 +75,7 @@ private:
     };
     struct RunSummary {
         bool complete{};
-        bool integer_branch{};
+        bool branch{};
         QString flow_name;
         QString node_name;
         QString run_statistics;
@@ -92,6 +93,7 @@ private:
     std::optional<workflow::RunHandle> latest_run(core::WorkflowId workflow, std::optional<core::NodeId> node) const;
     void refresh();
     void pin_item(QTreeWidgetItem* item);
+    void populate_conditions(QTreeWidgetItem* item);
 
     QWidget* heading_{};
     QLabel* module_{};
@@ -103,6 +105,7 @@ private:
     QString node_name_;
     bool image_source_{};
     bool blob_{};
+    bool condition_{};
     QPointer<RunController> controller_;
     std::vector<workflow::RunHandle> retained_;
     std::set<workflow::RunIdentity> cleared_;
@@ -116,7 +119,7 @@ private:
     std::optional<workflow::RunHandle> selected_run_;
     std::optional<core::InvocationKey> selected_call_;
     QStringList selected_cells_;
-    bool selected_integer_branch_{};
+    bool selected_branch_{};
     QString statistics_;
     QString details_;
     QString message_;

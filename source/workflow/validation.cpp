@@ -9,6 +9,7 @@
 #include "runtime_values.hpp"
 #include "validation_scope.hpp"
 #include "validation_values.hpp"
+#include "tool_configuration.hpp"
 
 #include <algorithm>
 #include <deque>
@@ -716,6 +717,7 @@ Check Validator::independent_node(const detail::Parents& ownership, const Node& 
     const auto where = location(value.id);
     const auto* group = std::get_if<GroupConfiguration>(&value.configuration);
     if (group && group->loop) { return error(ErrorCode::MissingCapability, "Independent execution requires an ordinary Group or tool.", where); }
+    if (auto checked = contextualize(detail::validate_branch_links(*flow_, value.id), where); failed(checked)) { return checked; }
     if (auto checked = contextualize(detail::validate_node_shape(*flow_, ownership, value, true), where);
         failed(checked)) { return checked; }
     if (auto checked = node_metadata(value); failed(checked)) { return checked; }
@@ -927,6 +929,11 @@ template<class Target> Check Validator::target(const Node& node, const Target& d
     const bool snapshot_build = descriptor.binding.time == BindingTime::SnapshotBuild;
     const auto it = std::ranges::find(node.bindings, target_id, &Binding::target);
     if (it == node.bindings.end()) {
+        if constexpr (std::is_same_v<Target, InputDescriptor>) {
+            if (!descriptor.default_value && tool && tool->validate_control_targets) {
+                return check(error(ErrorCode::MissingRequiredValue, descriptor.display_name + "：请订阅条件值。"));
+            }
+        }
         if (!descriptor.default_value) { return check(error(ErrorCode::MissingRequiredValue, "Required target has no binding, even if its value type is Optional.")); }
         if (auto checked = compatible_semantics(detail::config_value_semantics(*descriptor.default_value), descriptor.semantics);
             failed(checked)) { return check(checked); }
@@ -986,6 +993,15 @@ template<class Target> Check Validator::target(const Node& node, const Target& d
             else { return validate_parameter_value(descriptor, value); }
         }();
         if (const auto* failure = std::get_if<Diagnostic>(&checked)) { return check(*failure); }
+        if constexpr (std::is_same_v<Target, ParameterDescriptor>) {
+            if (descriptor.validate_with_inputs) {
+                std::vector<InputId> bound;
+                for (const auto& field : node.bindings) {
+                    if (const auto* id = std::get_if<InputId>(&field.target)) { bound.push_back(*id); }
+                }
+                return check(descriptor.validate_with_inputs(value, bound));
+            }
+        }
     }
     return std::monostate{};
 }
@@ -1008,6 +1024,9 @@ Check Validator::node(const Node& value)
     // Diagnose an invalid port definition before looking up the ports it would generate.
     if (tool) {
         if (auto checked = structural_parameters(value, *tool); failed(checked)) { return checked; }
+        if (tool->validate_control_targets) {
+            if (auto checked = detail::check_control_targets(*flow_, value, *tool); failed(checked)) { return checked; }
+        }
     }
     for (const auto& binding : value.bindings) {
         if (injected && std::holds_alternative<InputId>(binding.target)) { continue; }

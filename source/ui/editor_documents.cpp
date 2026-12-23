@@ -262,7 +262,18 @@ void EditorWindow::accept_opened(SolutionDocument source, bool station_switch)
     pending_baseline_.reset();
     file_notices_ = std::move(notices);
     render_diagnostics();
-    show_status(QStringLiteral("已打开 %1").arg(path_text(*directory_)));
+    const auto affected = source_->condition_status_notices().size();
+    if (!source_->branch_migration_notices().empty()) {
+        diagnostics_dock_->show();
+        diagnostics_dock_->raise();
+        show_status(tr("已升级分支配置。请查看诊断并核对分支路线的使用处，保存方案后写入文件。"));
+    } else if (affected) {
+        diagnostics_dock_->show();
+        diagnostics_dock_->raise();
+        show_status(tr("条件检测的模块状态已按判定输出，NG 时由 1 变为 0。共 %1 处使用，双击诊断可定位。").arg(affected));
+    } else {
+        show_status(QStringLiteral("已打开 %1").arg(path_text(*directory_)));
+    }
     if (!source_->offline_device_draft() && !close_when_idle_ && !close_confirmed_) {
         run_controller_->document_installed(*source_, workspace_image_selection_->edit_generation, station_switch);
     }
@@ -285,7 +296,9 @@ void EditorWindow::begin_save(Continuation after)
             auto current = std::get<SolutionDocument>(std::move(confirmed));
             // A retry after a successful commit may only need the exact
             // baseline refresh. It need not publish another revision.
-            if (!dirty && !current.offline_device_draft()) { return CommittedDocument{std::move(current)}; }
+            if (!dirty && !current.offline_device_draft() && current.migration_notices().empty()) {
+                return CommittedDocument{std::move(current)};
+            }
             auto saved = save_solution(current, candidate);
             if (auto* issue = std::get_if<Diagnostic>(&saved)) { return std::move(*issue); }
             auto result = std::get<SolutionSaveResult>(std::move(saved));

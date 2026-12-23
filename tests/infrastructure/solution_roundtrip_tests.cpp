@@ -899,7 +899,8 @@ void module_display_roundtrip(Solution draft, const ToolRegistry& registry, cons
     auto& display = placement.display;
     display.graphics.push_back({key<SchemaId>("custom.contours"), {false, style}});
     display.texts.push_back({key<SchemaId>("title"), {true, style}, "检测", 22, 0, 42, own, input, label, true});
-    display.texts.push_back({key<SchemaId>("secondary"), {}, "附注"});
+    display.texts.push_back({key<SchemaId>("secondary"), {}, "附注 {本模块} {上游} {上游}"});
+    display.texts.back().fields = {{"{本模块}", own}, {"{上游}", input}};
     display.upstream.push_back({input, key<SchemaId>("text"), false, style});
     take(write_new_solution(directory, draft));
     const auto manifest = read_manifest(directory);
@@ -922,6 +923,8 @@ void module_display_roundtrip(Solution draft, const ToolRegistry& registry, cons
     check(title.text_x_source == remapped(own) && title.text_y_source == remapped(input)
         && title.caption_source == remapped(label) && copied.upstream.front().source == remapped(input),
         "Copy rebases every display source while retaining selector steps.");
+    check(copied.texts.back().fields.at(0).source == remapped(own) && copied.texts.back().fields.at(1).source == remapped(input),
+        "Mixed text templates rebase both local and upstream references on copy.");
     auto invalid = loaded.solution();
     invalid.layouts.front().nodes.back().display.texts.front().font_size = 513;
     const auto failed_save = save_solution(loaded, invalid);
@@ -948,6 +951,8 @@ void module_display_roundtrip(Solution draft, const ToolRegistry& registry, cons
         "Loading enforces the same font size limit as saving.");
     rejected([](auto& row) { row["display"]["texts"][0]["text_x"] = 2147483648U; }, ErrorCode::ConstraintViolation,
         "An oversized coordinate cannot wrap into a negative display position.");
+    rejected([](auto& row) { row["display"]["texts"][1]["fields"][0]["token"] = "{上游}"; }, ErrorCode::ConstraintViolation,
+        "A placeholder cannot refer to two different fields.");
     rejected([](auto& row) { row["display"]["graphics"][0]["item"] = "title"; }, ErrorCode::DuplicateIdentity,
         "Loading rejects repeated local layer IDs.");
     rejected([](auto& row) { row["display"]["upstream"][0]["style"]["opacity"] = 101; }, ErrorCode::ConstraintViolation,

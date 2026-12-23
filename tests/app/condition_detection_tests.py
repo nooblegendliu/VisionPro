@@ -35,6 +35,8 @@ def exercise(cli, manifest):
             diagnostics = list(report.get("diagnostics", []))
             for record in report.get("nodes", []):
                 diagnostics.extend(record.get("diagnostics", []))
+                if record["id"] == node["id"]:
+                    assert record.get("module_status") is None and not outputs(report, node), record
             assert error in [d["code"] for d in diagnostics], diagnostics
             assert not any(r["id"] == node["id"] and r["judgement"] in ("OK", "NG")
                            for r in report.get("nodes", [])), report
@@ -46,7 +48,8 @@ def exercise(cli, manifest):
         assert record["status"] == "Succeeded" and record["judgement"] == verdict
         assert record["selected_outputs"] == []
         data = outputs(report, node)
-        assert data["module_status"] == "1" and data["elapsed_ms"] >= 0
+        assert int(data["module_status"]) == record["module_status"] == int(verdict == "OK")
+        assert data["elapsed_ms"] >= 0
         assert (data["result_text"], int(data["result_int"])) == (verdict, int(verdict == "OK"))
         assert data["condition_results"] == individuals
         assert list(map(int, data["condition_statuses"])) == [int(v == "OK") for v in individuals]
@@ -66,6 +69,36 @@ def exercise(cli, manifest):
     measurements, ok_image = check("OK", ["OK", "OK"])
     assert measurements == {"minimum": 60, "actual": 62, "maximum": 65}
 
+    # Reviewed width / score examples, including both ends of a closed interval.
+    preserved = copy.deepcopy(node["bindings"])
+    rows = value(node, "conditions")["value"]
+    rows[0] = copy.deepcopy(rows[1])
+    field(rows[0], "condition_id")["value"] = "condition_count"
+    for row, label, low, high in zip(rows, ["float0", "float1"], [500., .5], [1000., 1.]):
+        field(row, "name")["value"] = label
+        bounds = field(row, "real_range")["value"]
+        field(bounds, "minimum")["value"] = low
+        field(bounds, "maximum")["value"] = high
+    for width, score, expected in [(761.3785, .6284631, [1, 1]), (761.3785, .42, [1, 0]),
+                                   (1001., .49, [0, 0]), (500., 1., [1, 1])]:
+        for port, number in [("condition_count", width), ("condition_area", score)]:
+            binding = next(b for b in node["bindings"] if b["target"]["id"] == port)
+            binding["sources"] = real(port, number)["sources"]
+        for mode, passed in [("All", all(expected)), ("Any", any(expected))]:
+            value(node, "judge_mode")["value"] = mode
+            data = outputs(run(), node)
+            assert [x["real_values"]["actual"] for x in data["details"]] == [width, score]
+            assert list(map(int, data["condition_statuses"])) == expected
+            assert int(data["module_status"]) == int(data["result_int"]) == int(passed)
+            assert data["result_text"] == ("OK" if passed else "NG")
+    node["bindings"] = preserved
+
+    # The inactive manual lower limit is retained even if it would invert the range.
+    lower = copy.deepcopy(next(b for b in node["bindings"] if b["target"]["id"] == "condition_area"))
+    lower["target"]["id"] = "condition_area.minimum"
+    set_fields(node, lower)
+    field(field(value(node, "conditions")["value"][1], "real_range")["value"], "minimum")["value"] = 100
+
     # Reopen the CLI's canonical save and use the same stable bindings.
     placement = next(p for p in model["layouts"][0]["nodes"] if p["node"] == node["id"])
     text = {"item": "text", "caption": "检验 ", "append_judgement": True, "font_size": 24, "text_x": 3, "text_y": 8,
@@ -82,6 +115,12 @@ def exercise(cli, manifest):
     assert placement["display"] == style
     rows = value(node, "conditions")["value"]
     bounds = field(rows[1], "real_range")["value"]
+    assert field(bounds, "minimum")["value"] == 100
+    measurements, _ = check("OK", ["OK", "OK"])
+    assert measurements == {"minimum": 62, "actual": 62, "maximum": 65}
+    set_fields(node, subscribe(flow["id"], blob["id"], "largest_area", "condition_area.maximum"))
+    run("ConstraintViolation")  # Effective range [62, 30] must fail the invocation.
+    node["bindings"] = [b for b in node["bindings"] if not b["target"]["id"].startswith("condition_area.")]
     field(bounds, "minimum")["value"] = 63
     measurements, ng_image = check("NG", ["OK", "NG"])
     assert measurements["minimum"] == 63 and measurements["actual"] == 62
@@ -122,6 +161,9 @@ def exercise(cli, manifest):
     count_bounds = field(value(node, "conditions")["value"][0], "integer_range")["value"]
     for end in ("minimum", "maximum"):
         field(count_bounds, end)["value"] = "0"
+    set_fields(node, subscribe(flow["id"], blob["id"], "largest_area", "condition_area.minimum"))
+    run("InputUnavailable")  # An absent subscribed limit cannot fall back to manual zero.
+    node["bindings"] = original
     set_fields(node, subscribe(flow["id"], blob["id"], "largest_area", "condition_area"))
     run("InputUnavailable")
     node["bindings"] = [b for b in original if b["target"]["kind"] == "parameter"]

@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <variant>
@@ -75,6 +76,8 @@ struct ParameterDescriptor {
     // Additional invariants of a typed configuration value, e.g. ordered bounds in a record.
     Result<std::monostate> (*validate_value)(const ConfigValue&){};
     ParameterRole role{ParameterRole::Unspecified};
+    // A structural parameter may have inactive fields when its generated inputs are bound.
+    Result<std::monostate> (*validate_with_inputs)(const ConfigValue&, std::span<const InputId>){};
 };
 
 struct InputDescriptor {
@@ -159,6 +162,12 @@ struct SharedTargetRequirement {
 };
 
 struct FixedToolParameter { ParameterId id; ConfigValue value; };
+// Number is the one-based position in the immutable workflow snapshot, never a binding key.
+struct ControlTarget {
+    ControlOutputId outlet;
+    NodeId node;
+    std::size_t number;
+};
 struct ToolResourceBinding { SchemaId slot; ResourceReference resource; };
 struct ToolMessageFilter {
     ParameterId input;
@@ -229,6 +238,9 @@ struct ToolDescriptor {
     std::vector<SharedTargetRequirement> shared_target_specs{};
     std::optional<ImageGeometry> image_geometry{};
     std::optional<RegionInputs> region_inputs{};
+    // Opt in to a one-to-one mapping of named success outlets to direct successors.
+    Result<std::monostate> (*validate_control_targets)(std::span<const FixedToolParameter>,
+        std::span<const ControlTarget>){};
     [[nodiscard]] bool has_shared_targets() const noexcept
     { return shared_target.has_value() || !shared_target_specs.empty(); }
     [[nodiscard]] const SharedTargetRequirement& shared_requirement(std::size_t index) const
@@ -243,6 +255,8 @@ struct SchemaSupport {
 };
 
 [[nodiscard]] Result<std::monostate> validate_descriptor(const ToolDescriptor& descriptor);
+[[nodiscard]] Result<std::monostate> validate_control_targets(const ToolDescriptor& descriptor,
+    std::span<const FixedToolParameter> parameters, std::span<const ControlTarget> targets);
 [[nodiscard]] Result<std::monostate> validate_shared_targets(const ToolDescriptor& descriptor,
     std::span<const SharedTargetId> targets);
 [[nodiscard]] Result<std::monostate> validate_input_descriptor(const InputDescriptor& descriptor);

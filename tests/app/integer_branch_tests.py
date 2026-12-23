@@ -44,8 +44,8 @@ def exercise(cli, root):
         assert actual["selected_outputs"] == list(selected)
         data = outputs(report, branch)
         assert int(data["transfer_flag"]) == number and int(data["module_status"]) == 1 and data["elapsed_ms"] >= 0
-        names = {"pass": "合格", "review": "复核"}
-        assert data["branch_route"] == "、".join(names[route] for route in selected)
+        numbers = {"pass": "5", "review": "6"}
+        assert data["branch_route"] == ",".join(numbers[route] for route in selected)
         for route, node in (("pass", ok), ("review", review)):
             edge = next(e for e in report["control_links"] if e["id"] == route_links[route])
             trace = record(report, node)
@@ -78,9 +78,9 @@ def exercise(cli, root):
         reports = command("replay", "--solution", manifest, "--sequence", root / "bit-runs.json")["runs"]
         expected = [
             (0, [], "", None),
-            (1, ["appearance"], "外观复核", "A=外观复核"),
-            (4, ["dimension"], "尺寸复核", "B=尺寸复核"),
-            (5, ["appearance", "dimension"], "外观复核、尺寸复核", "A=外观复核;B=尺寸复核"),
+            (1, ["appearance"], "2", "A=外观复核"),
+            (4, ["dimension"], "3", "B=尺寸复核"),
+            (5, ["appearance", "dimension"], "2,3", "A=外观复核;B=尺寸复核"),
         ]
         assert len(reports) == len(expected)
         for report, (number, selected, text, merged_text) in zip(reports, expected):
@@ -98,6 +98,63 @@ def exercise(cli, root):
             else:
                 assert record(report, total)["status"] == "Skipped" and not outputs(report, total)
 
+    def migrate_legacy_links(case):
+        legacy = copy.deepcopy(model)
+        old_flow = legacy["workflows"][1]
+        decision, left, right, _ = old_flow["nodes"]
+        routes = value(decision, "routes")
+        for schema in [routes["type"]["element"], *(row["type"] for row in routes["value"])]:
+            schema["version"] = 1
+            schema["fields"] = [f for f in schema["fields"] if f["id"] != "configured"]
+        for row in routes["value"]:
+            row["value"] = [f for f in row["value"] if f["id"] != "configured"]
+        edges = [e for e in old_flow["control_links"] if e["source"] == decision["id"]]
+        if case == "fan_out":
+            routes["value"].pop()
+            edges[1]["output"] = edges[0]["output"]
+        else:
+            duplicate = dict(edges[1], id=identifier())
+            if case == "conflict":
+                extra = copy.deepcopy(routes["value"][1])
+                field(extra, "route_id")["value"] = duplicate["output"] = "another"
+                field(extra, "value")["value"] = "1"
+                routes["value"].append(extra)
+            old_flow["control_links"].append(duplicate)
+
+        manifest.write_text(json.dumps(legacy, ensure_ascii=False), encoding="utf-8")
+        original = manifest.read_bytes()
+        invoke = ("run", "--solution", manifest, "--workflow", old_flow["id"], "--input", "flags=5")
+        if case == "conflict":
+            command(*invoke, error="MissingRequiredValue")
+        else:
+            report = command(*invoke)
+            assert outputs(report, decision)["branch_route"] == "2,3"
+            assert all(report["call_order"].count(n["id"]) == 1 for n in (left, right))
+        assert manifest.read_bytes() == original
+        saved = command("save", "--solution", manifest)
+        assert any(d["code"] == "IncompatibleSchemaVersion" for d in saved["load_diagnostics"]), saved
+        converted = json.loads(manifest.read_bytes())
+        migrated = converted["workflows"][1]
+        active = [e for e in migrated["control_links"] if e["source"] == decision["id"]]
+        assert len(active) == 2 and {e["target"] for e in active} == {left["id"], right["id"]}
+        assert len({e["output"] for e in active}) == 2
+        if case == "fan_out":
+            assert {e["id"] for e in active} == {e["id"] for e in edges}
+        rows = value(migrated["nodes"][0], "routes")
+        assert rows["type"]["element"]["version"] == 2
+        by_id = {field(row, "route_id")["value"]: row for row in rows["value"]}
+        by_target = {e["target"]: by_id[e["output"]] for e in active}
+        assert field(by_target[left["id"]], "configured")["value"] is True
+        right_row = by_target[right["id"]]
+        assert field(right_row, "configured")["value"] == (case != "conflict")
+        if case == "conflict":
+            command(*invoke, error="MissingRequiredValue")
+            field(right_row, "value")["value"] = "2"
+            field(right_row, "configured")["value"] = True
+            manifest.write_text(json.dumps(converted, ensure_ascii=False), encoding="utf-8")
+        report = command("run", "--solution", manifest, "--workflow", old_flow["id"], "--input", "flags=1")
+        assert outputs(report, decision)["branch_route"] == ("2,3" if case == "fan_out" else "2")
+
     replay()
     replay_bits()
     command("save", "--solution", manifest)
@@ -107,19 +164,33 @@ def exercise(cli, root):
     bit_flow = model["workflows"][1]
     flags, appearance, dimension, total = bit_flow["nodes"]
     assert value(branch, "mode")["value"] == "Value" and value(flags, "mode")["value"] == "Bit"
+    assert all(value(n, "routes")["type"]["element"]["version"] == 2 for n in (branch, flags))
     replay()
     replay_bits()
 
-    # Both active outlets can reach the same formatting node. It and the merge run once.
+    for case in ("conflict", "identical", "fan_out"):
+        migrate_legacy_links(case)
+
+    # Current configuration must refuse a second direct link, even from another outlet.
     shared = {"id": identifier(), "source": flags["id"], "output": "appearance", "target": dimension["id"]}
     bit_flow["control_links"].append(shared)
     write()
-    merged = command("run", "--solution", manifest, "--workflow", bit_flow["id"], "--input", "flags=5")
-    assert merged["call_order"].count(dimension["id"]) == 1 and outputs(merged, dimension)["text"] == "尺寸复核"
-    assert merged["call_order"].count(total["id"]) == 1 and merged["call_order"][-1] == total["id"]
-    assert outputs(merged, total)["text"] == "A=外观复核;B=尺寸复核"
-    assert all(e["status"] == "Arrived" for e in merged["control_links"])
+    command("run", "--solution", manifest, "--workflow", bit_flow["id"], "--input", "flags=5", error="InvalidControlLink")
     bit_flow["control_links"].remove(shared)
+
+    # Changing display numbers updates the subscribed text without changing selection or rule order.
+    subscriber = next(b for b in total["bindings"] if b["target"]["id"] == "appearance")
+    previous = subscriber["sources"]
+    subscriber["sources"] = subscribe(bit_flow["id"], flags["id"], "branch_route", "appearance")["sources"]
+    bit_flow["nodes"][1:3] = [dimension, appearance]
+    write()
+    merged = command("run", "--solution", manifest, "--workflow", bit_flow["id"], "--input", "flags=5")
+    assert record(merged, flags)["selected_outputs"] == ["appearance", "dimension"]
+    assert outputs(merged, flags)["branch_route"] == "3,2"
+    assert merged["call_order"].count(total["id"]) == 1 and merged["call_order"][-1] == total["id"]
+    assert outputs(merged, total)["text"] == "A=3,2;B=尺寸复核"
+    bit_flow["nodes"][1:3] = [appearance, dimension]
+    subscriber["sources"] = previous
 
     branch_input = next(b for b in branch["bindings"] if b["target"]["id"] == "value")
     override = constant("value", 2)
@@ -177,14 +248,14 @@ def exercise(cli, root):
     run("DuplicateIdentity")
     field(rows[1], "route_id")["value"] = "review"
 
-    # On either value, the shared successor runs once; the accepted outlet can also fan out.
-    shared_link = {"id": identifier(), "source": branch["id"], "output": "pass", "target": review["id"]}
-    flow["control_links"].append(shared_link)
+    # Two different targets can share a setting.
+    field(rows[1], "value")["value"] = "1"
     write()
     shared = command("replay", "--solution", manifest, "--sequence", sequence, error="IndexOutOfRange")["runs"]
-    assert [r["call_order"].count(review["id"]) for r in shared] == [1, 1, 0]
+    assert outputs(shared[0], branch)["branch_route"] == "5,6"
+    assert [r["call_order"].count(review["id"]) for r in shared] == [1, 0, 0]
     assert [r["call_order"].count(ok["id"]) for r in shared] == [1, 0, 0]
-    flow["control_links"].remove(shared_link)
+    field(rows[1], "value")["value"] = "0"
 
     # Both mutually exclusive predecessors feed the same ordinary join.
     join = copy.deepcopy(ok)
@@ -230,6 +301,18 @@ def exercise(cli, root):
     check(group_reports[1], 0, "review")
     assert [record(r, group)["selected_outputs"] for r in group_reports] == [["accepted"], [], []]
     assert record(group_reports[0], branch)["scope"] == group_reports[0]["groups"][0]["scope"]
+    # An export alone still selects the Group outlet, but contributes no direct module number.
+    exported = copy.deepcopy(rows[0])
+    field(exported, "route_id")["value"] = "exported"
+    field(rows[0], "value")["value"] = "2"
+    rows.append(exported)
+    group_config["control_exports"][0]["source_output"] = "exported"
+    write()
+    only_export = command("run", "--solution", manifest, "--workflow", flow["id"], "--input", "part_index=0")
+    assert record(only_export, branch)["selected_outputs"] == ["exported"]
+    assert outputs(only_export, branch)["branch_route"] == ""
+    assert record(only_export, group)["selected_outputs"] == ["accepted"]
+    assert all(record(only_export, n)["status"] == "Skipped" for n in (ok, review))
     group_config["control_exports"][0]["source_output"] = None
     run("InvalidControlLink")
 

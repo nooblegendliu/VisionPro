@@ -81,6 +81,7 @@ vision,app,visionpro_image_entry_tests,opencv,default
 vision,app,visionpro_image_summary_tests,base,default
 vision,tools,visionpro_blob_analysis_algorithm_tests,opencv,default
 vision,tools,visionpro_blob_analysis_runtime_tests,opencv,default
+vision,tools,visionpro_condition_branch_tests,base,default
 vision,tools,visionpro_condition_detection_tests,base,default
 vision,tools,visionpro_formatting_tests,base,default
 vision,tools,visionpro_image_bridge_tests,opencv,default

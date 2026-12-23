@@ -37,7 +37,7 @@ template<class T> T fresh() { return take(IdFactory::generate<T>()); }
 void catalog(const ToolRegistry& registry)
 {
     std::set<std::string_view> expected{"visionpro.image.source", "visionpro.communication.send_data",
-        "visionpro.logic.condition_detection", "visionpro.logic.branch", "visionpro.logic.format"};
+        "visionpro.logic.condition_detection", "visionpro.logic.condition_branch", "visionpro.logic.branch", "visionpro.logic.format"};
 #ifdef VISIONPRO_WITH_OPENCV
     expected.insert({"visionpro.image.output", "visionpro.image.threshold", "visionpro.locate.blob_analysis"});
 #endif
@@ -127,6 +127,7 @@ void workflow_smoke(const ToolRegistry& registry)
     tools::formatting::Rule field{key<InputId>("serial")};
     field.optional = true;
     const std::array groups{tools::formatting::Group{key<SchemaId>("group"), "Serial", {field}}};
+    const auto format_number = std::to_string(flow.nodes.size() + 1);
     flow.nodes.push_back({format, "Format", type(tools::formatting::tool_id),
         {{key<ParameterId>("groups"), {take(tools::formatting::encode_groups(groups))}},
          {field.id, {ScopedInputReference{flow.id, {}, message, {}}}, BindingCardinality::SingleSource,
@@ -167,7 +168,7 @@ void workflow_smoke(const ToolRegistry& registry)
     if (progress.status != ExecutionStatus::Succeeded && !progress.diagnostics.empty()) {
         throw std::runtime_error(progress.diagnostics.front().message);
     }
-    check(progress.status == ExecutionStatus::Succeeded && output(first, branch, "branch_route") == take(DataValue::string("Pass"))
+    check(progress.status == ExecutionStatus::Succeeded && output(first, branch, "branch_route") == take(DataValue::string(format_number))
         && output(first, send, "sent_count") == DataValue::integer(1), "Formal chain did not select and send the expected value.");
     const auto shared = take(session->shared_preview());
     check(take(shared->read(variable)).current_value == serial && take(shared->read(variable)).revision == 1,

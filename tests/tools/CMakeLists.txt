@@ -1,5 +1,5 @@
 # Build a single node's executable explicitly when working on its behavior.
-foreach(node IN ITEMS image_source condition_detection integer_branch formatting send_data)
+foreach(node IN ITEMS image_source condition_branch condition_detection integer_branch formatting send_data)
     add_executable(visionpro_${node}_tests ${node}_tests.cpp)
     target_link_libraries(visionpro_${node}_tests PRIVATE
         visionpro_product_tools visionpro_workflow visionpro_infrastructure visionpro_build_options)

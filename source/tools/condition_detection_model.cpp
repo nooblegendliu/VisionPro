@@ -29,7 +29,33 @@ Result<std::monostate> check_conditions(const ConfigValue& value)
 {
     const auto rows = decode_rows(value);
     if (const auto* issue = std::get_if<Diagnostic>(&rows)) { return *issue; }
-    return validate_rows(std::get<std::vector<Row>>(rows));
+    if (std::get<std::vector<Row>>(rows).empty()) { return row_error(ErrorCode::MissingRequiredValue, "请添加判断条件。"); }
+    return std::monostate{};
+}
+
+Result<std::monostate> check_ranges(const ConfigValue& value, std::span<const InputId> bound)
+{
+    const auto rows = decode_rows(value);
+    if (const auto* issue = std::get_if<Diagnostic>(&rows)) { return *issue; }
+    return validate_rows(std::get<std::vector<Row>>(rows), bound);
+}
+
+InputId limit_id(const InputId& row, std::string_view suffix)
+{
+    std::string base(row.text());
+    if (base.size() + suffix.size() > 128) {
+        // Legacy row IDs may already fill the schema ID. A persisted key must
+        // remain stable across processes, standard library versions and builds.
+        std::uint64_t fingerprint = 14695981039346656037ULL;
+        for (const unsigned char c : base) { fingerprint = (fingerprint ^ c) * 1099511628211ULL; }
+        base = "limit_" + std::to_string(fingerprint);
+    }
+    return key<InputId>(base.append(suffix));
+}
+
+bool register_inputs(std::set<InputId>& ids, const InputId& row)
+{
+    return ids.insert(row).second && ids.insert(minimum_input(row)).second && ids.insert(maximum_input(row)).second;
 }
 
 void specialize(ToolDescriptor& tool, std::span<const FixedToolParameter> fixed, std::span<const ToolResourceBinding>)
@@ -40,7 +66,7 @@ void specialize(ToolDescriptor& tool, std::span<const FixedToolParameter> fixed,
     const auto decoded = decode_rows(found->value);
     const auto* rows = std::get_if<std::vector<Row>>(&decoded);
     if (!rows) { return; }
-    tool.inputs.reserve(rows->size());
+    tool.inputs.reserve(3 * rows->size());
     for (const auto& row : *rows) {
         const auto number = std::holds_alternative<IntegerRange>(row.range) ? DataType::integer() : DataType::real();
         InputDescriptor input{row.id, row.name, DataType::optional(number), true, {}, {}, {}, {}};
@@ -50,8 +76,23 @@ void specialize(ToolDescriptor& tool, std::span<const FixedToolParameter> fixed,
         input.binding.allow_dynamic_index = true;
         tool.inputs.push_back(std::move(input));
     }
+    // Keep measurement ports in their original order. An unbound limit has a
+    // None default; an explicitly bound None is rejected by the binding policy.
+    for (std::size_t i = 0; i < rows->size(); ++i) {
+        const auto& row = (*rows)[i];
+        const auto& port = tool.inputs[i];
+        const auto add = [&](InputId id, std::string_view label) {
+            tool.inputs.push_back({id, row.name + std::string(label), port.type, false,
+                ConfigValue::none(*port.type.element_type()), {}, port.binding, {}});
+        };
+        add(minimum_input(row.id), " 下限");
+        add(maximum_input(row.id), " 上限");
+    }
 }
 } // namespace
+
+InputId minimum_input(const InputId& row) { return limit_id(row, ".minimum"); }
+InputId maximum_input(const InputId& row) { return limit_id(row, ".maximum"); }
 
 const Types& types()
 {
@@ -93,8 +134,8 @@ Result<ConfigValue> encode_rows(std::span<const Row> rows)
     std::set<InputId> ids;
     for (const auto& row : rows) {
         const auto index = values.size();
-        if (!ids.insert(row.id).second) {
-            return row_error(ErrorCode::DuplicateIdentity, "Condition ID is duplicated.", index, "condition_id");
+        if (!register_inputs(ids, row.id)) {
+            return row_error(ErrorCode::DuplicateIdentity, "条件值或上下限输入标识重复。", index, "condition_id");
         }
         if (!is_valid_utf8(row.name) || !is_valid_utf8(row.comment)) {
             return row_error(ErrorCode::InvalidUtf8, "Condition name and comment must be valid UTF-8.", index);
@@ -137,8 +178,8 @@ Result<std::vector<Row>> decode_rows(const ConfigValue& value)
         const auto id = SchemaIdFactory::parse<InputId>(*item.field(key<FieldId>("condition_id"))->as_string());
         const auto* parsed = std::get_if<InputId>(&id);
         if (!parsed) { return row_error(ErrorCode::InvalidSchemaId, "Invalid condition ID.", rows.size(), "condition_id"); }
-        if (!ids.insert(*parsed).second) {
-            return row_error(ErrorCode::DuplicateIdentity, "Condition ID is duplicated.", rows.size(), "condition_id");
+        if (!register_inputs(ids, *parsed)) {
+            return row_error(ErrorCode::DuplicateIdentity, "条件值或上下限输入标识重复。", rows.size(), "condition_id");
         }
         const bool is_int = item.field(key<FieldId>("value_type"))->as_enum()->text() == "Int";
         const auto* integer = item.field(key<FieldId>("integer_range"))->optional_value();
@@ -156,11 +197,14 @@ Result<std::vector<Row>> decode_rows(const ConfigValue& value)
     return rows;
 }
 
-Result<std::monostate> validate_rows(std::span<const Row> rows)
+Result<std::monostate> validate_rows(std::span<const Row> rows, std::span<const InputId> bound_inputs)
 {
     if (rows.empty()) { return row_error(ErrorCode::MissingRequiredValue, "请添加判断条件。"); }
     for (std::size_t i = 0; i < rows.size(); ++i) {
         if (!std::visit([](const auto& r) { return r.minimum <= r.maximum; }, rows[i].range)) {
+            // A subscribed endpoint replaces the corresponding manual value.
+            if (std::ranges::find(bound_inputs, minimum_input(rows[i].id)) != bound_inputs.end()
+                || std::ranges::find(bound_inputs, maximum_input(rows[i].id)) != bound_inputs.end()) { continue; }
             return row_error(ErrorCode::ConstraintViolation, rows[i].name + "：下限必须小于或等于上限。", i,
                              std::holds_alternative<IntegerRange>(rows[i].range) ? "integer_range" : "real_range");
         }
@@ -181,6 +225,7 @@ ToolDescriptor descriptor()
     conditions.binding.time = BindingTime::SnapshotBuild;
     conditions.structural = true;
     conditions.validate_value = check_conditions;
+    conditions.validate_with_inputs = check_ranges;
     tool.parameters = {mode, conditions};
     const auto add = [&](std::string_view id, std::string label, DataType type) -> OutputDescriptor& {
         return tool.outputs.emplace_back(OutputDescriptor{key<OutputId>(id), std::move(label), std::move(type), {}});
@@ -192,7 +237,6 @@ ToolDescriptor descriptor()
     add("condition_results", "条件项结果", DataType::list(DataType::string()));
     add("condition_statuses", "条件项状态", DataType::list(DataType::integer()));
     add("details", "运行详情", DataType::list(t.detail));
-    tool.module_status_output = key<OutputId>("module_status");
     tool.execution.retry = ToolRetry::Idempotent;
     tool.execution.cancellation = ToolCancellation::Cooperative;
     tool.specialize = specialize;

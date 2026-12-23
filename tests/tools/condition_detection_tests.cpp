@@ -3,6 +3,7 @@
 #include <visionpro/core/id_factory.hpp>
 #include <visionpro/core/runtime_id_factory.hpp>
 #include <visionpro/core/schema_id_factory.hpp>
+#include <visionpro/workflow/result_store.hpp>
 #include <visionpro/workflow/validation.hpp>
 #include <visionpro/workflow/workflow_engine.hpp>
 
@@ -46,7 +47,7 @@ struct Fixture {
         {row1, "Int0", "数量", IntegerRange{exact, exact}}, {row2, "Float0", "面积", RealRange{-1, endpoint}}};
     std::uint64_t revision{};
 
-    Result<ConfigSnapshot> capture(bool all)
+    Result<ConfigSnapshot> capture(bool all, std::vector<Binding> limits = {})
     {
         const auto mode = std::ranges::find(entry.descriptor.parameters, key<ParameterId>("judge_mode"), &ParameterDescriptor::id);
         std::vector<Binding> bindings{
@@ -54,6 +55,7 @@ struct Fixture {
             {key<ParameterId>("conditions"), {take(detection::encode_rows(rows))}},
             {row1, {ScopedInputReference{workflow, {}, count, {}}}, BindingCardinality::SingleSource, ConversionKind::WrapOptional},
             {row2, {ScopedInputReference{workflow, {}, area, {}}}}};
+        bindings.insert(bindings.end(), limits.begin(), limits.end());
         InputDescriptor count_port{count, "Count", DataType::integer(), true, {}, {}, {}, {}};
         InputDescriptor area_port{area, "Area", DataType::optional(DataType::real()), true, {}, {}, {}, {}};
         const Node subject{node, "Condition detection", ToolConfiguration{entry.descriptor.id, 1}, std::move(bindings)};
@@ -92,7 +94,8 @@ void expect(const NodeResult& record, bool overall, bool first, bool second)
 {
     check(record.data().status == ExecutionStatus::Succeeded && record.data().judgement == (overall ? Judgement::OK : Judgement::NG),
           "Detection judgement and execution status must remain distinct.");
-    check(*output(record, "module_status").as_int64() == 1 && *output(record, "result_int").as_int64() == (overall ? 1 : 0)
+    check(*output(record, "module_status").as_int64() == (overall ? 1 : 0)
+          && *output(record, "result_int").as_int64() == (overall ? 1 : 0)
           && *output(record, "result_text").as_string() == (overall ? "OK" : "NG"), "Overall output disagreement.");
     const auto& statuses = *output(record, "condition_statuses").elements();
     const auto& results = *output(record, "condition_results").elements();
@@ -161,6 +164,77 @@ void numeric_and_history(Fixture& f)
           && !real_detail.field(key<FieldId>("integer_values"))->optional_value(), "Real history lost precision.");
 }
 
+void dynamic_limits()
+{
+    Fixture f;
+    const auto lower = detection::minimum_input(f.row1), upper = detection::maximum_input(f.row2);
+    const auto absent = take(f.capture(false, {{lower, {ConfigValue::none(DataType::integer())}}}));
+    const auto unavailable = validate_solution(absent.solution(), f.registry.descriptors());
+    const auto* issue = std::get_if<Diagnostic>(&unavailable);
+    check(issue && issue->code == ErrorCode::InputUnavailable && issue->location.input == lower,
+          "A bound but absent lower limit must not fall back to a passing manual value.");
+
+    const std::vector<RunInput> measurements{
+        {f.row1, DataValue::some(DataValue::integer(f.exact))},
+        {f.row2, DataValue::some(take(DataValue::real(f.endpoint)))}};
+    const auto debug = [&](const ConfigSnapshot& snapshot) {
+        return RunRequest::create(snapshot, NodeTarget{f.workflow, f.node}, measurements, {TriggerKind::Manual, f.schema});
+    };
+    const std::vector<Binding> limits{
+        {lower, {ScopedInputReference{f.workflow, {}, f.count, {}}}, BindingCardinality::SingleSource, ConversionKind::WrapOptional},
+        {upper, {ScopedInputReference{f.workflow, {}, f.area, {}}}}};
+    check(std::holds_alternative<RunRequest>(debug(take(f.capture(true))))
+          && std::get<Diagnostic>(debug(take(f.capture(true, limits)))).code == ErrorCode::InputUnavailable,
+          "Independent runs may omit only unsubscribed endpoints.");
+    f.rows[0].range = IntegerRange{f.exact, f.exact - 1};
+    f.rows[1].range = RealRange{1., -1.};
+    const auto snapshot = take(f.capture(false, limits));
+    const auto initial = f.run(snapshot, f.exact - 1, f.endpoint);
+    const auto retained = result(initial);
+    expect(retained, true, true, true);
+    const auto& rows = *output(retained, "details").elements();
+    const auto* integers = rows.front().field(key<FieldId>("integer_values"))->optional_value();
+    const auto* reals = rows.back().field(key<FieldId>("real_values"))->optional_value();
+    check(*integers->field(key<FieldId>("minimum"))->as_int64() == f.exact - 1
+          && *integers->field(key<FieldId>("maximum"))->as_int64() == f.exact - 1
+          && *reals->field(key<FieldId>("minimum"))->as_float64() == 1.
+          && *reals->field(key<FieldId>("maximum"))->as_float64() == f.endpoint,
+          "Run details must retain the exact effective limits for this invocation.");
+
+    for (const auto terminal : {ExecutionStatus::Cancelled, ExecutionStatus::TimedOut}) {
+        ResultStore store(snapshot.identity().session);
+        const auto& id = retained.data().identity;
+        take(store.insert(snapshot, take(NodeResult::create({id, terminal, Judgement::NotEvaluated, {}, {}}))));
+        const auto record = take(store.lookup(id.run, id.invocation));
+        check(record && !record->output(key<OutputId>("module_status")),
+              "Cancellation or timeout must not synthesize a condition judgement.");
+    }
+
+    const auto inverted = [&](std::int64_t n, double area, InputId id) {
+        const auto handle = f.run(snapshot, n, area);
+        const auto progress = take(handle.inspect());
+        check(progress.status == ExecutionStatus::Failed && std::ranges::any_of(progress.diagnostics, [&](const auto& d) {
+            return d.code == ErrorCode::ConstraintViolation && d.location.input == id;
+        }), "Invalid effective limits must fail at the subscribed endpoint, including in Any mode.");
+        if (const auto& invocation = progress.nodes.front().invocation) {
+            const auto record = take(handle.lookup(*invocation));
+            check(record && record->data().judgement == Judgement::NotEvaluated
+                  && std::ranges::none_of(record->data().outputs, [](const auto& slot) {
+                      return std::holds_alternative<DataValue>(slot.content);
+                  }), "A failed comparison must not publish module status or partial results.");
+        }
+    };
+    inverted(f.exact, f.endpoint, lower);
+    inverted(f.exact - 1, std::nextafter(1., 0.), upper);
+    expect(result(f.run(snapshot, f.exact - 2, 1.)), true, true, true);
+    check(output(result(initial), "details") == output(retained, "details"), "Later runs changed recorded limits.");
+
+    std::ranges::reverse(f.rows);
+    expect(result(f.run(take(f.capture(true, limits)), f.exact - 1, f.endpoint)), true, true, true);
+    check(std::holds_alternative<Diagnostic>(validate_solution(take(f.capture(true)).solution(), f.registry.descriptors())),
+          "Removing subscriptions must reactivate validation of the retained manual limits.");
+}
+
 void invalid_configuration(Fixture& f)
 {
     const auto field = std::ranges::find(f.entry.descriptor.parameters, key<ParameterId>("conditions"), &ParameterDescriptor::id);
@@ -184,6 +258,13 @@ void invalid_configuration(Fixture& f)
     const auto malformed = take(ConfigValue::record(*encoded.type().element_type(), fields));
     auto wrong_branch = validate_parameter_value(*field, take(ConfigValue::list(malformed.type(), {malformed})));
     check(std::get<Diagnostic>(wrong_branch).code == ErrorCode::InvalidValue, "Real rows must carry real limits.");
+    f.rows[0].id = key<InputId>(std::string(128, 'a'));
+    const auto longest = take(detection::decode_rows(take(detection::encode_rows(f.rows))));
+    check(detection::minimum_input(longest.front().id) != detection::maximum_input(longest.front().id),
+          "Maximum-length legacy keys must still support independent endpoints.");
+    f.rows[1].id = detection::minimum_input(f.rows[0].id);
+    check(std::get<Diagnostic>(detection::encode_rows(f.rows)).code == ErrorCode::DuplicateIdentity,
+          "A measurement key cannot shadow a generated endpoint.");
 }
 } // namespace
 
@@ -193,6 +274,7 @@ int main()
         Fixture f;
         numeric_and_history(f);
         invalid_configuration(f);
+        dynamic_limits();
         std::cout << "Condition detection ranges, bindings, validation and history passed.\n";
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

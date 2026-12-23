@@ -301,6 +301,9 @@ Check parameter_flags(const ParameterDescriptor& descriptor)
     if (descriptor.validate_value && descriptor.binding.time != BindingTime::SnapshotBuild) {
         return error(ErrorCode::InvalidDescriptor, "A configuration value validator requires a snapshot-time parameter.");
     }
+    if (descriptor.validate_with_inputs && (!descriptor.structural || !descriptor.required)) {
+        return error(ErrorCode::InvalidDescriptor, "Input-aware validation requires a mandatory structural parameter.");
+    }
     return std::monostate{};
 }
 
@@ -533,8 +536,32 @@ Result<std::monostate> validate_image_roi_projection(const ToolDescriptor& activ
     return std::monostate{};
 }
 
+Result<std::monostate> validate_control_targets(const ToolDescriptor& descriptor,
+    std::span<const FixedToolParameter> parameters, std::span<const ControlTarget> targets)
+{
+    if (!descriptor.validate_control_targets) {
+        if (!targets.empty()) { return error(ErrorCode::InvalidControlLink, "Tool does not accept direct control targets."); }
+        return std::monostate{};
+    }
+    std::set<ControlOutputId> outlets;
+    std::set<NodeId> nodes;
+    std::set<std::size_t> numbers;
+    for (const auto& target : targets) {
+        if (std::ranges::find(descriptor.control_outputs, target.outlet, &ControlOutputDescriptor::id)
+                == descriptor.control_outputs.end()
+            || !outlets.insert(target.outlet).second || !nodes.insert(target.node).second
+            || !target.number || !numbers.insert(target.number).second) {
+            return error(ErrorCode::InvalidControlLink, "每个命名出口只能对应一个直接后继，同一目标不可重复接线。");
+        }
+    }
+    return descriptor.validate_control_targets(parameters, targets);
+}
+
 Result<std::monostate> validate_descriptor(const ToolDescriptor& descriptor)
 {
+    if (descriptor.validate_control_targets && !descriptor.named_success_only) {
+        return error(ErrorCode::InvalidDescriptor, "Direct control targets require named success outlets.");
+    }
     if (const auto& filter = descriptor.message_filter) {
         const auto input = std::ranges::find(descriptor.parameters, filter->input, &ParameterDescriptor::id);
         const auto expected = std::ranges::find(descriptor.parameters, filter->expected, &ParameterDescriptor::id);

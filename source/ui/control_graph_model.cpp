@@ -1,6 +1,9 @@
 #include "control_graph_model.hpp"
+#include "image_source_fields.hpp"
 #include "workspace_appearance.hpp"
 
+#include <condition_branch.hpp>
+#include <integer_branch.hpp>
 #include <QtNodes/ConnectionIdUtils>
 #include <QtNodes/NodeData>
 #include <QtNodes/StyleCollection>
@@ -15,6 +18,7 @@
 #include <cmath>
 #include <functional>
 #include <iterator>
+#include <set>
 #include <stdexcept>
 
 namespace visionpro::ui {
@@ -43,9 +47,86 @@ private:
     std::function<void()> exchange_;
 };
 
+core::Result<std::monostate> update_integer_routes(Node& node, const core::ConfigValue* configured,
+    const std::set<core::ControlOutputId>& retained, std::optional<core::ControlOutputId> added)
+{
+    using namespace tools::integer_branch;
+    std::vector<Route> routes;
+    if (configured) {
+        auto decoded = decode_routes(*configured);
+        if (const auto* failure = std::get_if<core::Diagnostic>(&decoded)) { return *failure; }
+        routes = std::get<std::vector<Route>>(std::move(decoded));
+    }
+    const auto removed = std::erase_if(routes, [&](const Route& route) { return !retained.contains(route.id); });
+    if (added) {
+        std::set<std::int64_t> occupied;
+        std::set<std::string> labels;
+        for (const auto& route : routes) {
+            if (route.configured) { occupied.insert(route.value); }
+            labels.insert(route.name);
+        }
+        std::int64_t value = 0;
+        while (occupied.contains(value)) { ++value; }
+        // The legacy name identifies the outlet in public mappings only.
+        std::size_t ordinal = 1;
+        while (labels.contains("分路 " + std::to_string(ordinal))) { ++ordinal; }
+        const bool valid = value < 64 || source_enum(node, "mode", "Value") != "Bit";
+        routes.push_back({*added, "分路 " + std::to_string(ordinal), valid ? value : 0, valid});
+    } else if (!removed) { return std::monostate{}; }
+    auto encoded = encode_routes(routes);
+    if (const auto* failure = std::get_if<core::Diagnostic>(&encoded)) { return *failure; }
+    set_source_value(node, "routes", std::get<core::ConfigValue>(std::move(encoded)));
+    return std::monostate{};
+}
+
 } // namespace
 
-std::vector<ControlPort> control_ports(const workflow::Node& node, const core::ToolRegistry& registry)
+core::Result<std::monostate> update_branch_outlets(Node& node, const Workflow& flow,
+    std::optional<core::ControlOutputId> added)
+{
+    const bool integer = is_integer_branch(&node);
+    if (!integer && !is_condition_branch(&node)) { return std::monostate{}; }
+    const auto parameter = integer ? "routes" : "outlets";
+    const auto* configured = source_value(node, parameter);
+    if (!configured && std::ranges::find(node.bindings, BindingTarget{source_key<core::ParameterId>(parameter)},
+            &Binding::target) != node.bindings.end()) {
+        return core::Diagnostic{core::ErrorCode::DisallowedBindingSource, core::Severity::Error, {},
+            "分支出口必须使用固定配置。"};
+    }
+    // Only business links and public mappings own outlet declarations.
+    std::set<core::ControlOutputId> retained;
+    for (const auto& link : flow.control_links) {
+        if (link.source == node.id && link.output && link.output != node.execution_policy.error_output) {
+            retained.insert(*link.output);
+        }
+    }
+    const auto keep_exports = [&](const auto& mappings) {
+        for (const auto& mapping : mappings) {
+            if (mapping.source == node.id && mapping.source_output) { retained.insert(*mapping.source_output); }
+        }
+    };
+    keep_exports(flow.control_exports);
+    for (const auto& candidate : flow.nodes) {
+        if (const auto* group = std::get_if<GroupConfiguration>(&candidate.configuration)) { keep_exports(group->control_exports); }
+    }
+    if (integer) { return update_integer_routes(node, configured, retained, added); }
+    // Condition-branch rules keep disconnected references for diagnosis.
+    std::vector<core::ControlOutputId> outlets;
+    if (configured) {
+        auto decoded = tools::condition_branch::decode_outlets(*configured);
+        if (const auto* failure = std::get_if<core::Diagnostic>(&decoded)) { return *failure; }
+        outlets = std::get<std::vector<core::ControlOutputId>>(std::move(decoded));
+    }
+    const auto removed = std::erase_if(outlets, [&](const auto& id) { return !retained.contains(id); });
+    if (added) { outlets.push_back(*added); }
+    else if (!removed) { return std::monostate{}; }
+    auto encoded = tools::condition_branch::encode_outlets(outlets);
+    if (const auto* failure = std::get_if<core::Diagnostic>(&encoded)) { return *failure; }
+    set_source_value(node, "outlets", std::get<core::ConfigValue>(std::move(encoded)));
+    return std::monostate{};
+}
+
+std::vector<ControlPort> control_ports(const workflow::Node& node, const core::ToolRegistry& registry, PortView view)
 {
     std::vector<ControlPort> ports{{std::nullopt, QObject::tr("正常完成")}};
     const auto append = [&](const auto& declared) {
@@ -59,7 +140,9 @@ std::vector<ControlPort> control_ports(const workflow::Node& node, const core::T
     const auto* descriptor = registry.find_descriptor(tool.type);
     if (!descriptor || descriptor->config_version != tool.config_version) { return ports; }
     if (descriptor->named_success_only) { ports.clear(); }
-    if (descriptor->specialize) { append(specialize_tool(*descriptor, node).control_outputs); }
+    if (view == PortView::Canvas && (is_condition_branch(&node) || is_integer_branch(&node))) {
+        ports.push_back({std::nullopt, QString::fromStdString(descriptor->display_name), true});
+    } else if (descriptor->specialize) { append(specialize_tool(*descriptor, node).control_outputs); }
     else { append(descriptor->control_outputs); }
     const auto& error = node.execution_policy.error_output;
     if (error && std::ranges::find(ports, error, &ControlPort::id) == ports.end()) {
@@ -129,7 +212,7 @@ ControlGraphModel::ProjectedNodes ControlGraphModel::project_nodes(const Workflo
             throw std::runtime_error("Canvas node addresses are exhausted.");
         }
         const auto entry = ids_.try_emplace(node.id, static_cast<NodeId>(ids_.size())).first;
-        projected.emplace(entry->second, ProjectedNode{index, control_ports(node, registry_), {}, {}});
+        projected.emplace(entry->second, ProjectedNode{index, control_ports(node, registry_, PortView::Canvas), {}, {}});
     }
     for (const auto& relation : flow->containment) {
         const auto child_id = ids_.find(relation.child);
@@ -276,6 +359,10 @@ std::optional<ConnectionId> ControlGraphModel::project(const ControlLink& link) 
     if (!visible(source) || !visible(target)) { return std::nullopt; }
     const auto& outlets = nodes_.at(source).outlets;
     const auto found = std::ranges::find(outlets, link.output, &ControlPort::id);
+    // Business routes share the drag handle. Keep the error outlet independent.
+    if (found == outlets.end() && !outlets.empty() && outlets.front().direct_target) {
+        return ConnectionId{source, 0, target, 0};
+    }
     if (found == outlets.end()) { return std::nullopt; }
     const auto port = static_cast<PortIndex>(found - outlets.begin());
     return ConnectionId{source, port, target, 0};
@@ -311,11 +398,23 @@ bool ControlGraphModel::connectionExists(ConnectionId connection) const
     });
 }
 
+bool ControlGraphModel::connection_conflicts(ConnectionId connection) const
+{
+    if (!visible(connection.outNodeId) || !visible(connection.inNodeId)) { return false; }
+    const auto& source = active_workflow()->nodes[nodes_.at(connection.outNodeId).source_index];
+    if (!is_integer_branch(&source)) { return connectionExists(connection); }
+    // Error and business ports must not create two links to the same target.
+    const auto target = domain_node(connection.inNodeId);
+    return std::ranges::any_of(active_workflow()->control_links, [&](const ControlLink& link) {
+        return link.source == source.id && link.target == target;
+    });
+}
+
 bool ControlGraphModel::connectionPossible(ConnectionId connection) const
 {
     const auto [source, outlet, target, inlet] = connection;
     if (!visible(source) || !visible(target) || inlet != 0 || outlet >= nodes_.at(source).outlets.size()
-        || source == target || connectionExists(connection)) {
+        || source == target || connection_conflicts(connection)) {
         return false;
     }
 
@@ -506,10 +605,20 @@ core::Result<bool> ControlGraphModel::connect_control(QUndoStack& history, Conne
     if (!connectionPossible(connection)) { return false; }
     const auto generated = core::IdFactory::generate<core::ControlLinkId>();
     if (const auto* failure = std::get_if<core::Diagnostic>(&generated)) { return *failure; }
-    const auto outlet = nodes_.at(connection.outNodeId).outlets[connection.outPortIndex].id;
+    const auto& source = nodes_.at(connection.outNodeId);
+    const auto& port = source.outlets[connection.outPortIndex];
+    ControlLink changed{std::get<core::ControlLinkId>(generated), *domain_node(connection.outNodeId),
+        port.id, *domain_node(connection.inNodeId)};
+    if (port.direct_target) {
+        return edit_draft(history, tr("连接分支"), [&](Solution& draft) -> core::Result<std::monostate> {
+            auto& flow = *editable_workflow(draft, *workflow_id_);
+            // A disconnected row must never start pointing at a newly connected target.
+            changed.output = source_key<core::ControlOutputId>("route_" + changed.id.to_string());
+            flow.control_links.push_back(changed);
+            return update_branch_outlets(flow.nodes[source.source_index], flow, changed.output);
+        });
+    }
     auto next = active_workflow()->control_links;
-    const ControlLink changed{std::get<core::ControlLinkId>(generated), *domain_node(connection.outNodeId),
-        outlet, *domain_node(connection.inNodeId)};
     next.push_back(changed);
     edit_links(history, changed, std::move(next), QStringLiteral("Connect control link"));
     return true;
@@ -528,6 +637,14 @@ core::Result<bool> ControlGraphModel::remove_control(QUndoStack& history, Connec
         location.workflow = flow->id;
         return core::Diagnostic{core::ErrorCode::InvalidControlLink, core::Severity::Error, location,
             "This line represents multiple control links. A single link cannot be selected on the canvas."};
+    }
+    const auto& source = nodes_.at(connection.outNodeId);
+    if (source.outlets[connection.outPortIndex].direct_target) {
+        return edit_draft(history, tr("断开分支"), [&](Solution& draft) {
+            auto& edited = *editable_workflow(draft, *workflow_id_);
+            edited.control_links.erase(edited.control_links.begin() + (first - links.begin()));
+            return update_branch_outlets(edited.nodes[source.source_index], edited);
+        });
     }
     auto next = links;
     next.erase(next.begin() + (first - links.begin()));

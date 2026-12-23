@@ -635,6 +635,8 @@ core::Result<SubgraphImport> import_subgraph_package(const fs::path& directory, 
             fail(ErrorCode::InvalidModel, "The host-service manifest does not match its tool and resource dependencies.");
         }
         detail::migrate_persisted_tools(pack.model);
+        std::vector<Diagnostic> branch_notices;
+        detail::migrate_integer_branches(pack.model, branch_notices);
         const auto needs = required_capabilities(pack, registry);
         if (needs.node_state && !capabilities.node_state) { fail(ErrorCode::MissingCapability, "The package requires a host node state service."); }
         if (needs.shared_data && !capabilities.shared_data) { fail(ErrorCode::MissingCapability, "The package requires host shared data services."); }

@@ -25,12 +25,15 @@
 #include <QComboBox>
 #include <QDialogButtonBox>
 #include <QFile>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLabel>
 #include <QListWidget>
 #include <QPushButton>
 #include <QScopeGuard>
+#include <QScrollArea>
+#include <QScrollBar>
 #include <QUndoStack>
 #include <algorithm>
 #include <QProcess>
@@ -594,6 +597,115 @@ void NodeUiTests::locates_cross_scope_link()
     QCOMPARE(window.draft().workflows.front().control_links.size(), original.control_links.size() - 1);
     action(window, "undoDraft").trigger();
     QCOMPARE(window.draft().workflows.front().control_links.size(), original.control_links.size());
+}
+
+void NodeUiTests::repairs_legacy_integer_branch()
+{
+    QTemporaryDir scratch;
+    QVERIFY(scratch.isValid());
+    const fs::path root(scratch.path().toStdWString());
+    const auto sample = fs::path{VISIONPRO_SAMPLES_DIRECTORY} / "integer-branch";
+    fs::copy_file(sample / "parts.png", root / "parts.png");
+    auto json = QJsonDocument::fromJson(read_manifest(sample)).object();
+    auto flows = json["workflows"].toArray();
+    auto flow = flows.at(0).toObject();
+    auto links = flow["control_links"].toArray();
+    auto extra = links.last().toObject();
+    extra["id"] = QStringLiteral("4867b6db-4779-4f98-b80e-9be81c6eeef5");
+    extra["output"] = QStringLiteral("pass");
+    links.append(extra);
+    flow["control_links"] = links;
+    flows[0] = flow;
+    json["workflows"] = flows;
+    const auto legacy = QJsonDocument(json).toJson();
+    write_manifest(root, legacy);
+
+    EditorWindow window(take(make_empty_solution("Branch migration")), take(app::make_production_tool_registry()));
+    window.show();
+    window.open_document(root);
+    QTRY_VERIFY(!window.file_busy());
+    auto* notices = window.findChild<QListWidget*>("editorDiagnostics");
+    QVERIFY(notices);
+    const auto conflicts = notices->findItems(QStringLiteral("旧设置冲突"), Qt::MatchContains);
+    QCOMPARE(conflicts.size(), 1);
+    QCOMPARE(window.draft().workflows.front().control_links.size(), static_cast<std::size_t>(links.size() - 1));
+    QVERIFY(action(window, "saveSolution").isEnabled());
+    notices->setCurrentItem(conflicts.front());
+    QTest::keyClick(notices, Qt::Key_Return);
+    QTRY_VERIFY(window.findChild<QPushButton*>("conditionConfirm"));
+    auto* dialog = window.findChild<QDialog*>("propertiesDialog");
+    auto* form = dialog->findChild<QScrollArea*>();
+    QTRY_VERIFY(!form->horizontalScrollBar()->isVisible() && !form->verticalScrollBar()->isVisible());
+    const auto fields = dialog->findChildren<QLineEdit*>("branchRouteValue");
+    QCOMPARE(fields.size(), 2);
+    QCOMPARE(fields.front()->text(), QStringLiteral("1"));
+    QVERIFY(fields.back()->text().isEmpty());
+    fields.back()->setText("0");
+    const auto shots = qEnvironmentVariable("VISIONPRO_CONDITION_SCREENSHOTS");
+    if (!shots.isEmpty()) { QVERIFY(dialog->grab().save(QDir(shots).filePath("integer-branch-sample.png"))); }
+    dialog->findChild<QPushButton*>("conditionConfirm")->click();
+    QVERIFY(!dialog->isVisible());
+    QCOMPARE(read_manifest(root), legacy);
+    action(window, "saveSolution").trigger();
+    QTRY_VERIFY(!window.file_busy() && notices->count() == 0);
+    window.open_document(root);
+    QTRY_VERIFY(!window.file_busy());
+    QCOMPARE(notices->count(), 0);
+    QCOMPARE(window.draft().workflows.front().control_links.size(), static_cast<std::size_t>(links.size() - 1));
+    const auto& branch = window.draft().workflows.front().nodes.at(3);
+    scene(window).nodeDoubleClicked(model(window).canvas_id(branch.id));
+    QTRY_VERIFY(window.findChild<QDialog*>("propertiesDialog")->isVisible());
+    dialog = window.findChild<QDialog*>("propertiesDialog");
+    QCOMPARE(dialog->findChildren<QLineEdit*>("branchRouteValue").back()->text(), QStringLiteral("0"));
+    dialog->reject();
+    if (!shots.isEmpty()) {
+        auto* view = window.findChild<QtNodes::GraphicsView*>("workflowCanvas");
+        view->setFixedSize(812, 500);
+        QCoreApplication::processEvents();
+        const auto focus = scene(window).nodeGraphicsObject(model(window).canvas_id(branch.id))->sceneBoundingRect().center();
+        view->centerOn(focus + QPointF(24, 56));
+        QVERIFY(view->grab().save(QDir(shots).filePath("integer-branch-canvas.png")));
+    }
+}
+
+void NodeUiTests::condition_status_load_notices()
+{
+    QTemporaryDir scratch;
+    QVERIFY(scratch.isValid());
+    const fs::path root(scratch.path().toStdWString());
+    const auto sample = fs::path{VISIONPRO_SAMPLES_DIRECTORY} / "integer-branch";
+    fs::copy_file(sample / "parts.png", root / "parts.png");
+    auto legacy = read_manifest(sample);
+    QCOMPARE(legacy.count("\"result_int\""), 1);
+    legacy.replace("\"result_int\"", "\"module_status\"");
+    write_manifest(root, legacy);
+
+    const auto registry = take(app::make_production_tool_registry());
+    EditorWindow window(take(make_empty_solution("Condition status")), registry);
+    window.show();
+    window.open_document(root);
+    QTRY_VERIFY(!window.file_busy());
+    auto* notices = window.findChild<QListWidget*>(QStringLiteral("editorDiagnostics"));
+    QVERIFY(notices);
+    QTRY_VERIFY(notices->isVisible() && notices->count() == 1);
+    const auto& branch = window.draft().workflows.front().nodes.at(3);
+    QVERIFY(notices->item(0)->text().contains(QString::fromStdString(branch.name)));
+    QVERIFY(notices->item(0)->text().contains(QStringLiteral("NG")));
+    QCOMPARE(read_manifest(root), legacy);
+    QVERIFY(scene(window).undoStack().isClean());
+    QVERIFY(action(window, "saveSolution").isEnabled());
+    notices->setCurrentRow(0);
+    QVERIFY(!action(window, "removeDiagnosedLink").isEnabled());
+    QTest::keyClick(notices, Qt::Key_Return);
+    QTRY_VERIFY(scene(window).selected_nodes() == std::vector<NodeId>{branch.id});
+
+    action(window, "saveSolution").trigger();
+    QTRY_VERIFY(!window.file_busy() && notices->count() == 0);
+    QVERIFY(!action(window, "saveSolution").isEnabled());
+    window.open_document(root);
+    QTRY_VERIFY(!window.file_busy());
+    QCOMPARE(notices->count(), 0);
+    QVERIFY(!action(window, "saveSolution").isEnabled());
 }
 
 void NodeUiTests::file_operations_use_the_editor_draft()

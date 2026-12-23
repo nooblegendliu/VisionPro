@@ -21,7 +21,7 @@ const Text blob_text{"text", "文本", "threshold", "thresholdCaption", "总览�
 const Text labels{"labels", "逐体文字", "blob", "blobLabelTemplate", "逐体模板", "支持 {ordinal}、{area}",
     {false, {{}, {}, 100, 1, "#FFFFFF"}}, "{ordinal} · {area} px²", false, true};
 const Text condition_text{"text", "综合结果", "condition", "conditionPrefix", "文本内容", "",
-    {true, {"#45B887", "#E85C61", 100, 1, {}}}, "结果：", true};
+    {true, {"#66FF00", "#FF0000", 100, 1, {}}}, "结果：", true};
 const Text format_text{"text", "格式化结果", "format", "formatCaption", "文本模板", "使用 {text} 引用本次格式化结果",
     region_text.initial, "{text}"};
 
@@ -118,6 +118,11 @@ TextDisplayItem initial_text(const Text& spec)
 {
     TextDisplayItem item{source_key<core::SchemaId>(spec.id), spec.initial, spec.caption};
     item.append_judgement = spec.append_judgement;
+    if (&spec == &condition_text) {
+        item.font_size = 26;
+        item.text_x = 12;
+        item.text_y = 10;
+    }
     return item;
 }
 } // namespace

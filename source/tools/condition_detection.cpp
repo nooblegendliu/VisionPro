@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <map>
+#include <type_traits>
 
 namespace visionpro::tools::condition_detection {
 using namespace core;
@@ -23,27 +24,38 @@ DataValue measurements(const DataType& type, const Range& range, Numeric actual)
 
 struct RowResult { bool passed; DataValue detail; };
 
-RowResult evaluate(const Row& row, std::size_t index, const DataValue& value)
+Result<RowResult> evaluate(const Row& row, std::size_t index, const DataValue& value,
+                           const DataValue* lower, const DataValue* upper)
 {
     const auto& t = types();
     auto integer = DataValue::none(t.integer_values), real = DataValue::none(t.real_values);
-    const auto* int_range = std::get_if<IntegerRange>(&row.range);
-    bool passed;
-    if (int_range) {
-        const auto actual = *value.as_int64();
-        passed = int_range->minimum <= actual && actual <= int_range->maximum;
-        integer = measurements(t.integer_values, *int_range, actual);
-    } else {
-        const auto& range = std::get<RealRange>(row.range);
-        const auto actual = *value.as_float64();
-        passed = range.minimum <= actual && actual <= range.maximum;
-        real = measurements(t.real_values, range, actual);
+    const auto passed = std::visit([&](auto range) -> std::optional<bool> {
+        // Resolve into a per-call copy. Keep integer limits out of floating-point arithmetic.
+        constexpr bool integral = std::is_same_v<decltype(range), IntegerRange>;
+        const auto read = [integral](const DataValue& v) {
+            if constexpr (integral) { return *v.as_int64(); }
+            else { return *v.as_float64(); }
+        };
+        if (lower) { range.minimum = read(*lower); }
+        if (upper) { range.maximum = read(*upper); }
+        if (range.minimum > range.maximum) { return {}; }
+        const auto actual = read(value);
+        if constexpr (integral) { integer = measurements(t.integer_values, range, actual); }
+        else { real = measurements(t.real_values, range, actual); }
+        return range.minimum <= actual && actual <= range.maximum;
+    }, row.range);
+    if (!passed) {
+        DiagnosticLocation where;
+        where.input = lower ? minimum_input(row.id) : maximum_input(row.id);
+        return Diagnostic{ErrorCode::ConstraintViolation, Severity::Error, std::move(where),
+                          row.name + "：本次调用的下限大于上限。"};
     }
-    return {passed, std::get<DataValue>(DataValue::record(t.detail, {
+    const auto kind = std::holds_alternative<IntegerRange>(row.range) ? "Int" : "Float";
+    return RowResult{*passed, std::get<DataValue>(DataValue::record(t.detail, {
         {key<FieldId>("condition_id"), text(row.id.text())}, {key<FieldId>("name"), text(row.name)},
         {key<FieldId>("comment"), text(row.comment)}, {key<FieldId>("index"), DataValue::integer(static_cast<std::int64_t>(index))},
-        {key<FieldId>("value_type"), std::get<DataValue>(DataValue::enumeration(t.kind, key<EnumMemberId>(int_range ? "Int" : "Float")))},
-        {key<FieldId>("result"), text(passed ? "OK" : "NG")}, {key<FieldId>("integer_values"), integer},
+        {key<FieldId>("value_type"), std::get<DataValue>(DataValue::enumeration(t.kind, key<EnumMemberId>(kind)))},
+        {key<FieldId>("result"), text(*passed ? "OK" : "NG")}, {key<FieldId>("integer_values"), integer},
         {key<FieldId>("real_values"), real}}))};
 }
 
@@ -76,14 +88,17 @@ private:
                 return Diagnostic{ErrorCode::InputUnavailable, Severity::Error, std::move(where),
                                   row.name + "：本次调用缺少条件值。"};
             }
-            auto item = evaluate(row, details.size(), *input->second);
+            auto evaluation = evaluate(row, details.size(), *input->second,
+                                       inputs.at(minimum_input(row.id)), inputs.at(maximum_input(row.id)));
+            if (const auto* issue = std::get_if<Diagnostic>(&evaluation)) { return *issue; }
+            auto& item = std::get<RowResult>(evaluation);
             passed = all_ ? (passed && item.passed) : (passed || item.passed);
             results.push_back(text(item.passed ? "OK" : "NG"));
             statuses.push_back(DataValue::integer(item.passed ? 1 : 0));
             details.push_back(std::move(item.detail));
         }
         ToolCompletion result{call.identity, ToolCompletionStatus::Succeeded, passed ? ToolJudgement::OK : ToolJudgement::NG,
-            {{key<OutputId>("module_status"), DataValue::integer(1)}, {key<OutputId>("result_text"), text(passed ? "OK" : "NG")},
+            {{key<OutputId>("module_status"), DataValue::integer(passed ? 1 : 0)}, {key<OutputId>("result_text"), text(passed ? "OK" : "NG")},
              {key<OutputId>("result_int"), DataValue::integer(passed ? 1 : 0)},
              {key<OutputId>("condition_results"), std::get<DataValue>(DataValue::list(DataType::string(), results))},
              {key<OutputId>("condition_statuses"), std::get<DataValue>(DataValue::list(DataType::integer(), statuses))},

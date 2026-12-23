@@ -9,8 +9,9 @@
 | 正式节点 | 工具 ID | 注册条件 |
 | --- | --- | --- |
 | 图像源 | `visionpro.image.source` | 基础构建，来源能力取决于后端 |
-| 条件检测 | `visionpro.logic.condition_detection` | 基础构建 |
-| 分支模块 | `visionpro.logic.branch` | 基础构建 |
+| [条件检测](design/condition-detection-node.md) | `visionpro.logic.condition_detection` | 基础构建。上下限分别订阅，模块状态按 OK/NG 输出 1/0。桌面参数窗支持独立试跑与结果显示。 |
+| [条件分支](design/condition-branch-node.md) | `visionpro.logic.condition_branch` | 基础构建。每行按数值范围和 OK/NG 选择直连后继。支持同时命中多路，零命中仍返回状态 1。 |
+| [分支模块](design/integer-branch-node.md) | `visionpro.logic.branch` | 基础构建。每个直连目标一行，按值或按位选路，输出模块编号。旧方案的重复目标在加载时清理。 |
 | 格式化 | `visionpro.logic.format` | 基础构建 |
 | 发送数据 | `visionpro.communication.send_data` | 基础构建 |
 | 图像二值化 | `visionpro.image.threshold` | OpenCV |

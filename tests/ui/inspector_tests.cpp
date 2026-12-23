@@ -64,6 +64,7 @@
 #include <stdexcept>
 
 #include "condition_detection.hpp"
+#include "condition_branch.hpp"
 #include "canvas_fixture.hpp"
 #include <simulation.hpp>
 #include <QStatusBar>
@@ -447,193 +448,239 @@ void NodeUiTests::configures_binarization_methods_and_default_roi()
 
 void NodeUiTests::edits_integer_branch_routes()
 {
-    const auto tools = take(app::make_production_tool_registry());
+    namespace branch = tools::integer_branch;
     auto draft = take(make_empty_solution("Branch editor"));
-    auto& definition = draft.workflows.front();
-    const auto flow_id = definition.id;
-    const auto good = take(IdFactory::generate<NodeId>());
-    const auto bad = take(IdFactory::generate<NodeId>());
-    const auto fault_target = take(IdFactory::generate<NodeId>());
-    const ToolConfiguration formatter{key<ToolTypeId>("visionpro.logic.format"), 1};
-    definition.nodes = {{good, "Accepted", formatter}, {bad, "Rejected", formatter}, {fault_target, "Fault", formatter}};
-    const auto count_field = key<FieldId>("count");
-    const auto sample = take(DataType::record(key<SchemaId>("test.branch.sample"), 1, {{count_field, DataType::integer()}}));
-    definition.interface.inputs.push_back({key<InputId>("measurements"), "工件测量", DataType::list(sample)});
-    ControlGraphModel model(std::move(draft), flow_id, tools);
-    ControlScene scene(model);
-    QVERIFY(scene.add_tool(key<ToolTypeId>("visionpro.logic.branch"), {50, 50}));
-    const auto branch = scene.selected_nodes().front();
-    const auto card = model.canvas_id(branch);
-    QVERIFY(model.ports(card).empty());
-    QVERIFY(!model.connectionPossible({card, 0, model.canvas_id(good), 0}));
-    EditorInspector inspector(model, scene, tools);
-    inspector.pin(NodeTarget{flow_id, branch});
-    inspector.resize(600, 680);
-    inspector.show();
-    const auto table = [&] { return inspector.findChild<QTreeWidget*>("branchRoutes"); };
-    const auto button = [&](const char* name) { return inspector.findChild<QPushButton*>(name); };
-    const auto radio = [&](const char* name) { return inspector.findChild<QRadioButton*>(name); };
-    const auto current = [&]() -> const Node& { return *find_node(model.draft().workflows.front(), branch); };
-    const auto rules = [&] { return take(tools::integer_branch::decode_routes(*source_value(current(), "routes"))); };
-    const auto sync = [&] { QCoreApplication::processEvents(); inspector.refresh(); };
-    const auto links = [&](NodeId source) {
-        std::vector<ControlLink> found;
-        for (const auto& link : model.draft().workflows.front().control_links) {
-            if (link.source == source) { found.push_back(link); }
-        }
-        return found;
+    auto& flow = draft.workflows.front();
+    const auto flow_id = flow.id;
+    const auto id = take(IdFactory::generate<NodeId>()), a = take(IdFactory::generate<NodeId>());
+    const auto b = take(IdFactory::generate<NodeId>()), later = take(IdFactory::generate<NodeId>());
+    const auto first = key<ControlOutputId>("pass"), second = key<ControlOutputId>("reject");
+    const auto input = key<InputId>("value");
+    const auto count = key<FieldId>("count");
+    const auto sample = take(DataType::record(key<SchemaId>("test.branch.sample"), 1, {{count, DataType::integer()}}));
+    flow.interface.inputs.push_back({key<InputId>("measurements"), "工件测量", DataType::list(sample)});
+    const std::array routes{branch::Route{first, "合格", 1}, branch::Route{second, "复核", 0, false}};
+    flow.nodes = {{id, "分支模块", ToolConfiguration{key<ToolTypeId>(branch::tool_id), 1},
+        {{key<ParameterId>("routes"), {take(branch::encode_routes(routes))}}, {input, {ConfigValue::integer(5)}}}},
+        measurement_status(a), measurement_status(b), measurement_status(later)};
+    flow.entries = {id};
+    flow.control_links = {{take(IdFactory::generate<ControlLinkId>()), id, first, a},
+        {take(IdFactory::generate<ControlLinkId>()), id, second, b}, {take(IdFactory::generate<ControlLinkId>()), a, {}, later}};
+    const auto initial = flow.control_links;
+    EditorWindow window(std::move(draft), take(app::make_production_tool_registry()));
+    window.show();
+    auto& canvas = scene(window);
+    auto& model = static_cast<ControlGraphModel&>(canvas.graphModel());
+    auto& controller = *window.findChild<RunController*>();
+    const auto settings = [&] {
+        return take(branch::decode_routes(*source_value(model.draft().workflows.front().nodes.front(), "routes")));
     };
-    const auto edit = [&](const char* action, const QString& name, const QString& value, const QString& target) {
-        return exercise_dialog(inspector, *button(action), {[&](QDialog& dialog) -> QPushButton* {
-            if (dialog.findChild<QLineEdit*>("branchRouteId")) { return nullptr; }
-            dialog.findChild<QLineEdit*>("branchRouteName")->setText(name);
-            dialog.findChild<QLineEdit*>("branchRouteValue")->setText(value);
-            auto* targets = dialog.findChild<QListWidget*>("branchRouteTargets");
-            const auto choices = targets->findItems(target + u'\n', Qt::MatchStartsWith);
-            if (choices.size() != 1) { return nullptr; }
-            choices.front()->setCheckState(Qt::Checked);
-            return accept_button(dialog);
-        }});
+    const auto open = [&] {
+        canvas.nodeDoubleClicked(model.canvas_id(id));
+        QCoreApplication::processEvents();
+        return window.findChild<QDialog*>("propertiesDialog");
     };
-    QVERIFY(radio("branchModeValue") && radio("branchModeValue")->isChecked());
-    QVERIFY(radio("branchModeBit") && !radio("branchModeBit")->isChecked());
-    QVERIFY(!inspector.findChild<QTabBar*>("moduleConfigTabs")->isVisible());
-    QCOMPARE(table()->headerItem()->text(1), QStringLiteral("条件输入值"));
-    QVERIFY(binding_button(inspector, "value"));
-    const auto subscription = exercise_dialog(inspector, *binding_button(inspector, "value"), {
-        [](QDialog& dialog) { return dialog.findChild<QPushButton*>("setBindingSource"); },
-        [](QDialog& dialog) -> QPushButton* {
-            auto* kind = dialog.findChild<QComboBox*>("choice");
-            return kind && select_choice(*kind, QStringLiteral("公开输入")) ? accept_button(dialog) : nullptr;
-        },
-        [](QDialog& dialog) -> QPushButton* {
-            auto* input = advanced_binding_source(dialog);
-            auto* path = dialog.findChild<QLineEdit*>("bindingSelector");
-            if (!input || !path || !select_choice(*input, QStringLiteral("工件测量"), true)) { return nullptr; }
-            path->setText("0/count");
-            return accept_button(dialog);
-        }, accept_button});
-    QVERIFY2(subscription.isEmpty(), qPrintable(subscription));
-    sync();
-    const auto* input_binding = binding_for(model, branch, key<InputId>("value"));
+    auto* dialog = open();
+    QVERIFY(dialog && dialog->isModal() && dialog->isVisible());
+    QCOMPARE(dialog->windowTitle(), QStringLiteral("1 分支模块"));
+    const auto button = [&](const char* name) { return dialog->findChild<QPushButton*>(name); };
+    const auto radio = [&](const char* name) { return dialog->findChild<QRadioButton*>(name); };
+    const auto numbers = [&] { return dialog->findChildren<QLineEdit*>("branchRouteValue"); };
+    const auto labels = [&] { return dialog->findChildren<QLabel*>("branchTargetId"); };
+    const auto error = [&] { return dialog->findChild<QLabel*>("conditionError")->text(); };
+    QVERIFY(!dialog->findChild<QTabBar*>("moduleConfigTabs")->isVisible());
+    QVERIFY(!button("branchAdd") && !button("branchRemove") && !dialog->findChild<QLineEdit*>("branchRouteName"));
+    QVERIFY(radio("branchModeValue")->isChecked() && !radio("branchModeBit")->isChecked());
+    QCOMPARE(numbers().size(), 2);
+    QCOMPARE(labels()[0]->text(), QStringLiteral("模块ID:2"));
+    QCOMPARE(labels()[1]->text(), QStringLiteral("模块ID:3"));
+    QCOMPARE(numbers()[0]->height(), 30);
+    QVERIFY(numbers()[1]->text().isEmpty());
+    button("conditionConfirm")->click();
+    QVERIFY(!error().isEmpty() && dialog->isVisible());
+    numbers()[0]->setText("9223372036854775807");
+    numbers()[1]->setText("-9223372036854775808");
+    radio("branchModeBit")->click();
+    QCOMPARE(dialog->findChild<QLabel*>("branchValueHeader")->text(), QStringLiteral("位序"));
+    QCOMPARE(numbers()[1]->text(), QStringLiteral("-9223372036854775808"));
+    button("conditionExecute")->click();
+    QVERIFY(error().contains("63") && controller.runs().empty());
+    numbers()[0]->setText("0");
+    numbers()[1]->setText("2");
+    QVERIFY(!button("branchUp")->isEnabled() && !dialog->findChildren<QPushButton*>("branchDown").back()->isEnabled());
+    button("branchDown")->click();
+    QCOMPARE(labels().front()->text(), QStringLiteral("模块ID:3"));
+    QCOMPARE(numbers().front()->text(), QStringLiteral("2"));
+    QCOMPARE(settings().front().id, first);
+    const auto undo = canvas.undoStack().index();
+    button("conditionExecute")->click();
+    QTRY_VERIFY_WITH_TIMEOUT(!controller.runs().empty() || !error().isEmpty(), 8000);
+    QVERIFY2(!controller.runs().empty(), qPrintable(error()));
+    QTRY_VERIFY(controller.can_start());
+    const auto trial = controller.runs().front();
+    const RunTarget only = NodeTarget{flow_id, id};
+    QVERIFY(trial.request().target() == only);
+    const auto result = result_for(trial, id);
+    const auto* output = result.output(key<OutputId>("branch_route"));
+    QVERIFY(output && *std::get<DataValue>(output->content).as_string() == "3,2");
+    QCOMPARE(take(trial.inspect()).nodes.size(), std::size_t{1});
+    QCOMPARE(canvas.undoStack().index(), undo);
+    const auto shots = qEnvironmentVariable("VISIONPRO_CONDITION_SCREENSHOTS");
+    if (!shots.isEmpty()) { QVERIFY(dialog->grab().save(QDir(shots).filePath("integer-branch.png"))); }
+    button("conditionContinuous")->click();
+    QTRY_VERIFY(controller.runs().size() >= 3 && controller.can_start());
+    button("conditionClose")->click();
+    QTRY_VERIFY(controller.can_start());
+    const auto count_after_close = controller.runs().size();
+    QTest::qWait(350);
+    QCOMPARE(controller.runs().size(), count_after_close);
+    QVERIFY(!settings().back().configured);
+    QCOMPARE(canvas.undoStack().index(), undo);
+
+    dialog = open();
+    numbers()[0]->setText("1");
+    numbers()[1]->setText("0");
+    button("branchDown")->click();
+    const auto subscribed = exercise_dialog(*dialog, *button("branchSource"), {[](QDialog& picker) -> QPushButton* {
+        auto* tree = picker.findChild<QTreeWidget*>("bindingResultTree");
+        if (!tree) { return nullptr; }
+        auto matches = tree->findItems(QStringLiteral("工件测量"), Qt::MatchContains | Qt::MatchRecursive);
+        if (matches.empty()) { return nullptr; }
+        auto* source = matches.front();
+        source->setExpanded(true);
+        auto fields = tree->findItems(QStringLiteral("count"), Qt::MatchContains | Qt::MatchRecursive);
+        if (fields.empty()) { return nullptr; }
+        tree->setCurrentItem(fields.front());
+        return picker.findChild<QPushButton*>("confirmSource");
+    }});
+    QVERIFY2(subscribed.isEmpty(), qPrintable(subscribed));
+    QCOMPARE(numbers().front()->text(), QStringLiteral("0"));
+    if (!shots.isEmpty()) { QVERIFY(dialog->grab().save(QDir(shots).filePath("integer-branch-value.png"))); }
+    button("conditionConfirm")->click();
+    QCOMPARE(canvas.undoStack().index(), undo + 1);
+    const auto* input_binding = binding_for(model, id, input);
     QVERIFY(input_binding && input_binding->sources.size() == 1);
-    const auto* source = std::get_if<ScopedInputReference>(&input_binding->sources[0]);
-    const Selector expected{ElementSelection{0}, FieldSelection{count_field}};
+    const auto* source = std::get_if<ScopedInputReference>(&input_binding->sources.front());
+    const Selector expected{ElementSelection{0}, FieldSelection{count}};
     QVERIFY(source && source->selector == expected);
-    QVERIFY(edit("branchAdd", "合格", "9223372036854775807", "Accepted").isEmpty());
-    sync();
-    QVERIFY(edit("branchAdd", "复核", "-9223372036854775808", "Rejected").isEmpty());
-    sync();
-    QCOMPARE(table()->topLevelItemCount(), 2);
-    const auto accepted = key<ControlOutputId>(table()->topLevelItem(0)->data(0, Qt::UserRole).toString().toStdString());
-    const auto rejected = key<ControlOutputId>(table()->topLevelItem(1)->data(0, Qt::UserRole).toString().toStdString());
-    QVERIFY(accepted != rejected);
-    const auto fault = key<ControlOutputId>("fault");
-    const auto initial = links(branch);
-    QVERIFY(initial.size() == 2 && initial[0].output == accepted && initial[0].target == good
-        && initial[1].output == rejected && initial[1].target == bad);
-    const auto target = table()->topLevelItem(0)->text(0);
-    QCOMPARE(target, QStringLiteral("Accepted"));
-    QVERIFY(table()->topLevelItem(0)->toolTip(0).contains(QString::fromStdString(good.to_string())));
-    const auto* details = inspector.findChild<QPlainTextEdit*>("moduleBindingDetails");
-    QVERIFY(details && details->isReadOnly() && !details->isVisible());
-    QVERIFY(details->toPlainText().contains(QString::fromStdString(good.to_string())));
-    QVERIFY(model.connectionExists({card, 0, model.canvas_id(good), 0}));
-    QVERIFY(model.connectionExists({card, 1, model.canvas_id(bad), 0}));
-    const auto original_rules = rules();
-    const auto before_mode = scene.undoStack().index();
-    radio("branchModeBit")->click(); sync();
-    QCOMPARE(scene.undoStack().index(), before_mode + 1);
-    QCOMPARE(source_enum(current(), "mode", "Value"), std::string_view("Bit"));
-    QCOMPARE(table()->headerItem()->text(1), QStringLiteral("位序"));
-    QVERIFY(inspector.findChild<QLabel*>("branchModeHint")->text().contains(QStringLiteral("0 为最低位")));
-    for (int row = 0; row < 2; ++row) {
-        const auto* item = table()->topLevelItem(row);
-        QVERIFY(item->text(1).contains(QString::number(original_rules[row].value)));
-        QVERIFY(item->text(1).contains(QStringLiteral("0～63")) && !item->icon(1).isNull());
+    QCOMPARE(settings().front().id, second);
+    QVERIFY(settings().front().configured && settings().front().value == 0);
+    const auto& links = model.draft().workflows.front().control_links;
+    QCOMPARE(links.size(), initial.size());
+    for (std::size_t i = 0; i < links.size(); ++i) {
+        QVERIFY(links[i].id == initial[i].id && links[i].target == initial[i].target && links[i].output == initial[i].output);
     }
-    QVERIFY(rules() == original_rules);
-    QCOMPARE(links(branch)[0].id, initial[0].id);
-    QCOMPARE(links(branch)[1].id, initial[1].id);
-    scene.undoStack().undo(); sync();
-    QVERIFY(radio("branchModeValue")->isChecked());
-    QCOMPARE(table()->topLevelItem(0)->text(1), QStringLiteral("9223372036854775807"));
-    QCOMPARE(table()->topLevelItem(1)->text(1), QStringLiteral("-9223372036854775808"));
-    scene.undoStack().redo(); sync();
-    QVERIFY(radio("branchModeBit")->isChecked());
-    table()->setCurrentItem(table()->topLevelItem(0));
-    QVERIFY(edit("branchEdit", "送检", "3", "Accepted").isEmpty());
-    sync();
-    QCOMPARE(table()->topLevelItem(0)->text(1), QStringLiteral("3"));
-    QVERIFY(table()->topLevelItem(0)->icon(1).isNull());
-    QVERIFY(table()->topLevelItem(1)->text(1).contains(QStringLiteral("0～63")));
-    QCOMPARE(links(branch)[0].id, initial[0].id);
-    QCOMPARE(model.portData(card, QtNodes::PortType::Out, 0, QtNodes::PortRole::Caption).toString(), QStringLiteral("送检"));
-    scene.undoStack().undo(); sync();
-    QVERIFY(rules() == original_rules);
-    scene.undoStack().redo(); sync();
-    table()->setCurrentItem(table()->topLevelItem(1));
-    QVERIFY(edit("branchEdit", "复核", "2", "Rejected").isEmpty()); sync();
-    const auto fixed_rules = rules();
-    QVERIFY(fixed_rules[0].id == accepted && fixed_rules[0].value == 3);
-    QVERIFY(fixed_rules[1].id == rejected && fixed_rules[1].value == 2);
+    canvas.undoStack().undo();
+    QVERIFY(!settings().back().configured);
+    canvas.undoStack().redo();
+    dialog = open();
+    QCOMPARE(numbers().front()->text(), QStringLiteral("0"));
+    QVERIFY(button("branchSource")->text().contains(QStringLiteral("工件测量")));
+    button("conditionClose")->click();
+}
 
-    QVERIFY(scene.edit_draft("configure error outlet", [&](Solution& candidate) -> Result<std::monostate> {
-        auto& nodes = candidate.workflows.front().nodes;
-        std::ranges::find(nodes, branch, &Node::id)->execution_policy.error_output = fault;
-        return std::monostate{};
-    }));
-    QVERIFY(scene.connect_control({card, 2, model.canvas_id(fault_target), 0}));
-    sync();
-    const auto error_edge = links(branch).back().id;
-    table()->setCurrentItem(table()->topLevelItem(0));
-    const auto before = scene.undoStack().index();
-    button("branchRemove")->click(); sync();
-    QCOMPARE(scene.undoStack().index(), before + 1);
-    QVERIFY(links(branch).size() == 2 && links(branch).front().id == initial[1].id && links(branch).back().id == error_edge);
-    QVERIFY(model.connectionExists({card, 0, model.canvas_id(bad), 0}));
-    scene.undoStack().undo(); sync();
-    QCOMPARE(links(branch).front().id, initial[0].id);
-    QVERIFY(radio("branchModeBit")->isChecked() && rules() == fixed_rules);
-    scene.undoStack().redo(); sync();
-    QCOMPARE(table()->topLevelItemCount(), 1);
-    scene.undoStack().undo(); sync();
-    scene.clearSelection();
-    for (const auto id : {branch, good, bad}) { scene.nodeGraphicsObject(model.canvas_id(id))->setSelected(true); }
-    QVERIFY(scene.copy_selected_nodes() && scene.paste_nodes());
-    const auto& copied = model.draft().workflows.front().nodes;
-    const auto clone = std::ranges::find_if(copied, [&](const Node& n) { return n.id != branch && is_integer_branch(&n); });
-    QVERIFY(clone != copied.end());
-    const auto cloned = links(clone->id);
-    QVERIFY(cloned.size() == 2 && cloned[0].output == accepted && cloned[1].output == rejected
-        && cloned[0].target != good && cloned[1].target != bad);
-
-    const auto invalid = take(IdFactory::generate<ControlLinkId>());
-    QVERIFY(scene.edit_draft("load invalid ordinary edge and public export", [&](Solution& candidate) -> Result<std::monostate> {
-        auto& flow = candidate.workflows.front();
-        flow.control_links.push_back({invalid, branch, {}, good});
-        const auto published = key<ControlOutputId>("quality");
-        flow.interface.control_outputs.push_back({published, "质量"});
-        flow.control_exports.push_back({published, branch, accepted});
-        return std::monostate{};
-    }));
-    sync();
-    DiagnosticLocation where;
-    where.workflow = flow_id; where.node = branch; where.control_link = invalid;
-    QVERIFY(inspector.focus_diagnostic_field(where));
-    QVERIFY(button("branchRemoveInvalidLink"));
-    button("branchRemoveInvalidLink")->click(); sync();
-    QVERIFY(!button("branchRemoveInvalidLink"));
-    QVERIFY(links(branch).size() == 3 && links(branch).front().id == initial.front().id);
-    QSignalSpy failed(&scene, &ControlScene::edit_failed);
-    table()->setCurrentItem(table()->topLevelItem(0));
-    const auto index = scene.undoStack().index();
-    button("branchRemove")->click(); sync();
-    QCOMPARE(failed.count(), 1);
-    QVERIFY(failed.front().front().toString().contains("quality"));
-    QCOMPARE(scene.undoStack().index(), index);
-    QCOMPARE(table()->topLevelItemCount(), 2);
-    QCOMPARE(links(branch).size(), std::size_t{3});
+void NodeUiTests::edits_condition_branch_rules()
+{
+    namespace branch = tools::condition_branch;
+    auto draft = take(make_empty_solution("条件分支"));
+    auto& flow = draft.workflows.front();
+    const auto id = take(IdFactory::generate<NodeId>());
+    const auto a = take(IdFactory::generate<NodeId>()), b = take(IdFactory::generate<NodeId>());
+    const auto later = take(IdFactory::generate<NodeId>());
+    const std::array outputs{key<ControlOutputId>("route_a"), key<ControlOutputId>("route_b")};
+    flow.interface.inputs.push_back({key<InputId>("count"), "工件计数", DataType::integer()});
+    flow.nodes = {{id, "条件分支1", ToolConfiguration{key<ToolTypeId>(branch::tool_id), 1},
+        {{key<ParameterId>("rows"), {take(branch::encode_rows({}))}},
+         {key<ParameterId>("outlets"), {take(branch::encode_outlets(outputs))}}}},
+        measurement_status(a), measurement_status(b), measurement_status(later)};
+    flow.nodes[1].name = "检测1";
+    flow.nodes[2].name = "检测2";
+    flow.nodes[3].name = "检测3";
+    flow.entries = {id};
+    flow.control_links = {{take(IdFactory::generate<ControlLinkId>()), id, outputs[0], a},
+                          {take(IdFactory::generate<ControlLinkId>()), id, outputs[1], b},
+                          {take(IdFactory::generate<ControlLinkId>()), a, {}, later}};
+    EditorWindow window(std::move(draft), take(app::make_production_tool_registry()));
+    window.show();
+    auto& canvas = scene(window);
+    auto& model = static_cast<ControlGraphModel&>(canvas.graphModel());
+    const auto rows = [&] {
+        return take(branch::decode_rows(*source_value(model.draft().workflows.front().nodes.front(), "rows")));
+    };
+    const auto open = [&] { canvas.nodeDoubleClicked(model.canvas_id(id)); };
+    open();
+    QTRY_VERIFY(window.findChild<QWidget*>("branchTitle"));
+    auto* dialog = window.findChild<QDialog*>("propertiesDialog");
+    QVERIFY(dialog && dialog->isVisible() && !dialog->findChild<QTabBar*>());
+    dialog->findChild<QPushButton*>("conditionAdd")->click();
+    QCOMPARE(rows().size(), 1u);
+    QCOMPARE(rows().front().name, std::string("int0"));
+    const auto input = rows().front().id;
+    auto* target = dialog->findChild<QComboBox*>("branchTarget");
+    QVERIFY(target && target->isEnabled());
+    QCOMPARE(target->currentIndex(), -1);
+    QCOMPARE(target->count(), 2); // Indirect successor 4 must not be selectable.
+    QCOMPARE(target->itemText(0), QStringLiteral("2"));
+    QCOMPARE(target->itemText(1), QStringLiteral("3"));
+    target->setCurrentIndex(1);
+    dialog->findChild<QComboBox*>("branchJudge")->setCurrentIndex(1);
+    QVERIFY(rows().front().outlet == outputs[1] && !rows().front().on_ok);
+    auto* upper = dialog->findChild<QLineEdit*>("branchMaximum");
+    upper->setText("9007199254740993");
+    QTest::keyClick(upper, Qt::Key_Return);
+    QCOMPARE(std::get<IntegerRange>(rows().front().range).maximum, 9007199254740993LL);
+    const auto edit = exercise_dialog(*dialog, *dialog->findChild<QPushButton*>("conditionSubscribe"),
+        {[](QDialog& picker) -> QPushButton* {
+            auto* tree = picker.findChild<QTreeWidget*>("bindingResultTree");
+            if (!tree) { return nullptr; }
+            const auto matches = tree->findItems(QStringLiteral("工件计数"), Qt::MatchContains | Qt::MatchRecursive);
+            if (matches.size() != 1) { return nullptr; }
+            tree->setCurrentItem(matches.front());
+            return picker.findChild<QPushButton*>("confirmSource");
+        }});
+    QVERIFY2(edit.isEmpty(), qPrintable(edit));
+    const auto* source = binding_for(model, id, input);
+    QVERIFY(source && source->conversion == ConversionKind::WrapOptional);
+    dialog->findChild<QComboBox*>("conditionType")->setCurrentIndex(1);
+    dialog->findChild<QPushButton*>("conditionAdd")->click();
+    QCOMPARE(rows().size(), 2u);
+    QVERIFY(std::holds_alternative<RealRange>(rows().back().range));
+    dialog->findChildren<QComboBox*>("branchTarget").back()->setCurrentIndex(0);
+    QCoreApplication::processEvents();
+    QVERIFY(dialog->findChild<QComboBox*>("conditionType")->geometry().right()
+        < dialog->findChild<QPushButton*>("conditionAdd")->geometry().left());
+    const auto shots = qEnvironmentVariable("VISIONPRO_CONDITION_SCREENSHOTS");
+    if (!shots.isEmpty()) { QVERIFY(dialog->grab().save(QDir(shots).filePath("condition-branch.png"))); }
+    dialog->findChildren<QPushButton*>("conditionRemove").front()->click();
+    QVERIFY(!binding_for(model, id, input));
+    QCOMPARE(model.draft().workflows.front().control_links.size(), 3u);
+    canvas.undoStack().undo();
+    QVERIFY(binding_for(model, id, input));
+    QCOMPARE(dialog->findChildren<QComboBox*>("branchTarget").size(), 2);
+    dialog->findChild<QPushButton*>("conditionClose")->click();
+    open();
+    QTRY_VERIFY(window.findChild<QDialog*>("propertiesDialog")->isVisible());
+    auto* reopened = window.findChild<QDialog*>("propertiesDialog");
+    QCOMPARE(reopened->findChildren<QComboBox*>("branchTarget").front()->currentText(), QStringLiteral("3"));
+    QCOMPARE(reopened->findChildren<QComboBox*>("branchJudge").front()->currentText(), QStringLiteral("NG"));
+    const auto revision = canvas.undoStack().index();
+    auto* link = reopened->findChildren<QPushButton*>("conditionSubscribe").front();
+    const auto cancel = exercise_dialog(*reopened, *link, {[](QDialog& picker) {
+        return picker.findChild<QPushButton*>("cancelSource");
+    }});
+    QVERIFY2(cancel.isEmpty(), qPrintable(cancel));
+    QCOMPARE(canvas.undoStack().index(), revision);
+    bool nested = false;
+    QTimer::singleShot(0, reopened, [&] {
+        auto* picker = reopened->findChild<QDialog*>("conditionPicker");
+        nested = picker && picker->isVisible();
+        if (picker) { QTimer::singleShot(1000, picker, &QDialog::reject); }
+        reopened->close();
+    });
+    link->click();
+    QVERIFY(nested);
+    QCOMPARE(canvas.undoStack().index(), revision);
+    QVERIFY(binding_for(model, id, input));
 }
 
 void NodeUiTests::edits_and_subscribes_condition_rows()
@@ -674,17 +721,37 @@ void NodeUiTests::edits_and_subscribes_condition_rows()
         sync();
         return current()->model()->index(row, column).data().toString() == text;
     };
-    const auto subscribe = [&](const QString& name, const QString& path) {
-        return exercise_dialog(inspector, *inspector.findChild<QPushButton*>("conditionSubscribe"), {[&](QDialog& dialog) {
-            auto* source = advanced_binding_source(dialog);
-            if (!source || !select_choice(*source, name, true)) { return static_cast<QPushButton*>(nullptr); }
-            dialog.findChild<QLineEdit*>("bindingSelector")->setText(path);
-            return accept_button(dialog);
+    const auto subscribe = [&](const QString& name, const QString& path, const char* button = "conditionSubscribe") {
+        auto* link = current()->findChildren<QPushButton*>(button).at(current()->currentIndex().row());
+        return exercise_dialog(inspector, *link, {[&](QDialog& dialog) -> QPushButton* {
+            auto* tree = dialog.findChild<QTreeWidget*>("bindingResultTree");
+            auto* search = dialog.findChild<QLineEdit*>("bindingSearch");
+            if (!tree || !search || dialog.findChild<QPushButton*>("advancedBindingPath")) { return nullptr; }
+            search->setText(name);
+            const auto matches = tree->findItems(name, Qt::MatchContains | Qt::MatchRecursive);
+            if (matches.size() != 1 || matches.front()->isHidden()) { return nullptr; }
+            auto* row = matches.front();
+            if (!path.isEmpty()) {
+                row->setExpanded(true);
+                row = row->child(0);
+                if (!row || !tree->itemWidget(row, 1) || tree->isColumnHidden(1)) { return nullptr; }
+                auto* index = tree->itemWidget(row, 1)->findChild<QLineEdit*>("bindingElementIndex");
+                if (!index) { return nullptr; }
+                index->selectAll();
+                QTest::keyClicks(index, path);
+            }
+            tree->setCurrentItem(row);
+            if (row->checkState(0) != Qt::Checked) { return nullptr; }
+            return dialog.findChild<QPushButton*>("confirmSource");
         }});
     };
     QCOMPARE(current()->model()->rowCount(), 0);
+    const auto new_type = [&] { return inspector.findChild<QComboBox*>("conditionType"); };
+    QCOMPARE(new_type()->currentText(), "float");
+    new_type()->setCurrentText("int");
     add();
     QTRY_COMPARE(current()->model()->rowCount(), 1);
+    QCOMPARE(new_type()->currentText(), "int");
     const auto id = current()->model()->index(0, 0).data(Qt::UserRole).toString();
     const auto integer = key<InputId>(id.toStdString());
     QVERIFY(edit(0, 1, QStringLiteral("检测计数")));
@@ -699,12 +766,41 @@ void NodeUiTests::edits_and_subscribes_condition_rows()
     QCOMPARE(input.input.text(), std::string_view("counts"));
     QCOMPARE(std::get<ElementSelection>(input.selector.at(0)).index, std::size_t{0});
 
-    inspector.findChild<QComboBox*>("conditionType")->setCurrentIndex(1);
+    const auto low = tools::condition_detection::minimum_input(integer);
+    const auto high = tools::condition_detection::maximum_input(integer);
+    QVERIFY(subscribe(QStringLiteral("多项计数"), QStringLiteral("1"), "conditionLowLink").isEmpty());
+    sync();
+    QVERIFY(binding_for(model, node_id, low));
+    QVERIFY(!(current()->model()->index(0, 3).flags() & Qt::ItemIsEditable));
+    QVERIFY(subscribe(QStringLiteral("多项计数"), QStringLiteral("2"), "conditionHighLink").isEmpty());
+    sync();
+    QVERIFY(binding_for(model, node_id, high));
+    const auto clear_limit = [&](const char* button) {
+        auto* clear = current()->findChild<QPushButton*>("conditionLowLink");
+        return exercise_dialog(inspector, *clear, {[button](QDialog& dialog) -> QPushButton* {
+            auto* manual = dialog.findChild<QRadioButton*>("conditionUnsubscribe");
+            if (!manual || manual->isChecked()) { return nullptr; }
+            manual->click();
+            return manual->isChecked() ? dialog.findChild<QPushButton*>(button) : nullptr;
+        }});
+    };
+    QVERIFY(clear_limit("cancelSource").isEmpty());
+    sync();
+    QVERIFY(binding_for(model, node_id, low));
+    QVERIFY(clear_limit("confirmSource").isEmpty());
+    sync();
+    QVERIFY(!binding_for(model, node_id, low));
+    QVERIFY(binding_for(model, node_id, high));
+    QCOMPARE(current()->model()->index(0, 3).data().toString(), QStringLiteral("9007199254740993"));
+    new_type()->setCurrentText("float");
     add();
     QTRY_COMPARE(current()->model()->rowCount(), 2);
     QCOMPARE(current()->currentIndex().row(), 1);
     const auto real = key<InputId>(current()->currentIndex().data(Qt::UserRole).toString().toStdString());
-    QVERIFY(edit(1, 4, QStringLiteral("1.0000000000000002")));
+    QCOMPARE(current()->model()->index(1, 0).data().toString(), QStringLiteral("float0"));
+    QCOMPARE(current()->model()->index(1, 4).data().toString(), QStringLiteral("1"));
+    QVERIFY(!edit(1, 4, QStringLiteral("1.0000000000000002")));
+    QVERIFY(edit(1, 4, QStringLiteral("1.125")));
     const auto reading = subscribe(QStringLiteral("浮点测量"), {});
     QVERIFY2(reading.isEmpty(), qPrintable(reading));
     sync();
@@ -730,11 +826,13 @@ void NodeUiTests::edits_and_subscribes_condition_rows()
     sync();
     QCOMPARE(current()->model()->index(0, 0).data(Qt::UserRole).toString(), id);
     QCOMPARE(current()->model()->index(0, 1).data().toString(), QStringLiteral("检测计数"));
-    QCOMPARE(current()->model()->index(0, 4).data().toString(), QStringLiteral("0"));
+    QCOMPARE(current()->model()->index(0, 4).data().toString(), QStringLiteral("1"));
+    QVERIFY(!binding_for(model, node_id, high));
     QVERIFY(!binding_for(model, node_id, integer));
     canvas.undoStack().undo();
     sync();
     QVERIFY(binding_for(model, node_id, integer));
+    QVERIFY(binding_for(model, node_id, high));
     tabs->setCurrentIndex(1);
     auto* check = inspector.findChild<QCheckBox*>("conditionText");
     QVERIFY(check->isVisible() && check->isChecked());

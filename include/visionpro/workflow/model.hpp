@@ -160,6 +160,12 @@ struct GraphicDisplayItem {
     OverlayLayer layer;
     bool operator==(const GraphicDisplayItem&) const = default;
 };
+// The token is presentation text. Only the structured reference identifies the source.
+struct DisplayTextField {
+    std::string token;
+    IndexOutputReference source;
+    bool operator==(const DisplayTextField&) const = default;
+};
 struct TextDisplayItem {
     core::SchemaId item;
     OverlayLayer layer;
@@ -167,6 +173,7 @@ struct TextDisplayItem {
     int font_size{16}, text_x{}, text_y{};
     std::optional<IndexOutputReference> text_x_source{}, text_y_source{}, caption_source{};
     bool append_judgement{false};
+    std::vector<DisplayTextField> fields{};
     bool operator==(const TextDisplayItem&) const = default;
 };
 struct UpstreamDisplayItem {
@@ -218,6 +225,7 @@ void visit_display_references(NodePlacement& placement, Visitor visit)
         if (display.text_x_source) { visit(*display.text_x_source); }
         if (display.text_y_source) { visit(*display.text_y_source); }
         if (display.caption_source) { visit(*display.caption_source); }
+        for (auto& field : display.fields) { visit(field.source); }
     }
     for (auto& entry : placement.display.upstream) { visit(entry.source); }
 }

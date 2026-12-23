@@ -1,6 +1,7 @@
 #include "module_config.hpp"
 #include "preview_image.hpp"
 #include "image_source_fields.hpp"
+#include <condition_branch.hpp>
 
 #include <visionpro/core/id_factory.hpp>
 #include <visionpro/core/region_inputs.hpp>
@@ -238,9 +239,19 @@ const EditorRegistration* registration(const ToolDescriptor& tool)
             spec.add(Page::Layers, QObject::tr("文字与图层"));
             spec.add(Page::Storage, QObject::tr("存图与传输"));
         }},
+        {"visionpro.logic.condition_branch", 1, [](auto&, const auto&, const auto&) {},
+            [](Solution&, Node& node, const ToolDescriptor&) -> Check {
+                const auto rows = source_key<ParameterId>("rows");
+                if (std::ranges::find(node.bindings, BindingTarget{rows}, &Binding::target) == node.bindings.end()) {
+                    auto empty = tools::condition_branch::encode_rows({});
+                    if (const auto* error = std::get_if<Diagnostic>(&empty)) { return *error; }
+                    node.bindings.push_back({rows, {std::get<ConfigValue>(std::move(empty))}});
+                }
+                return std::monostate{};
+            }},
         {"visionpro.logic.condition_detection", 1, [](auto& spec, const auto&, const auto&) {
             spec.pages.front().sections = {{Part::ConditionTable}};
-            result_page(spec);
+            spec.add(Page::Result, QObject::tr("结果显示")).sections = {{Part::Graphics}};
         }},
         {"visionpro.logic.branch", 1, [](auto& spec, const auto&, const auto&) {
             spec.pages.front().sections = {{Part::BranchRoutes}};
@@ -282,7 +293,7 @@ ModuleEditorSpec ModuleEditorRegistry::describe(const ToolDescriptor& active, co
             spec.add(Page::Help, QObject::tr("帮助")).sections = {{Part::OutputHelp}};
         }
     }
-    spec.pages.front().sections.push_back({Part::NodeProperties});
+    if (!is_condition_detection(&node) && !is_integer_branch(&node)) { spec.pages.front().sections.push_back({Part::NodeProperties}); }
     return spec;
 }
 

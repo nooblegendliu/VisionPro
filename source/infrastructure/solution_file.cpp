@@ -116,6 +116,111 @@ void diagnose_tool_support(const Solution& solution, const ToolRegistry& registr
     }
 }
 
+template<class Descriptor, class Id>
+std::string field_name(const std::vector<Descriptor>& fields, const Id& id)
+{
+    const auto field = std::ranges::find(fields, id, &Descriptor::id);
+    return field == fields.end() || field->display_name.empty() ? std::string{id.text()} : field->display_name;
+}
+
+// Inspect typed references only. A port with the same name on another tool,
+// an execution-status field, or a new node is unaffected.
+void diagnose_changed_output(Solution& solution, const detail::LegacyToolNodes& legacy,
+    std::string_view port, const ToolRegistry& registry, std::vector<Diagnostic>& diagnostics)
+{
+    if (legacy.empty()) { return; }
+    const auto report = [&](WorkflowId flow, NodeId node, OutputId output, DiagnosticLocation where, const std::string& use) {
+        if (output.text() != port) { return; }
+        const auto source = legacy.find({flow, node});
+        if (source == legacy.end()) { return; }
+        if (!where.node) { where.node = node; }
+        std::string target = use;
+        if (where.input || where.parameter) {
+            const auto* workflow = find_workflow(solution, *where.workflow);
+            const auto* consumer = workflow ? find_node(*workflow, *where.node) : nullptr;
+            const auto* tool = consumer ? std::get_if<ToolConfiguration>(&consumer->configuration) : nullptr;
+            const auto* descriptor = tool ? registry.find_descriptor(tool->type) : nullptr;
+            std::string name{where.input ? where.input->text() : where.parameter->text()};
+            if (descriptor) {
+                const auto configured = specialize_tool(*descriptor, *consumer);
+                name = where.input ? field_name(configured.inputs, *where.input)
+                                   : field_name(configured.parameters, *where.parameter);
+            } else if (where.input && consumer && !tool) {
+                name = field_name(std::get<GroupConfiguration>(consumer->configuration).interface.inputs, *where.input);
+            }
+            target += "「" + name + "」";
+        }
+        const auto change = port == "branch_route"
+            ? "分支模块「" + source->second + "」的分支路线已由分路名称改为直连模块 ID，多个 ID 以英文逗号分隔。请核对"
+            : "条件检测「" + source->second + "」的模块状态已按判定输出，NG 时由 1 变为 0。使用位置为";
+        diagnostics.push_back({ErrorCode::IncompatibleSchemaVersion, Severity::Warning, std::move(where), change + target + "。"});
+    };
+    const auto inspect = [&](const auto& ref, const DiagnosticLocation& where, const std::string& use) {
+        if (const auto* output = std::get_if<OutputId>(&ref.output)) { report(ref.workflow, ref.node, *output, where, use); }
+    };
+    const auto inspect_indices = [&](const Selector& selector, const DiagnosticLocation& where, const std::string& use) {
+        for (const auto& step : selector) {
+            if (const auto* index = std::get_if<DynamicElementSelection>(&step)) {
+                if (const auto* ref = std::get_if<IndexOutputReference>(&index->source)) { inspect(*ref, where, use + "的索引"); }
+            }
+        }
+    };
+    for (const auto& flow : solution.workflows) {
+        const auto inspect_exports = [&](const auto& scope, const DiagnosticLocation& where, const std::string& name) {
+            for (const auto& mapping : scope.outputs) {
+                const auto use = name + "的输出「" + field_name(scope.interface.outputs, mapping.output) + "」";
+                inspect(mapping.source, where, use);
+                inspect_indices(mapping.source.selector, where, use);
+            }
+        };
+        const auto flow_name = "流程「" + flow.name + "」";
+        inspect_exports(flow, {solution.id, flow.id}, flow_name);
+        for (const auto& node : flow.nodes) {
+            const auto owner = flow_name + "中的「" + node.name + "」";
+            const auto* group = std::get_if<GroupConfiguration>(&node.configuration);
+            if (group) { inspect_exports(*group, {solution.id, flow.id, node.id}, owner); }
+            for (const auto& binding : node.bindings) {
+                DiagnosticLocation where{solution.id, flow.id, node.id};
+                if (const auto* id = std::get_if<InputId>(&binding.target)) { where.input = *id; }
+                else { where.parameter = std::get<ParameterId>(binding.target); }
+                for (const auto& source : binding.sources) {
+                    if (const auto* ref = std::get_if<OutputReference>(&source)) { inspect(*ref, where, owner); }
+                    if (const auto* selector = binding_selector(source)) { inspect_indices(*selector, where, owner); }
+                }
+            }
+            for (const auto& mapping : node.result_variables) {
+                const bool global = mapping.scope == VariableScope::Global;
+                const auto& variables = global ? solution.variables : local_variable_definitions(flow, node.id);
+                const auto variable = std::ranges::find(variables, mapping.variable, &GlobalVariableDefinition::id);
+                const auto name = variable == variables.end() ? mapping.variable.to_string() : variable->name;
+                DiagnosticLocation where{solution.id, flow.id, node.id};
+                where.output = mapping.output;
+                where.variable = mapping.variable;
+                report(flow.id, node.id, mapping.output, where, (global ? "全局变量「" : "局部变量「") + name + "」");
+            }
+            for (const auto& display : node.display_styles) {
+                inspect(display.source, {solution.id, flow.id, node.id}, owner + "的结果样式");
+                inspect_indices(display.source.selector, {solution.id, flow.id, node.id}, owner + "的结果样式");
+            }
+        }
+    }
+    for (auto& layout : solution.layouts) {
+        const auto* flow = find_workflow(solution, layout.workflow);
+        for (auto& placement : layout.nodes) {
+            if (placement.display.empty() && placement.debug.outputs.empty()) { continue; }
+            const auto* node = flow ? find_node(*flow, placement.node) : nullptr;
+            if (!node) { continue; }
+            const DiagnosticLocation where{solution.id, layout.workflow, node->id};
+            visit_display_references(placement, [&](const IndexOutputReference& ref) {
+                inspect(ref, where, "「" + node->name + "」的结果显示");
+            });
+            for (const auto& output : placement.debug.outputs) {
+                report(layout.workflow, node->id, output.id, where, "「" + node->name + "」的调试输出");
+            }
+        }
+    }
+}
+
 struct TemporaryManifest {
     fs::path directory;
     fs::path file;
@@ -170,7 +275,8 @@ core::Result<SolutionDocument> load_solution(const fs::path& directory, const To
         auto& text = std::get<std::string>(bytes);
         auto json = detail::parse_manifest(text);
         std::vector<Diagnostic> diagnostics;
-        auto solution = detail::decode_solution(detail::Reader{json, diagnostics});
+        detail::LegacyToolNodes legacy_conditions;
+        auto solution = detail::decode_solution(detail::Reader{json, diagnostics}, &legacy_conditions);
         const bool complete = std::ranges::all_of(diagnostics,[](const auto& item){return item.severity==Severity::Info;});
         const bool devices = has_solution_devices(solution);
         const bool offline_devices = devices && !json.contains("device_format_version");
@@ -178,7 +284,8 @@ core::Result<SolutionDocument> load_solution(const fs::path& directory, const To
             std::vector<Diagnostic> notes;
             if (reconcile_identical_devices(json, solution, offline_devices, notes)) {
                 diagnostics.clear();
-                solution=detail::decode_solution(detail::Reader{json,diagnostics});
+                legacy_conditions.clear();
+                solution = detail::decode_solution(detail::Reader{json, diagnostics}, &legacy_conditions);
             }
             diagnostics.insert(diagnostics.end(), notes.begin(), notes.end());
         }
@@ -205,6 +312,8 @@ core::Result<SolutionDocument> load_solution(const fs::path& directory, const To
             diagnostics.push_back({ErrorCode::InvalidResource,Severity::Info,{},"设备配置已作为离线迁移草稿打开。确认后保存新版方案。"});
         }
         detail::migrate_persisted_tools(solution, &registry);
+        std::vector<Diagnostic> branch_notices;
+        const auto legacy_branches = detail::migrate_integer_branches(solution, branch_notices);
         auto diagnosed = diagnose_solution(solution, registry.descriptors());
         if (auto* failure = std::get_if<Diagnostic>(&diagnosed)) { return std::move(*failure); }
         const auto& edit = std::get<std::vector<Diagnostic>>(diagnosed);
@@ -215,6 +324,11 @@ core::Result<SolutionDocument> load_solution(const fs::path& directory, const To
         auto provider = std::get<std::shared_ptr<FileResourceProvider>>(std::move(resolved));
         const auto resource_diagnostics = provider->diagnostics();
         diagnostics.insert(diagnostics.end(), resource_diagnostics.begin(), resource_diagnostics.end());
+        diagnose_changed_output(solution, legacy_branches, "branch_route", registry, branch_notices);
+        diagnostics.insert(diagnostics.end(), branch_notices.begin(), branch_notices.end());
+        const auto before_notices = diagnostics.size();
+        diagnose_changed_output(solution, legacy_conditions, "module_status", registry, diagnostics);
+        const auto notice_count = diagnostics.size() - before_notices;
 
         // A concurrent save can retire old files after replacing the
         // manifest. Publish only a capture that matches the revision read
@@ -225,7 +339,7 @@ core::Result<SolutionDocument> load_solution(const fs::path& directory, const To
             return error(ErrorCode::SolutionSaveConflict, "The manifest changed while its resources were being loaded.", solution.id);
         }
         return SolutionDocument{std::move(solution), std::move(base), std::move(diagnostics), complete, std::move(provider),
-            std::move(text), roots, offline_devices};
+            std::move(text), roots, offline_devices, branch_notices.size(), notice_count};
     } catch (detail::CodecError& failure) {
         return std::move(failure.diagnostic);
     } catch (const detail::Json::parse_error& failure) {

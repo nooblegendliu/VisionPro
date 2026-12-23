@@ -126,8 +126,14 @@ void text_settings(QFormLayout& text, const TextDisplayItem& display, const modu
 
 void module_display_settings(QVBoxLayout& page, const ModuleDisplayConfig& display, const workflow::Node& node,
     const core::ToolDescriptor& tool, const DisplaySourcePicker& pick, const DisplaySourceLabel& source_label,
-    const std::function<void(const ModuleDisplayChange&)>& edit, DisplaySectionState& sections)
+    const std::function<void(const ModuleDisplayChange&)>& edit, DisplaySectionState& sections,
+    const workflow::Workflow* flow, const core::ToolRegistry* registry)
 {
+    if (flow && registry && module_display::result_text(&node) == &module_display::condition_text) {
+        condition_display_settings(page, module_display::text(display, module_display::condition_text),
+            node, tool, *flow, *registry, pick, source_label, edit);
+        return;
+    }
     const auto definition = module_display::definition(node, tool);
     const auto section = [&](const QString& title) {
         auto* group = new QGroupBox(title, page.parentWidget());

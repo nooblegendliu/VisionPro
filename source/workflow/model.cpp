@@ -265,8 +265,32 @@ Check validate_node_shape(const Workflow& workflow, const Parents& parents, cons
     return std::monostate{};
 }
 
+Check validate_branch_links(const Workflow& workflow, std::optional<core::NodeId> selected)
+{
+    std::set<core::NodeId> branches;
+    for (const auto& node : workflow.nodes) {
+        if (selected && *selected != node.id) { continue; }
+        const auto* tool = std::get_if<ToolConfiguration>(&node.configuration);
+        if (tool && tool->type.text() == "visionpro.logic.branch") { branches.insert(node.id); }
+    }
+    if (branches.empty()) { return std::monostate{}; }
+    // Count the error outlet too. It must not provide a second path to a business target.
+    std::set<std::pair<core::NodeId, core::NodeId>> connections;
+    for (const auto& link : workflow.control_links) {
+        if (branches.contains(link.source) && !connections.emplace(link.source, link.target).second) {
+            auto issue = error(core::ErrorCode::InvalidControlLink, "同一分支与同一目标模块之间只允许一条控制连线。");
+            issue.location.workflow = workflow.id;
+            issue.location.node = link.source;
+            issue.location.control_link = link.id;
+            return issue;
+        }
+    }
+    return std::monostate{};
+}
+
 Check validate_workflow_shape(const Workflow& workflow)
 {
+    if (auto checked = validate_branch_links(workflow); failed(checked)) { return checked; }
     auto ownership = validate_containment(workflow);
     if (const auto* failure = std::get_if<core::Diagnostic>(&ownership)) { return *failure; }
     const auto& parents = std::get<Parents>(ownership);
@@ -661,18 +685,32 @@ Check validate_module_display(const Workflow& flow, const NodePlacement& placeme
             || !core::is_valid_utf8(text.caption)) {
             return error(core::ErrorCode::ConstraintViolation, "Display text needs UTF-8, a font size of 1 to 512 and nonnegative coordinates.");
         }
-        for (const auto* source : {&text.text_x_source, &text.text_y_source, &text.caption_source}) {
-            if (!*source) { continue; }
-            if (!local(**source)) {
+        const auto check_reference = [&](const IndexOutputReference& source) -> Check {
+            if (!local(source)) {
                 return error(core::ErrorCode::ScopeViolation, "Display text must reference a node in the same workflow and scope.");
             }
-            if (const auto* field = std::get_if<SystemField>(&(*source)->output)) {
+            if (const auto* field = std::get_if<SystemField>(&source.output)) {
                 switch (*field) {
                 case SystemField::ExecutionStatus: case SystemField::Judgement:
                 case SystemField::Diagnostics: case SystemField::Elapsed: break;
                 default: return error(core::ErrorCode::InvalidEnumValue, "Display text references an unknown system field.");
                 }
             }
+            return std::monostate{};
+        };
+        for (const auto* source : {&text.text_x_source, &text.text_y_source, &text.caption_source}) {
+            if (!*source) { continue; }
+            if (auto checked = check_reference(**source); failed(checked)) { return checked; }
+        }
+        std::set<std::string_view> tokens;
+        for (const auto& field : text.fields) {
+            const auto& token = field.token;
+            if (text.caption_source || text.append_judgement || token.size() < 3 || token.front() != '{'
+                || token.back() != '}' || token.find_first_of("{}", 1) != token.size() - 1
+                || text.caption.find(token) == std::string::npos || !tokens.insert(token).second) {
+                return error(core::ErrorCode::ConstraintViolation, "Display fields must uniquely identify placeholders in the text template.");
+            }
+            if (auto checked = check_reference(field.source); failed(checked)) { return checked; }
         }
     }
     std::set<std::tuple<core::NodeId, core::OutputId, core::SchemaId>> upstream;

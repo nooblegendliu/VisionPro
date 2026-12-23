@@ -1027,6 +1027,106 @@ void embedded_image_sequence_integrity()
     }
 }
 
+void legacy_branch_wiring(Solution draft, const ToolRegistry& tools)
+{
+    namespace branch = visionpro::tools::integer_branch;
+    ScratchDirectory scratch;
+    auto& flow = draft.workflows.front();
+    auto& group = std::get<GroupConfiguration>(flow.nodes.front().configuration);
+    auto& decision = flow.nodes.at(1);
+    const auto old = take(DataType::record(key<SchemaId>("visionpro.logic.branch.Route"), 1, {
+        {key<FieldId>("route_id"), DataType::string()}, {key<FieldId>("name"), DataType::string()},
+        {key<FieldId>("value"), DataType::integer()}}));
+    const auto route = [&](std::string_view name, std::int64_t value) {
+        return take(ConfigValue::record(old, {
+            {key<FieldId>("route_id"), take(ConfigValue::string(name))},
+            {key<FieldId>("name"), take(ConfigValue::string(name))},
+            {key<FieldId>("value"), ConfigValue::integer(value)}}));
+    };
+    decision.bindings.front().sources = {take(ConfigValue::list(old, {
+        route("route.accept", 1), route("route.review", 0), route("unused", 7), route("published", 2)}))};
+    decision.execution_policy.error_output = key<ControlOutputId>("recovery");
+    const auto accepted = key<ControlOutputId>("route.accept"), published = key<ControlOutputId>("published");
+    group.interface.control_outputs = {{key<ControlOutputId>("pass"), "Pass"}, {key<ControlOutputId>("extra"), "Extra"}};
+    group.control_exports = {{key<ControlOutputId>("pass"), decision.id, accepted},
+                             {key<ControlOutputId>("extra"), decision.id, published}};
+    NodePlacement placement{decision.id, 0, 0};
+    placement.debug.outputs.push_back({key<OutputId>("branch_route")});
+    draft.layouts = {{flow.id, {placement}}};
+    const auto folder = scratch.path / "legacy";
+    take(write_new_solution(folder, draft));
+    const auto manifest = folder / solution_manifest_name;
+    auto json = nlohmann::json::parse(read(manifest));
+    auto& links = json.at("workflows").at(0).at("control_links");
+    auto conflicting = links.at(0);
+    conflicting["id"] = id<ControlLinkId>('7').to_string();
+    conflicting["output"] = "route.review";
+    links.push_back(conflicting);
+    auto recovery = conflicting;
+    recovery["id"] = id<ControlLinkId>('8').to_string();
+    recovery["output"] = "recovery";
+    links.insert(links.begin(), recovery);
+    const auto original = json.dump();
+    write(manifest, original);
+    const auto loaded = take(load_solution(folder, tools));
+    const auto& upgraded = loaded.solution().workflows.front();
+    check(loaded.can_save() && read(manifest) == original && upgraded.control_links.size() == 2,
+          "Opening the legacy draft must not publish its repairs.");
+    for (std::size_t i = 0; i < 2; ++i) {
+        check(upgraded.control_links[i].id == flow.control_links[i].id &&
+              upgraded.control_links[i].target == flow.control_links[i].target,
+              "Keep the business link and its original position even if a duplicate error edge came first.");
+    }
+    const auto read_rows = [](const SolutionDocument& doc) {
+        const auto& node = doc.solution().workflows.front().nodes.at(1);
+        return take(branch::decode_routes(std::get<ConfigValue>(node.bindings.front().sources.front())));
+    };
+    auto rows = read_rows(loaded);
+    check(rows.size() == 4 && rows[0].id == upgraded.control_links.front().output && !rows[0].configured &&
+          rows[1].id == accepted && rows[1].configured && rows[1].value == 1 &&
+          rows[2].id == upgraded.control_links.back().output && rows[2].configured && rows[2].value == 0 &&
+          rows[3].id == published && rows[3].configured && rows[3].value == 2,
+          "Conflicting local wiring must not change shared public routes, other targets or export-only conditions.");
+    const auto warnings = loaded.branch_migration_notices();
+    check(loaded.condition_status_notices().empty() && loaded.migration_notices().size() == warnings.size() &&
+          std::ranges::any_of(warnings, [&](const auto& d) {
+              return d.location.control_link == flow.control_links[0].id && d.message.find("0、1") != std::string::npos;
+          }) && std::ranges::any_of(warnings, [&](const auto& d) {
+              return d.location.node == decision.id && d.message.find("调试输出") != std::string::npos;
+          }), "Expose the conflicting settings and affected route consumer through load notices.");
+    auto execution = take(open_solution_execution(loaded, tools));
+    const auto request = take(RunRequest::create(execution.snapshot, WorkflowTarget{flow.id}, {},
+        {TriggerKind::Manual, key<SchemaId>("branch.migration")}));
+    const auto submitted = execution.engine->submit(request);
+    const auto* failure = std::get_if<RunRejected>(&submitted);
+    check(failure && failure->diagnostic.code == ErrorCode::MissingRequiredValue,
+          "A conflict is an editable draft, never a runnable default value.");
+    take(save_solution(loaded, loaded.solution()));
+    const auto saved = take(load_solution(folder, tools));
+    check(saved.migration_notices().empty() && saved.solution().workflows.front().control_links.size() == 2 &&
+          read_rows(saved) == rows, "Reopening a migrated draft cannot restore deleted links or fill a missing condition.");
+    auto repaired = saved.solution();
+    rows[0].configured = true;
+    rows[0].value = 1;
+    repaired.workflows.front().nodes.at(1).bindings.front().sources = {take(branch::encode_routes(rows))};
+    take(save_solution(saved, repaired));
+    const auto reopened = take(load_solution(folder, tools));
+    const auto& exports = std::get<GroupConfiguration>(reopened.solution().workflows.front().nodes.front().configuration).control_exports;
+    check(exports.size() == 2 && exports[0].source_output == accepted && exports[1].source_output == published &&
+          read_rows(reopened) == rows && reopened.migration_notices().empty(), "Repairing a local condition must preserve group exports.");
+    auto repaired_execution = take(open_solution_execution(reopened, tools));
+    const auto run = start(repaired_execution, flow.id);
+    const auto outcome = take(run.wait(RunWaitTarget::Quiescence, std::chrono::steady_clock::now() + 5s));
+    check(outcome.progress.status == ExecutionStatus::Succeeded &&
+          std::ranges::find(outcome.progress.call_order, flow.control_links[0].target) != outcome.progress.call_order.end() &&
+          std::ranges::find(outcome.progress.call_order, flow.control_links[1].target) == outcome.progress.call_order.end(),
+          "Repairing a conflicted setting restores only its matching local target.");
+
+    links.back()["id"] = links.at(1).at("id");
+    write(manifest, json.dump());
+    rejected(load_solution(folder, tools), ErrorCode::DuplicateIdentity, "Target cleanup must not hide a duplicated link identity.");
+}
+
 void named_branch_packages()
 {
     namespace branch = visionpro::tools::integer_branch;
@@ -1049,6 +1149,7 @@ void named_branch_packages()
         {{id<ControlLinkId>('5'), choose, routes[0].id, a}, {id<ControlLinkId>('6'), choose, routes[1].id, b}},
         {{group, choose}, {group, a}, {group, b}}, {group}};
     const Solution draft{id<SolutionId>(), "Source", 1, 1, {source}};
+    legacy_branch_wiring(draft, tools);
 
     // The canvas clipboard uses clone_subgraph and inserts its detached fragment in this workflow.
     const auto fragment = take(clone_subgraph(source, std::array{group}, ExternalReferencePolicy::Preserve));
@@ -1102,7 +1203,16 @@ void named_branch_packages()
 
     const auto manifest = package / subgraph_manifest_name;
     auto file = nlohmann::json::parse(read(manifest));
-    auto& persisted_edge = file.at("model").at("workflows").at(0).at("control_links").at(0);
+    auto& edges = file.at("model").at("workflows").at(0).at("control_links");
+    auto extra = edges.at(0);
+    extra["id"] = take(IdFactory::generate<ControlLinkId>()).to_string();
+    extra["target"] = edges.at(1).at("target");
+    edges.push_back(extra);
+    write(manifest, file.dump());
+    rejected(import_subgraph_package(package, host, host_flow, {}, tools), ErrorCode::InvalidControlLink,
+             "A current package may not introduce a duplicate branch target through a different outlet.");
+    edges.erase(edges.end() - 1);
+    auto& persisted_edge = edges.at(0);
     persisted_edge.at("output") = nullptr;
     write(manifest, file.dump());
     const auto bad = import_subgraph_package(package, host, host_flow, {}, tools);

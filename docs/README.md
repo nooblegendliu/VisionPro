@@ -28,6 +28,7 @@
 | [图像二值化](design/image-binarization-node.md) | [二值化](../samples/image-binarization/solution.json) |
 | [Blob 分析](design/blob-analysis-node.md) | [Blob 面积、质心和数量](../samples/blob-analysis/README.md) |
 | [条件检测](design/condition-detection-node.md) | [区间判定及分流](../samples/condition-detection/solution.json) |
+| [条件分支](design/condition-branch-node.md) | [圆和直线分别选路](../samples/condition-branch/solution.json) |
 | [分支模块](design/integer-branch-node.md) | [按值和按位分派](../samples/integer-branch/solution.json) |
 | [格式化](design/formatting-node.md) | [分支结果合并及文字标注](../samples/formatting/solution.json) |
 | [发送数据](design/send-data-node.md) | [检验消息](../samples/send-data/README.md)、[TCP 和 PLC](../samples/s6-communication/README.md) |

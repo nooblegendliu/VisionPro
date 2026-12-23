@@ -59,7 +59,12 @@ public:
     {}
 
     QSize size(NodeId id) const override { return _graphModel.nodeData<QSize>(id, NodeRole::Size); }
-    QRectF boundingRect(NodeId id) const override { return QRectF(QPointF{}, size(id)).adjusted(-10, -20, 10, 20); }
+    QRectF boundingRect(NodeId id) const override
+    {
+        // Include the complete port hit area and its antialiased edge at any zoom.
+        constexpr int margin = port_hit_radius + 1;
+        return QRectF(QPointF{}, size(id)).adjusted(-margin, -margin, margin, margin);
+    }
     QPointF widgetPosition(NodeId) const override { return {}; }
     QRect resizeHandleRect(NodeId) const override { return {}; }
     void recomputeSize(NodeId id) const override { _graphModel.setNodeData(id, NodeRole::Size, measured_size(id)); }
@@ -100,7 +105,7 @@ public:
         const int count = type == PortType::Out ? out_count(id) : type == PortType::In ? 1 : 0;
         for (int i = 0; i < count; ++i) {
             const auto delta = point - portPosition(id, type, PortIndex(i));
-            if (QPointF::dotProduct(delta, delta) <= 9 * 9) return PortIndex(i);
+            if (QPointF::dotProduct(delta, delta) <= port_hit_radius * port_hit_radius) return PortIndex(i);
         }
         return InvalidPortIndex;
     }
@@ -118,9 +123,9 @@ public:
     const QFont title_font = card_font(12, QFont::Medium);
     const QFont ordinal_font = card_font(12, QFont::DemiBold);
     const QFont port_font = workspace_font(WorkspaceText::Secondary);
-    const QFont status_font = card_font(11, QFont::Medium);
 
 private:
+    static constexpr int port_hit_radius = 9;
     static constexpr int padding = workspace_size::gap;
     int out_count(NodeId id) const { return _graphModel.nodeData<int>(id, NodeRole::OutPortCount); }
     int widest_label(NodeId id) const
@@ -156,7 +161,12 @@ public:
         const QRectF body(QPointF{}, geometry.size(id));
         painter->save();
         painter->setRenderHint(QPainter::Antialiasing);
-        paint_body(*painter, node, body, type == QStringLiteral("visionpro.image.source"));
+        const bool condition = type == QStringLiteral("visionpro.logic.condition_detection");
+        const bool branch = type == QStringLiteral("visionpro.logic.condition_branch")
+            || type == QStringLiteral("visionpro.logic.branch");
+        auto status_color = condition ? std::optional{badge.judgement} : std::nullopt;
+        if (branch && badge.completion) { status_color = *badge.completion ? Judgement::OK : Judgement::NG; }
+        paint_body(*painter, node, body, type == QStringLiteral("visionpro.image.source"), branch, status_color);
         auto icon = icons_.find(type);
         if (icon == icons_.end()) {
             const auto entry = toolbox_entry(type.toStdString(), {});
@@ -167,18 +177,26 @@ public:
         constexpr int flags = Qt::AlignLeft | Qt::AlignVCenter | Qt::TextSingleLine;
         painter->setPen(colors.nodeText);
         painter->setFont(geometry.ordinal_font);
+        const int prefix = painter->fontMetrics().horizontalAdvance(ordinal) + 2;
+        const QFontMetrics title_metrics(geometry.title_font, painter->device());
+        const auto title = title_metrics.elidedText(name, Qt::ElideRight, int(caption.width()) - prefix);
+        const auto free_space = caption.width() - prefix - title_metrics.horizontalAdvance(title);
+        caption.setLeft(caption.left() + std::max(0., free_space / 2.));
         painter->drawText(caption, flags, ordinal);
-        caption.setLeft(caption.left() + painter->fontMetrics().horizontalAdvance(ordinal) + 2);
+        caption.setLeft(caption.left() + prefix);
         painter->setFont(geometry.title_font);
-        painter->drawText(caption, flags, painter->fontMetrics().elidedText(name, Qt::ElideRight, int(caption.width())));
+        painter->drawText(caption, flags, title);
 
         auto detail = badge.text;
         if (badge.judgement != Judgement::NotEvaluated) {
             detail += badge.judgement == Judgement::NG ? QStringLiteral(" · NG") : QStringLiteral(" · OK");
         }
-        if (badge.completion) detail += QObject::tr(" · 模块状态码 %1").arg(*badge.completion);
+        if (condition) {
+            detail += QObject::tr(" · 模块状态 %1").arg(badge.completion ? QString::number(*badge.completion) : QStringLiteral("—"));
+        } else if (badge.completion && (!branch || badge.status != ExecutionStatus::Succeeded)) {
+            detail += QObject::tr(" · 模块状态码 %1").arg(*badge.completion);
+        }
         node.setToolTip(Qt::convertFromPlainText(ordinal + QStringLiteral("  ") + name + u'\n' + detail + badge.elapsed));
-        if (badge.visible) paint_status(*painter, geometry.status_font, body, badge);
 
         const bool reveal = scene.show_available_ports(node);
         const auto draw_port = [&](PortType type, PortIndex index) {
@@ -211,11 +229,23 @@ public:
     }
 
 private:
-    static void paint_body(QPainter& painter, const NodeGraphicsObject& node, const QRectF& body, bool origin)
+    static void paint_body(QPainter& painter, const NodeGraphicsObject& node, const QRectF& body, bool origin, bool branch,
+        std::optional<Judgement> condition)
     {
         const qreal radius = origin ? title_height / 2.0 : 4.0;
         QPainterPath card;
-        card.addRoundedRect(body, radius, radius);
+        if (branch && body.height() == title_height) {
+            const qreal center = body.width() / 2;
+            card.moveTo(center, 0);
+            card.lineTo(body.width(), 6);
+            card.lineTo(body.width(), body.height() - 6);
+            card.lineTo(center, body.height());
+            card.lineTo(0, body.height() - 6);
+            card.lineTo(0, 6);
+            card.closeSubpath();
+        } else {
+            card.addRoundedRect(body, radius, radius);
+        }
         painter.setPen(Qt::NoPen);
         painter.fillPath(card.translated(0, 2), QColor(26, 26, 26, 100));
         painter.fillPath(card.translated(0, 3), QColor(26, 26, 26, 36));
@@ -223,12 +253,19 @@ private:
         surface.setColorAt(0, Qt::white);
         surface.setColorAt(1, workspace_colors().node);
         painter.fillPath(card, surface);
-        QLinearGradient tile(0, 0, tile_width, 0);
-        tile.setColorAt(0, QColor(0x0eb647));
-        tile.setColorAt(1, QColor(0x13c24d));
         painter.save();
         painter.setClipPath(card, Qt::IntersectClip);
-        painter.fillRect(QRectF(0, 0, tile_width, title_height), tile);
+        const QRectF tile_rect(0, 0, tile_width, title_height);
+        if (condition) {
+            const auto color = *condition == Judgement::NG ? 0xd62f28
+                : *condition == Judgement::OK ? 0x0bb945 : 0x626e7c;
+            painter.fillRect(tile_rect, QColor(color));
+        } else {
+            QLinearGradient tile(0, 0, tile_width, 0);
+            tile.setColorAt(0, QColor(0x0eb647));
+            tile.setColorAt(1, QColor(0x13c24d));
+            painter.fillRect(tile_rect, tile);
+        }
         painter.restore();
         if (body.height() > title_height) {
             painter.setPen(QColor(0xd4d8dd));
@@ -239,26 +276,6 @@ private:
         painter.setPen(highlight ? QPen(node.isSelected() ? QColor(0xfc8415) : QColor(0xadb3b7), 2)
                                  : QPen(QColor(34, 34, 34, 102), 1));
         painter.drawPath(card);
-    }
-
-    static void paint_status(QPainter& painter, const QFont& font, const QRectF& body, const ControlScene::NodeBadge& badge)
-    {
-        // A run never changes the node geometry or displaces any wire endpoints.
-        QString label = badge.status == ExecutionStatus::Pending ? badge.text : execution_status_text(badge.status);
-        if (badge.judgement != Judgement::NotEvaluated) {
-            label += badge.judgement == Judgement::NG ? QStringLiteral(" NG") : QStringLiteral(" OK");
-        }
-        const bool failed = badge.status == ExecutionStatus::Failed || badge.status == ExecutionStatus::TimedOut;
-        const QColor ink = failed || badge.judgement == Judgement::NG ? QColor(0xa52321) :
-            badge.judgement == Judgement::OK ? QColor(0x126331) : QColor(0x303338);
-        painter.setFont(font);
-        const int width = painter.fontMetrics().horizontalAdvance(label) + 6;
-        const QRectF tag(body.center().x() + 8, -19, width, 16);
-        painter.setPen(Qt::NoPen);
-        painter.setBrush(QColor(0xf7f8f9));
-        painter.drawRoundedRect(tag, 3, 3);
-        painter.setPen(ink);
-        painter.drawText(tag, Qt::AlignCenter, label);
     }
 
     mutable QHash<QString, QIcon> icons_;
@@ -275,7 +292,10 @@ public:
         painter->save();
         painter->setRenderHint(QPainter::Antialiasing);
         painter->setBrush(Qt::NoBrush);
-        QPen pen(edge.isSelected() ? colors.connectionSelected : colors.connection, highlight ? 3.0 : 1.7);
+        const bool dimmed = !draft && !highlight &&
+            static_cast<const ControlScene&>(*edge.nodeScene()).unselected_branch(edge.connectionId());
+        QPen pen(edge.isSelected() ? colors.connectionSelected : dimmed ? colors.nodeBorder : colors.connection,
+            highlight ? 3.0 : 1.7);
         pen.setCosmetic(true);
         if (draft) pen.setStyle(Qt::DashLine);
         painter->setPen(pen);
@@ -287,7 +307,7 @@ public:
             const auto tip = edge.in() - forward;
             const auto base = tip - 8 * forward;
             painter->setPen(Qt::NoPen);
-            painter->setBrush(edge.isSelected() ? colors.connectionSelected : colors.nodePortFilled);
+            painter->setBrush(edge.isSelected() ? colors.connectionSelected : dimmed ? colors.nodeBorder : colors.nodePortFilled);
             painter->drawPolygon(QPolygonF{tip, base + 6 * side, base - 6 * side});
         }
         painter->restore();
@@ -378,10 +398,17 @@ void remove_display_sources(ModuleDisplayConfig& display, const auto& removed)
         for (auto* ref : {&text.caption_source, &text.text_x_source, &text.text_y_source}) {
             if (*ref && removed(**ref)) { ref->reset(); }
         }
+        std::erase_if(text.fields, [&](const DisplayTextField& field) {
+            if (!removed(field.source)) { return false; }
+            for (auto pos = text.caption.find(field.token); pos != std::string::npos; pos = text.caption.find(field.token, pos)) {
+                text.caption.replace(pos, field.token.size(), "—");
+            }
+            return true;
+        });
     }
 }
 
-void delete_subgraph(Solution& draft, Workflow& flow, const std::set<core::NodeId>& removed)
+EditResult delete_subgraph(Solution& draft, Workflow& flow, const std::set<core::NodeId>& removed)
 {
     const auto obsolete_output = [&](const OutputMapping& export_item) {
         return export_item.source.workflow == flow.id && removed.contains(export_item.source.node);
@@ -391,7 +418,9 @@ void delete_subgraph(Solution& draft, Workflow& flow, const std::set<core::NodeI
     };
     const auto obsolete_entry = [&](const core::NodeId& entry) { return removed.contains(entry); };
     std::erase_if(flow.nodes, [&](const Node& node) { return removed.contains(node.id); });
+    std::set<core::NodeId> disconnected;
     std::erase_if(flow.control_links, [&](const ControlLink& link) {
+        if (removed.contains(link.target)) { disconnected.insert(link.source); }
         return removed.contains(link.source) || removed.contains(link.target);
     });
     std::erase_if(flow.containment, [&](const Containment& relation) {
@@ -401,6 +430,10 @@ void delete_subgraph(Solution& draft, Workflow& flow, const std::set<core::NodeI
     std::erase_if(flow.outputs, obsolete_output);
     std::erase_if(flow.control_exports, obsolete_control);
     for (auto& node : flow.nodes) {
+        if (disconnected.contains(node.id)) {
+            auto updated = update_branch_outlets(node, flow);
+            if (auto* failure = std::get_if<core::Diagnostic>(&updated)) { return std::move(*failure); }
+        }
         std::erase_if(node.display_styles,[&](const auto& style) {
             return style.source.workflow == flow.id && removed.contains(style.source.node);
         });
@@ -422,6 +455,7 @@ void delete_subgraph(Solution& draft, Workflow& flow, const std::set<core::NodeI
             });
         }
     }
+    return std::monostate{};
 }
 
 } // namespace
@@ -504,8 +538,9 @@ void ControlScene::display_run(const std::optional<RunHandle>& run, std::optiona
                 label = node_execution_text(call);
                 const auto* flow = find_workflow(run->request().snapshot().solution(), run->identity().workflow);
                 const auto* definition = flow ? find_node(*flow, call.node) : nullptr;
-                if (is_image_output(definition) || is_blob_analysis(definition)
-                    || (is_condition_detection(definition) && call.status == ExecutionStatus::Succeeded) || (is_image_threshold(definition)
+                if (is_image_output(definition) || is_blob_analysis(definition) || is_condition_branch(definition)
+                    || is_integer_branch(definition)
+                    || (is_image_threshold(definition)
                         && source_enum(*definition, "method", "Hard") != "Legacy")) {
                     badge.completion = module_completion_code(call.status);
                 }
@@ -514,8 +549,14 @@ void ControlScene::display_run(const std::optional<RunHandle>& run, std::optiona
                     if (const auto* result = std::get_if<std::optional<NodeResult>>(&lookup); result && *result) {
                         const auto& data = (*result)->data();
                         badge.judgement = data.judgement;
-                        if (is_integer_branch(definition)) {
-                            const auto choice = integer_branch_result_text(**result, *flow, *definition);
+                        if (is_condition_detection(definition)) {
+                            const auto* slot = (*result)->output(source_key<core::OutputId>("module_status"));
+                            const auto* value = slot ? std::get_if<core::DataValue>(&slot->content) : nullptr;
+                            if (value && value->as_int64()) { badge.completion = *value->as_int64(); }
+                        }
+                        if (is_integer_branch(definition) || is_condition_branch(definition)) {
+                            const auto choice = is_condition_branch(definition) ? condition_branch_result_text(**result)
+                                : integer_branch_result_text(**result, *flow, *definition);
                             if (!choice.isEmpty()) {
                                 label = choice + QStringLiteral(" · ") + label;
                                 const auto* descriptor = run->request().snapshot().find_tool(*definition);
@@ -544,16 +585,37 @@ void ControlScene::display_run(const std::optional<RunHandle>& run, std::optiona
         if (old == next.end() && current == statuses_.end()) { continue; }
         if (old != next.end() && current != statuses_.end() && old->second == current->second) { continue; }
         if (auto* item = nodeGraphicsObject(id)) { item->update(); }
+        if (const auto ports = model_.ports(id); !ports.empty() && ports.front().direct_target) {
+            for (const auto& link : model_.connections(id, PortType::Out, 0)) {
+                if (auto* item = connectionGraphicsObject(link)) { item->update(); }
+            }
+        }
     }
+}
+
+bool ControlScene::unselected_branch(ConnectionId connection) const
+{
+    if (connection.outPortIndex != 0) { return false; }
+    const auto ports = model_.ports(connection.outNodeId);
+    if (ports.empty() || !ports.front().direct_target) { return false; }
+    const auto status = statuses_.find(*model_.domain_node(connection.outNodeId));
+    if (status == statuses_.end()) { return false; }
+    if (status->second.completion == 0) { return true; }
+    if (status->second.branch_ports.empty()) { return false; }
+    for (const auto& link : model_.active_workflow()->control_links) {
+        if (link.source != status->first || !link.output || model_.project(link) != connection) { continue; }
+        const auto& routes = status->second.branch_ports;
+        const auto found = routes.find(*link.output);
+        return found != routes.end() && !found->second.selected;
+    }
+    return false;
 }
 
 ControlScene::NodeBadge ControlScene::node_badge(NodeId id) const
 {
     if (const auto entry = statuses_.find(*model_.domain_node(id)); entry != statuses_.end()) { return entry->second; }
     const auto& node = model_.active_workflow()->nodes[model_.nodes_.at(id).source_index];
-    NodeBadge badge{node.enabled ? tr("未运行") : tr("已禁用")};
-    badge.visible = !node.enabled;
-    return badge;
+    return NodeBadge{node.enabled ? tr("未运行") : tr("已禁用")};
 }
 
 bool ControlScene::report_edit(core::Result<bool> result)
@@ -661,7 +723,7 @@ bool ControlScene::remove_workflow(core::WorkflowId workflow)
 QPointF ControlScene::available_position(const Node& node, QPointF center)
 {
     const auto& geometry = static_cast<const ControlNodeGeometry&>(nodeGeometry());
-    const auto ports = control_ports(node, model_.tool_registry());
+    const auto ports = control_ports(node, model_.tool_registry(), PortView::Canvas);
     const QFontMetrics metrics(geometry.port_font);
     int width = 0;
     for (const auto& port : ports) { width = std::max(width, metrics.horizontalAdvance(port.name)); }
@@ -761,8 +823,7 @@ bool ControlScene::remove_selected_nodes()
         }
         // Other bindings remain addressable for diagnosis and repair if
         // their source was deleted. Undo can restore that exact source.
-        delete_subgraph(draft, flow, removed);
-        return std::monostate{};
+        return delete_subgraph(draft, flow, removed);
     });
 }
 
@@ -826,12 +887,20 @@ bool ControlScene::paste_nodes()
             if (root) { clone.x += offset; clone.y += offset; }
             placements.push_back(std::move(clone));
         }
+        const auto first_copy = flow.nodes.size();
         flow.nodes.insert(flow.nodes.end(), std::make_move_iterator(fragment.nodes.begin()),
             std::make_move_iterator(fragment.nodes.end()));
         flow.control_links.insert(flow.control_links.end(), std::make_move_iterator(fragment.control_links.begin()),
             std::make_move_iterator(fragment.control_links.end()));
         flow.containment.insert(flow.containment.end(), fragment.containment.begin(), fragment.containment.end());
         omitted = fragment.report.omitted_control_links.size();
+        // Copying a branch alone also omits its parent's public mappings, even
+        // when there are no outgoing control lines in the source scope.
+        for (std::size_t i = first_copy; i < flow.nodes.size(); ++i) {
+            if (!omitted && !is_integer_branch(&flow.nodes[i])) { continue; }
+            auto updated = update_branch_outlets(flow.nodes[i], flow);
+            if (auto* failure = std::get_if<core::Diagnostic>(&updated)) { return std::move(*failure); }
+        }
         return std::monostate{};
     });
     if (!changed) { return false; }
@@ -883,8 +952,7 @@ bool ControlScene::move_nodes(std::span<const CanvasMove> moves)
 bool ControlScene::arrange_scope()
 {
     if (!editing_enabled_ || layout_locked_ || !model_.active_workflow()) { return false; }
-    // Place a node only after every visible predecessor. Each edge contributes
-    // one count even when two different branch outlets share a destination.
+    // Place a node only after every visible predecessor.
     std::map<NodeId, int> incoming;
     std::map<NodeId, std::vector<NodeId>> next;
     for (auto id : model_.allNodeIds()) { incoming.emplace(id, 0); }

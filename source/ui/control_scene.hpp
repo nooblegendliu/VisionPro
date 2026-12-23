@@ -53,10 +53,10 @@ public:
             bool operator==(const BranchPort&) const = default;
         };
         std::map<core::ControlOutputId, BranchPort> branch_ports;
-        bool visible{true};
         bool operator==(const NodeBadge&) const = default;
     };
     NodeBadge node_badge(QtNodes::NodeId id) const;
+    bool unselected_branch(QtNodes::ConnectionId connection) const;
     std::optional<QtNodes::ConnectionId> selected_control() const;
 
 Q_SIGNALS:

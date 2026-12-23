@@ -1,6 +1,7 @@
 #pragma once
 
 #include "module_display_settings.hpp"
+#include "binding_result_tree.hpp"
 
 #include <visionpro/core/image.hpp>
 #include <visionpro/core/tool_execution.hpp>
@@ -12,6 +13,7 @@
 #include <map>
 
 class QScrollArea;
+class QDialog;
 class QTabBar;
 class QSplitter;
 class QVBoxLayout;
@@ -58,6 +60,9 @@ public:
     void refresh();
     bool focus_diagnostic_field(const core::DiagnosticLocation& location);
     bool focus_condition(const QString& input);
+    QDialog* condition_branch_dialog(QWidget* owner, workflow::NodeTarget target, SourcePreview preview);
+    void set_condition_preview(SourcePreview preview) { condition_preview_ = std::move(preview); }
+    const SourcePreview& condition_preview() const { return condition_preview_; }
 
 private:
     void queue_refresh();
@@ -67,6 +72,7 @@ private:
     ControlScene& scene_;
     const core::ToolRegistry& registry_;
     HashFile hash_file_;
+    SourcePreview condition_preview_;
     DeviceManager camera_manager_;
     DeviceManager communication_manager_;
     std::function<void()> resource_manager_;

@@ -8,6 +8,7 @@ target_link_libraries(visionpro_image_pixels PUBLIC visionpro_core PRIVATE visio
 add_library(visionpro_product_tools STATIC
     image_source.cpp image_source.hpp image_source_model.cpp image_source_model.hpp
     send_data.cpp send_data.hpp send_data_prepare.cpp send_data_model.cpp
+    condition_branch.cpp condition_branch.hpp
     condition_detection.cpp condition_detection.hpp condition_detection_model.cpp condition_detection_model.hpp
     integer_branch.cpp integer_branch.hpp formatting.cpp formatting.hpp formatting_model.cpp formatting_model.hpp
 )

@@ -1,5 +1,6 @@
 #include "production_tool_catalog.hpp"
 
+#include "condition_branch.hpp"
 #include "condition_detection.hpp"
 #include "formatting.hpp"
 #include "image_source.hpp"
@@ -20,6 +21,7 @@ core::Result<core::ToolRegistry> make_production_tool_registry()
 {
     const std::array registrations{
         tools::image_source_registration(),
+        tools::condition_branch::registration(),
         tools::condition_detection::registration(),
         tools::integer_branch::registration(),
         tools::formatting::registration(),

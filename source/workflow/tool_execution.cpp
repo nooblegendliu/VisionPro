@@ -203,6 +203,53 @@ core::Result<PreparedTool> PreparedTool::create(BindingResolver resolver, core::
     return PreparedTool{snapshot, std::move(resolver), std::get<core::ToolExecutionConfiguration>(std::move(projected))};
 }
 
+namespace {
+Result<std::vector<ControlTarget>> project_control_targets(const Workflow& flow, const Node& node)
+{
+    std::vector<core::ControlTarget> targets;
+    for (const auto& link : flow.control_links) {
+        if (link.source != node.id || (link.output && link.output == node.execution_policy.error_output)) { continue; }
+        const auto target = std::ranges::find(flow.nodes, link.target, &Node::id);
+        if (!link.output || target == flow.nodes.end() || target->id == node.id) {
+            core::DiagnosticLocation where;
+            where.workflow = flow.id;
+            where.node = node.id;
+            where.control_link = link.id;
+            return core::Diagnostic{core::ErrorCode::InvalidControlLink, core::Severity::Error, where,
+                "分支出口必须连接到有效的直接后继。"};
+        }
+        targets.push_back({*link.output, link.target, static_cast<std::size_t>(target - flow.nodes.begin()) + 1});
+    }
+    return targets;
+}
+
+Result<std::vector<FixedToolParameter>> fixed_parameters(const ToolDescriptor& tool, const Node& node)
+{
+    std::vector<FixedToolParameter> fixed;
+    for (const auto& parameter : tool.parameters) {
+        if (parameter.binding.time != BindingTime::SnapshotBuild) { continue; }
+        auto value = fixed_parameter(parameter, node);
+        if (auto* issue = std::get_if<Diagnostic>(&value)) {
+            issue->location.parameter = parameter.id;
+            return *issue;
+        }
+        fixed.push_back({parameter.id, std::get<ConfigValue>(std::move(value))});
+    }
+    return fixed;
+}
+} // namespace
+
+core::Result<std::monostate> detail::check_control_targets(
+    const Workflow& flow, const Node& node, const core::ToolDescriptor& tool)
+{
+    auto targets = project_control_targets(flow, node);
+    if (const auto* issue = std::get_if<core::Diagnostic>(&targets)) { return *issue; }
+    auto fixed = fixed_parameters(tool, node);
+    if (const auto* issue = std::get_if<core::Diagnostic>(&fixed)) { return *issue; }
+    return core::validate_control_targets(tool, std::get<std::vector<core::FixedToolParameter>>(fixed),
+        std::get<std::vector<core::ControlTarget>>(targets));
+}
+
 core::Result<core::ToolExecutionConfiguration> detail::project_tool_configuration(
     const ConfigSnapshot& snapshot, core::WorkflowId workflow, const Node& configured)
 {
@@ -215,17 +262,21 @@ core::Result<core::ToolExecutionConfiguration> detail::project_tool_configuratio
     if (!tool) { return error(core::ErrorCode::UnknownTool, "Tool execution metadata is absent from the snapshot.", snapshot, workflow, node); }
     core::ToolExecutionConfigurationData data{snapshot.identity().session, snapshot.identity().snapshot,
         workflow, node, *tool, {}, {}, tool_config->shared_targets, tool_config->send_definition};
-    for (const auto& parameter : tool->parameters) {
-        if (parameter.binding.time != core::BindingTime::SnapshotBuild) { continue; }
-        auto value = fixed_parameter(parameter, configured);
-        if (const auto* failure = std::get_if<core::Diagnostic>(&value)) {
-            auto diagnostic = *failure;
-            diagnostic.location.solution = snapshot.solution().id; diagnostic.location.workflow = workflow;
-            diagnostic.location.node = node; diagnostic.location.parameter = parameter.id;
-            return diagnostic;
-        }
-        data.parameters.push_back({parameter.id, std::get<core::ConfigValue>(std::move(value))});
+    if (tool->validate_control_targets) {
+        const auto* flow = find_workflow(snapshot.solution(), workflow);
+        if (!flow) { return error(core::ErrorCode::UnknownTarget, "Missing workflow for control targets.", snapshot, workflow, node); }
+        auto targets = project_control_targets(*flow, configured);
+        if (const auto* issue = std::get_if<core::Diagnostic>(&targets)) { return *issue; }
+        data.control_targets = std::get<std::vector<core::ControlTarget>>(std::move(targets));
     }
+    auto parameters = fixed_parameters(*tool, configured);
+    if (auto* failure = std::get_if<core::Diagnostic>(&parameters)) {
+        failure->location.solution = snapshot.solution().id;
+        failure->location.workflow = workflow;
+        failure->location.node = node;
+        return *failure;
+    }
+    data.parameters = std::get<std::vector<core::FixedToolParameter>>(std::move(parameters));
     for (const auto& resource : configured.resources) {
         if (tool->specialize && std::ranges::find(tool->resources, resource.slot, &core::ResourceRequirement::slot) == tool->resources.end()) { continue; }
         if (auto checked = core::validate_resource_reference(resource.resource, snapshot.solution().resources);

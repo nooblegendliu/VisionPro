@@ -23,6 +23,7 @@ private slots:
     void imports_reusable_subgraphs_as_undoable_edits();
     void workflow_and_clipboard_share_history();
     void locates_cross_scope_link();
+    void condition_status_load_notices();
     void file_operations_use_the_editor_draft();
     void saved_canvas_runs_in_cli_process();
     void edits_previews_and_reopens_formatting_rules();
@@ -39,7 +40,9 @@ private slots:
     void browses_and_extracts_image_package();
     void configures_binarization_methods_and_default_roi();
     void edits_integer_branch_routes();
+    void repairs_legacy_integer_branch();
     void edits_and_subscribes_condition_rows();
+    void edits_condition_branch_rules();
     void reopens_feature_roi_and_display_configuration();
     void subscribes_to_blob_centroid_from_result_tree();
     void configures_blob_analysis();
@@ -68,6 +71,7 @@ private slots:
     void remembers_and_resets_workspace_layout();
     void migrates_legacy_toolbar_rows();
     void blob_analysis_workspace_layout();
+    void condition_branch_history();
     void condition_detection_history_and_overlay();
     void image_output_keeps_exact_history_and_result_fields();
     void binarization_shield_vertices_display_and_export_coordinates();

@@ -1,5 +1,8 @@
 #include "editor_window.hpp"
 #include "editor_inspector.hpp"
+#include "condition_dialog.hpp"
+#include "condition_inputs.hpp"
+#include <QScreen>
 #include "module_preview.hpp"
 #include "module_config.hpp"
 
@@ -337,6 +340,10 @@ void EditorWindow::create_run_dock()
         }
     });
     connect(run_controller_, &RunController::operation_failed, this, [this](const Diagnostic& diagnostic) {
+        if (condition_dialog_ && condition_dialog_->running()) {
+            condition_dialog_->failure(QString::fromStdString(diagnostic.message),
+                diagnostic.location.input ? QString::fromUtf8(diagnostic.location.input->text()) : QString{});
+        }
         if (close_confirmed_) { close_confirmed_ = false; }
         run_error_ = diagnostic;
         render_diagnostics();
@@ -346,6 +353,7 @@ void EditorWindow::create_run_dock()
     });
     connect(run_controller_, &RunController::trigger_notice, this, &EditorWindow::show_status);
     connect(run_controller_, &RunController::run_finished, this, [this](const RunHandle& run, ExecutionStatus status) {
+        if (condition_dialog_) { condition_dialog_->finished_run(run, status); }
         const auto& id = run.identity();
         const auto* flow = find_workflow(run.request().snapshot().solution(), id.workflow);
         auto name = QString::fromStdString(flow ? flow->name : id.workflow.to_string());
@@ -661,7 +669,9 @@ void EditorWindow::present_workspace_image()
             image_source_strip_->follow_result_file({run->identity().workflow, local->result.invocation.node}, local->local_path);
         }
         if (is_condition_detection(consumer_node) || is_formatting(consumer_node)) {
-            images_->set_text_result(selected, layout, display_value_reader(*run, *call));
+            const bool staged = condition_dialog_ && live_style &&
+                condition_dialog_->target() == NodeTarget{run->identity().workflow, call->node};
+            images_->set_text_result(selected, staged ? condition_dialog_->staged() : layout, display_value_reader(*run, *call));
         }
         images_->set_input_views(invocation_image_inputs(*run, *call));
         QStringList refused;
@@ -686,6 +696,123 @@ void EditorWindow::present_workspace_image()
     }
 }
 
+namespace {
+struct ConditionSample {
+    std::optional<RunHandle> run;
+    std::optional<InvocationKey> call;
+};
+
+ConditionSample condition_sample(const ModuleHistoryPanel& history, NodeTarget target, ConditionDialog* editor)
+{
+    auto run = history.run_for(target);
+    if (editor && run && run->request().target() == RunTarget{target} && editor->input_run && history.following_latest()) {
+        // A trial publishes a new node-only run. Keep its chosen source snapshot for the next trial.
+        return {editor->input_run, editor->input_call};
+    }
+    auto call = history.selected_invocation();
+    const auto selected = history.selected_run();
+    if (!run || !selected || run->identity() != selected->identity()) { call.reset(); }
+    if (run && (!call || call->node != target.node)) {
+        const auto scope = call ? std::optional{call->scope} : std::nullopt;
+        if (auto exact = module_invocation(*run, target, scope)) { call = exact; }
+    }
+    if (editor) { editor->input_run = run; editor->input_call = call; }
+    return {std::move(run), call};
+}
+} // namespace
+
+void EditorWindow::refresh_condition_preview()
+{
+    if (!workspace_image_selection_) { return; }
+    workspace_image_selection_->rendered_index = -2;
+    present_workspace_image();
+}
+
+void EditorWindow::open_condition_editor(NodeTarget target)
+{
+    const auto preview = [this, target](const BindingSource& source) {
+        const auto sample = condition_sample(*module_history_, target, condition_dialog_.data());
+        if (sample.run && sample.call) {
+            if (const auto value = condition_source_value(*sample.run, *sample.call, source)) {
+                if (const auto* real = value->as_float64()) {
+                    return QString::number(*real, 'g', QLocale::FloatingPointShortest);
+                }
+                return shared_value_text(*value);
+            }
+        }
+        return QStringLiteral("—");
+    };
+    const auto* flow = find_workflow(draft(), target.workflow);
+    if (flow && is_condition_branch(find_node(*flow, target.node))) {
+        if (branch_dialog_) { branch_dialog_->raise(); return; }
+        properties_dialog_->setObjectName("standardPropertiesDialog");
+        branch_dialog_ = inspector_->condition_branch_dialog(this, target, preview);
+        connect(branch_dialog_.data(), &QDialog::finished, this, [this] {
+            branch_dialog_->setObjectName("closedBranchDialog");
+            branch_dialog_ = nullptr;
+            properties_dialog_->setObjectName("propertiesDialog");
+        });
+        branch_dialog_->open();
+        return;
+    }
+    if (!condition_dialog_) {
+        properties_dialog_->setObjectName("standardPropertiesDialog");
+        auto* editor = new ConditionDialog(this, draft(), target, registry_, *scene_);
+        condition_dialog_ = editor;
+        editor->execute = [this, target] { return debug_condition(target); };
+        editor->preview = [this] { refresh_condition_preview(); };
+        editor->inspector().set_condition_preview(preview);
+        connect(editor, &QDialog::finished, this, [this, editor] {
+            if (editor->running()) {
+                for (const auto& run : run_controller_->cancellable_workflow_runs(editor->target().workflow)) {
+                    if (run.request().target() == RunTarget{editor->target()}) { run_controller_->cancel(run); }
+                }
+            }
+            editor->setObjectName("closedConditionDialog");
+            condition_dialog_ = nullptr;
+            properties_dialog_->setObjectName("propertiesDialog");
+            refresh_condition_preview();
+        });
+        const auto available = screen()->availableGeometry();
+        const auto origin = mapToGlobal(QPoint{std::max(0, (width() / 2 - editor->width()) / 2), std::max(0, (height() - editor->height()) / 2)});
+        editor->move(std::clamp(origin.x(), available.left(), std::max(available.left(), available.right() - editor->width())),
+            std::clamp(origin.y(), available.top(), std::max(available.top(), available.bottom() - editor->height())));
+    }
+    condition_dialog_->show();
+    condition_dialog_->raise();
+    condition_dialog_->activateWindow();
+}
+
+bool EditorWindow::debug_condition(NodeTarget target)
+{
+    auto* editor = condition_dialog_ && condition_dialog_->target() == target ? condition_dialog_.data() : nullptr;
+    const auto fail = [&](const QString& msg, const QString& row = {}) {
+        if (editor) { editor->failure(msg, row); }
+        else { show_status(msg); }
+        return false;
+    };
+    auto candidate = draft();
+    const auto* flow = find_workflow(candidate, target.workflow);
+    const auto* node = flow ? find_node(*flow, target.node) : nullptr;
+    if (!is_condition_detection(node) && !is_integer_branch(node)) { return fail(tr("当前模块已从方案中移除。")); }
+    if (busy_ || close_confirmed_ || !writable() || !run_controller_->can_submit(*flow)) {
+        return fail(tr("当前流程暂时不能调试。"));
+    }
+    if (editor && !editor->prepare(candidate)) { return false; }
+    const auto sample = condition_sample(*module_history_, target, editor);
+    auto inputs = condition_debug_inputs(*node, sample.run, sample.call);
+    if (const auto* issue = std::get_if<Diagnostic>(&inputs)) {
+        return fail(QString::fromStdString(issue->message),
+            issue->location.input ? QString::fromUtf8(issue->location.input->text()) : QString{});
+    }
+    if (run_error_) { run_error_.reset(); render_diagnostics(); }
+    RunArguments arguments{target, std::get<std::vector<RunInput>>(std::move(inputs)),
+        {TriggerKind::Debug, trigger_id(true)}, {}, DebugStatePolicy::Isolated};
+    run_controller_->start(std::move(candidate), {source_, directory_, roots_, workspace_image_selection_->edit_generation},
+        std::move(arguments), {});
+    return true;
+}
+
 void EditorWindow::start_run(std::optional<DebugStatePolicy> debug, std::optional<NodeTarget> configured,
     std::optional<WorkflowId> specific_flow)
 {
@@ -707,6 +834,7 @@ void EditorWindow::start_run(std::optional<DebugStatePolicy> debug, std::optiona
         const auto selected = configured ? std::vector<NodeId>{configured->node} : scene_->selected_nodes();
         const auto* node = selected.size() == 1 ? find_node(*flow, selected.front()) : nullptr;
         if (!node) { return; }
+        if (is_condition_detection(node) || is_integer_branch(node)) { debug_condition({flow->id, node->id}); return; }
         if (const auto* group = std::get_if<GroupConfiguration>(&node->configuration)) {
             if (group->loop) { return; }
             inputs = group->interface.inputs;

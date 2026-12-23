@@ -1,5 +1,6 @@
 #include "run_image.hpp"
 
+#include "condition_inputs.hpp"
 #include "image_panel.hpp"
 #include "module_config.hpp"
 #include "preview_image.hpp"
@@ -8,6 +9,7 @@
 #include "image_source_fields.hpp"
 #include "toolbox_catalog.hpp"
 
+#include <condition_detection.hpp>
 #include <visionpro/core/schema_id_factory.hpp>
 #include <visionpro/core/tool_execution.hpp>
 #include <visionpro/workflow/run_handle.hpp>
@@ -466,6 +468,169 @@ DisplayValueReader display_value_reader(const RunHandle& run, const InvocationKe
     return [run, consumer](const IndexOutputReference& source, const ValueSemantics& semantics) {
         return display_value(run, consumer, source, semantics);
     };
+}
+
+namespace {
+std::optional<DataValue> condition_number(const DataValue& value)
+{
+    const auto* scalar = value.type().kind() == TypeKind::Optional ? value.optional_value() : &value;
+    return scalar && (scalar->as_int64() || scalar->as_float64()) ? std::optional{*scalar} : std::nullopt;
+}
+
+std::optional<DataValue> condition_constant(const ConfigValue& fixed)
+{
+    const auto read = materialize_constant(fixed);
+    const auto* value = std::get_if<DataValue>(&read);
+    return value ? condition_number(*value) : std::nullopt;
+}
+
+// A new subscription has no trace yet. Read only a unique source reached in the
+// selected scope or a value frozen by that request. Never query live variables.
+std::optional<DataValue> condition_reference(const RunHandle& run, const InvocationKey& call,
+                                            const RunProgress& progress, const IndexSource& source)
+{
+    if (const auto* port = std::get_if<IndexOutputReference>(&source)) {
+        return display_value(run, call, *port, {});
+    }
+    const auto select = [&](const DataValue& raw) -> std::optional<DataValue> {
+        const auto read = selected_value(raw, source);
+        if (const auto* traced = std::get_if<TracedValue>(&read)) { return traced->value; }
+        return {};
+    };
+    if (const auto* global = std::get_if<IndexGlobalReference>(&source)) {
+        const auto globals = run.request().globals();
+        const auto item = std::ranges::find(globals, global->variable, &GlobalVariableEntry::variable);
+        if (item == globals.end() || (global->required_revision && *global->required_revision != item->revision)) { return {}; }
+        return select(item->current_value);
+    }
+    const auto& input = std::get<IndexInputReference>(source);
+    if (input.workflow != run.identity().workflow) { return {}; }
+    const auto group = std::ranges::find(progress.groups, call.scope, &RunGroupCall::scope);
+    const auto loop = std::ranges::find(progress.iterations, call.scope, &RunLoopIteration::scope);
+    const auto* owner = group != progress.groups.end() ? &group->group : loop != progress.iterations.end() ? &loop->loop : nullptr;
+    if (owner && input.group == owner->node) {
+        const auto read = traced_input_value(run, progress, *owner, input.input);
+        if (const auto* traced = std::get_if<TracedValue>(&read)) { return select(traced->value); }
+    } else if (!owner && !input.group && std::holds_alternative<WorkflowTarget>(run.request().target())) {
+        if (const auto* fixed = run.request().input(input.input)) { return select(fixed->value); }
+    }
+    return {};
+}
+
+std::string condition_origin(const BindingSource& source, const Workflow* flow)
+{
+    if (const auto* port = std::get_if<OutputReference>(&source)) {
+        const auto* node = flow ? find_node(*flow, port->node) : nullptr;
+        const auto* output = std::get_if<OutputId>(&port->output);
+        return (node ? node->name : "上游模块") + std::string(" · ") + (output ? std::string(output->text()) : "系统字段");
+    }
+    if (const auto* input = std::get_if<ScopedInputReference>(&source)) {
+        return (input->group ? "分组输入 · " : "流程输入 · ") + std::string(input->input.text());
+    }
+    if (const auto* global = std::get_if<GlobalReference>(&source)) { return "变量 · " + global->variable.to_string(); }
+    return "常量";
+}
+} // namespace
+
+std::optional<DataValue> condition_source_value(const RunHandle& run, const InvocationKey& call, const BindingSource& source)
+{
+    if (const auto* fixed = std::get_if<ConfigValue>(&source)) { return condition_constant(*fixed); }
+    if (call.workflow_run != run.identity().run) { return {}; }
+    const auto inspected = run.inspect();
+    const auto* progress = std::get_if<RunProgress>(&inspected);
+    if (!progress || std::ranges::find(progress->nodes, std::optional{call}, &RunNodeProgress::invocation) == progress->nodes.end()) { return {}; }
+    const auto* selector = binding_selector(source);
+    if (!selector) { return {}; }
+    FixedSelector path;
+    for (const auto& step : *selector) {
+        if (const auto* field = std::get_if<FieldSelection>(&step)) { path.emplace_back(*field); }
+        else if (const auto* index = std::get_if<ElementSelection>(&step)) { path.emplace_back(*index); }
+        else {
+            const auto read = condition_reference(run, call, *progress, std::get<DynamicElementSelection>(step).source);
+            if (!read || !read->as_int64() || !std::in_range<std::size_t>(*read->as_int64())) { return {}; }
+            path.emplace_back(ElementSelection{static_cast<std::size_t>(*read->as_int64())});
+        }
+    }
+    std::optional<IndexSource> reference;
+    if (const auto* port = std::get_if<OutputReference>(&source)) {
+        reference = IndexOutputReference{port->workflow, port->node, port->output, path};
+    } else if (const auto* input = std::get_if<ScopedInputReference>(&source)) {
+        reference = IndexInputReference{input->workflow, input->group, input->input, path};
+    } else if (const auto* global = std::get_if<GlobalReference>(&source)) {
+        reference = IndexGlobalReference{global->variable, global->required_revision, path};
+    }
+    const auto value = reference ? condition_reference(run, call, *progress, *reference) : std::nullopt;
+    return value ? condition_number(*value) : std::nullopt;
+}
+
+Result<std::vector<RunInput>> condition_debug_inputs(const Node& node, const std::optional<RunHandle>& run,
+                                                    const std::optional<InvocationKey>& call)
+{
+    using namespace tools::condition_detection;
+    const auto* flow = run ? find_workflow(run->request().snapshot().solution(), run->identity().workflow) : nullptr;
+    const auto* saved = flow ? find_node(*flow, node.id) : nullptr;
+    std::optional<RunProgress> progress;
+    if (saved && call && call->node == node.id && call->workflow_run == run->identity().run) {
+        auto state = run->inspect();
+        if (auto* current = std::get_if<RunProgress>(&state)) { progress.emplace(std::move(*current)); }
+    }
+    const auto read = [&](const InputId& id, const Binding& binding) -> std::optional<DataValue> {
+        const auto& source = binding.sources.front();
+        if (const auto* fixed = std::get_if<ConfigValue>(&source)) { return condition_constant(*fixed); }
+        if (!run || !call || call->workflow_run != run->identity().run) { return {}; }
+        if (saved && call->node == node.id) {
+            const auto previous = std::ranges::find(saved->bindings, binding.target, &Binding::target);
+            if (previous != saved->bindings.end() && previous->sources == binding.sources && previous->conversion == binding.conversion) {
+                if (!progress) { return {}; }
+                const auto traced = traced_input_value(*run, *progress, *call, id);
+                const auto* value = std::get_if<TracedValue>(&traced);
+                return value ? condition_number(value->value) : std::nullopt;
+            }
+        }
+        return condition_source_value(*run, *call, source);
+    };
+    if (is_integer_branch(&node)) {
+        const auto id = source_key<InputId>("value");
+        const auto binding = std::ranges::find(node.bindings, BindingTarget{id}, &Binding::target);
+        const auto value = binding != node.bindings.end() && binding->sources.size() == 1 ? read(id, *binding) : std::nullopt;
+        if (!value || !value->as_int64()) {
+            auto error = issue(ErrorCode::InputUnavailable, "本轮没有可用的整数条件输入。");
+            error.location.node = node.id;
+            error.location.input = id;
+            return error;
+        }
+        return std::vector<RunInput>{{id, *value}};
+    }
+    const auto* configured = source_value(node, "conditions");
+    if (!configured) { return issue(ErrorCode::MissingRequiredValue, "请添加判断条件。"); }
+    const auto decoded = decode_rows(*configured);
+    if (const auto* error = std::get_if<Diagnostic>(&decoded)) { return *error; }
+    const auto& rows = std::get<std::vector<Row>>(decoded);
+    std::vector<InputId> bound;
+    for (const auto& field : node.bindings) {
+        if (const auto* id = std::get_if<InputId>(&field.target)) { bound.push_back(*id); }
+    }
+    const auto checked = validate_rows(rows, bound);
+    if (const auto* error = std::get_if<Diagnostic>(&checked)) { return *error; }
+    std::vector<RunInput> inputs;
+    for (const auto& row : rows) {
+        for (const auto& id : {row.id, minimum_input(row.id), maximum_input(row.id)}) {
+            const auto binding = std::ranges::find(node.bindings, BindingTarget{id}, &Binding::target);
+            if (binding == node.bindings.end() && id != row.id) { continue; }
+            const bool linked = binding != node.bindings.end() && binding->sources.size() == 1;
+            const auto value = linked ? read(id, *binding) : std::nullopt;
+            if (!value || (std::holds_alternative<IntegerRange>(row.range) ? !value->as_int64() : !value->as_float64())) {
+                const auto origin = linked ? condition_origin(binding->sources.front(), flow) : "未订阅";
+                const auto label = id == row.id ? "实测值" : id == minimum_input(row.id) ? "下限" : "上限";
+                auto error = issue(ErrorCode::InputUnavailable, row.name + " 的" + label + "（" + origin + "）本轮没有可用数值。");
+                error.location.node = node.id;
+                error.location.input = row.id;
+                return error;
+            }
+            inputs.push_back({id, DataValue::some(*value)});
+        }
+    }
+    return inputs;
 }
 
 std::optional<ImageHandle> invocation_input_image(const RunHandle& run, const InvocationKey& invocation)

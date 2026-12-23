@@ -25,6 +25,14 @@ public:
     [[nodiscard]] const workflow::Solution& solution() const noexcept { return solution_; }
     [[nodiscard]] const std::filesystem::path& directory() const noexcept { return directory_; }
     [[nodiscard]] std::span<const core::Diagnostic> diagnostics() const noexcept { return diagnostics_; }
+    // Advisory diagnostics for legacy consumers and repaired branch wiring.
+    // The draft itself is validated independently of these load-time notes.
+    [[nodiscard]] std::span<const core::Diagnostic> migration_notices() const noexcept
+    { return diagnostics().last(branch_notice_count_ + condition_status_notice_count_); }
+    [[nodiscard]] std::span<const core::Diagnostic> branch_migration_notices() const noexcept
+    { return migration_notices().first(branch_notice_count_); }
+    [[nodiscard]] std::span<const core::Diagnostic> condition_status_notices() const noexcept
+    { return diagnostics().last(condition_status_notice_count_); }
     [[nodiscard]] bool offline_device_draft() const noexcept { return offline_devices_; }
     [[nodiscard]] bool can_save() const noexcept { return complete_; }
     [[nodiscard]] bool matches_manifest(std::string_view text) const noexcept { return manifest_ == text; }
@@ -43,10 +51,12 @@ private:
 
     SolutionDocument(workflow::Solution solution, std::filesystem::path directory,
         std::vector<core::Diagnostic> diagnostics, bool complete, std::shared_ptr<FileResourceProvider> resources,
-        std::string manifest, std::span<const NamedResourceRoot> roots, bool offline_devices)
+        std::string manifest, std::span<const NamedResourceRoot> roots, bool offline_devices,
+        std::size_t branch_notice_count, std::size_t condition_status_notice_count)
         : solution_(std::move(solution)), directory_(std::move(directory)), diagnostics_(std::move(diagnostics)),
           complete_(complete), resources_(std::move(resources)), manifest_(std::move(manifest)),
-          roots_(roots.begin(), roots.end()), offline_devices_(offline_devices) {}
+          roots_(roots.begin(), roots.end()), offline_devices_(offline_devices),
+          branch_notice_count_(branch_notice_count), condition_status_notice_count_(condition_status_notice_count) {}
 
     workflow::Solution solution_;
     std::filesystem::path directory_;
@@ -56,6 +66,8 @@ private:
     std::string manifest_;
     std::vector<NamedResourceRoot> roots_;
     bool offline_devices_{};
+    std::size_t branch_notice_count_{};
+    std::size_t condition_status_notice_count_{};
 };
 
 // Reads solution.json under the explicit absolute directory. Known-format

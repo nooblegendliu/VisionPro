@@ -63,7 +63,7 @@ if(TARGET Qt6::Test)
     add_executable(visionpro_canvas_tests canvas_tests.cpp ../fixtures/simulation/simulation.cpp)
     target_include_directories(visionpro_canvas_tests PRIVATE "${PROJECT_SOURCE_DIR}/tests/fixtures/simulation")
     set_target_properties(visionpro_canvas_tests PROPERTIES AUTOMOC ON)
-    target_link_libraries(visionpro_canvas_tests PRIVATE visionpro_ui visionpro_infrastructure visionpro_build_options Qt6::Test)
+    target_link_libraries(visionpro_canvas_tests PRIVATE visionpro_ui visionpro_product_tools visionpro_infrastructure visionpro_build_options Qt6::Test)
 
     foreach(check IN ITEMS image_view run_lifecycle roi_editor)
         add_executable(visionpro_${check}_tests ${check}_tests.cpp)

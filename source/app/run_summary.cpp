@@ -662,8 +662,10 @@ json node_json(const RunNodeProgress& node, const std::optional<NodeResult>& res
         const auto& data = result->data();
         trace["attempt"] = id_text(data.identity.attempt);
         trace["judgement"] = name(data.judgement);
-        if (std::ranges::any_of(data.outputs, [](const OutputSlot& slot) { return slot.id.text() == "module_status"; })) {
-            const auto code = module_completion_code(data.status);
+        const auto status = std::ranges::find_if(data.outputs, [](const OutputSlot& slot) { return slot.id.text() == "module_status"; });
+        if (status != data.outputs.end()) {
+            const auto* value = std::get_if<DataValue>(&status->content);
+            const auto* code = value ? value->as_int64() : nullptr;
             trace["module_status"] = code ? json(*code) : json(nullptr);
         }
         trace["selected_outputs"] = array_json(data.selected_control_outputs, id_text<ControlOutputId>);

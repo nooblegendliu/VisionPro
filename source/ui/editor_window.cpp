@@ -5,6 +5,7 @@
 
 #include "control_scene.hpp"
 #include "editor_inspector.hpp"
+#include "condition_dialog.hpp"
 #include "image_panel.hpp"
 #include "image_source_strip.hpp"
 #include "image_source_fields.hpp"
@@ -250,6 +251,8 @@ EditorWindow::EditorWindow(Solution draft, ToolRegistry registry, QWidget* paren
 EditorWindow::~EditorWindow()
 {
     // The parameter editors borrow the inspector and the active document.
+    delete branch_dialog_.data();
+    delete condition_dialog_.data();
     delete comprehensive_.data();
     for (auto& [id, dialog] : flow_settings_) { delete dialog.data(); }
     if (scene_) {
@@ -954,7 +957,7 @@ void EditorWindow::create_docks()
             return;
         }
         show_properties();
-        if (!inspector_->focus_condition(id)) { show_status(tr("该历史条件已从当前配置中移除。")); }
+        if (!condition_dialog_ || !condition_dialog_->inspector().focus_condition(id)) { show_status(tr("该历史条件已从当前配置中移除。")); }
     });
     connect(results_, &WorkspaceResults::source_preview_requested, this, [this](const OutputId& output) {
         image_source_strip_->cancel_preview();
@@ -1065,6 +1068,8 @@ void EditorWindow::replace_canvas(Solution replacement, bool editable)
     for (auto name : {QStringLiteral("solutionResourcesDialog"), QStringLiteral("cameraManagementDialog"), QStringLiteral("communicationManagementDialog")}) {
         for (auto* dialog : findChildren<QDialog*>(name)) { dialog->close(); }
     }
+    if (condition_dialog_) { condition_dialog_->done(QDialog::Rejected); }
+    if (branch_dialog_) { branch_dialog_->done(QDialog::Rejected); }
     properties_dialog_->hide();
     // Reset the selection and retire pending thumbnails before replacing its model.
     image_source_strip_->set_selection(nullptr, nullptr, {}, {}, {}, false);
@@ -1285,9 +1290,9 @@ void EditorWindow::choose_control_connection()
         const bool possible = model_->connectionPossible(link);
         confirm->setEnabled(possible);
         if (!possible) {
-            if (outlet->count() == 0) { issue->setText(tr("请先在模块属性中添加分路。")); }
+            if (outlet->count() == 0) { issue->setText(tr("起点没有可用的控制出口。")); }
             else if (link.outNodeId == link.inNodeId) { issue->setText(tr("请选择不同的起点和终点。")); }
-            else if (model_->connectionExists(link)) { issue->setText(tr("所选出口已连接到此终点。")); }
+            else if (model_->connection_conflicts(link)) { issue->setText(tr("起点已连接到此终点。")); }
             else { issue->setText(tr("此连线会形成循环，请选择其他步骤。")); }
         }
         issue->setVisible(!possible);
@@ -1331,6 +1336,15 @@ void EditorWindow::show_properties()
     const auto selected = scene_->selected_nodes();
     const auto flow = model_->workflow_id();
     const auto target = flow && selected.size() == 1 ? std::optional{NodeTarget{*flow, selected.front()}} : std::nullopt;
+    if (condition_dialog_ && (!target || condition_dialog_->target() != *target) && !condition_dialog_->close()) { return; }
+    const auto* workflow = flow ? find_workflow(draft(), *flow) : nullptr;
+    const auto* selected_node = target && workflow ? find_node(*workflow, target->node) : nullptr;
+    if (target && (is_condition_detection(selected_node) || is_condition_branch(selected_node) || is_integer_branch(selected_node))) {
+        properties_dialog_->hide();
+        inspector_->pin({});
+        open_condition_editor(*target);
+        return;
+    }
     inspector_->pin(target);
     auto* done = properties_dialog_->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Close);
     done->setText(tr("关闭"));
@@ -1435,7 +1449,8 @@ void EditorWindow::refresh_actions()
     });
     new_->setEnabled(available);
     open_->setEnabled(available);
-    save_->setEnabled(editable && (!directory_ || !history.isClean() || !source_ || source_->offline_device_draft()));
+    save_->setEnabled(editable && (!directory_ || !history.isClean() || !source_ || source_->offline_device_draft()
+        || !source_->migration_notices().empty()));
     save_as_->setEnabled(editable);
     independent_copy_->setEnabled(editable);
     export_workflow_->setEnabled(editable && active);
@@ -1641,6 +1656,8 @@ void EditorWindow::make_new_document()
 bool EditorWindow::confirm_replacement(Continuation next)
 {
     if (busy_) { return false; }
+    if (branch_dialog_ && !branch_dialog_->close()) { return false; }
+    if (condition_dialog_ && !condition_dialog_->close()) { return false; }
     if (scene_->undoStack().isClean()) { next(); return true; }
     const auto choice = QMessageBox::question(this, QStringLiteral("尚未保存的修改"),
         QStringLiteral("是否保存对“%1”的修改？").arg(QString::fromStdString(draft().name)),
@@ -1658,6 +1675,8 @@ void EditorWindow::closeEvent(QCloseEvent* event)
         show_status(QStringLiteral("文件操作完成后将关闭窗口。"));
         return;
     }
+    if (branch_dialog_ && !branch_dialog_->close()) { return; }
+    if (condition_dialog_ && !condition_dialog_->close()) { return; }
     if (!close_confirmed_ && !scene_->undoStack().isClean()) {
         try {
             confirm_replacement([this] {
@@ -1801,6 +1820,15 @@ void EditorWindow::render_diagnostics()
         item->setData(Qt::UserRole, -1);
         item->setToolTip(notice);
     }
+    if (source_) {
+        const auto notices = source_->migration_notices();
+        for (std::size_t index = 0; index < notices.size(); ++index) {
+            auto* item = new QListWidgetItem(QString::fromStdString(notices[index].message), diagnostics_);
+            item->setData(Qt::UserRole, -1);
+            item->setData(Qt::UserRole + 2, static_cast<int>(index));
+            item->setToolTip(item->text());
+        }
+    }
     for (std::size_t index = 0; index < issues_.size(); ++index) {
         const auto& diagnostic = issues_[index];
         const auto location = diagnostic_location(draft(), diagnostic.location);
@@ -1826,6 +1854,12 @@ void EditorWindow::locate_diagnostic(QListWidgetItem* item)
     const int index = item->data(Qt::UserRole).toInt();
     const auto* diagnostic = item->data(Qt::UserRole + 1).toBool() && run_error_ ? &*run_error_
         : (index >= 0 && static_cast<std::size_t>(index) < issues_.size() ? &issues_[static_cast<std::size_t>(index)] : nullptr);
+    const auto notice = item->data(Qt::UserRole + 2);
+    if (source_ && notice.isValid()) {
+        const auto notices = source_->migration_notices();
+        const auto row = notice.toUInt();
+        if (row < notices.size()) { diagnostic = &notices[row]; }
+    }
     if (!diagnostic) { return; }
     const auto location = diagnostic->location;
     if (location.workflow && overview_action_->isChecked()) { set_overview_visible(false); }
@@ -1841,9 +1875,20 @@ void EditorWindow::locate_diagnostic(QListWidgetItem* item)
     }
     const auto* flow = location.workflow ? find_workflow(draft(), *location.workflow) : nullptr;
     const auto* node = flow && location.node ? find_node(*flow, *location.node) : nullptr;
-    if (location.input || location.parameter || (location.control_link && is_integer_branch(node))) {
+    if (location.input || location.parameter || (location.control_link && (is_integer_branch(node) || is_condition_branch(node)))) {
         show_properties();
-        if (!inspector_->focus_diagnostic_field(location)) {
+        if (branch_dialog_) {
+            const auto* row = location.path.empty() ? nullptr : std::get_if<DiagnosticElementIndex>(&location.path.front());
+            auto* field = branch_dialog_->findChild<QWidget*>("conditionAdd");
+            for (auto* link : branch_dialog_->findChildren<QPushButton*>("conditionSubscribe")) {
+                if ((location.input && link->property("inputId").toString() == QString::fromUtf8(location.input->text()))
+                    || (row && link->property("row").toULongLong() == row->value)) { field = link; break; }
+            }
+            if (field) { field->setFocus(Qt::OtherFocusReason); }
+            return;
+        }
+        auto* property_editor = condition_dialog_ ? &condition_dialog_->inspector() : inspector_;
+        if (!property_editor->focus_diagnostic_field(location)) {
             show_status(tr("当前属性中找不到此诊断对应的字段。"));
         }
     }
@@ -1860,10 +1905,14 @@ void EditorWindow::remove_diagnosed_link()
     if (!location.workflow || !location.control_link) { return; }
     scene_->edit_draft(QStringLiteral("Remove diagnosed control link"), [location](Solution& candidate) -> Result<std::monostate> {
         const auto flow = std::ranges::find(candidate.workflows, *location.workflow, &Workflow::id);
-        if (flow != candidate.workflows.end() && std::erase_if(flow->control_links, [&](const ControlLink& edge) {
-                return edge.id == *location.control_link;
-            })) {
-            return std::monostate{};
+        if (flow != candidate.workflows.end()) {
+            auto link = std::ranges::find(flow->control_links, *location.control_link, &ControlLink::id);
+            if (link != flow->control_links.end()) {
+                auto source = std::ranges::find(flow->nodes, link->source, &Node::id);
+                flow->control_links.erase(link);
+                if (source != flow->nodes.end() && is_integer_branch(&*source)) { return update_branch_outlets(*source, *flow); }
+                return std::monostate{};
+            }
         }
         return Diagnostic{ErrorCode::InvalidControlLink, Severity::Error, location, "The control link is no longer present."};
     });

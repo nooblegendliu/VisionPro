@@ -32,6 +32,8 @@
 - 选择器使用稳定字段 ID 或从零起算的下标。开启 `allow_dynamic_index` 的绑定可使用本轮合法输出、公开输入或全局值提供 Int64 下标。索引来源自身只能走固定路径。已配置映射的列表或下标越界，普通规则报告 `IndexOutOfRange`。工具声明的局部范围容错由对应节点文档规定。追溯记录实际采用的索引、来源、作用域和调用。
 - 绑定要求同类型，或使用目标明确接受的转换，例如 T 包装为 Optional<T>。Int64 全域转 Float64 可能丢失精度。数值截断、单位换算和坐标变换使用明确策略并追溯。
 - 已配置的来源为 Pending 时仍待定，失败、取消、超时和无效输出保留各自诊断。只有已确定且被目标声明接受的 `NotSelected`、`Disabled` 或允许的不产出原因，才能按声明视为 None 或合并缺项。`allow_bound_none=false` 会拒绝已配置绑定解析出的 None。缺少必需输入时报告 `InputUnavailable`。解析不得回退到上一轮或未配置时的默认值。
+- [分支模块](design/integer-branch-node.md)每对起点和目标最多一条控制线。每个直连业务目标对应一个稳定出口。`Route` v2 的 `configured` 区分待补录和合法整数 0。公开映射可单独保留出口。选路结果按参数顺序输出快照内的直连模块编号。
+- [条件分支](design/condition-branch-node.md)的规则引用节点内的命名出口。`ControlLink` 保存目标关系。工作流从快照向需要直连目标的工具提供只读的出口、目标节点标识和当轮显示编号。编号只用于结果文本，控制调度仍按出口标识执行。
 - 控制连线、数据依赖与包含关系独立表达。绑定验证检查类型、字段、作用域、依赖环及与控制先后的冲突。普通取值和参数预览只读，消费队列或写共享值走显式动作。运行时等待与闭合见[执行契约](design/execution-model.md#control)。
 
 [结构化绑定](../include/visionpro/workflow/binding.hpp) · [校验](../source/workflow/validation.cpp) · [运行解析](../source/workflow/resolver.cpp)
@@ -63,10 +65,10 @@
 | 字段 | 记录内容 |
 | --- | --- |
 | `graphics` | `item` 和 `layer` 表示图层 ID、开关、颜色、透明度和线宽。 |
-| `texts` | 图层、模板、字号、坐标、是否追加判定，以及可选的文字和 X/Y 来源。 |
+| `texts` | 图层、模板、字号、坐标、是否追加判定，以及可选的文字和 X/Y 来源。模板内的 `fields` 分别保存插入的占位符与结构化输出引用。 |
 | `upstream` | 同一流程和作用域内其他节点的完整输出引用、显示项 ID、开关和可选样式。 |
 
-图形与文字共用唯一 ID 空间，合法但当前界面未识别的 ID 可原样往返。复制、导入和删除节点时处理前项及三种文字来源。业务判定保留在参数绑定中，输出图像的渲染样式保留在 `Node.display_styles`，分类调色板仍为 `class_palette`。
+图形与文字共用唯一 ID 空间，合法但当前界面未识别的 ID 可原样往返。复制、导入和删除节点时处理前项、文字模板字段和文字及坐标来源。业务判定保留在参数绑定中，输出图像的渲染样式保留在 `Node.display_styles`，分类调色板仍为 `class_palette`。
 
 布局含 `threshold_display`、`blob_display`、`condition_display` 或 `upstream_display` 时报告 `UnsupportedSolutionContent`，不迁移、不覆盖原文件。显示版本独立于方案与工具配置版本。已有的二值化、输出图像工具版本迁移继续适用。[模型校验](../source/workflow/model.cpp) · [读写](../source/infrastructure/solution_codec.cpp)
 

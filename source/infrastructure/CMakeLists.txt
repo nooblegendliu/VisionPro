@@ -4,6 +4,7 @@ add_library(visionpro_infrastructure STATIC
     value_codec.cpp
     resource_codec.cpp
     solution_codec.cpp
+    branch_migration.cpp
     solution_image_source.cpp
     solution_images.cpp
     file_resources.cpp

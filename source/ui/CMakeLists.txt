@@ -11,7 +11,9 @@ add_library(visionpro_ui STATIC
     binary_editor.cpp binary_editor.hpp endpoint_editor.cpp endpoint_editor.hpp
     blob_result_model.cpp blob_result_model.hpp blob_graphics.cpp blob_graphics.hpp
     display_style_editor.cpp display_style_editor.hpp
-    condition_editor.cpp condition_editor.hpp
+    condition_editor.cpp condition_editor.hpp condition_display_settings.cpp
+    condition_dialog.cpp condition_dialog.hpp condition_inputs.hpp
+    condition_branch_dialog.cpp condition_branch_dialog.hpp
     branch_editor.cpp branch_editor.hpp
     send_data_editor.cpp send_data_editor.hpp
     formatting_editor.cpp formatting_editor.hpp formatting_text.cpp formatting_text.hpp

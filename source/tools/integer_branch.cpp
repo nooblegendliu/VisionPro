@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <map>
 #include <set>
 
 namespace visionpro::tools::integer_branch {
@@ -33,9 +34,9 @@ Result<Mode> fixed_mode(std::span<const FixedToolParameter> parameters)
 
 const DataType& route_type()
 {
-    static const auto type = std::get<DataType>(DataType::record(key<SchemaId>("visionpro.logic.branch.Route"), 1, {
+    static const auto type = std::get<DataType>(DataType::record(key<SchemaId>("visionpro.logic.branch.Route"), 2, {
         {key<FieldId>("route_id"), DataType::string()}, {key<FieldId>("name"), DataType::string()},
-        {key<FieldId>("value"), DataType::integer()}}));
+        {key<FieldId>("value"), DataType::integer()}, {key<FieldId>("configured"), DataType::boolean()}}));
     return type;
 }
 
@@ -53,19 +54,18 @@ Result<std::vector<Route>> checked_routes(const ConfigValue& value, Mode mode)
     auto decoded = decode_routes(value);
     if (const auto* issue = std::get_if<Diagnostic>(&decoded)) { return *issue; }
     const auto& routes = std::get<std::vector<Route>>(decoded);
-    if (routes.empty()) { return invalid(ErrorCode::MissingRequiredValue, "请添加分路。"); }
-    std::set<std::int64_t> values;
+    if (routes.empty()) { return invalid(ErrorCode::MissingRequiredValue, "请先连接执行模块。"); }
     for (std::size_t i = 0; i < routes.size(); ++i) {
         const auto& route = routes[i];
         if (route.name.empty() || route.name.find('\0') != std::string::npos) {
             return invalid(ErrorCode::InvalidValue, "请输入有效的分路名称。", i, "name");
         }
+        if (!route.configured) {
+            return invalid(ErrorCode::MissingRequiredValue,
+                mode == Mode::Bit ? "请填写位序。" : "请填写条件输入值。", i, "value");
+        }
         if (mode == Mode::Bit && (route.value < 0 || route.value >= 64)) {
             return invalid(ErrorCode::ConstraintViolation, "位序必须在 0 到 63 之间。", i, "value");
-        }
-        if (!values.insert(route.value).second) {
-            return invalid(ErrorCode::ConstraintViolation,
-                mode == Mode::Bit ? "同一个位序只能设置一条分路。" : "同一个整数值只能匹配一条分路。", i, "value");
         }
     }
     return decoded;
@@ -97,9 +97,12 @@ void specialize(ToolDescriptor& tool, std::span<const FixedToolParameter> fixed,
 class Branch final : public ToolInstance {
 public:
     Branch(const ToolExecutionConfiguration& config, Mode mode, std::vector<Route> routes)
-        : ToolInstance(config), mode_(mode), routes_(std::move(routes)) {}
+        : ToolInstance(config), mode_(mode), routes_(std::move(routes))
+    {
+        for (const auto& target : config.data().control_targets) { numbers_.emplace(target.outlet, target.number); }
+    }
 private:
-    Result<InvocationStart> begin(std::shared_ptr<const InvocationContext> context, InvocationCompletion) override
+    Result<InvocationStart> begin(std::shared_ptr<const InvocationContext> context, InvocationCompletion completion) override
     {
         const auto start = std::chrono::steady_clock::now();
         const auto& call = context->data();
@@ -107,16 +110,22 @@ private:
         const std::int64_t flag = *input.as_int64();
         const auto bits = static_cast<std::uint64_t>(flag);
         ToolCompletion result{call.identity, ToolCompletionStatus::Succeeded, ToolJudgement::NotEvaluated, {}, {}};
-        std::string names;
+        std::string targets;
         for (const auto& route : routes_) {
+            if (completion.cancellation_requested()) {
+                return InvocationStart{ToolCompletion{call.identity, ToolCompletionStatus::Cancelled,
+                                                       ToolJudgement::NotEvaluated, {}, {}}};
+            }
             const bool matched = mode_ == Mode::Value ? flag == route.value : ((bits >> route.value) & std::uint64_t{1}) != 0;
             if (!matched) { continue; }
-            if (!names.empty()) { names += "、"; }
-            names += route.name;
             result.selected_control_outputs.push_back(route.id);
+            if (const auto it = numbers_.find(route.id); it != numbers_.end()) {
+                if (!targets.empty()) { targets += ','; }
+                targets += std::to_string(it->second);
+            }
         }
         result.outputs = {{key<OutputId>("transfer_flag"), input},
-                          {key<OutputId>("branch_route"), std::get<DataValue>(DataValue::string(names))},
+                          {key<OutputId>("branch_route"), std::get<DataValue>(DataValue::string(targets))},
                           {key<OutputId>("module_status"), DataValue::integer(1)}};
         result.elapsed = std::chrono::steady_clock::now() - start;
         result.outputs.push_back({key<OutputId>("elapsed_ms"), std::get<DataValue>(
@@ -125,6 +134,7 @@ private:
     }
     Mode mode_;
     std::vector<Route> routes_;
+    std::map<ControlOutputId, std::size_t> numbers_;
 };
 
 class Factory final : public ToolInstanceFactory {
@@ -135,7 +145,7 @@ class Factory final : public ToolInstanceFactory {
         if (const auto* issue = std::get_if<Diagnostic>(&mode)) { return *issue; }
         const auto selected = std::get<Mode>(mode);
         const auto* configured = fixed_value(fixed, "routes");
-        if (!configured) { return invalid(ErrorCode::MissingRequiredValue, "请添加分路。"); }
+        if (!configured) { return invalid(ErrorCode::MissingRequiredValue, "请先连接执行模块。"); }
         auto decoded = checked_routes(*configured, selected);
         if (const auto* issue = std::get_if<Diagnostic>(&decoded)) { return *issue; }
         return std::shared_ptr<ToolInstance>{std::make_shared<Branch>(config, selected, std::get<std::vector<Route>>(std::move(decoded)))};
@@ -173,7 +183,8 @@ Result<ConfigValue> encode_routes(std::span<const Route> routes)
         }
         rows.push_back(std::get<ConfigValue>(ConfigValue::record(route_type(),
             {{key<FieldId>("route_id"), std::get<ConfigValue>(ConfigValue::string(route.id.text()))},
-             {key<FieldId>("name"), std::get<ConfigValue>(name)}, {key<FieldId>("value"), ConfigValue::integer(route.value)}})));
+             {key<FieldId>("name"), std::get<ConfigValue>(name)}, {key<FieldId>("value"), ConfigValue::integer(route.value)},
+             {key<FieldId>("configured"), ConfigValue::boolean(route.configured)}})));
     }
     return ConfigValue::list(route_type(), rows);
 }
@@ -181,7 +192,7 @@ Result<ConfigValue> encode_routes(std::span<const Route> routes)
 Result<std::vector<Route>> decode_routes(const ConfigValue& value)
 {
     if (value.type() != DataType::list(route_type())) {
-        return invalid(ErrorCode::TypeMismatch, "分路配置需要 Route v1 记录列表。");
+        return invalid(ErrorCode::TypeMismatch, "分路配置需要 Route v2 记录列表。");
     }
     std::vector<Route> routes;
     routes.reserve(value.elements()->size());
@@ -191,7 +202,8 @@ Result<std::vector<Route>> decode_routes(const ConfigValue& value)
         const auto* id = std::get_if<ControlOutputId>(&parsed);
         if (!id) { return invalid(ErrorCode::InvalidSchemaId, "分路标识无效。", routes.size(), "route_id"); }
         if (!ids.insert(*id).second) { return invalid(ErrorCode::DuplicateIdentity, "分路标识重复。", routes.size(), "route_id"); }
-        routes.push_back({*id, *row.field(key<FieldId>("name"))->as_string(), *row.field(key<FieldId>("value"))->as_int64()});
+        routes.push_back({*id, *row.field(key<FieldId>("name"))->as_string(), *row.field(key<FieldId>("value"))->as_int64(),
+                          *row.field(key<FieldId>("configured"))->as_bool()});
     }
     return routes;
 }
@@ -222,6 +234,9 @@ ToolRegistration registration()
     tool.execution.retry = ToolRetry::Idempotent;
     tool.named_success_only = true;
     tool.specialize = specialize;
+    // Core validates one-to-one direct links. A named outlet can also be exported without a local target.
+    tool.validate_control_targets = [](std::span<const FixedToolParameter>, std::span<const ControlTarget>)
+        -> Result<std::monostate> { return std::monostate{}; };
     const auto schema = tool.schema.id;
     return {std::move(tool), {schema, 1, 1, {}}, std::make_shared<Factory>()};
 }
