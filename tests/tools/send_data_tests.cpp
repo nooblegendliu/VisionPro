@@ -147,12 +147,9 @@ void no_waiting_client(const Listener& listener)
 
 Node formatter(std::string_view content, fmt::Terminator ending = fmt::Terminator::None)
 {
-    fmt::Rule literal{key<InputId>("literal")};
-    literal.constant = text(content);
-    const std::vector groups{fmt::Group{key<SchemaId>("group"), "Text", {literal}}};
-    return {fresh<NodeId>(), "Format", ToolConfiguration{key<ToolTypeId>(fmt::tool_id), 1},
-        {{key<ParameterId>("groups"), {take(fmt::encode_groups(groups))}},
-         {key<ParameterId>("terminator"), {fmt::terminator_value(ending)}}}};
+    const fmt::Configuration config{{fmt::Row{{std::string(content)}, ending}}};
+    return {fresh<NodeId>(), "Format", ToolConfiguration{key<ToolTypeId>(fmt::tool_id), fmt::version},
+        {{key<ParameterId>("settings"), {take(fmt::encode(config))}}}};
 }
 
 void raw_network()
@@ -221,6 +218,18 @@ void unnamed_device_requires_definition()
 
 void text_processing()
 {
+    sd::Configuration decimal_format;
+    decimal_format.destination = sd::Destination::GlobalVariables;
+    decimal_format.rows = {{key<InputId>("decimal"), DataType::real()}};
+    auto& number = decimal_format.rows.front();
+    number.processing = sd::Processing::ToString;
+    number.precision = 4096;
+    const std::array input{FixedToolInput{number.id, DataValue::some(take(DataValue::real(1.5)))}};
+    const auto prepared = take(sd::prepare_send(decimal_format, input));
+    check(*prepared.variables.front()->as_string() == "1.5" + std::string(4095, '0'), "Send precision 4096 was truncated.");
+    ++number.precision;
+    check(std::holds_alternative<Diagnostic>(sd::prepare_send(decimal_format, input)), "Send precision exceeded 4096.");
+
     const auto joined = fresh<VariableId>(), decimal = fresh<VariableId>(), part = fresh<VariableId>();
     sd::Configuration settings;
     settings.destination = sd::Destination::GlobalVariables;
@@ -711,12 +720,8 @@ void binding_failures()
     index.nodes.front().bindings.back().sources = {ScopedInputReference{index.id, {}, list, {ElementSelection{2}}}};
 
     auto upstream = simple("send.upstream_failure", sender(settings, {text("")}, {a}));
-    auto producer = formatter("");
-    fmt::Rule dynamic{key<InputId>("value")};
-    const std::vector groups{fmt::Group{key<SchemaId>("group"), "Text", {dynamic}}};
-    producer.bindings = {{key<ParameterId>("groups"), {take(fmt::encode_groups(groups))}},
-        {dynamic.id, {ScopedInputReference{upstream.id, {}, list, {ElementSelection{2}}}}, BindingCardinality::SingleSource,
-            ConversionKind::WrapOptional, {{MissingReason::NotSelected}}}};
+    // An unconfigured formatter fails at invocation. Its error route must not send stale text.
+    Node producer{fresh<NodeId>(), "Format", ToolConfiguration{key<ToolTypeId>(fmt::tool_id), fmt::version}};
     producer.execution_policy.error_output = key<ControlOutputId>("error");
     upstream.interface.inputs = index.interface.inputs;
     upstream.nodes.front().bindings.back().sources = {OutputReference{upstream.id, producer.id, key<OutputId>("text"), {}}};

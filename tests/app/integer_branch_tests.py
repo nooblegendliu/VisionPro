@@ -10,6 +10,7 @@ import tempfile
 
 from blob_analysis_tests import outputs, set_fields
 from condition_detection_tests import field, value
+from formatting_tests import add_text_join
 from image_output_cli_tests import binding, constant, identifier, subscribe
 
 
@@ -74,34 +75,30 @@ def exercise(cli, root):
                 assert (edge["status"], edge["close_reason"]) == ("Closed", "Failed")
 
     def replay_bits():
-        flags, appearance, dimension, total = model["workflows"][1]["nodes"]
+        flags, appearance, dimension = model["workflows"][1]["nodes"]
         reports = command("replay", "--solution", manifest, "--sequence", root / "bit-runs.json")["runs"]
         expected = [
-            (0, [], "", None),
-            (1, ["appearance"], "2", "A=外观复核"),
-            (4, ["dimension"], "3", "B=尺寸复核"),
-            (5, ["appearance", "dimension"], "2,3", "A=外观复核;B=尺寸复核"),
+            (0, [], ""),
+            (1, ["appearance"], "2"),
+            (4, ["dimension"], "3"),
+            (5, ["appearance", "dimension"], "2,3"),
         ]
         assert len(reports) == len(expected)
-        for report, (number, selected, text, merged_text) in zip(reports, expected):
+        for report, (number, selected, text) in zip(reports, expected):
             assert record(report, flags)["selected_outputs"] == selected
             data = outputs(report, flags)
             assert (int(data["transfer_flag"]), data["branch_route"]) == (number, text)
-            for route, node in (("appearance", appearance), ("dimension", dimension)):
+            for route, node, message in (("appearance", appearance, "A=外观复核"), ("dimension", dimension, "B=尺寸复核")):
                 if route in selected:
                     assert record(report, node)["status"] == "Succeeded" and report["call_order"].count(node["id"]) == 1
+                    assert outputs(report, node)["text"] == message
                 else:
                     assert record(report, node)["status"] == "Skipped" and not outputs(report, node)
-            if selected:
-                assert report["call_order"].count(total["id"]) == 1 and report["call_order"][-1] == total["id"]
-                assert outputs(report, total)["text"] == merged_text
-            else:
-                assert record(report, total)["status"] == "Skipped" and not outputs(report, total)
 
     def migrate_legacy_links(case):
         legacy = copy.deepcopy(model)
         old_flow = legacy["workflows"][1]
-        decision, left, right, _ = old_flow["nodes"]
+        decision, left, right = old_flow["nodes"]
         routes = value(decision, "routes")
         for schema in [routes["type"]["element"], *(row["type"] for row in routes["value"])]:
             schema["version"] = 1
@@ -162,7 +159,7 @@ def exercise(cli, root):
     flow = model["workflows"][0]
     _, _, condition, branch, ok, review = flow["nodes"]
     bit_flow = model["workflows"][1]
-    flags, appearance, dimension, total = bit_flow["nodes"]
+    flags, appearance, dimension = bit_flow["nodes"]
     assert value(branch, "mode")["value"] == "Value" and value(flags, "mode")["value"] == "Bit"
     assert all(value(n, "routes")["type"]["element"]["version"] == 2 for n in (branch, flags))
     replay()
@@ -178,19 +175,20 @@ def exercise(cli, root):
     command("run", "--solution", manifest, "--workflow", bit_flow["id"], "--input", "flags=5", error="InvalidControlLink")
     bit_flow["control_links"].remove(shared)
 
-    # Changing display numbers updates the subscribed text without changing selection or rule order.
-    subscriber = next(b for b in total["bindings"] if b["target"]["id"] == "appearance")
-    previous = subscriber["sources"]
-    subscriber["sources"] = subscribe(bit_flow["id"], flags["id"], "branch_route", "appearance")["sources"]
-    bit_flow["nodes"][1:3] = [dimension, appearance]
-    write()
-    merged = command("run", "--solution", manifest, "--workflow", bit_flow["id"], "--input", "flags=5")
-    assert record(merged, flags)["selected_outputs"] == ["appearance", "dimension"]
-    assert outputs(merged, flags)["branch_route"] == "3,2"
-    assert merged["call_order"].count(total["id"]) == 1 and merged["call_order"][-1] == total["id"]
-    assert outputs(merged, total)["text"] == "A=3,2;B=尺寸复核"
-    bit_flow["nodes"][1:3] = [appearance, dimension]
-    subscriber["sources"] = previous
+    # An ordinary join subscribes to the branch itself. Renumbering must update
+    # its text without changing the route selection or triggering either arm.
+    joined = copy.deepcopy(model)
+    reordered = joined["workflows"][1]
+    total = add_text_join(reordered, flags, "branch_route")
+    reordered["nodes"][1:3] = [dimension, appearance]
+    manifest.write_text(json.dumps(joined, ensure_ascii=False), encoding="utf-8")
+    reports = command("replay", "--solution", manifest, "--sequence", root / "bit-runs.json")["runs"]
+    assert len(reports) == 4 and record(reports[0], total)["status"] == "Skipped" and not outputs(reports[0], total)
+    for report, route in zip(reports[1:], ("3", "2", "3,2")):
+        assert outputs(report, flags)["branch_route"] == route
+        assert report["call_order"].count(total["id"]) == 1 and report["call_order"][-1] == total["id"]
+        assert outputs(report, total)["text"] == route
+    assert record(reports[-1], flags)["selected_outputs"] == ["appearance", "dimension"]
 
     branch_input = next(b for b in branch["bindings"] if b["target"]["id"] == "value")
     override = constant("value", 2)

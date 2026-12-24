@@ -1,5 +1,4 @@
 #include "send_data.hpp"
-#include "formatting.hpp"
 
 #include <visionpro/core/schema_id_factory.hpp>
 #include <visionpro/core/send_data_schema.hpp>
@@ -121,7 +120,7 @@ Result<std::monostate> validate_configuration(const Configuration& c)
         if (row.processing == Processing::ToString && (!shared_type(type) || type.kind() == TypeKind::String)) {
             return issue(ErrorCode::TypeMismatch, "转字符串需要数值或同类型数组。", row.id);
         }
-        if (row.processing == Processing::ToString && (row.precision < 0 || row.precision > formatting::max_format_extent)) {
+        if (row.processing == Processing::ToString && (row.precision < 0 || row.precision > send_data::max_precision)) {
             return issue(ErrorCode::ConstraintViolation, "小数精度超出格式化支持范围。", row.id);
         }
         if (row.processing == Processing::ToReal && type.kind() != TypeKind::Int64) {

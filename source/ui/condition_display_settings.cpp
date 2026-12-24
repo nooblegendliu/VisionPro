@@ -1,4 +1,5 @@
 #include "module_display_settings.hpp"
+#include "formatting_display.hpp"
 #include "image_output_settings.hpp"
 #include "image_source_fields.hpp"
 #include "toolbox_catalog.hpp"
@@ -68,7 +69,7 @@ class FieldButton final : public QToolButton {
 public:
     FieldButton(QLineEdit* field, const QString& id, const QString& title, const QString& icon, int side, QMenu* menu)
         : QToolButton(field), field_(field), menu_(menu),
-          normal_(prototype_icon(icon, QColor(field->objectName() == "conditionPrefix" ? 0x717981 : 0xb8794b))),
+          normal_(prototype_icon(icon, QColor(icon == "ChevronDown" ? 0x717981 : 0xb8794b))),
           highlighted_(prototype_icon(icon, QColor(0xdf700c)))
     {
         auto* action = new QAction(title, field);
@@ -112,11 +113,7 @@ private:
     QIcon normal_, highlighted_;
 };
 
-struct Field {
-    QString group, name, type;
-    IndexOutputReference source;
-    bool own{}, numeric{}, composite{}, record{};
-};
+using Field = DisplayField;
 
 bool has_numeric(const DataType& type)
 {
@@ -347,11 +344,12 @@ private:
 // prefix/whole-caption configurations are converted only after a text edit.
 class CaptionEditor final : public QLineEdit {
 public:
-    CaptionEditor(QWidget* owner, const TextDisplayItem& display, const std::vector<Field>& options,
+    CaptionEditor(QWidget* owner, const TextDisplayItem& display, const module_display::Text& spec, const std::vector<Field>& options,
         const DisplaySourceLabel& label, std::function<void(const ModuleDisplayChange&)> edit)
-        : QLineEdit(owner), menu_(new FieldMenu(this, "conditionFields")), fields_(display.fields), edit_(std::move(edit))
+        : QLineEdit(owner), spec_(spec), menu_(new FieldMenu(this, QString::fromLatin1(spec.prefix) + "Fields")),
+          fields_(display.fields), edit_(std::move(edit))
     {
-        setObjectName("conditionPrefix");
+        setObjectName(spec.caption_widget);
         setPlaceholderText(tr("输入文字或订阅字段"));
         setToolTip(tr("输入文字，或输入 { 选择模块字段"));
         menu_->setAccessibleName(tr("订阅文本内容"));
@@ -359,7 +357,8 @@ public:
         if (display.caption_source) { caption = token(label(*display.caption_source), *display.caption_source); }
         for (const auto& option : options) {
             if (option.record) { continue; }
-            const auto placeholder = token(option.own ? option.name : option.group + u'.' + option.name, option.source);
+            const auto placeholder = token(option.own && &spec == &module_display::condition_text
+                ? option.name : option.group + u'.' + option.name, option.source);
             const auto* port = std::get_if<OutputId>(&option.source.output);
             if (option.own && port && port->text() == "result_text" && display.append_judgement && !display.caption_source) {
                 caption += placeholder;
@@ -369,9 +368,13 @@ public:
             connect(action, &QAction::triggered, this, [this, placeholder] { insert_field_at_cursor(placeholder); });
         }
         setText(caption);
-        auto* open = (new FieldButton(this, "conditionInsertField", tr("在光标处订阅字段"), "ChevronDown", 16, menu_))->defaultAction();
+        auto* open = (new FieldButton(this, QString::fromLatin1(spec.prefix) + "InsertField",
+            tr("在光标处订阅字段"), "ChevronDown", 16, menu_))->defaultAction();
         open->setToolTip(tr("插入本模块或上游字段"));
         connect(open, &QAction::triggered, this, &CaptionEditor::show_fields);
+        if (&spec_ == &module_display::format_text) {
+            connect(this, &QLineEdit::textChanged, this, &CaptionEditor::write_caption);
+        }
         connect(this, &QLineEdit::editingFinished, this, [this] {
             if (!menu_->isVisible()) { commit(); }
         });
@@ -394,10 +397,14 @@ protected:
 private:
     void commit()
     {
-        if (!isModified()) { return; }
+        if (!isModified() || &spec_ == &module_display::format_text) { return; }
         setModified(false);
+        write_caption();
+    }
+    void write_caption()
+    {
         edit_([this](ModuleDisplayConfig& draft) {
-            auto& display = module_display::edit_text(draft, module_display::condition_text);
+            auto& display = module_display::edit_text(draft, spec_);
             display.caption = text().toStdString();
             display.caption_source.reset();
             display.append_judgement = false;
@@ -435,8 +442,8 @@ private:
         commit();
         // The undo command schedules a replacement of the inspector page.
         auto* dialog = window();
-        QTimer::singleShot(0, dialog, [dialog, cursor] {
-            auto* field = dialog->findChild<QLineEdit*>("conditionPrefix");
+        QTimer::singleShot(0, dialog, [dialog, cursor, id = objectName()] {
+            auto* field = dialog->findChild<QLineEdit*>(id);
             if (!field || !field->isVisible()) { return; }
             field->setFocus(Qt::OtherFocusReason);
             field->setCursorPosition(cursor);
@@ -454,6 +461,7 @@ private:
         fields_.push_back({placeholder.toStdString(), source});
         return placeholder;
     }
+    const module_display::Text& spec_;
     FieldMenu* menu_;
     std::vector<DisplayTextField> fields_;
     std::function<void(const ModuleDisplayChange&)> edit_;
@@ -478,25 +486,36 @@ void condition_display_settings(QVBoxLayout& page, const TextDisplayItem& displa
     const ToolDescriptor& tool, const Workflow& flow, const ToolRegistry& registry, const DisplaySourcePicker& pick,
     const DisplaySourceLabel& label, const std::function<void(const ModuleDisplayChange&)>& edit)
 {
-    const auto modify = [edit](const auto& change) {
-        edit([&](ModuleDisplayConfig& draft) { change(module_display::edit_text(draft, module_display::condition_text)); });
+    result_text_settings(page, display, module_display::condition_text, display_fields(flow, node, tool, registry),
+        pick, label, edit);
+}
+
+void result_text_settings(QVBoxLayout& page, const TextDisplayItem& display, const module_display::Text& spec,
+    const std::vector<DisplayField>& options, const DisplaySourcePicker& pick, const DisplaySourceLabel& label,
+    const std::function<void(const ModuleDisplayChange&)>& edit, QLabel* warning)
+{
+    const bool format = &spec == &module_display::format_text;
+    const auto prefix = QString::fromLatin1(spec.prefix);
+    const auto modify = [edit, &spec](const auto& change) {
+        edit([&](ModuleDisplayConfig& draft) { change(module_display::edit_text(draft, spec)); });
     };
     page.setContentsMargins(0, 0, 0, 0);
     page.setAlignment(Qt::Alignment{});
     auto* body = new QWidget(page.parentWidget());
-    body->setObjectName("conditionDisplay");
+    body->setObjectName(prefix + "Display");
     body->setStyleSheet(QStringLiteral(
-        "QWidget#conditionDisplay { background:white; }"
-        "QWidget#conditionDisplay QLabel { color:#39414c; font-size:14px; }"
-        "QWidget#conditionDisplay QLabel[heading=true] { color:#2b333d; font-weight:bold; }"
-        "QWidget#conditionDisplay QLineEdit, QWidget#conditionDisplay QDoubleSpinBox, QWidget#conditionDisplay QPushButton {"
+        "QWidget#%1 { background:white; }"
+        "QWidget#%1 QLabel { color:#39414c; font-size:14px; }"
+        "QWidget#%1 QLabel[heading=true] { color:#2b333d; font-weight:bold; }"
+        "QWidget#%1 QLineEdit, QWidget#%1 QDoubleSpinBox, QWidget#%1 QPushButton {"
         " border:1px solid #c7cbd1; border-radius:2px; padding:0px 6px; color:#313b4c; background:white; font-size:14px; }"
-        "QWidget#conditionDisplay QDoubleSpinBox QLineEdit { border:none; padding:0; }"
-        "QWidget#conditionDisplay QPushButton { text-align:left; padding:0 5px; }"
-        "QWidget#conditionDisplay QLineEdit:read-only { color:#56647b; }"
-        "QWidget#conditionDisplay QLineEdit:hover, QWidget#conditionDisplay QDoubleSpinBox:hover,"
-        "QWidget#conditionDisplay QLineEdit:focus, QWidget#conditionDisplay QDoubleSpinBox:focus,"
-        "QWidget#conditionDisplay QPushButton:hover, QWidget#conditionDisplay QPushButton:focus { border-color:#ee8a37; }"));
+        "QWidget#%1 QDoubleSpinBox QLineEdit { border:none; padding:0; }"
+        "QWidget#%1 QPushButton { text-align:left; padding:0 5px; }"
+        "QWidget#%1 QLineEdit:read-only { color:#56647b; }"
+        "QWidget#%1 QLineEdit:hover, QWidget#%1 QDoubleSpinBox:hover,"
+        "QWidget#%1 QLineEdit:focus, QWidget#%1 QDoubleSpinBox:focus,"
+        "QWidget#%1 QPushButton:hover, QWidget#%1 QPushButton:focus { border-color:#ee8a37; }")
+        .arg(body->objectName()));
     page.addWidget(body);
     auto* form = new QGridLayout(body);
     form->setContentsMargins(22, 14, 22, 25);
@@ -527,7 +546,7 @@ void condition_display_settings(QVBoxLayout& page, const TextDisplayItem& displa
     };
     heading(QObject::tr("图像显示"));
     auto* visible = new TextVisibility(body);
-    visible->setObjectName("conditionText");
+    visible->setObjectName(format ? "formatVisible" : "conditionText");
     visible->setChecked(display.layer.visible);
     visible->setToolTip(visible->isChecked() ? QObject::tr("隐藏文本") : QObject::tr("显示文本"));
     QObject::connect(visible, &QCheckBox::toggled, visible, [modify, visible](bool state) {
@@ -543,20 +562,19 @@ void condition_display_settings(QVBoxLayout& page, const TextDisplayItem& displa
     form->addWidget(separator, row++, 0, 1, 4);
     form->setRowMinimumHeight(row++, 14);
     heading(QObject::tr("文本显示"));
-    const auto options = display_fields(flow, node, tool, registry);
-    auto* caption = new CaptionEditor(body, display, options, label, edit);
+    auto* caption = new CaptionEditor(body, display, spec, options, label, edit);
     add(QObject::tr("内容"), caption);
     const auto color = [&](const QString& title, const char* id, std::string DisplayItemStyle::* member) {
         auto* field = new QPushButton(body);
-        field->setObjectName(id);
+        field->setObjectName(prefix + id);
         field->setAutoDefault(false);
         const auto& style = display.layer.style;
         const auto& current = style.*member;
-        const auto& fallback = module_display::condition_text.initial.style.*member;
+        const auto& fallback = spec.initial.style.*member;
         auto initial = QColor(QString::fromStdString(current.empty() ? fallback : current));
         set_swatch(*field, initial);
-        QObject::connect(field, &QPushButton::clicked, field, [field, initial, title, modify, member]() mutable {
-            const auto next = QColorDialog::getColor(initial, field, title);
+        QObject::connect(field, &QPushButton::clicked, field, [field, initial, title, modify, member, format]() mutable {
+            const auto next = format ? formatting_display_color(field, title, initial) : QColorDialog::getColor(initial, field, title);
             if (!next.isValid() || next == initial) { return; }
             initial = next;
             set_swatch(*field, next);
@@ -564,12 +582,12 @@ void condition_display_settings(QVBoxLayout& page, const TextDisplayItem& displa
         });
         add(title, field);
     };
-    color(QObject::tr("OK颜色"), "conditionOkColor", &DisplayItemStyle::ok_color);
-    color(QObject::tr("NG颜色"), "conditionNgColor", &DisplayItemStyle::ng_color);
+    color(QObject::tr("OK颜色"), "OkColor", &DisplayItemStyle::ok_color);
+    color(QObject::tr("NG颜色"), "NgColor", &DisplayItemStyle::ng_color);
     const auto numeric = [&](const QString& title, const char* id, double value, bool opacity) {
         auto* spin = new QDoubleSpinBox(body);
-        spin->setObjectName(id);
-        spin->setRange(opacity ? 0 : 1, opacity ? 1 : 512);
+        spin->setObjectName(prefix + id);
+        spin->setRange(opacity ? 0 : 1, opacity ? 1 : (format ? 4096 : 512));
         spin->setSingleStep(opacity ? .05 : 1.);
         spin->setButtonSymbols(QAbstractSpinBox::NoButtons);
         spin->setKeyboardTracking(false);
@@ -583,8 +601,8 @@ void condition_display_settings(QVBoxLayout& page, const TextDisplayItem& displa
         });
         add(title, spin);
     };
-    numeric(QObject::tr("字号"), "conditionFontSize", display.font_size, false);
-    numeric(QObject::tr("透明度"), "conditionOpacity", display.layer.style.opacity / 100., true);
+    numeric(QObject::tr("字号"), "FontSize", display.font_size, false);
+    numeric(QObject::tr("透明度"), "Opacity", display.layer.style.opacity / 100., true);
     const auto axis = [&](const QString& title, const QString& id, int TextDisplayItem::* member,
         std::optional<IndexOutputReference> TextDisplayItem::* source) {
         const auto bound = display.*source;
@@ -593,24 +611,36 @@ void condition_display_settings(QVBoxLayout& page, const TextDisplayItem& displa
         field->setReadOnly(bound.has_value());
         field->setText(bound ? label(*bound) : QString::number(display.*member));
         field->setToolTip(bound ? field->text() : QObject::tr("自底图左上角起的像素坐标"));
-        if (!bound) {
-            auto* validator = new QIntValidator(0, std::numeric_limits<int>::max(), field);
+        if (!bound || format) {
+            auto* validator = new QIntValidator(format ? std::numeric_limits<int>::min() : 0,
+                std::numeric_limits<int>::max(), field);
             auto locale = QLocale::c();
             locale.setNumberOptions(QLocale::RejectGroupSeparator);
             validator->setLocale(locale);
             field->setValidator(validator);
-            QObject::connect(field, &QLineEdit::editingFinished, field, [field, modify, member] {
-                if (!field->isModified()) { return; }
-                field->setModified(false);
+            const auto update = [field, modify, member, format] {
+                if (field->isReadOnly() || !field->hasAcceptableInput() || (!format && !field->isModified())) { return; }
+                if (!format) { field->setModified(false); }
                 modify([&](auto& item) { item.*member = field->text().toInt(); });
-            });
+            };
+            if (format) { QObject::connect(field, &QLineEdit::textChanged, field, update); }
+            else { QObject::connect(field, &QLineEdit::editingFinished, field, update); }
         }
         auto* menu = new FieldMenu(field, id + "Fields");
         menu->setAccessibleName(QObject::tr("订阅%1").arg(title));
         auto* manual = menu->append({}, QObject::tr("手动输入"), {});
-        QObject::connect(manual, &QAction::triggered, field, [field, id, modify, source] {
+        QObject::connect(manual, &QAction::triggered, field, [field, id, modify, source, member, format] {
             auto* dialog = field->window();
-            if (field->isReadOnly()) { modify([&](auto& item) { (item.*source).reset(); }); }
+            if (field->isReadOnly()) {
+                int value = 0;
+                modify([&](auto& item) { (item.*source).reset(); value = item.*member; });
+                if (format) {
+                    field->setText(QString::number(value));
+                    field->setReadOnly(false);
+                    field->setCursor(Qt::IBeamCursor);
+                    field->setToolTip(QObject::tr("自底图左上角起的像素坐标"));
+                }
+            }
             QTimer::singleShot(0, dialog, [dialog, id] {
                 if (auto* input = dialog->findChild<QLineEdit*>(id)) { input->setFocus(); }
             });
@@ -624,22 +654,32 @@ void condition_display_settings(QVBoxLayout& page, const TextDisplayItem& displa
                 field->setCursorPosition(0);
             }
             QObject::connect(action, &QAction::triggered, field,
-                [field, ref = option.source, composite = option.composite, bound, modify, source, pick] {
+                [field, ref = option.source, composite = option.composite, bound, modify, source, pick, format,
+                    name = option.group + u'.' + option.name] {
                     std::optional<IndexOutputReference> next{ref};
                     if (composite) {
                         // Preserve the existing selector editor for record fields and variable-size arrays.
                         const bool same = bound && bound->node == ref.node && bound->output == ref.output;
                         next = pick(field, same ? bound : next, false);
                     }
-                    if (next) { modify([&](auto& item) { item.*source = next; }); }
+                    if (!next) { return; }
+                    modify([&](auto& item) { item.*source = next; });
+                    if (format) {
+                        field->setReadOnly(true);
+                        field->setCursor(Qt::PointingHandCursor);
+                        field->setText(name);
+                        field->setToolTip(name);
+                        field->setCursorPosition(0);
+                    }
                 });
         }
         auto* link = new FieldButton(field, id + ".source", menu->accessibleName(), "Link2", 17, menu);
         QObject::connect(link->defaultAction(), &QAction::triggered, menu, &FieldMenu::open);
         add(title, field);
     };
-    axis(QObject::tr("位置X"), "conditionTextX", &TextDisplayItem::text_x, &TextDisplayItem::text_x_source);
-    axis(QObject::tr("位置Y"), "conditionTextY", &TextDisplayItem::text_y, &TextDisplayItem::text_y_source);
+    axis(QObject::tr("位置X"), prefix + "TextX", &TextDisplayItem::text_x, &TextDisplayItem::text_x_source);
+    axis(QObject::tr("位置Y"), prefix + "TextY", &TextDisplayItem::text_y, &TextDisplayItem::text_y_source);
+    if (warning) { form->addWidget(warning, row++, 1, 1, 2); }
     form->setRowStretch(row, 1);
 }
 } // namespace visionpro::ui

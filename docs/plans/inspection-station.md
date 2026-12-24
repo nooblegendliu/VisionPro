@@ -29,7 +29,7 @@ flowchart LR
 | 图像源 | `sequence` 引用显式文件清单，`source_names` 与清单一一对应。Mono8，`auto_next=true`、`stop_at_end=true`、`missing=fail` | `image`、`file_name`、`file_path`。用 `file_name` 传递固定工件号，如 `P0001` |
 | 图像二值化 | 输入为图像源 `image`，显式配置整图 ROI，Hard 闭区间 0～50 | `binary` 交给 Blob，原灰度图保留给输出图像 |
 | Blob 分析 | `image ← binary`，`threshold_method=None`，8 连通，按下表配置 | `eligible_count`、`total_area`、`items`、`judgement_text` 和系统 `Judgement` |
-| 格式化 | `serial ← file_name`、`verdict ← judgement_text`、`count ← eligible_count`、`area ← total_area`。沿用发送样例的 `wrap_optional` 和 `accepted_absence=["not_selected"]` | `text` 生成一条含 CRLF 的 UTF-8 消息 |
+| [格式化 v2](../design/formatting-node.md) | `serial ← file_name`、`verdict ← judgement_text`、`count ← eligible_count`、`area ← total_area`。四项均订阅本轮输出，使用 `exact` 和 `accepted_absence=[]` | `text` 生成一条含 CRLF 的 UTF-8 消息 |
 | 输出图像 | 底图取图像源 `image`，`blob_contours` 与 `blob_aabbs` 取 `items`，文字取 `judgement_text`，前缀取 `file_name`，`trigger` 取系统 `Judgement` | 发布标注图 `image`，同步存 PNG。实际文件为 `rendered_path` 与 `rendered_name` 拼接 |
 | 发送数据 | 引用唯一的命名发送定义，`data.message ← text`，`wrap_optional`，`accepted_absence=[]`，不配置重试 | `sent_count`、`skipped_count`、`receipt` 与本轮诊断 |
 

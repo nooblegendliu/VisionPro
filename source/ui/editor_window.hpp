@@ -130,7 +130,7 @@ private:
     std::optional<workflow::RunHandle> workspace_cancel_target() const;
     void start_run(std::optional<workflow::DebugStatePolicy> debug = {},
         std::optional<workflow::NodeTarget> configured = {}, std::optional<core::WorkflowId> specific_flow = {});
-    void open_condition_editor(workflow::NodeTarget target);
+    void open_logic_editor(workflow::NodeTarget target, int canvas_width);
     bool debug_condition(workflow::NodeTarget target);
     void refresh_condition_preview();
     void show_selected_run_image();
@@ -227,6 +227,7 @@ private:
     QDialog* properties_dialog_{};
     QPointer<ConditionDialog> condition_dialog_;
     QPointer<QDialog> branch_dialog_;
+    QPointer<QDialog> formatting_dialog_;
     QPushButton* configured_debug_{};
     QLabel* configured_status_{};
     QAction* overview_action_{};

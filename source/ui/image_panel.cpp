@@ -38,13 +38,25 @@ namespace {
 using namespace core;
 using workflow::NodeResult;
 
-std::optional<QPointF> text_position(const auto& display, const DisplayValueReader& read, const CoordinateSystemId& frame)
+const DataValue* display_scalar(const DataValue& value, bool formatted)
+{
+    if (!formatted) { return &value; }
+    const auto* scalar = value.type().kind() == TypeKind::Optional ? value.optional_value() : &value;
+    if (const auto* list = scalar ? scalar->elements() : nullptr) {
+        return list->empty() ? nullptr : &list->front();
+    }
+    return scalar;
+}
+
+std::optional<QPointF> text_position(const auto& display, const DisplayValueReader& read,
+    const CoordinateSystemId& frame, bool formatted = false)
 {
     const auto axis = [&](int fixed, const std::optional<workflow::IndexOutputReference>& bound) -> std::optional<double> {
         if (!bound) { return fixed; }
         const auto value = read ? read(*bound, {MeasurementUnit::Pixel, frame}) : std::nullopt;
-        if (value && value->as_float64()) { return *value->as_float64(); }
-        if (value && value->as_int64()) { return static_cast<double>(*value->as_int64()); }
+        const auto* scalar = value ? display_scalar(*value, formatted) : nullptr;
+        if (scalar && scalar->as_float64()) { return *scalar->as_float64(); }
+        if (scalar && scalar->as_int64()) { return static_cast<double>(*scalar->as_int64()); }
         return {};
     };
     const auto x = axis(display.text_x, display.text_x_source);
@@ -63,8 +75,7 @@ QString result_caption(const workflow::TextDisplayItem& display, bool ok, const 
     const DisplayValueReader& read)
 {
     auto fixed = QString::fromStdString(display.caption);
-    if (formatted) { fixed.replace(QStringLiteral("{text}"), *formatted); }
-    else if (!display.fields.empty()) {
+    if (formatted || !display.fields.empty()) {
         // Only scan the template. A string returned by a producer can itself contain braces.
         static const QRegularExpression placeholder(QStringLiteral(R"(\{[^{}]+\})"));
         QString caption;
@@ -72,14 +83,25 @@ QString result_caption(const workflow::TextDisplayItem& display, bool ok, const 
         auto matches = placeholder.globalMatch(fixed);
         while (matches.hasNext()) {
             const auto match = matches.next();
-            const auto field = std::ranges::find(display.fields, match.captured().toStdString(), &workflow::DisplayTextField::token);
-            if (field == display.fields.end()) { continue; }
+            const auto token = match.captured();
+            const auto field = std::ranges::find(display.fields, token.toStdString(), &workflow::DisplayTextField::token);
+            const bool result = formatted && token == QStringLiteral("{格式化结果}");
+            if (!result && field == display.fields.end()) { continue; }
             caption += QStringView(fixed).sliced(cursor, match.capturedStart() - cursor);
-            const auto value = read ? read(field->source, {}) : std::nullopt;
-            caption += value ? condition_value_text(*value) : QStringLiteral("—");
+            if (result) { caption += *formatted; }
+            else {
+                const auto value = read ? read(field->source, {}) : std::nullopt;
+                const auto* field_value = value ? display_scalar(*value, formatted.has_value()) : nullptr;
+                caption += field_value ? condition_value_text(*field_value) : QStringLiteral("—");
+            }
             cursor = match.capturedEnd();
         }
-        return caption + fixed.mid(cursor);
+        caption += fixed.mid(cursor);
+        if (formatted) {
+            caption.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
+            caption.replace(u'\r', u'\n');
+        }
+        return caption;
     }
     else if (display.append_judgement) { fixed += ok ? QStringLiteral("OK") : QStringLiteral("NG"); }
     return display_text(display.caption_source, read, fixed);
@@ -830,8 +852,7 @@ void ImagePanel::update_text_display(const workflow::Solution& layout)
     const auto* placement = workflow::find_placement(layout, target.workflow, target.node);
     auto display = module_display::text(module_display::config(placement),
         formatted ? module_display::format_text : module_display::condition_text);
-    if (formatted) { display.layer.style.ok_color.clear(); display.layer.style.ng_color.clear(); }
-    const auto position = text_position(display, read, frame_->coordinate_frame());
+    const auto position = text_position(display, read, frame_->coordinate_frame(), formatted.has_value());
     const auto text = result_caption(display, ok, formatted, read);
     view_->set_text_display(&display, position && !text.isEmpty() ? std::optional{ok} : std::nullopt, text, position.value_or(QPointF{}));
 }
@@ -929,11 +950,12 @@ Result<std::monostate> ImagePanel::append_graphic(const NodeResult& source, Outp
         display.layer.visible = true;
         if (override_style) { display.layer.style = *override_style; }
         if (condition && source.data().judgement == workflow::Judgement::NotEvaluated) { return std::monostate{}; }
-        if (!condition) { display.layer.style.ok_color.clear(); display.layer.style.ng_color.clear(); }
+        // The formatter's text may contain "NG". Its color follows execution, not that payload.
+        const bool text_ok = condition ? ok : source.data().status == workflow::ExecutionStatus::Succeeded;
         const auto formatted = condition ? std::nullopt : std::optional{QString::fromStdString(*value->as_string())};
-        const auto text = result_caption(display, ok, formatted, read);
-        const auto position = text_position(display, read, frame_->coordinate_frame());
-        if (position && !text.isEmpty()) { view_->append_text(text, display, ok, *position); }
+        const auto text = result_caption(display, text_ok, formatted, read);
+        const auto position = text_position(display, read, frame_->coordinate_frame(), formatted.has_value());
+        if (position && !text.isEmpty()) { view_->append_text(text, display, text_ok, *position); }
         return std::monostate{};
     }
     auto style = override_style ? *override_style : module_display::upstream_style(placement, producer, item);

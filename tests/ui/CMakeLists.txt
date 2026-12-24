@@ -25,6 +25,13 @@ if(TARGET Qt6::Test)
                 visionpro_product_tools visionpro_infrastructure visionpro_build_options Qt6::Widgets ws2_32)
         endif()
         add_executable(visionpro_module_config_tests module_config_tests.cpp)
+        foreach(name IN ITEMS formatting_editor formatting_display)
+            add_executable(visionpro_${name}_tests ${name}_tests.cpp)
+            set_target_properties(visionpro_${name}_tests PROPERTIES AUTOMOC ON)
+            target_link_libraries(visionpro_${name}_tests PRIVATE
+                visionpro_ui visionpro_product_catalog visionpro_product_tools visionpro_infrastructure
+                visionpro_workflow visionpro_build_options Qt6::Test)
+        endforeach()
         set_target_properties(visionpro_module_config_tests PROPERTIES AUTOMOC ON)
         target_link_libraries(visionpro_module_config_tests PRIVATE
             visionpro_ui visionpro_product_catalog visionpro_product_tools visionpro_build_options Qt6::Test)

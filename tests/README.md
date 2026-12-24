@@ -6,6 +6,8 @@
 
 `visionpro_node_ui_tests` 在隔离目录中模拟旧版深色偏好，检查主工作台、日志、浮动诊断和属性表单。`visionpro_device_editor_tests` 检查通信弹窗、收发页签、心跳表头与响应配置的实际绘制。`visionpro_debug_configuration_tests` 和 `visionpro_runtime_view_tests` 检查图像视口、参数区、预览、禁用按钮和 OK／NG 状态的文字对比。
 
+在 Windows 上复核[流程栏和通信响应的离屏渲染](../docs/acceptance/formatting.md#offscreen)时，分别在未设置 `QT_QPA_FONTDIR` 和将其设为系统字体目录（如 `C:/Windows/Fonts`）的 PowerShell 会话中运行 `./tests/run_regression.ps1 -BuildDir out/build/desktop-release -Group ui`。两次都应检查路由文字是否完整、禁用输入框是否可读。
+
 发布前另从[安装目录](../docs/development.md#桌面版安装验证)启动 `visionpro_gui.exe`，不设置离屏平台或替换系统字体。检查「系统」菜单没有主题切换，进入「通信管理 → 设备管理 → ＋」确认“通信协议”“通信参数”“接收结束符”和“取消”完整可见。用停用的测试设备查看其他四个栏目，再检查相机管理、综合配置和模块属性。保留桌面实拍与离屏截图的来源标记。
 
 ## 分组回归
@@ -154,7 +156,7 @@ if ($LASTEXITCODE -ne 0) { throw '默认 CTest 失败' }
 | 条件分支 | `visionpro_condition_branch_tests` | 基础 |
 | 条件检测 | `visionpro_condition_detection_tests` | 基础 |
 | 分支 | `visionpro_integer_branch_tests` | 基础 |
-| 格式化 | `visionpro_formatting_tests` | 基础 |
+| [格式化 v2](../docs/design/formatting-node.md) | `visionpro_formatting_tests` | 基础。核对格式串、逐行结束符、成组下标与数组等长校验、分支执行和输出字节 |
 | 发送数据 | `visionpro_send_data_tests` | 基础；本机通信对端、队列与变量 |
 | 二值化 | `visionpro_threshold_tests` | OpenCV。默认用例含临时分割节点的图像 ROI 绑定、保存重开和掩膜像素核对。`geometry` 核对坐标与区域 |
 | Blob 分析 | `visionpro_blob_analysis_algorithm_tests`、`visionpro_blob_analysis_runtime_tests` | OpenCV；算法结果与执行隔离 |
@@ -175,6 +177,8 @@ if ($LASTEXITCODE -ne 0) { throw '默认 CTest 失败' }
 | `visionpro_tool_registry_tests` | `tests/core`，无参数 | 工具注册的通用契约 |
 | `visionpro_concurrency_tests` | `tests/workflow`，如 `parallel_dispatch`、`bounded_admission`、`queued_file_snapshots` | 调度、在途限制和排队快照 |
 | `visionpro_send_composition_tests` | `tests/ui`，无参数 | 文本、原始字节、重复字段和 PLC 浮点字节序的预览与保存 |
+| `visionpro_formatting_editor_tests` | `tests/ui`，无参数 | Qt Test、OpenCV。工具栏、编辑快捷键、文本和订阅、数组配对预览、失配定位与撤销 |
+| `visionpro_formatting_display_tests` | `tests/ui`，无参数 | Qt Test、OpenCV。颜色、内容与位置订阅、显示配置保存重开、所选调用的图像叠加与原文保留 |
 | `visionpro_device_editor_tests`、`visionpro_device_runtime_tests` | `tests/ui`，无参数或 Qt 测试函数名 | Qt Test；设备编辑、保存重开、终端回环和相机。部分运行用例需 Python 3。可单独运行 `saves_and_discards_managed_device_intent`。 |
 | `visionpro_module_config_tests`、`visionpro_roi_editor_tests` | `tests/ui`，无参数 | Qt Test。前者需 OpenCV，覆盖 9 个正式节点，并以临时视觉工具验证自动页面、输入格式、预览切换、同名字段、批量重置、撤销及 ROI 模式切换。后者验证绘制手势、屏蔽区、局部撤销和取消。 |
 | `visionpro_node_ui_tests`、`visionpro_canvas_tests` | `tests/ui`，无参数 | Qt Test；节点 UI 另需 OpenCV，画布 Demo 来自测试夹具。[历史 T01–T14 场景](../docs/history/ui-workbench-scenarios.md) |
@@ -186,6 +190,8 @@ if ($LASTEXITCODE -ne 0) { throw '默认 CTest 失败' }
 普通分支使用 `visionpro_integer_branch_tests` 和 `visionpro_solution_save_tests branch-subgraph` 验证选路与迁移。画布用例 `wires_integer_branch_by_target`、`keeps_exported_integer_routes` 覆盖判重、断线、撤销、复制和公开出口。节点界面用例 `edits_integer_branch_routes`、`replays_integer_branch_choices_by_run` 检查试跑、提交与历史回看。设置 `VISIONPRO_CONDITION_SCREENSHOTS` 可留存两种模式的参数窗截图。
 
 条件分支的画布测试为 `wires_condition_branch_by_target`。节点界面测试 `edits_condition_branch_rules`、`condition_branch_history` 覆盖编辑与历史回看。命令行运行 `python -B tests/app/condition_branch_tests.py $cli samples/condition-branch` 验证生产样例、保存重载、重新编号和断线诊断。
+
+将 `VISIONPRO_FORMAT_SCREENSHOTS` 设为可写目录，运行 `visionpro_formatting_editor_tests` 可留存不同宽度的编辑区、文本与订阅弹窗、数组配对和长度不一致提示。匹配点 X、Y 来自测试夹具。运行 `python -B tests/app/formatting_tests.py $cli samples/formatting` 可核对[正式样例](../samples/formatting/solution.json)中的 Blob 面积和状态配对。
 
 将 `VISIONPRO_CONDITION_SCREENSHOTS` 设为可写目录后，`condition_detection_history_and_overlay` 留存条件检测的范围和条件订阅弹窗、结果显示、内容与位置字段下拉列表，以及运行结果。`debugs_dynamic_condition_inputs` 留存默认及 508 宽的参数窗。`edits_and_subscribes_condition_rows` 验证数组下标、取消修改及恢复手填值。Windows 下用 `QT_QPA_PLATFORM=windows` 复核系统字体和控件外观。
 
@@ -211,7 +217,10 @@ foreach ($group in 'tcp', 'rules', 'plc', 'disable') {
 
 | 脚本（`tests/app/`） | 参数顺序 | 用途 |
 | --- | --- | --- |
-| `blob_analysis_tests.py`、`condition_detection_tests.py`、`formatting_tests.py`、`integer_branch_tests.py`、`send_data_tests.py` | `$cli`、对应 `samples/<节点目录>` | 运行临时样例，核对输出 |
+| `blob_analysis_tests.py`、`condition_detection_tests.py` | `$cli`、对应 `samples/<节点目录>` | 运行临时样例，核对输出 |
+| [`formatting_tests.py`](app/formatting_tests.py) | `$cli`、`samples/formatting` | 双行 CRLF、数组配对与动态下标、独立分支、长度不等或缺值时整条失败、保存重开及旧版拒载后原文件不变 |
+| [`integer_branch_tests.py`](app/integer_branch_tests.py)、[`condition_branch_tests.py`](app/condition_branch_tests.py) | `$cli`、分别配 `samples/integer-branch` 和 `samples/condition-branch` | 核对选路、各路独立文本和保存重开 |
+| [`send_data_tests.py`](app/send_data_tests.py) | `$cli`、[`samples/send-data`](../samples/send-data/README.md) | 本机 TCP 逐字节核对工件号 000123 和 000124，另查队列、变量和末轮无效输入未误发 |
 | [`inspection_station_tests.py`](app/inspection_station_tests.py) | `$cli`、[`samples/inspection-station`](../samples/inspection-station/README.md) | OpenCV 构建的 `vision`、`runtime`、`communication` 和 `all` 分组。保存重开后比对逐件执行和连续回放的测量、判定、标注图及 TCP 字节。另测坏图、缺图、存图失败、对端不可用和 FC16 正常确认、丢应答、地址或数量回显错误、异常响应 |
 | `image_output_cli_tests.py` | `local`、`package` 或 `ftp`，随后为 `$cli`、`samples/blob-analysis` | 项目图像、归档与本机 FTP |
 | `tcp_delimited_cli.py` | `$cli`、`visionpro_device_migration_fixture.exe` | 从正式样例提取 TCP 端点，临时由 LF 改为 CRLF，保存重开后逐字节核对回复 |

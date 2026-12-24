@@ -6,6 +6,7 @@
 #include "run_panel.hpp"
 #include "production_tool_catalog.hpp"
 #include "empty_solution.hpp"
+#include "formatting.hpp"
 
 #include <visionpro/core/id_factory.hpp>
 #include <visionpro/core/schema_id_factory.hpp>
@@ -145,7 +146,9 @@ Solution editor_fixture()
     auto& flow = draft.workflows.front();
     flow.interface.inputs.push_back({key<InputId>("delta"), "Delta", DataType::integer(), false, ConfigValue::integer(2)});
     const auto first = id<NodeId>();
-    flow.nodes.push_back({first, "格式化", ToolConfiguration{key<ToolTypeId>("visionpro.logic.format"), 1}});
+    namespace fmt = tools::formatting;
+    flow.nodes.push_back({first, "格式化", ToolConfiguration{key<ToolTypeId>(fmt::tool_id), fmt::version},
+        {{key<ParameterId>("settings"), {take(fmt::encode({{fmt::Row{{std::string("OK")}}}}))}}}});
     flow.entries = {first};
     return draft;
 }

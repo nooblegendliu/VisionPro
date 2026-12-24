@@ -1472,6 +1472,9 @@ private:
         for (int i = 0; i < b.count(); ++i) {
             const auto text = saved[i] ? display_payload(*saved[i]) : prior ? QString{} : QString::fromLatin1(defaults[i]);
             b.text[i] = text_edit(i ? "responseSecond" : "responseFirst", i ? second : first, text);
+            // The response form is built before its scroll area adopts it. Use the dialog's
+            // configured UI font even for disabled fields containing short trigger values.
+            b.text[i]->setFont(window()->font());
             pair(i ? second : first, b.text[i]);
         }
 

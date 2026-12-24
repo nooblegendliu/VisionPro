@@ -34,6 +34,7 @@ public:
     [[nodiscard]] std::size_t size() const;
     [[nodiscard]] std::string_view text() const;
     [[nodiscard]] bool boolean() const;
+    [[nodiscard]] std::int32_t i32() const;
     [[nodiscard]] std::uint32_t u32() const;
     [[nodiscard]] std::uint64_t u64() const;
     [[nodiscard]] std::int64_t i64() const;

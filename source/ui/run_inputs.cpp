@@ -176,7 +176,8 @@ InputControls add_input(QWidget* parent, QFormLayout& form, const workflow::Solu
         field.presence = new QComboBox(row);
         field.presence->setObjectName(QStringLiteral("runInputPresence.") + text(input.id.text()));
         field.presence->addItem(QObject::tr("实际输入值"));
-        field.presence->addItem(QObject::tr("分支未选中"));
+        field.presence->addItem(type.element_type()->kind() == TypeKind::Optional
+            ? QObject::tr("分支未选中") : QObject::tr("来源已执行，测量为空"));
         type = *type.element_type();
         if (type.kind() == TypeKind::Optional) {
             field.presence->addItem(QObject::tr("来源已执行，测量为空"));

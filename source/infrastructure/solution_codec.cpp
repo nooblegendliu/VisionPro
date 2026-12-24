@@ -459,12 +459,16 @@ Json encode_configuration(const std::variant<ToolConfiguration, GroupConfigurati
     return result;
 }
 
-std::variant<ToolConfiguration, GroupConfiguration> decode_configuration(const Reader& reader)
+std::variant<ToolConfiguration, GroupConfiguration> decode_configuration(const Reader& reader, std::string_view node_name)
 {
     const auto kind = reader.field("kind");
     if (kind.text() == "tool") {
         reader.object({"kind", "type", "config_version", "shared_targets", "send_definition", "condition_status_version"});
         ToolConfiguration tool{read_id<ToolTypeId>(reader.field("type")), reader.field("config_version").u32()};
+        if (tool.type.text() == "visionpro.logic.format" && tool.config_version != 2) {
+            reader.field("config_version").fail(ErrorCode::UnsupportedSolutionContent,
+                "格式化节点「" + std::string(node_name) + "」不支持配置版本 " + std::to_string(tool.config_version) + "，请重新配置。");
+        }
         if (reader.contains("condition_status_version") &&
             (tool.type.text() != condition_detection_type || reader.field("condition_status_version").u32() != condition_status_version)) {
             reader.field("condition_status_version").fail(ErrorCode::UnsupportedSolutionContent, "不支持此工具的条件检测模块状态版本。");
@@ -578,7 +582,7 @@ Node decode_node(const Reader& reader)
         policy = {object.field("timeout_ms").u32(), object.field("max_retries").u32(),
             read_optional<ControlOutputId>(object.field("error_output"), read_id<ControlOutputId>)};
     }
-    return {read_id<NodeId>(reader.field("id")), std::string{reader.field("name").text()}, decode_configuration(reader.field("configuration")),
+    return {read_id<NodeId>(reader.field("id")), std::string{reader.field("name").text()}, decode_configuration(reader.field("configuration"), reader.field("name").text()),
         read_array<Binding>(reader.field("bindings"), decode_binding), read_array<NodeResourceBinding>(reader.field("resources"), decode_node_resource),
         reader.field("enabled").boolean(), read_enum<JoinPolicy>(reader.field("join")), std::move(policy), std::move(mappings), std::move(styles)};
 }
@@ -795,7 +799,7 @@ ModuleDisplayConfig decode_module_display(const Reader& reader)
             "text_x_source", "text_y_source", "caption_source", "append_judgement", "fields"});
         TextDisplayItem entry{read_id<SchemaId>(row.field("item")), decode_layer(row.field("layer")),
             std::string{row.field("caption").text()}, display_integer(row.field("font_size")),
-            display_integer(row.field("text_x")), display_integer(row.field("text_y"))};
+            row.field("text_x").i32(), row.field("text_y").i32()};
         const auto source = [&](const char* name, std::optional<IndexOutputReference>& reference) {
             if (row.contains(name)) { reference = decode_output_reference<FixedSelectionStep>(row.field(name)); }
         };

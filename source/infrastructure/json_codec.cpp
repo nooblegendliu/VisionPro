@@ -6,6 +6,7 @@
 #include <cmath>
 #include <limits>
 #include <set>
+#include <utility>
 
 namespace visionpro::infrastructure::detail {
 namespace {
@@ -129,6 +130,18 @@ bool Reader::boolean() const
 {
     if (!value_.is_boolean()) { fail(ErrorCode::InvalidSolutionManifest, "Expected a boolean."); }
     return value_.get<bool>();
+}
+
+std::int32_t Reader::i32() const
+{
+    if (!value_.is_number_integer()) {
+        fail(ErrorCode::InvalidSolutionManifest, "Expected a JSON integer.");
+    }
+    const bool fits = value_.is_number_unsigned()
+        ? std::in_range<std::int32_t>(value_.get<std::uint64_t>())
+        : std::in_range<std::int32_t>(value_.get<std::int64_t>());
+    if (!fits) { fail(ErrorCode::ConstraintViolation, "Integer exceeds the Int32 range."); }
+    return value_.get<std::int32_t>();
 }
 
 std::uint32_t Reader::u32() const

@@ -27,6 +27,7 @@ private slots:
     void file_operations_use_the_editor_draft();
     void saved_canvas_runs_in_cli_process();
     void edits_previews_and_reopens_formatting_rules();
+    void previews_blob_formatting_without_replaying_outputs();
     void edits_and_reopens_send_node();
     void configures_image_output_and_selects_upstream_marks();
     void replays_integer_branch_choices_by_run();

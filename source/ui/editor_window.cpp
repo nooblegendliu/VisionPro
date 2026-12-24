@@ -1,4 +1,5 @@
 #include "editor_window.hpp"
+#include "formatting_editor.hpp"
 #include "empty_solution.hpp"
 #include "global_trigger_editor.hpp"
 #include "image_archive_dialogs.hpp"
@@ -84,7 +85,32 @@ class WorkflowBar final : public QToolBar {
 public:
     using QToolBar::QToolBar;
     std::function<void(bool)> compact_changed;
+    QLabel* trigger_status{};
+
 private:
+    bool event(QEvent* event) override
+    {
+        if (trigger_status && (event->type() == QEvent::LayoutRequest || event->type() == QEvent::Resize)) {
+            // Let scrollable workflow tabs contract before clipping the status. Keep the
+            // stop and workflow list buttons accessible even for very long route names.
+            int available = contentsRect().width();
+            for (int i = 0; i < layout()->count(); ++i) {
+                const auto* item = layout()->itemAt(i);
+                if (!item->isEmpty() && item->widget() != trigger_status) {
+                    available -= item->minimumSize().width();
+                }
+            }
+            const int text = trigger_status->fontMetrics().horizontalAdvance(trigger_status->text()) + trigger_status->indent();
+            const int width = std::clamp(text, 1, std::max(1, available));
+            if (trigger_status->minimumWidth() != width) {
+                trigger_status->setMinimumWidth(width);
+                // Qt skips geometry updates for widgets already in the overflow menu.
+                layout()->invalidate();
+            }
+        }
+        return QToolBar::event(event);
+    }
+
     void resizeEvent(QResizeEvent* event) override
     {
         const bool compact = event->size().width() < 285;
@@ -252,6 +278,7 @@ EditorWindow::~EditorWindow()
 {
     // The parameter editors borrow the inspector and the active document.
     delete branch_dialog_.data();
+    delete formatting_dialog_.data();
     delete condition_dialog_.data();
     delete comprehensive_.data();
     for (auto& [id, dialog] : flow_settings_) { delete dialog.data(); }
@@ -660,7 +687,7 @@ void EditorWindow::create_actions()
     route_status_->setObjectName("workflowTriggerStatus");
     route_status_->setTextFormat(Qt::PlainText);
     route_status_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
-    route_status_->setMinimumWidth(1);
+    strip->trigger_status = route_status_;
     route_status_->setIndent(6);
     route_status_widget_ = strip->addWidget(route_status_);
     auto* space = new QWidget(strip);
@@ -1070,6 +1097,7 @@ void EditorWindow::replace_canvas(Solution replacement, bool editable)
     }
     if (condition_dialog_) { condition_dialog_->done(QDialog::Rejected); }
     if (branch_dialog_) { branch_dialog_->done(QDialog::Rejected); }
+    if (formatting_dialog_) { formatting_dialog_->done(QDialog::Rejected); }
     properties_dialog_->hide();
     // Reset the selection and retire pending thumbnails before replacing its model.
     image_source_strip_->set_selection(nullptr, nullptr, {}, {}, {}, false);
@@ -1339,10 +1367,10 @@ void EditorWindow::show_properties()
     if (condition_dialog_ && (!target || condition_dialog_->target() != *target) && !condition_dialog_->close()) { return; }
     const auto* workflow = flow ? find_workflow(draft(), *flow) : nullptr;
     const auto* selected_node = target && workflow ? find_node(*workflow, target->node) : nullptr;
-    if (target && (is_condition_detection(selected_node) || is_condition_branch(selected_node) || is_integer_branch(selected_node))) {
+    if (target && (is_formatting(selected_node) || is_condition_detection(selected_node) || is_condition_branch(selected_node) || is_integer_branch(selected_node))) {
         properties_dialog_->hide();
         inspector_->pin({});
-        open_condition_editor(*target);
+        open_logic_editor(*target, view_->width());
         return;
     }
     inspector_->pin(target);
@@ -1657,6 +1685,7 @@ bool EditorWindow::confirm_replacement(Continuation next)
 {
     if (busy_) { return false; }
     if (branch_dialog_ && !branch_dialog_->close()) { return false; }
+    if (formatting_dialog_ && !formatting_dialog_->close()) { return false; }
     if (condition_dialog_ && !condition_dialog_->close()) { return false; }
     if (scene_->undoStack().isClean()) { next(); return true; }
     const auto choice = QMessageBox::question(this, QStringLiteral("尚未保存的修改"),
@@ -1676,6 +1705,7 @@ void EditorWindow::closeEvent(QCloseEvent* event)
         return;
     }
     if (branch_dialog_ && !branch_dialog_->close()) { return; }
+    if (formatting_dialog_ && !formatting_dialog_->close()) { return; }
     if (condition_dialog_ && !condition_dialog_->close()) { return; }
     if (!close_confirmed_ && !scene_->undoStack().isClean()) {
         try {
@@ -1877,6 +1907,10 @@ void EditorWindow::locate_diagnostic(QListWidgetItem* item)
     const auto* node = flow && location.node ? find_node(*flow, *location.node) : nullptr;
     if (location.input || location.parameter || (location.control_link && (is_integer_branch(node) || is_condition_branch(node)))) {
         show_properties();
+        if (formatting_dialog_) {
+            if (auto* editor = formatting_dialog_->findChild<FormattingEditor*>()) { editor->focus_diagnostic(location); }
+            return;
+        }
         if (branch_dialog_) {
             const auto* row = location.path.empty() ? nullptr : std::get_if<DiagnosticElementIndex>(&location.path.front());
             auto* field = branch_dialog_->findChild<QWidget*>("conditionAdd");

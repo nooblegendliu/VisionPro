@@ -1,6 +1,5 @@
 #include "send_data_editor.hpp"
 #include "binary_editor.hpp"
-#include "formatting.hpp"
 #include "data_type_text.hpp"
 #include "formatting_text.hpp"
 #include "image_source_fields.hpp"
@@ -401,7 +400,7 @@ void SendDataEditor::edit_processing()
     type->setObjectName("sendSourceType");
     fields->addRow(tr("输入类型"), type);
     auto* precision = new QSpinBox(&dialog);
-    precision->setRange(0, tools::formatting::max_format_extent);
+    precision->setRange(0, tools::send_data::max_precision);
     precision->setValue(row.precision);
     fields->addRow(tr("小数位数"), precision);
     auto* separator = new QLineEdit(QString::fromUtf8(row.separator), &dialog);

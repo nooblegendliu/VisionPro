@@ -124,22 +124,25 @@ void workflow_smoke(const ToolRegistry& registry)
     flow.nodes.push_back({branch, "Branch", type(tools::integer_branch::tool_id),
         {{key<InputId>("value"), {read(condition, "result_int")}},
          {key<ParameterId>("routes"), {take(tools::integer_branch::encode_routes(routes))}}}});
-    tools::formatting::Rule field{key<InputId>("serial")};
-    field.optional = true;
-    const std::array groups{tools::formatting::Group{key<SchemaId>("group"), "Serial", {field}}};
+    namespace fmt = tools::formatting;
+    const fmt::Subscription field{key<InputId>("count"), fmt::Scalar::Integer, false, false, "%03d"};
+    const fmt::Configuration config{{fmt::Row{{std::string("COUNT="),field}}}};
     const auto format_number = std::to_string(flow.nodes.size() + 1);
-    flow.nodes.push_back({format, "Format", type(tools::formatting::tool_id),
-        {{key<ParameterId>("groups"), {take(tools::formatting::encode_groups(groups))}},
-         {field.id, {ScopedInputReference{flow.id, {}, message, {}}}, BindingCardinality::SingleSource,
-             ConversionKind::WrapOptional, {{MissingReason::NotSelected}}}}});
+    flow.nodes.push_back({format, "Format", ToolConfiguration{key<ToolTypeId>(fmt::tool_id),fmt::version},
+        {{key<ParameterId>("settings"), {take(fmt::encode(config))}}, {field.id, {count}}}});
+    const auto summary = fresh<VariableId>();
+    model.variables.push_back({summary, "Summary", DataType::string(), take(ConfigValue::string(""))});
     tools::send_data::Configuration settings;
     settings.destination = tools::send_data::Destination::GlobalVariables;
-    settings.rows = {{key<InputId>("data.serial")}};
+    settings.rows = {{key<InputId>("data.summary")}, {key<InputId>("data.serial")}};
+    settings.rows.back().optional = true;
     auto target = type(tools::send_data::tool_id);
-    target.shared_targets = {variable};
+    target.shared_targets = {summary, variable};
     flow.nodes.push_back({send, "Send", target,
         {{key<ParameterId>("settings"), {take(tools::send_data::encode(settings))}},
          {settings.rows.front().id, {read(format, "text")}, BindingCardinality::SingleSource,
+             ConversionKind::WrapOptional, {tools::send_data::accepted_absence(false)}},
+         {settings.rows.back().id, {ScopedInputReference{flow.id, {}, message, {}}}, BindingCardinality::SingleSource,
              ConversionKind::WrapOptional, {tools::send_data::accepted_absence(false)}}}});
     flow.control_links.push_back({fresh<ControlLinkId>(), previous, {}, condition});
     flow.control_links.push_back({fresh<ControlLinkId>(), condition, {}, branch});
@@ -169,7 +172,7 @@ void workflow_smoke(const ToolRegistry& registry)
         throw std::runtime_error(progress.diagnostics.front().message);
     }
     check(progress.status == ExecutionStatus::Succeeded && output(first, branch, "branch_route") == take(DataValue::string(format_number))
-        && output(first, send, "sent_count") == DataValue::integer(1), "Formal chain did not select and send the expected value.");
+        && output(first, send, "sent_count") == DataValue::integer(2), "Formal chain did not select and send the expected value.");
     const auto shared = take(session->shared_preview());
     check(take(shared->read(variable)).current_value == serial && take(shared->read(variable)).revision == 1,
         "Send receipt did not correspond to exactly one actual global write.");
@@ -190,7 +193,9 @@ void workflow_smoke(const ToolRegistry& registry)
     check(failed.status == ExecutionStatus::Failed && std::ranges::any_of(failed.diagnostics, [](const auto& diagnostic) {
         return diagnostic.code == ErrorCode::InputUnavailable;
     }), "A missing serial did not fail the next run.");
-    check(take(shared->read(variable)).revision == 1 && output(first, format, "text") == serial,
+    check(take(shared->read(variable)).revision == 1 && take(shared->read(summary)).revision == 1 &&
+        take(shared->read(summary)).current_value == take(DataValue::string("COUNT=003")) &&
+        output(first, format, "text") == take(DataValue::string("COUNT=003")),
         "A failed run resent the previous value or changed the first invocation's history.");
 }
 } // namespace

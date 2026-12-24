@@ -951,6 +951,12 @@ void module_display_roundtrip(Solution draft, const ToolRegistry& registry, cons
         "Loading enforces the same font size limit as saving.");
     rejected([](auto& row) { row["display"]["texts"][0]["text_x"] = 2147483648U; }, ErrorCode::ConstraintViolation,
         "An oversized coordinate cannot wrap into a negative display position.");
+    rejected([](auto& row) { row["display"]["texts"][0]["text_y"] = -2147483649LL; }, ErrorCode::ConstraintViolation,
+        "An undersized coordinate cannot wrap into a positive display position.");
+    rejected([](auto& row) { row["display"]["texts"][0]["text_x"] = std::numeric_limits<std::uint64_t>::max(); },
+        ErrorCode::ConstraintViolation, "Unsigned coordinates are range checked before signed conversion.");
+    rejected([](auto& row) { row["display"]["texts"][0]["text_y"] = 1.5; }, ErrorCode::InvalidSolutionManifest,
+        "A fractional coordinate is not an integer in the manifest.");
     rejected([](auto& row) { row["display"]["texts"][1]["fields"][0]["token"] = "{上游}"; }, ErrorCode::ConstraintViolation,
         "A placeholder cannot refer to two different fields.");
     rejected([](auto& row) { row["display"]["graphics"][0]["item"] = "title"; }, ErrorCode::DuplicateIdentity,

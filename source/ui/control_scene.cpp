@@ -641,22 +641,27 @@ bool ControlScene::edit_upstream_display(core::WorkflowId flow, core::NodeId nod
     return edit_module_display(flow, node, [&](auto& display) { change(display.upstream); });
 }
 
+workflow::ModuleDisplayConfig& ControlScene::draft_display(workflow::Solution& draft, core::WorkflowId flow, core::NodeId node) const
+{
+    auto& placements = layout_for(draft, flow).nodes;
+    auto found = std::ranges::find(placements, node, &workflow::NodePlacement::node);
+    if (found == placements.end()) {
+        const auto canvas = model_.canvas_id(node);
+        const auto position = model_.workflow_id() == flow && canvas != QtNodes::InvalidNodeId
+            ? model_.position(canvas) : QPointF{};
+        placements.push_back({node, position.x(), position.y()});
+        found = std::prev(placements.end());
+    }
+    return found->display;
+}
+
 bool ControlScene::edit_module_display(core::WorkflowId flow, core::NodeId node,
     const std::function<void(workflow::ModuleDisplayConfig&)>& change)
 {
     return edit_draft(tr("修改结果显示"), [&](workflow::Solution& draft) -> EditResult {
         const auto* active = find_workflow(draft, flow);
         if (!active || !find_node(*active, node)) { return edit_error(core::ErrorCode::UnknownTarget, "The display node no longer exists."); }
-        auto& placements = layout_for(draft, flow).nodes;
-        auto found = std::ranges::find(placements, node, &workflow::NodePlacement::node);
-        if (found == placements.end()) {
-            const auto canvas = model_.canvas_id(node);
-            const auto position = model_.workflow_id() == flow && canvas != QtNodes::InvalidNodeId
-                ? model_.position(canvas) : QPointF{};
-            placements.push_back({node, position.x(), position.y()});
-            found = std::prev(placements.end());
-        }
-        change(found->display);
+        change(draft_display(draft, flow, node));
         return std::monostate{};
     });
 }

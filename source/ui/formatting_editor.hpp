@@ -1,58 +1,67 @@
 #pragma once
 
+#include "formatting_source.hpp"
 #include <formatting.hpp>
 #include <QWidget>
-#include <functional>
-#include <map>
+#include <array>
+#include <deque>
 
 class QComboBox;
-class QTreeWidget;
-class QLabel;
+class QHBoxLayout;
 class QPushButton;
+class QScrollArea;
 
 namespace visionpro::ui {
-
-class FormattingTextView;
-struct FormatSelection {
-    QString group;
-    QString rule;
-    bool escaped{true};
-};
 
 class FormattingEditor final : public QWidget {
     Q_OBJECT
 public:
-    using Save = std::function<void(const tools::formatting::Configuration&)>;
-    using Subscribe = std::function<void(core::InputId)>;
-    FormattingEditor(tools::formatting::Configuration config, std::map<core::InputId, QString> sources,
-        FormatSelection selection, Save save, Subscribe subscribe, QWidget* parent);
-    FormatSelection selection() const { return selection_; }
-    void set_preview_inputs(std::vector<core::FixedToolInput> inputs);
+    FormattingEditor(tools::formatting::Configuration config, FormatBindings bindings,
+        const FormatSources& sources, QWidget* parent);
+    const tools::formatting::Configuration& config() const { return draft_.config; }
+    const FormatBindings& bindings() const { return draft_.bindings; }
+    QString hint() const;
     bool focus_diagnostic(const core::DiagnosticLocation& location);
 
+signals:
+    void message(const QString& text);
+
 private:
-    void show_group();
-    void update_actions();
-    void edit_rule(bool existing);
-    void move_rule(int offset);
-    void move_group(int offset);
-    void preview();
+    struct Draft {
+        tools::formatting::Configuration config;
+        FormatBindings bindings;
+        int row{-1};
+        int part{-1}; // Whole row, or the selected fragment (parts.size() is the line ending).
+    };
+    const FormatSources& sources_;
+    Draft draft_;
+    std::deque<Draft> undo_, redo_;
+    std::array<QPushButton*, 3> insert_{}, ends_{};
+    std::array<QPushButton*, 4> moves_{};
+    QPushButton* clear_{};
+    QScrollArea* grid_{};
+    QHBoxLayout* tools_{};
+    QHBoxLayout* options_{};
+    QComboBox* separator_{};
+    QComboBox* groups_{};
+    QComboBox* editing_separator_{};
+    std::vector<QPushButton*> numbers_;
 
-    tools::formatting::Configuration config_;
-    core::Result<tools::formatting::FormatProgram> program_;
-    std::map<core::InputId, QString> sources_;
-    FormatSelection selection_;
-    Save save_;
-    Subscribe subscribe_;
-    QComboBox* groups_;
-    QTreeWidget* rows_;
-    QPushButton *group_up_, *group_down_, *group_remove_, *group_rename_;
-    QPushButton *row_up_, *row_down_, *row_remove_, *row_edit_, *row_subscribe_;
-    QLabel* validation_;
-    QLabel* preview_state_;
-    QLabel* sample_;
-    FormattingTextView* preview_text_;
-    std::vector<core::FixedToolInput> inputs_;
+    tools::formatting::Row* row();
+    tools::formatting::Part* part();
+    void remember();
+    void restore(bool redo);
+    void add();
+    void edit(tools::formatting::Part value, bool existing);
+    void edit_selected();
+    void move_selection(int direction);
+    void remove_selection(bool contents_only = false);
+    void refresh();
+    void size_rows();
+    void resizeEvent(QResizeEvent* event) override;
+    void show_selection();
+    void select(int row, int part = -1);
+    void menu(int row, int part, const QPoint& pos);
+    bool eventFilter(QObject* object, QEvent* event) override;
 };
-
 } // namespace visionpro::ui

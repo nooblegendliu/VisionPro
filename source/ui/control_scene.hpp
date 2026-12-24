@@ -20,6 +20,7 @@ public:
     std::vector<core::NodeId> selected_nodes() const;
 
     bool edit_draft(const QString& label, const DraftEdit& edit);
+    workflow::ModuleDisplayConfig& draft_display(workflow::Solution& draft, core::WorkflowId flow, core::NodeId node) const;
     bool edit_module_display(core::WorkflowId flow, core::NodeId node, const std::function<void(workflow::ModuleDisplayConfig&)>& change);
     bool edit_upstream_display(core::WorkflowId flow, core::NodeId node, const std::function<void(workflow::UpstreamDisplay&)>& change);
     void set_editing_enabled(bool enabled);

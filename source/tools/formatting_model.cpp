@@ -3,22 +3,26 @@
 #include <visionpro/core/text.hpp>
 #include <algorithm>
 #include <chrono>
-#include <utility>
+#include <charconv>
+#include <limits>
 
 namespace visionpro::tools::formatting {
 using namespace core;
 using detail::key;
 using detail::issue;
 
-Diagnostic detail::issue(ErrorCode code, std::string message, std::optional<std::size_t> group,
-                         std::optional<std::size_t> rule, std::string_view field)
+Diagnostic detail::issue(ErrorCode code, std::string message, std::optional<std::size_t> row,
+                         std::optional<std::size_t> part, std::string_view field)
 {
     DiagnosticLocation where;
-    where.parameter = key<ParameterId>("groups");
-    if (group) { where.path.emplace_back(DiagnosticElementIndex{*group}); }
-    if (rule) {
-        where.path.emplace_back(key<FieldId>("rules"));
-        where.path.emplace_back(DiagnosticElementIndex{*rule});
+    where.parameter = key<ParameterId>("settings");
+    if (row) {
+        message = "第 " + std::to_string(*row) + " 行" + (part ? "，片段 " + std::to_string(*part) : "") + " · " + message;
+        where.path.emplace_back(DiagnosticElementIndex{*row});
+    }
+    if (part) {
+        where.path.emplace_back(key<FieldId>("parts"));
+        where.path.emplace_back(DiagnosticElementIndex{*part});
     }
     if (!field.empty()) { where.path.emplace_back(key<FieldId>(field)); }
     return {code, Severity::Error, std::move(where), std::move(message)};
@@ -29,135 +33,141 @@ DataType enumeration(std::string_view id, std::initializer_list<std::string_view
 {
     std::vector<EnumMember> members;
     for (auto name : names) { members.push_back({key<EnumMemberId>(name), std::string(name)}); }
-    return std::get<DataType>(DataType::enumeration(key<SchemaId>(id), 1, members));
+    return std::get<DataType>(DataType::enumeration(key<SchemaId>(id), version, members));
 }
+
 struct Types {
     DataType scalar = enumeration("visionpro.logic.format.Scalar", {"Integer","Real","String"});
     DataType terminator = enumeration("visionpro.logic.format.Terminator", {"None","CR","LF","CRLF"});
-    DataType rule = std::get<DataType>(DataType::record(key<SchemaId>("visionpro.logic.format.Rule"), 1, {
-        {key<FieldId>("rule_id"), DataType::string()}, {key<FieldId>("type"), scalar},
-        {key<FieldId>("list"), DataType::boolean()}, {key<FieldId>("optional"), DataType::boolean()},
-        {key<FieldId>("integer_constant"), DataType::optional(DataType::integer())},
-        {key<FieldId>("real_constant"), DataType::optional(DataType::real())},
-        {key<FieldId>("text_constant"), DataType::optional(DataType::string())},
-        {key<FieldId>("conversion"), DataType::string()}, {key<FieldId>("width"), DataType::integer()},
-        {key<FieldId>("precision"), DataType::optional(DataType::integer())}, {key<FieldId>("selection"), DataType::string()},
-        {key<FieldId>("array_separator"), DataType::string()}, {key<FieldId>("string_split"), DataType::optional(DataType::string())}}));
-    DataType group = std::get<DataType>(DataType::record(key<SchemaId>("visionpro.logic.format.Group"), 1, {
-        {key<FieldId>("group_id"), DataType::string()}, {key<FieldId>("name"), DataType::string()},
-        {key<FieldId>("rules"), DataType::list(rule)}}));
+    DataType item = std::get<DataType>(DataType::record(key<SchemaId>("visionpro.logic.format.Item"), version, {
+        {key<FieldId>("text"), DataType::string()}, {key<FieldId>("input"), DataType::string()},
+        {key<FieldId>("type"), scalar}, {key<FieldId>("list"), DataType::boolean()},
+        {key<FieldId>("optional"), DataType::boolean()}, {key<FieldId>("format"), DataType::string()},
+        {key<FieldId>("index"), DataType::integer()}}));
+    DataType part = std::get<DataType>(DataType::record(key<SchemaId>("visionpro.logic.format.Part"), version, {
+        {key<FieldId>("array"), DataType::boolean()}, {key<FieldId>("items"), DataType::list(item)},
+        {key<FieldId>("separator"), DataType::string()}, {key<FieldId>("index"), DataType::string()},
+        {key<FieldId>("index_source"), DataType::string()}}));
+    DataType row = std::get<DataType>(DataType::record(key<SchemaId>("visionpro.logic.format.Row"), version, {
+        {key<FieldId>("parts"), DataType::list(part)}, {key<FieldId>("end"), terminator}}));
+    DataType settings = std::get<DataType>(DataType::record(key<SchemaId>("visionpro.logic.format.Settings"), version, {
+        {key<FieldId>("rows"), DataType::list(row)}, {key<FieldId>("separator"), DataType::string()},
+        {key<FieldId>("array_separator"), DataType::string()}}));
 };
 const Types& types() { static const Types result; return result; }
-
-DataType scalar_type(Scalar scalar)
-{
-    switch (scalar) {
-    case Scalar::Integer: return DataType::integer();
-    case Scalar::Real: return DataType::real();
-    default: return DataType::string();
-    }
-}
-ConfigValue text(std::string_view s) { return std::get<ConfigValue>(ConfigValue::string(s)); }
 constexpr std::string_view scalar_names[]{"Integer","Real","String"};
 constexpr std::string_view endings[]{"None","CR","LF","CRLF"};
 
-Result<ConfigValue> encode_rule(const Rule& r, std::size_t group, std::size_t row)
+const ConfigValue& field(const ConfigValue& v, std::string_view name) { return *v.field(key<FieldId>(name)); }
+const std::string& string_field(const ConfigValue& v, std::string_view name) { return *field(v, name).as_string(); }
+ConfigValue text(std::string_view s) { return std::get<ConfigValue>(ConfigValue::string(s)); }
+ConfigValue member(const DataType& type, std::string_view name)
+{ return std::get<ConfigValue>(ConfigValue::enumeration(type, key<EnumMemberId>(name))); }
+
+ConfigValue encode_item(const auto& part)
 {
-    if (r.constant && r.constant->type() != scalar_type(r.type)) {
-        return issue(ErrorCode::TypeMismatch, "常量与格式项类型不符。", group, row);
-    }
-    const std::string conversion(1, r.format.conversion);
-    if (!is_valid_utf8(conversion) || !is_valid_utf8(r.selection) || !is_valid_utf8(r.array_separator) ||
-        (r.string_split && !is_valid_utf8(*r.string_split))) {
-        return issue(ErrorCode::InvalidUtf8, "格式项含无效 UTF-8 文本。", group, row);
-    }
-    const auto literal = [&](Scalar kind) {
-        return r.constant && r.type == kind ? ConfigValue::some(*r.constant) : ConfigValue::none(scalar_type(kind));
-    };
-    return ConfigValue::record(types().rule, {
-        {key<FieldId>("rule_id"), text(r.id.text())},
-        {key<FieldId>("type"), std::get<ConfigValue>(ConfigValue::enumeration(types().scalar,
-            key<EnumMemberId>(scalar_names[static_cast<int>(r.type)])))},
-        {key<FieldId>("list"), ConfigValue::boolean(r.list)}, {key<FieldId>("optional"), ConfigValue::boolean(r.optional)},
-        {key<FieldId>("integer_constant"), literal(Scalar::Integer)}, {key<FieldId>("real_constant"), literal(Scalar::Real)},
-        {key<FieldId>("text_constant"), literal(Scalar::String)}, {key<FieldId>("conversion"), text(conversion)},
-        {key<FieldId>("width"), ConfigValue::integer(r.format.width)},
-        {key<FieldId>("precision"), r.format.precision ? ConfigValue::some(ConfigValue::integer(*r.format.precision)) : ConfigValue::none(DataType::integer())},
-        {key<FieldId>("selection"), text(r.selection)}, {key<FieldId>("array_separator"), text(r.array_separator)},
-        {key<FieldId>("string_split"), r.string_split ? ConfigValue::some(text(*r.string_split)) : ConfigValue::none(DataType::string())}});
+    const auto* sub = std::get_if<Subscription>(&part);
+    return std::get<ConfigValue>(ConfigValue::record(types().item, {
+        {key<FieldId>("text"), text(sub ? "" : std::get<std::string>(part))},
+        {key<FieldId>("input"), text(sub ? sub->id.text() : "")},
+        {key<FieldId>("type"), member(types().scalar, sub ? scalar_names[static_cast<int>(sub->type)] : "String")},
+        {key<FieldId>("list"), ConfigValue::boolean(sub && sub->list)},
+        {key<FieldId>("optional"), ConfigValue::boolean(sub && sub->optional)},
+        {key<FieldId>("format"), text(sub ? sub->format : "")},
+        {key<FieldId>("index"), ConfigValue::integer(sub ? sub->index : 0)}}));
 }
 
-Result<Rule> decode_rule(const ConfigValue& v, std::size_t group, std::size_t row)
+Result<Part> decode_part(const ConfigValue& value, std::size_t row, std::size_t position)
 {
-    const auto field = [&](std::string_view name) -> const ConfigValue& { return *v.field(key<FieldId>(name)); };
-    auto parsed = SchemaIdFactory::parse<InputId>(*field("rule_id").as_string());
-    if (!std::holds_alternative<InputId>(parsed)) { return issue(ErrorCode::InvalidSchemaId, "格式项标识无效。", group, row, "rule_id"); }
-    Rule r{std::get<InputId>(parsed)};
-    const auto scalar = field("type").as_enum()->text();
-    r.type = scalar == "Integer" ? Scalar::Integer : scalar == "Real" ? Scalar::Real : Scalar::String;
-    r.list = *field("list").as_bool();
-    r.optional = *field("optional").as_bool();
-    for (const auto name : {"integer_constant","real_constant","text_constant"}) {
-        if (const auto* value = field(name).optional_value()) {
-            if (r.constant || value->type() != scalar_type(r.type)) {
-                return issue(ErrorCode::TypeMismatch, "常量与格式项类型不符。", group, row, name);
+    const auto invalid = [&](std::string message) { return issue(ErrorCode::InvalidValue, std::move(message), row, position); };
+    const bool array = *field(value,"array").as_bool();
+    const auto& items = *field(value,"items").elements();
+    const auto& separator = string_field(value,"separator");
+    const auto& index = string_field(value,"index");
+    const auto& source = string_field(value,"index_source");
+    if (!array && (items.size() != 1 || !separator.empty() || !index.empty() || !source.empty())) {
+        return invalid("普通片段只能包含一项，不能设置数组参数。");
+    }
+    Array group;
+    for (const auto& item : items) {
+        const auto& input = string_field(item,"input");
+        const auto& literal = string_field(item,"text");
+        const auto& format = string_field(item,"format");
+        const auto type = field(item,"type").as_enum()->text();
+        const bool list = *field(item,"list").as_bool(), optional = *field(item,"optional").as_bool();
+        const auto offset = *field(item,"index").as_int64();
+        if (input.empty()) {
+            if (type != "String" || list || optional || !format.empty() || offset) { return invalid("文本片段含订阅参数。"); }
+            if (!array) { return Part{literal}; }
+            group.items.emplace_back(literal);
+        } else {
+            const auto parsed = SchemaIdFactory::parse<InputId>(input);
+            const auto* id = std::get_if<InputId>(&parsed);
+            if (!id || !literal.empty() || offset < 0 || offset > std::numeric_limits<std::int32_t>::max()) {
+                return invalid("订阅标识、内容或下标无效。");
             }
-            r.constant = *value;
+            Subscription sub{*id, type == "Integer" ? Scalar::Integer : type == "Real" ? Scalar::Real : Scalar::String,
+                             list, optional, format, static_cast<std::uint32_t>(offset)};
+            if (!array) { return Part{sub}; }
+            group.items.emplace_back(std::move(sub));
         }
     }
-    const auto& conversion = *field("conversion").as_string();
-    if (conversion.size() != 1) { return issue(ErrorCode::InvalidValue, "格式字母无效。", group, row, "conversion"); }
-    r.format.conversion = conversion[0];
-    const auto width = *field("width").as_int64();
-    const auto* precision = field("precision").optional_value();
-    if (!std::in_range<int>(width) || (precision && !std::in_range<int>(*precision->as_int64()))) {
-        return issue(ErrorCode::ConstraintViolation, "宽度或精度超出范围。", group, row);
+    group.separator = separator;
+    if (!source.empty()) {
+        const auto parsed = SchemaIdFactory::parse<InputId>(source);
+        if (!index.empty() || !std::holds_alternative<InputId>(parsed)) { return invalid("数组下标订阅无效。"); }
+        group.index = std::get<InputId>(parsed);
+    } else if (index != "*") {
+        std::uint32_t number{};
+        const auto parsed = std::from_chars(index.data(), index.data() + index.size(), number);
+        if (parsed.ec != std::errc{} || parsed.ptr != index.data() + index.size() || std::to_string(number) != index) {
+            return invalid("数组下标只接受非负整数、* 或 int 单值订阅。");
+        }
+        group.index = number;
     }
-    r.format.width = static_cast<int>(width);
-    if (precision) { r.format.precision = static_cast<int>(*precision->as_int64()); }
-    r.selection = *field("selection").as_string();
-    r.array_separator = *field("array_separator").as_string();
-    if (const auto* split = field("string_split").optional_value()) { r.string_split = *split->as_string(); }
-    return r;
+    return Part{std::move(group)};
 }
 
-const ConfigValue* fixed(std::span<const FixedToolParameter> parameters, std::string_view name)
+const ConfigValue* settings(std::span<const FixedToolParameter> parameters)
 {
-    const auto i = std::ranges::find(parameters, key<ParameterId>(name), &FixedToolParameter::id);
+    const auto i = std::ranges::find(parameters, key<ParameterId>("settings"), &FixedToolParameter::id);
     return i == parameters.end() ? nullptr : &i->value;
 }
-Result<std::monostate> validate_groups(const ConfigValue& v)
+Result<std::monostate> validate_settings(const ConfigValue& value)
 {
-    auto decoded = decode_groups(v);
-    if (auto* error = std::get_if<Diagnostic>(&decoded)) { return *error; }
-    Configuration config;
-    config.groups = std::get<std::vector<Group>>(std::move(decoded));
-    auto compiled = compile_format(config);
-    if (auto* error = std::get_if<Diagnostic>(&compiled)) { return *error; }
+    const auto config = decode(value);
+    if (const auto* error = std::get_if<Diagnostic>(&config)) { return *error; }
     return std::monostate{};
 }
 
 void specialize(ToolDescriptor& tool, std::span<const FixedToolParameter> params, std::span<const ToolResourceBinding>)
 {
     tool.inputs.clear();
-    const auto* groups = fixed(params, "groups");
-    if (!groups) { return; }
-    auto decoded = decode_groups(*groups);
-    const auto* list = std::get_if<std::vector<Group>>(&decoded);
-    if (!list) { return; }
-    const auto* combine = fixed(params, "format_combine");
-    for (const auto& group : *list) {
-        for (const auto& rule : group.rules) {
-            if (rule.constant) { continue; }
-            InputDescriptor input{rule.id, group.name + " · " + std::string(rule.id.text()),
-                DataType::optional(source_type(rule)), true, {}, {}, {}, {}};
-            input.binding.allowed_sources = {BindingSourceKind::RunOutput, BindingSourceKind::PublicInput,
-                                            BindingSourceKind::GlobalRead, BindingSourceKind::Constant};
-            input.binding.allowed_conversions = {ConversionKind::WrapOptional};
-            input.binding.required_absence = std::vector{MissingReason::NotSelected};
-            input.binding.allow_bound_none = combine && combine->as_bool() && *combine->as_bool();
-            input.binding.allow_dynamic_index = true;
-            tool.inputs.push_back(std::move(input));
+    const auto* value = settings(params);
+    if (!value) { return; }
+    auto config = decode(*value);
+    const auto* parsed = std::get_if<Configuration>(&config);
+    if (!parsed) { return; }
+    const auto add = [&](InputId id, DataType type, std::string label) {
+        InputDescriptor input{id, std::move(label), type, true, {}, {}, {}, {}};
+        input.binding.allowed_sources = {BindingSourceKind::RunOutput};
+        input.binding.allowed_conversions = {ConversionKind::Exact};
+        if (type.kind() == TypeKind::Optional) { input.binding.required_absence = std::vector<MissingReason>{}; }
+        input.binding.allow_bound_none = false;
+        tool.inputs.push_back(std::move(input));
+    };
+    for (std::size_t i=0; i<parsed->rows.size(); ++i) {
+        const auto label = "第 " + std::to_string(i) + " 行 · ";
+        const auto subscription = [&](const auto& item) {
+            if (const auto* sub = std::get_if<Subscription>(&item)) {
+                add(sub->id, source_type(*sub), label + std::string(sub->id.text()));
+            }
+        };
+        for (const auto& part : parsed->rows[i].parts) {
+            if (const auto* group = std::get_if<Array>(&part)) {
+                for (const auto& item : group->items) { subscription(item); }
+                if (const auto* id = std::get_if<InputId>(&group->index)) { add(*id, DataType::integer(), label + "数组下标"); }
+            } else { subscription(part); }
         }
     }
 }
@@ -186,102 +196,99 @@ private:
 class Factory final : public ToolInstanceFactory {
     Result<std::shared_ptr<ToolInstance>> create(const ToolExecutionConfiguration& config) override
     {
-        const auto& params = config.data().parameters;
-        const auto* rules = fixed(params, "groups");
-        const auto* ending_param = fixed(params, "terminator");
-        const auto* combine = fixed(params, "format_combine");
-        const auto* fill = fixed(params, "zero_fill");
-        const auto* separator = fixed(params, "group_separator");
-        if (!rules || !ending_param || !combine || !fill || !separator ||
-            !combine->as_bool() || !fill->as_bool() || !separator->as_string()) {
-            return Diagnostic{ErrorCode::InvalidDescriptor, Severity::Error, {}, "格式化工具缺少有效的固定参数。"};
-        }
-        auto groups = decode_groups(*rules);
-        if (auto* error = std::get_if<Diagnostic>(&groups)) { return *error; }
-        auto ending = decode_terminator(*ending_param);
-        if (auto* error = std::get_if<Diagnostic>(&ending)) { return *error; }
-        Configuration settings{std::get<std::vector<Group>>(std::move(groups)), *combine->as_bool(), *fill->as_bool(),
-            *separator->as_string(), std::get<Terminator>(ending)};
-        auto compiled = compile_format(settings);
+        const auto* value = settings(config.data().parameters);
+        if (!value) { return issue(ErrorCode::InvalidDescriptor, "格式化工具缺少配置。"); }
+        auto parsed = decode(*value);
+        if (auto* error = std::get_if<Diagnostic>(&parsed)) { return *error; }
+        auto compiled = compile_format(std::get<Configuration>(parsed));
         if (auto* error = std::get_if<Diagnostic>(&compiled)) { return *error; }
         return std::shared_ptr<ToolInstance>{std::make_shared<Formatter>(config, std::get<FormatProgram>(std::move(compiled)))};
     }
 };
 } // namespace
 
-DataType source_type(const Rule& rule)
+DataType source_type(const Subscription& sub)
 {
-    auto type = scalar_type(rule.type);
-    if (rule.list) { type = DataType::list(type); }
-    return rule.optional ? DataType::optional(type) : type;
-}
-ConfigValue terminator_value(Terminator ending)
-{ return std::get<ConfigValue>(ConfigValue::enumeration(types().terminator, key<EnumMemberId>(endings[static_cast<int>(ending)]))); }
-
-Result<Terminator> decode_terminator(const ConfigValue& value)
-{
-    if (value.type() != types().terminator) {
-        DiagnosticLocation where; where.parameter = key<ParameterId>("terminator");
-        return Diagnostic{ErrorCode::TypeMismatch, Severity::Error, std::move(where), "字符串结束符类型无效。"};
-    }
-    const auto i = std::ranges::find(endings, value.as_enum()->text());
-    return static_cast<Terminator>(i - std::begin(endings));
+    auto type = sub.type == Scalar::Integer ? DataType::integer() : sub.type == Scalar::Real ? DataType::real() : DataType::string();
+    if (sub.list) { type = DataType::list(type); }
+    return sub.optional ? DataType::optional(type) : type;
 }
 
-Result<ConfigValue> encode_groups(std::span<const Group> groups)
+std::optional<Scalar> scalar_type(const DataType& type)
 {
-    std::vector<ConfigValue> encoded;
-    for (const auto& group : groups) {
-        const auto name = ConfigValue::string(group.name);
-        if (auto* error = std::get_if<Diagnostic>(&name)) { return *error; }
-        std::vector<ConfigValue> rows;
-        for (const auto& rule : group.rules) {
-            auto row = encode_rule(rule, encoded.size(), rows.size());
-            if (auto* error = std::get_if<Diagnostic>(&row)) { return *error; }
-            rows.push_back(std::get<ConfigValue>(std::move(row)));
-        }
-        encoded.push_back(std::get<ConfigValue>(ConfigValue::record(types().group, {
-            {key<FieldId>("group_id"), text(group.id.text())}, {key<FieldId>("name"), std::get<ConfigValue>(name)},
-            {key<FieldId>("rules"), std::get<ConfigValue>(ConfigValue::list(types().rule, rows))}})));
+    const auto* current = &type;
+    if (current->kind() == TypeKind::Optional) { current = current->element_type(); }
+    if (current->kind() == TypeKind::List) { current = current->element_type(); }
+    switch (current->kind()) {
+    case TypeKind::Int64: return Scalar::Integer;
+    case TypeKind::Float64: return Scalar::Real;
+    case TypeKind::String: return Scalar::String;
+    default: return {};
     }
-    return ConfigValue::list(types().group, encoded);
 }
-Result<std::vector<Group>> decode_groups(const ConfigValue& value)
+
+Result<ConfigValue> encode(const Configuration& config)
 {
-    if (value.type() != DataType::list(types().group)) { return issue(ErrorCode::TypeMismatch, "格式化规则组类型错误。"); }
-    std::vector<Group> groups;
-    for (const auto& item : *value.elements()) {
-        auto id = SchemaIdFactory::parse<SchemaId>(*item.field(key<FieldId>("group_id"))->as_string());
-        if (!std::holds_alternative<SchemaId>(id)) { return issue(ErrorCode::InvalidSchemaId, "规则组标识无效。", groups.size()); }
-        Group group{std::get<SchemaId>(id), *item.field(key<FieldId>("name"))->as_string(), {}};
-        for (const auto& row : *item.field(key<FieldId>("rules"))->elements()) {
-            auto rule = decode_rule(row, groups.size(), group.rules.size());
-            if (auto* error = std::get_if<Diagnostic>(&rule)) { return *error; }
-            group.rules.push_back(std::get<Rule>(std::move(rule)));
+    auto valid = compile_format(config);
+    if (auto* error = std::get_if<Diagnostic>(&valid)) { return *error; }
+    std::vector<ConfigValue> rows;
+    for (const auto& row : config.rows) {
+        std::vector<ConfigValue> parts;
+        for (const auto& part : row.parts) {
+            const auto* group = std::get_if<Array>(&part);
+            std::vector<ConfigValue> items;
+            std::string index, source;
+            if (group) {
+                for (const auto& item : group->items) { items.push_back(encode_item(item)); }
+                if (const auto* id = std::get_if<InputId>(&group->index)) { source = id->text(); }
+                else if (const auto* n = std::get_if<std::uint32_t>(&group->index)) { index = std::to_string(*n); }
+                else { index = "*"; }
+            } else { items.push_back(encode_item(part)); }
+            parts.push_back(std::get<ConfigValue>(ConfigValue::record(types().part, {
+                {key<FieldId>("array"), ConfigValue::boolean(group != nullptr)},
+                {key<FieldId>("items"), std::get<ConfigValue>(ConfigValue::list(types().item, items))},
+                {key<FieldId>("separator"), text(group ? group->separator : "")},
+                {key<FieldId>("index"), text(index)}, {key<FieldId>("index_source"), text(source)}})));
         }
-        groups.push_back(std::move(group));
+        rows.push_back(std::get<ConfigValue>(ConfigValue::record(types().row, {
+            {key<FieldId>("parts"), std::get<ConfigValue>(ConfigValue::list(types().part, parts))},
+            {key<FieldId>("end"), member(types().terminator, endings[static_cast<int>(row.end)])}})));
     }
-    return groups;
+    return ConfigValue::record(types().settings, {
+        {key<FieldId>("rows"), std::get<ConfigValue>(ConfigValue::list(types().row, rows))},
+        {key<FieldId>("separator"), text(config.separator)}, {key<FieldId>("array_separator"), text(config.array_separator)}});
+}
+
+Result<Configuration> decode(const ConfigValue& value)
+{
+    if (value.type() != types().settings) { return issue(ErrorCode::TypeMismatch, "需要新版格式化配置。"); }
+    Configuration config;
+    config.separator = string_field(value,"separator");
+    config.array_separator = string_field(value,"array_separator");
+    for (const auto& encoded : *field(value,"rows").elements()) {
+        Row row;
+        row.end = static_cast<Terminator>(std::ranges::find(endings, field(encoded,"end").as_enum()->text()) - std::begin(endings));
+        for (const auto& item : *field(encoded,"parts").elements()) {
+            auto part = decode_part(item, config.rows.size(), row.parts.size());
+            if (auto* error = std::get_if<Diagnostic>(&part)) { return *error; }
+            row.parts.push_back(std::get<Part>(std::move(part)));
+        }
+        config.rows.push_back(std::move(row));
+    }
+    auto valid = compile_format(config);
+    if (auto* error = std::get_if<Diagnostic>(&valid)) { return *error; }
+    return config;
 }
 
 ToolRegistration registration()
 {
-    ToolDescriptor tool{key<ToolTypeId>(tool_id), "格式化", 1, {key<SchemaId>(tool_id),1,{}}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}};
-    const auto empty_groups = std::get<ConfigValue>(ConfigValue::list(types().group, {}));
-    ParameterDescriptor groups{key<ParameterId>("groups"), "格式化规则组", empty_groups.type(), false, empty_groups, {}, {}, {}};
-    groups.binding.time = BindingTime::SnapshotBuild;
-    groups.structural = true;
-    groups.validate_value = validate_groups;
-    tool.parameters.push_back(std::move(groups));
-    const auto add = [&](std::string_view id, std::string name, ConfigValue initial) -> ParameterDescriptor& {
-        ParameterDescriptor p{key<ParameterId>(id), std::move(name), initial.type(), false, initial, {}, {}, {}};
-        p.binding.time = BindingTime::SnapshotBuild;
-        return tool.parameters.emplace_back(std::move(p));
-    };
-    add("format_combine", "格式化合并", ConfigValue::boolean(false)).structural = true;
-    add("zero_fill", "数值补零", ConfigValue::boolean(true));
-    add("group_separator", "组间分隔符", text(""));
-    add("terminator", "字符串结束符", terminator_value(Terminator::None));
+    ToolDescriptor tool{key<ToolTypeId>(tool_id), "格式化", version, {key<SchemaId>(tool_id),version,{}}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}};
+    ParameterDescriptor p{key<ParameterId>("settings"), "格式化配置", types().settings, false,
+                          std::get<ConfigValue>(encode({})), {}, {}, {}};
+    p.binding.time = BindingTime::SnapshotBuild;
+    p.structural = true;
+    p.validate_value = validate_settings;
+    tool.parameters.push_back(std::move(p));
     tool.outputs = {{key<OutputId>("text"), "格式化结果", DataType::string(), {}},
         {key<OutputId>("module_status"), "模块状态", DataType::integer(), {}},
         {key<OutputId>("elapsed_ms"), "耗时（ms）", DataType::real(), {}}};
@@ -290,6 +297,6 @@ ToolRegistration registration()
     tool.execution.retry = ToolRetry::Idempotent;
     tool.specialize = specialize;
     const auto schema_id = tool.schema.id;
-    return {std::move(tool), {schema_id,1,1,{}}, std::make_shared<Factory>()};
+    return {std::move(tool), {schema_id,version,version,{}}, std::make_shared<Factory>()};
 }
 } // namespace visionpro::tools::formatting

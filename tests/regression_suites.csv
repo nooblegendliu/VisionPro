@@ -67,6 +67,8 @@ storage,infrastructure,visionpro_image_archive_tests,base,local|packages|@ftp
 ui,app,visionpro_preview_dependency_tests,gui+opencv,@image
 ui,ui,visionpro_canvas_tests,qt,default
 ui,ui,visionpro_debug_configuration_tests,qt+opencv,default
+ui,ui,visionpro_formatting_display_tests,qt+opencv,default
+ui,ui,visionpro_formatting_editor_tests,qt+opencv,default
 ui,ui,visionpro_device_editor_tests,qt,default
 ui,ui,visionpro_device_runtime_tests,qt,default
 ui,ui,visionpro_image_view_tests,qt,default

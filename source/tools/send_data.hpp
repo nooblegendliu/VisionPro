@@ -6,6 +6,7 @@
 namespace visionpro::tools::send_data {
 
 inline constexpr std::string_view tool_id = "visionpro.communication.send_data";
+inline constexpr int max_precision = 4096;
 inline constexpr std::string_view settings_id = "settings";
 enum class Destination { Device, Queue, GlobalVariables };
 enum class DeviceMode { TcpRaw, ModbusSingleRegister };

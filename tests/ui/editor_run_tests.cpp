@@ -9,6 +9,7 @@
 #include "control_scene.hpp"
 #include "condition_detection.hpp"
 #include "editor_window.hpp"
+#include "empty_solution.hpp"
 #include "formatting.hpp"
 #include "module_history_panel.hpp"
 #include "run_controller.hpp"
@@ -79,6 +80,11 @@ ControlScene& scene(EditorWindow& window)
 }
 
 QAction& action(EditorWindow& window, const char* name) { return *window.findChild<QAction*>(QString::fromLatin1(name)); }
+
+Binding format_settings(const tools::formatting::Configuration& config)
+{
+    return {key<ParameterId>("settings"), {take(tools::formatting::encode(config))}};
+}
 
 template<class Fill> bool submit_dialog(QAction& entry, const Fill& fill, QWidget* button = nullptr)
 {
@@ -267,16 +273,23 @@ void NodeUiTests::runs_and_debugs_selected_group_with_public_inputs()
 void NodeUiTests::debugs_formatting_optional_list_and_measurement()
 {
     namespace fmt = tools::formatting;
-    const auto node = id<NodeId>();
-    fmt::Rule list{key<InputId>("list"), fmt::Scalar::Integer, true};
-    list.format.conversion = 'd';
-    fmt::Rule measurement{key<InputId>("measurement"), fmt::Scalar::Real, false, true};
-    measurement.format = {'f', 0, 1};
-    const std::vector<fmt::Group> groups{{key<SchemaId>("numbers"), "Numbers", {list}}, {key<SchemaId>("measured"), "Measured", {measurement}}};
-    Node format{node, "格式化", ToolConfiguration{key<ToolTypeId>(fmt::tool_id), 1},
-        {{key<ParameterId>("groups"), {take(fmt::encode_groups(groups))}}, {key<ParameterId>("format_combine"), {ConfigValue::boolean(true)}}}};
-    Workflow flow{id<WorkflowId>(), "Debug", {key<SchemaId>("test.format.debug"), 1}, {format}, {}, {}, {node}};
-    Solution draft{id<SolutionId>(), "Debug", infrastructure::solution_format_version, 1, {flow}};
+    auto draft = take(make_empty_solution("Debug"));
+    auto& flow = draft.workflows.front();
+    const auto node = id<NodeId>(), blob = id<NodeId>('2');
+    const auto image = key<InputId>("image");
+    flow.interface.inputs.push_back({image, "Image", DataType::image()});
+    const fmt::Subscription list{key<InputId>("list"), fmt::Scalar::Integer, true, true, "%d"};
+    const fmt::Subscription measurement{key<InputId>("measurement"), fmt::Scalar::Real, false, true, "%.1f"};
+    const fmt::Array groups{{list, measurement}, ":"};
+    flow.nodes = {{blob, "测量", ToolConfiguration{key<ToolTypeId>("visionpro.locate.blob_analysis"), 1},
+        {{image, {ScopedInputReference{flow.id, {}, image, {}}}},
+         {key<ParameterId>("output_histogram"), {ConfigValue::boolean(true)}}}},
+        {node, "格式化", ToolConfiguration{key<ToolTypeId>(fmt::tool_id), fmt::version},
+            {format_settings({{fmt::Row{{groups}}}}),
+             {list.id, {OutputReference{flow.id, blob, key<OutputId>("histogram"), {}}}},
+             {measurement.id, {OutputReference{flow.id, blob, key<OutputId>("largest_area"), {}}}}}}};
+    flow.control_links.push_back({id<ControlLinkId>(), blob, {}, node});
+    flow.entries = {blob};
     EditorWindow window(draft, take(app::make_production_tool_registry()));
     window.show();
     QVERIFY(scene(window).reveal_node(node));
@@ -289,21 +302,45 @@ void NodeUiTests::debugs_formatting_optional_list_and_measurement()
         return submit_dialog(action(window, "debugSelectedNode"), [&](QDialog& dialog, QPushButton&) {
             auto* elements = dialog.findChild<QPlainTextEdit*>("runInputValue.list");
             auto* state = dialog.findChild<QComboBox*>("runInputPresence.measurement");
-            if (!elements || !state) { return false; }
+            auto* amount = dialog.findChild<QLineEdit*>("runInputValue.measurement");
+            if (!elements || !state || !amount) { return false; }
             elements->setPlainText(numbers);
+            amount->setText("3.76");
             state->setCurrentIndex(presence);
             return true;
         });
     };
-    QVERIFY(debug("[9007199254740993,2]", 1)); // Outer None is an explicit unselected source.
-    QTRY_VERIFY(controller.can_start() && shown->toPlainText() == "9007199254740993,2");
+    QVERIFY(debug("[9007199254740993,2]", 0));
+    QTRY_VERIFY(controller.can_start() && shown->toPlainText() == "(9007199254740993:3.8)(2:3.8)");
     QVERIFY(history.selected_invocation() && history.selected_invocation()->node == node);
-    QVERIFY(debug("[]", 1));
+    QVERIFY(debug("[]", 0));
     QTRY_VERIFY(controller.can_start() && controller.runs().size() == 2 && shown->toPlainText().isEmpty() && copy->isEnabled());
     QCOMPARE(view->findChild<QLabel*>("formatTextBytes")->text(), QStringLiteral("UTF-8 字节数 0"));
-    QVERIFY(debug("[]", 2)); // Some(None) is a producer with no measurement, even with combining enabled.
+    // An explicitly absent debug input is rejected before a run is admitted.
+    std::optional<Diagnostic> rejected;
+    QObject observer;
+    connect(&controller, &RunController::operation_failed, &observer, [&](const Diagnostic& issue) { rejected = issue; });
+    QVERIFY(debug("[1]", 1));
+    QTRY_VERIFY(controller.can_start() && rejected);
+    QCOMPARE(rejected->code, ErrorCode::InputUnavailable);
+    QVERIFY(rejected->location.input == measurement.id);
+    QCOMPARE(controller.runs().size(), 2u);
+
+    // A real image run can produce None after admission. Do not reuse the preceding debug result.
+    auto no_histogram = window.draft();
+    set_source_value(no_histogram.workflows.front().nodes.front(), "output_histogram", ConfigValue::boolean(false));
+    std::array<std::byte, 8 * 4> pixels{};
+    const auto frame = take(ImageHandle::copy({8, 4, 8, {PixelDepth::UInt8, ChannelOrder::Mono}},
+        pixels, no_histogram.coordinates.front().id));
+    controller.start(no_histogram, {}, {WorkflowTarget{flow.id}, {{image, take(DataValue::image({frame}))}},
+        {TriggerKind::Manual, key<SchemaId>("test.manual")}}, {});
     QTRY_VERIFY(controller.can_start() && controller.runs().size() == 3);
-    QCOMPARE(take(controller.runs().back().inspect()).status, ExecutionStatus::Failed);
+    const auto progress = take(controller.runs().back().inspect());
+    QCOMPARE(progress.status, ExecutionStatus::Failed);
+    const auto producer = std::ranges::find(progress.nodes, blob, &RunNodeProgress::node);
+    const auto consumer = std::ranges::find(progress.nodes, node, &RunNodeProgress::node);
+    QVERIFY(producer != progress.nodes.end() && producer->status == ExecutionStatus::Succeeded);
+    QVERIFY(consumer != progress.nodes.end() && consumer->status == ExecutionStatus::Failed);
     QTRY_VERIFY(shown->toPlainText().isEmpty() && !copy->isEnabled());
 }
 
@@ -708,8 +745,8 @@ void NodeUiTests::replays_integer_branch_choices_by_run()
         {{key<ParameterId>("routes"), {take(branch::encode_routes(routes))}},
          {key<ParameterId>("mode"), {branch::mode_value(branch::Mode::Bit)}},
          {key<InputId>("value"), {ScopedInputReference{flow, {}, flags, {ElementSelection{0}}}}}}};
-    const ToolConfiguration check{key<ToolTypeId>("visionpro.logic.format"), 1};
-    const std::vector<Binding> bindings;
+    const ToolConfiguration check{key<ToolTypeId>(tools::formatting::tool_id), tools::formatting::version};
+    const std::vector<Binding> bindings{format_settings({{tools::formatting::Row{{std::string("OK")}}}})};
     Workflow workflow{flow, "Inspection", {key<SchemaId>("test.branch.history"), 1,
         {{flags, "Flags", DataType::list(DataType::integer())}}},
         {decision, {accept, "Accept", check, bindings}, {inspect, "Inspect", check, bindings}},
@@ -815,34 +852,18 @@ void NodeUiTests::replays_integer_branch_choices_by_run()
 void NodeUiTests::replays_formatting_text_and_previews_current_rules()
 {
     namespace fmt = tools::formatting;
-    const auto node = id<NodeId>();
+    const auto node = id<NodeId>(), producer = id<NodeId>('2');
     const auto flow = id<WorkflowId>();
-    const auto message = key<InputId>("message"), incoming = key<InputId>("pieces");
-    fmt::Rule field{message};
-    fmt::Rule suffix{key<InputId>("suffix")};
-    suffix.constant = take(ConfigValue::string("X"));
-    fmt::Rule optional_path{key<InputId>("unselected")};
-    const std::vector<fmt::Group> groups{{key<SchemaId>("source"), "来源组", {field}}, {key<SchemaId>("suffix"), "尾组", {suffix}},
-        {key<SchemaId>("review"), "复核组", {optional_path}}};
-    const Binding binding{message, {ScopedInputReference{flow, {}, incoming, {ElementSelection{0}}}},
-        BindingCardinality::SingleSource, ConversionKind::WrapOptional, {{MissingReason::NotSelected}}};
-    const auto gate = id<NodeId>('2'), producer = id<NodeId>('3');
-    const Binding review_binding{optional_path.id, {OutputReference{flow, producer, key<OutputId>("text"), {}}},
-        BindingCardinality::SingleSource, ConversionKind::WrapOptional, {{MissingReason::NotSelected}}};
-    Node format{node, "格式化", ToolConfiguration{key<ToolTypeId>(fmt::tool_id), 1},
-        {{key<ParameterId>("groups"), {take(fmt::encode_groups(groups))}}, {key<ParameterId>("group_separator"), {take(ConfigValue::string("|"))}},
-         {key<ParameterId>("terminator"), {fmt::terminator_value(fmt::Terminator::CRLF)}},
-         {key<ParameterId>("format_combine"), {ConfigValue::boolean(true)}}, review_binding, binding}};
-    const std::vector<fmt::Group> review_groups{{key<SchemaId>("review_data"), "复核", {suffix}}};
-    Node review{producer, "复核数据", format.configuration, {{key<ParameterId>("groups"), {take(fmt::encode_groups(review_groups))}}}};
-    const auto yes = key<ControlOutputId>("yes"), no = key<ControlOutputId>("no");
-    const std::vector<tools::integer_branch::Route> routes{{yes, "Message", 1}, {no, "Review", 0}};
-    Node choose{gate, "Route", ToolConfiguration{key<ToolTypeId>(tools::integer_branch::tool_id), 1},
-        {{key<ParameterId>("routes"), {take(tools::integer_branch::encode_routes(routes))}},
-         {key<InputId>("value"), {ConfigValue::integer(1)}}}};
-    Workflow workflow{flow, "Messages", {key<SchemaId>("test.format.history"), 1, {{incoming, "Messages", DataType::list(DataType::string())}}},
-        {format, review, choose}, {{id<ControlLinkId>(), gate, yes, node},
-        {id<ControlLinkId>('2'), gate, no, producer}, {id<ControlLinkId>('3'), producer, {}, node}}, {}, {gate}};
+    const auto message = key<InputId>("message");
+    const QString payload = QStringLiteral("C:\\temp\\零\t\r\n\0tail");
+    const ToolConfiguration tool{key<ToolTypeId>(fmt::tool_id), fmt::version};
+    const Node source{producer, "消息", tool, {format_settings({{fmt::Row{{payload.toStdString()}}}})}};
+    fmt::Configuration rules{{fmt::Row{{fmt::Subscription{message, fmt::Scalar::String, false, false, "%s"}}},
+        fmt::Row{{std::string("X")}, fmt::Terminator::CRLF}}, "|"};
+    const Node format{node, "格式化", tool,
+        {format_settings(rules), {message, {OutputReference{flow, producer, key<OutputId>("text"), {}}}}}};
+    Workflow workflow{flow, "Messages", {key<SchemaId>("test.format.history"), 1},
+        {source, format}, {{id<ControlLinkId>(), producer, {}, node}}, {}, {producer}};
     Solution draft{id<SolutionId>(), "Messages", infrastructure::solution_format_version, 1, {workflow}};
     EditorWindow window(draft, take(app::make_production_tool_registry()));
     window.show();
@@ -860,19 +881,19 @@ void NodeUiTests::replays_formatting_text_and_previews_current_rules()
     auto* details = window.findChild<QPlainTextEdit*>("formattingRunDetails");
     QVERIFY(shown && mode && copy_raw && copy_visible && bytes && details);
     QVERIFY(!copy_raw->isEnabled() && shown->toPlainText().isEmpty());
-    const QString payload = QStringLiteral("C:\\temp\\零\t\r\n\0tail");
     const auto expected = payload + QStringLiteral("|X\r\n");
     const auto visible = QStringLiteral("C:\\\\temp\\\\零\\t\\r\\n\\0tail|X\\r\\n");
-    const auto submit = [&](std::vector<DataValue> values) {
-        controller.start(window.draft(), {}, {WorkflowTarget{flow}, {{incoming, take(DataValue::list(DataType::string(), values))}},
+    const auto submit = [&](const Solution& solution) {
+        controller.start(solution, {}, {WorkflowTarget{flow}, {},
             {TriggerKind::Manual, key<SchemaId>("test.manual")}}, {});
     };
-    submit({take(DataValue::string(payload.toStdString()))});
+    submit(window.draft());
     QTRY_VERIFY(controller.can_start() && shown->toPlainText() == visible);
     const auto first = controller.runs().front();
-    QVERIFY(details->toPlainText().contains("来源组") && details->toPlainText().contains("pieces[0]"));
-    QVERIFY(details->toPlainText().contains(QStringLiteral("复核组（本轮未选中）")));
-    QVERIFY(!details->toPlainText().contains(QStringLiteral("尾组（本轮未选中）")));
+    const auto original_details = details->toPlainText();
+    QVERIFY(original_details.contains(QStringLiteral("分隔符「|」 · 数组间分隔符「()」")));
+    QVERIFY(original_details.contains(QStringLiteral("0 · ")) && original_details.contains("(%s)"));
+    QVERIFY(original_details.contains(QStringLiteral("1 · 「X」\\r\\n")));
     QCOMPARE(bytes->text(), QStringLiteral("UTF-8 字节数 %1").arg(expected.toUtf8().size()));
     mode->setCurrentIndex(2);
     QCOMPARE(shown->toPlainText(), QStringLiteral("C:\\temp\\零\t\n"));
@@ -882,36 +903,62 @@ void NodeUiTests::replays_formatting_text_and_previews_current_rules()
     QCOMPARE(QApplication::clipboard()->text(), visible);
     mode->setCurrentIndex(1);
 
-    QVERIFY(scene(window).edit_draft(QStringLiteral("修改组间分隔符"), [&](Solution& edited) -> Result<std::monostate> {
-        edited.workflows[0].nodes[0].bindings[1].sources = {take(ConfigValue::string("+"))};
+    rules.separator = "+";
+    QVERIFY(scene(window).edit_draft(QStringLiteral("修改分隔符"), [&](Solution& edited) -> Result<std::monostate> {
+        edited.workflows[0].nodes[1].bindings[0] = format_settings(rules);
         return std::monostate{};
     }));
     QVERIFY(scene(window).reveal_node(node));
-    action(window, "showProperties").trigger();
-    auto* editor = window.findChild<QWidget*>("formattingEditor");
-    QVERIFY(editor);
+    QString trial;
     const auto preview = [&] {
-        const auto* active = window.findChild<QWidget*>("formattingEditor");
-        const auto* text = active ? active->findChild<QPlainTextEdit*>("formatTextOutput") : nullptr;
-        return text ? text->toPlainText() : QString{};
+        const auto runs = controller.runs().size();
+        action(window, "showProperties").trigger();
+        auto* editor = window.findChild<QDialog*>("propertiesDialog");
+        QVERIFY(editor && editor->isVisible());
+        auto* hint = editor->findChild<QLabel*>("formatHint");
+        QVERIFY(hint);
+        QCoreApplication::processEvents();
+        QTest::keyClick(editor, Qt::Key_F5);
+        QTRY_COMPARE(hint->text(), visible_format_text(payload + QStringLiteral("+X\r\n")));
+        trial = hint->text();
+        QCOMPARE(controller.runs().size(), runs);
+        editor->close();
+        QCoreApplication::processEvents();
     };
-    QTRY_COMPARE(preview(), visible_format_text(payload + QStringLiteral("+X\r\n")));
+    preview();
     QCOMPARE(shown->toPlainText(), visible);
-    submit({});
+    submit(window.draft());
     QTRY_VERIFY(controller.can_start() && controller.runs().size() == 2);
-    QCOMPARE(take(controller.runs().back().inspect()).status, ExecutionStatus::Failed);
+    QCOMPARE(take(controller.runs().back().inspect()).status, ExecutionStatus::Succeeded);
+    QTRY_COMPARE(shown->toPlainText(), trial);
+    copy_raw->click();
+    QCOMPARE(QApplication::clipboard()->mimeData()->data("text/plain;charset=utf-8"),
+        take(parse_visible_format_text(trial)).toUtf8());
+    QVERIFY(details->toPlainText().contains(QStringLiteral("分隔符「+」")));
+    auto broken = window.draft();
+    broken.workflows.front().nodes.back().bindings = {format_settings({})};
+    submit(broken);
+    QTRY_VERIFY(controller.can_start() && controller.runs().size() == 3);
+    const auto failed = controller.runs().back();
+    const auto progress = take(failed.inspect());
+    QCOMPARE(progress.status, ExecutionStatus::Failed);
+    const auto call = std::ranges::find(progress.nodes, node, &RunNodeProgress::node);
+    QVERIFY(call != progress.nodes.end() && call->status == ExecutionStatus::Failed);
     QTRY_VERIFY(shown->toPlainText().isEmpty() && !copy_raw->isEnabled() && !copy_visible->isEnabled());
     QVERIFY(details->toPlainText().isEmpty());
-    QTRY_VERIFY(preview().isEmpty());
     history.browse_run(first);
     QTRY_COMPARE(shown->toPlainText(), visible);
-    QVERIFY(details->toPlainText().contains(QStringLiteral("组间分隔符「|」")));
-    QVERIFY(details->toPlainText().contains(QStringLiteral("复核组（本轮未选中）")));
-    QTRY_COMPARE(preview(), visible_format_text(payload + QStringLiteral("+X\r\n")));
-    auto changed = window.draft().workflows[0].nodes[0];
-    std::get<ScopedInputReference>(changed.bindings.back().sources.front()).selector = {ElementSelection{1}};
+    QCOMPARE(details->toPlainText(), original_details);
+    preview();
+    QVERIFY(history.selected_invocation() && history.selected_invocation()->node == node);
+    auto changed = window.draft().workflows[0].nodes[1];
+    std::get<OutputReference>(changed.bindings.back().sources.front()).node = id<NodeId>('3');
     const auto inputs = formatting_preview_inputs(first, *history.selected_invocation(), changed);
     QVERIFY(std::ranges::none_of(inputs, [&](const FixedToolInput& input) { return input.id == message; }));
+    history.browse_run(failed);
+    QTRY_VERIFY(shown->toPlainText().isEmpty() && !copy_raw->isEnabled() && !copy_visible->isEnabled());
+    QCOMPARE(bytes->text(), QStringLiteral("UTF-8 字节数 —"));
+    QVERIFY(details->toPlainText().isEmpty());
 }
 
 void NodeUiTests::selects_each_iteration_of_the_same_node()

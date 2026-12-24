@@ -26,10 +26,12 @@ def exercise(cli, package):
         assert decision["selected_outputs"] == selected
         outputs = {item["id"]: item["value"] for item in decision["outputs"]}
         assert outputs["branch_route"] == route and outputs["elapsed_ms"] >= 0
-        for key, target in (("circle", circle), ("line", line)):
+        for key, target, text in (("circle", circle, "圆定位成功"), ("line", line, "直线定位成功")):
             count = run["call_order"].count(target["id"])
             if key in selected:
                 assert count == 1 and nodes[target["id"]]["status"] == "Succeeded"
+                result = {item["id"]: item["value"] for item in nodes[target["id"]]["outputs"]}
+                assert result["text"] == text and int(result["module_status"]) == 1
             else:
                 assert count == 0 and nodes[target["id"]]["status"] == "Skipped"
                 assert not nodes[target["id"]]["outputs"]

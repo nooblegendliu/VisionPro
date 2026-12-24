@@ -11,6 +11,9 @@
 #include <QGraphicsSimpleTextItem>
 #include "integer_branch.hpp"
 #include "formatting.hpp"
+#include "formatting_dialog.hpp"
+#include "formatting_editor.hpp"
+#include "formatting_text.hpp"
 #include "run_controller.hpp"
 #include "production_tool_catalog.hpp"
 
@@ -35,6 +38,9 @@
 #include <QDropEvent>
 #include <QDir>
 #include <QFileInfo>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QJsonArray>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
@@ -995,13 +1001,12 @@ void NodeUiTests::subscribes_to_blob_centroid_from_result_tree()
     const auto tool = key<ToolTypeId>("visionpro.locate.blob_analysis");
     const auto flow_id = take(IdFactory::generate<WorkflowId>());
     const auto blob = take(IdFactory::generate<NodeId>()), formatter = take(IdFactory::generate<NodeId>()), later = take(IdFactory::generate<NodeId>());
-    const auto image = key<InputId>("image"), field = key<InputId>("centroid_x");
+    const auto image = key<InputId>("image");
     const auto frame = key<CoordinateSystemId>("camera");
-    const std::vector groups{Group{key<SchemaId>("message"), "检测", {{field, Scalar::Real, false, false, {}, take(parse_spec("%.1f"))}}}};
     const Binding from_image{image, {ScopedInputReference{flow_id, {}, image, {}}}};
     Workflow flow{flow_id, "检测", {key<SchemaId>("test.blob.selector"), 1, {{image, "图像", DataType::image()}}},
         {{blob, "上游 Blob", ToolConfiguration{tool, 1}, {from_image}},
-         {formatter, "格式化", ToolConfiguration{key<ToolTypeId>(tool_id), 1}, {{key<ParameterId>("groups"), {take(encode_groups(groups))}}}},
+         {formatter, "格式化", ToolConfiguration{key<ToolTypeId>(tool_id), version}},
          {later, "后序 Blob", ToolConfiguration{tool, 1}, {from_image}}},
         {{take(IdFactory::generate<ControlLinkId>()), blob, {}, formatter}, {take(IdFactory::generate<ControlLinkId>()), formatter, {}, later}},
         {}, {blob}};
@@ -1009,30 +1014,30 @@ void NodeUiTests::subscribes_to_blob_centroid_from_result_tree()
         {}, {}, {}, {{frame, CoordinateKind::Image, MeasurementUnit::Pixel, {0,0}, {1,0}, {0,-1}, Handedness::LeftHanded}}};
     ControlGraphModel model(std::move(draft), flow_id, registry);
     ControlScene scene(model);
-    EditorInspector inspector(model, scene, registry);
-    inspector.pin(NodeTarget{flow_id, formatter});
+    FormattingDialog inspector(nullptr, model, scene, {flow_id, formatter}, {}, 850);
     inspector.show();
-    auto* subscribe = inspector.findChild<QPushButton*>("formatRuleSubscribe");
+    inspector.findChild<QPushButton*>("formatAdd")->click();
+    auto* subscribe = inspector.findChild<QPushButton*>("formatSubscribe");
     QVERIFY(subscribe && subscribe->isEnabled());
     const auto edit = exercise_dialog(inspector, *subscribe, {[](QDialog& dialog) -> QPushButton* {
-        auto* tree = dialog.findChild<QTreeWidget*>("bindingResultTree");
-        if (!tree || dialog.findChild<QLineEdit*>("bindingSelector")->isVisible()
-            || !tree->findItems("后序 Blob", Qt::MatchContains | Qt::MatchRecursive).isEmpty()) { return nullptr; }
-        for (auto* item : tree->findItems("X", Qt::MatchExactly | Qt::MatchRecursive)) {
-            auto* centroid = item->parent();
-            if (!centroid || centroid->text(0) != QStringLiteral("质心")) { continue; }
-            auto* element = centroid->parent();
-            if (!element || !element->parent() || element->parent()->text(0) != QStringLiteral("逐体结果")) { continue; }
-            tree->setCurrentItem(item);
-            return accept_button(dialog);
-        }
-        return nullptr;
+        auto* tree = dialog.findChild<QTreeWidget*>("formatSources");
+        if (!tree || !tree->findItems("后序 Blob", Qt::MatchContains | Qt::MatchRecursive).isEmpty()) { return nullptr; }
+        const auto matches = tree->findItems("[0].centroid.x", Qt::MatchContains | Qt::MatchRecursive);
+        if (matches.isEmpty()) { return nullptr; }
+        tree->setCurrentItem(matches.front());
+        dialog.findChild<QComboBox*>("formatCode")->setEditText("%.1f");
+        return dialog.findChild<QPushButton*>("formatConfirm");
     }});
     QVERIFY2(edit.isEmpty(), qPrintable(edit));
-    const auto* binding = binding_for(model, formatter, field);
+    inspector.findChild<QPushButton*>("formatSave")->click();
+    QVERIFY2(inspector.result() == QDialog::Accepted, qPrintable(inspector.findChild<QLabel*>("formatHint")->text()));
+    const auto* destination = find_node(model.draft().workflows.front(), formatter);
+    const auto rules = take(decode(*source_value(*destination, "settings")));
+    const auto& sub = std::get<Subscription>(rules.rows.at(0).parts.at(0));
+    const auto* binding = binding_for(model, formatter, sub.id);
     const OutputReference expected{flow_id, blob, key<OutputId>("items"),
         {ElementSelection{0}, FieldSelection{key<FieldId>("centroid")}, FieldSelection{key<FieldId>("x")}}};
-    QVERIFY(binding && binding->sources == std::vector<BindingSource>{expected} && binding->conversion == ConversionKind::WrapOptional);
+    QVERIFY(binding && binding->sources == std::vector<BindingSource>{expected} && binding->conversion == ConversionKind::Exact);
 
     std::array<std::byte, 32> pixels;
     pixels.fill(std::byte{255});
@@ -1064,9 +1069,9 @@ void NodeUiTests::subscribes_to_blob_centroid_from_result_tree()
         }
         return false;
     };
-    QVERIFY(has_caption(QStringLiteral("2.5")));
+    QVERIFY(has_caption(QStringLiteral("格式化结果:2.5")));
     QVERIFY(scene.edit_module_display(flow_id, formatter, [](ModuleDisplayConfig& display) {
-        module_display::edit_text(display, module_display::format_text).caption = "X = {text}";
+        module_display::edit_text(display, module_display::format_text).caption = "X = {格式化结果}";
     }));
     take(preview.refresh_display(model.draft()));
     QVERIFY(has_caption(QStringLiteral("X = 2.5")));
@@ -1217,132 +1222,86 @@ void NodeUiTests::subscribes_to_a_shield_vertex_coordinate()
 
 void NodeUiTests::edits_previews_and_reopens_formatting_rules()
 {
+    namespace fmt = tools::formatting;
     const auto catalog = take(app::make_production_tool_registry());
-    const auto producer = take(IdFactory::generate<NodeId>()), formatter = take(IdFactory::generate<NodeId>());
+    const auto formatter = take(IdFactory::generate<NodeId>());
     Workflow flow{take(IdFactory::generate<WorkflowId>()), "Message", {key<SchemaId>("test.format.message"), 1},
-        {measurement_status(producer),
-         {formatter, "格式化", ToolConfiguration{key<ToolTypeId>("visionpro.logic.format"), 1}}},
-        {{take(IdFactory::generate<ControlLinkId>()), producer, {}, formatter}}, {}, {producer}};
-    Solution draft{take(IdFactory::generate<SolutionId>()), "Formatting", 1, 1, {flow}};
-    draft.variables.push_back({take(IdFactory::generate<VariableId>()), "可空测量", DataType::optional(DataType::integer()),
-        ConfigValue::some(ConfigValue::integer(7))});
+        {{formatter, "格式化", ToolConfiguration{key<ToolTypeId>(fmt::tool_id), fmt::version}}}, {}, {}, {formatter}};
+    Solution draft{take(IdFactory::generate<SolutionId>()), "Formatting", infrastructure::solution_format_version, 1, {flow}};
     EditorWindow window(draft, catalog);
     window.show();
     auto& canvas = scene(window);
-    QVERIFY(canvas.reveal_node(formatter));
-    auto& inspector = properties(window);
-    const auto button = [&](const char* id) { return inspector.findChild<QPushButton*>(id); };
-    const auto table = [&] { return inspector.findChild<QTreeWidget*>("formatRules"); };
-    const auto preview = [&] { return inspector.findChild<QPlainTextEdit*>("formatTextOutput")->toPlainText(); };
+    auto& undo = canvas.undoStack();
+    const auto before = undo.index();
     const auto current = [&]() -> const Node& { return *find_node(window.draft().workflows.front(), formatter); };
-    const auto rules = [&] { return take(tools::formatting::decode_groups(*source_value(current(), "groups"))); };
-    const auto sync = [&] { QCoreApplication::processEvents(); inspector.refresh(); };
-    const auto binding = [&](InputId id) -> const Binding* {
-        const auto& all = current().bindings;
-        const auto found = std::ranges::find(all, BindingTarget{id}, &Binding::target);
-        return found == all.end() ? nullptr : &*found;
+    const auto open = [&]() -> QDialog* {
+        if (!canvas.reveal_node(formatter)) { return nullptr; }
+        window.findChild<QAction*>("showProperties")->trigger();
+        QCoreApplication::processEvents();
+        return window.findChild<QDialog*>("propertiesDialog");
     };
-    QVERIFY(table() && button("formatRuleAdd"));
-    auto* tabs = inspector.findChild<QTabBar*>("moduleConfigTabs");
-    QVERIFY(tabs && tabs->isVisible());
+    auto* dialog = open();
+    QVERIFY(dialog && dialog->isVisible() && dialog->findChild<FormattingEditor*>());
+    dialog->findChild<QPushButton*>("formatAdd")->click();
+    dialog->findChild<QPushButton*>("formatDiscard")->click();
+    QVERIFY(current().bindings.empty());
+    QCOMPARE(undo.index(), before);
+
+    dialog = open();
+    QVERIFY(dialog && dialog->isVisible());
+    auto* tabs = dialog->findChild<QTabBar*>("moduleConfigTabs");
     QCOMPARE(tabs->count(), 2);
     QCOMPARE(tabs->tabText(0), QStringLiteral("基本参数"));
     QCOMPARE(tabs->tabText(1), QStringLiteral("结果显示"));
-    tabs->setCurrentIndex(1);
-    auto* caption = inspector.findChild<QLineEdit*>("formatCaption");
-    QVERIFY(caption && caption->isVisible() && button("formatCaption.source"));
-    QCOMPARE(caption->text(), QStringLiteral("{text}"));
-    caption->setCursorPosition(0);
-    QTest::keyClicks(caption, "Result = ");
-    QTest::keyClick(caption, Qt::Key_Return);
-    sync();
-    const auto* placement = find_placement(window.draft(), flow.id, formatter);
-    QVERIFY(placement && placement->display.texts.size() == 1);
-    QCOMPARE(placement->display.texts.front().caption, std::string("Result = {text}"));
-    tabs->setCurrentIndex(0);
-    const auto text = exercise_dialog(inspector, *button("formatRuleAdd"), {[](QDialog& dialog) {
-        dialog.findChild<QPlainTextEdit*>("formatRuleContent")->setPlainText(QStringLiteral("值=\\t"));
-        return accept_button(dialog);
+    QCOMPARE(tabs->currentIndex(), 0);
+    const auto button = [&](const char* id) { return dialog->findChild<QPushButton*>(id); };
+    button("formatAdd")->click();
+    const auto edit = exercise_dialog(*dialog, *button("formatText"), {[](QDialog& part) {
+        part.findChild<QLineEdit*>("formatContent")->setText(QStringLiteral("值=0001"));
+        return part.findChild<QPushButton*>("formatConfirm");
     }});
-    QVERIFY2(text.isEmpty(), qPrintable(text));
-    sync();
-    QCOMPARE(preview(), QStringLiteral("值=\\t"));
-    button("formatGroupAdd")->click(); sync();
-    const auto split = exercise_dialog(inspector, *button("formatRuleAdd"), {[](QDialog& dialog) {
-        dialog.findChild<QPlainTextEdit*>("formatRuleContent")->setPlainText("A,,B,");
-        dialog.findChild<QCheckBox*>("formatRuleSplit")->setChecked(true);
-        dialog.findChild<QLineEdit*>("formatArraySelection")->setText("0,2,9");
-        dialog.findChild<QLineEdit*>("formatArraySeparator")->setText(QStringLiteral("\\0"));
-        return accept_button(dialog);
-    }});
-    QVERIFY2(split.isEmpty(), qPrintable(split));
-    sync();
-    QCOMPARE(preview(), QStringLiteral("值=\\tA\\0B"));
-    button("formatGroupUp")->click(); sync();
-    QCOMPARE(preview(), QStringLiteral("A\\0B值=\\t"));
-    button("formatGroupRemove")->click(); sync();
-    QCOMPARE(preview(), QStringLiteral("值=\\t"));
-    const auto number = exercise_dialog(inspector, *button("formatRuleAdd"), {[](QDialog& dialog) -> QPushButton* {
-        auto* mode = dialog.findChild<QComboBox*>("formatRuleSource");
-        auto* kind = dialog.findChild<QComboBox*>("formatRuleKind");
-        if (!select_choice(*mode, QStringLiteral("订阅")) || !select_choice(*kind, QStringLiteral("整数"))) { return nullptr; }
-        dialog.findChild<QLineEdit*>("formatRuleSpec")->setText(QStringLiteral("%4d"));
-        return accept_button(dialog);
-    }});
-    QVERIFY2(number.isEmpty(), qPrintable(number));
-    sync();
-    QCOMPARE(table()->topLevelItemCount(), 2);
-    const auto id = rules().front().rules[1].id;
-    QVERIFY(inspector.findChild<QLabel*>("formatPreviewState")->text().contains(QStringLiteral("待输入")));
-    const auto subscribe = [&](const QString& label) {
-        return exercise_dialog(inspector, *button("formatRuleSubscribe"), {[&](QDialog& dialog) -> QPushButton* {
-            auto* source = advanced_binding_source(dialog);
-            return source && select_choice(*source, label, true) ? accept_button(dialog) : nullptr;
-        }});
-    };
-    auto changed = subscribe(QStringLiteral("可空测量"));
-    QVERIFY2(changed.isEmpty(), qPrintable(changed));
-    sync();
-    QVERIFY(rules().front().rules[1].optional);
-    changed = subscribe(QStringLiteral("→ 模块状态"));
-    QVERIFY2(changed.isEmpty(), qPrintable(changed));
-    sync();
-    QVERIFY(!rules().front().rules[1].optional);
-    QVERIFY(binding(id) && binding(id)->conversion == ConversionKind::WrapOptional);
-    const auto reference = binding(id)->sources;
-    QVERIFY(binding(id)->availability.accepted_absence == std::vector{MissingReason::NotSelected});
-    auto& undo = canvas.undoStack();
-    const int before = undo.index();
-    button("formatRuleUp")->click(); sync();
-    QCOMPARE(undo.index(), before + 1);
-    QCOMPARE(rules().front().rules[0].id, id);
-    button("formatRuleRemove")->click(); sync();
-    QCOMPARE(undo.index(), before + 2);
-    QVERIFY(!binding(id));
-    undo.undo(); sync();
-    QVERIFY(binding(id) && binding(id)->sources == reference);
-    undo.undo(); sync();
-    QCOMPARE(rules().front().rules[1].id, id);
-    inspector.findChild<QCheckBox*>("formatCombine")->click(); sync();
-    inspector.findChild<QCheckBox*>("formatCombine")->click(); sync();
-    QVERIFY(binding(id)->sources == reference && binding(id)->availability.accepted_absence == std::vector{MissingReason::NotSelected});
-    inspector.findChild<QComboBox*>("formatTerminator")->setCurrentText("CRLF"); sync();
-    button("formatValidate")->click();
-    QVERIFY(inspector.findChild<QLabel*>("formatValidation")->text().contains(QStringLiteral("通过")));
+    QVERIFY2(edit.isEmpty(), qPrintable(edit));
+    button("formatCRLF")->click();
     auto* controller = window.findChild<RunController*>();
+    const auto capture = [&](int width, const QString& name) {
+        dialog->resize(width, dialog->height());
+        dialog->activateWindow();
+        QCoreApplication::processEvents();
+        QCOMPARE(dialog->width(), width);
+        const auto dir = qEnvironmentVariable("VISIONPRO_FORMAT_SCREENSHOTS");
+        if (!dir.isEmpty()) {
+            QVERIFY(QDir().mkpath(dir));
+            QVERIFY(dialog->grab().save(dir + "/" + name + ".png"));
+        }
+    };
+    capture(464, "main-464");
+    capture(860, "main-860");
+    QTest::keyClick(dialog, Qt::Key_F5);
+    QTRY_COMPARE(dialog->findChild<QLabel*>("formatHint")->text(), QStringLiteral("值=0001\\r\\n"));
+    QVERIFY(controller->runs().empty());
+    tabs->setCurrentIndex(1);
+    dialog->findChild<QLineEdit*>("formatCaption")->setText("Result = {格式化结果}");
+    capture(464, "display-464");
+    capture(860, "display-860");
+    QVERIFY(current().bindings.empty());
+    QTest::keyClick(dialog, Qt::Key_S, Qt::ControlModifier);
+    QTRY_COMPARE(undo.index(), before + 1);
+    const auto rules = take(fmt::decode(*source_value(current(), "settings")));
+    QCOMPARE(rules.rows.size(), 1u);
+    QVERIFY(rules.rows.front().end == fmt::Terminator::CRLF);
+    undo.undo();
+    QVERIFY(current().bindings.empty());
+    const auto* placement = find_placement(window.draft(), flow.id, formatter);
+    QVERIFY(!placement || placement->display.empty());
+    undo.redo();
+    QVERIFY(take(fmt::decode(*source_value(current(), "settings"))) == rules);
     window.findChild<QAction*>("runWorkflow")->trigger();
     QTRY_VERIFY(controller->can_start() && controller->runs().size() == 1);
+    const auto raw = [](const NodeResult& record) {
+        return *std::get<DataValue>(record.output(key<OutputId>("text"))->content).as_string();
+    };
     const auto first = result_for(controller->runs().front(), formatter);
-    const auto output = key<OutputId>("text");
-    const auto raw = [&](const NodeResult& record) { return *std::get<DataValue>(record.output(output)->content).as_string(); };
-    QCOMPARE(raw(first), std::string("值=\t0001\r\n"));
-    QTRY_COMPARE(preview(), QStringLiteral("值=\\t0001\\r\\n"));
-    auto* zero = inspector.findChild<QCheckBox*>("formatZeroFill");
-    QVERIFY(zero);
-    zero->click(); sync();
-    QCOMPARE(preview(), QStringLiteral("值=\\t   1\\r\\n"));
-    QCOMPARE(raw(first), std::string("值=\t0001\r\n"));
-    undo.undo(); sync();
+    QCOMPARE(raw(first), std::string("值=0001\r\n"));
     QTemporaryDir scratch;
     const auto path = std::filesystem::path(scratch.path().toStdWString()) / L"formatted-message";
     window.transfer_document(path, infrastructure::SolutionTransfer::SaveAs);
@@ -1352,11 +1311,111 @@ void NodeUiTests::edits_previews_and_reopens_formatting_rules()
     QTRY_VERIFY(!reopened.file_busy() && reopened.draft().id == draft.id);
     const auto* saved = find_placement(reopened.draft(), flow.id, formatter);
     QVERIFY(saved && saved->display.texts.size() == 1);
-    QCOMPARE(saved->display.texts.front().caption, std::string("Result = {text}"));
+    QCOMPARE(saved->display.texts.front().caption, std::string("Result = {格式化结果}"));
     auto* second = reopened.findChild<RunController*>();
     reopened.findChild<QAction*>("runWorkflow")->trigger();
     QTRY_VERIFY(second->can_start() && second->runs().size() == 1);
     QCOMPARE(raw(result_for(second->runs().front(), formatter)), raw(first));
+
+    // Open a different document containing a v1 formatter. Neither the valid draft nor the old file may change.
+    QFile manifest(QString::fromStdWString((path / "solution.json").wstring()));
+    QVERIFY(manifest.open(QIODevice::ReadOnly));
+    auto json = QJsonDocument::fromJson(manifest.readAll()).object();
+    manifest.close();
+    auto flows = json["workflows"].toArray();
+    auto saved_flow = flows.first().toObject();
+    auto nodes = saved_flow["nodes"].toArray();
+    auto legacy_node = nodes.first().toObject();
+    auto legacy_tool = legacy_node["configuration"].toObject();
+    legacy_tool["config_version"] = 1;
+    legacy_node["configuration"] = legacy_tool;
+    nodes[0] = legacy_node;
+    saved_flow["nodes"] = nodes;
+    flows[0] = saved_flow;
+    json["workflows"] = flows;
+    json["id"] = QString::fromStdString(take(IdFactory::generate<SolutionId>()).to_string());
+    const auto unsupported = QJsonDocument(json).toJson();
+    const auto legacy_path = scratch.path() + "/legacy";
+    QVERIFY(QDir().mkpath(legacy_path));
+    QFile legacy(legacy_path + "/solution.json");
+    QVERIFY(legacy.open(QIODevice::WriteOnly));
+    QCOMPARE(legacy.write(unsupported), unsupported.size());
+    legacy.close();
+    reopened.open_document(std::filesystem::path(legacy_path.toStdWString()));
+    QTRY_VERIFY(!reopened.file_busy());
+    QVERIFY(reopened.draft().id == draft.id);
+    QVERIFY(is_formatting(find_node(reopened.draft().workflows.front(), formatter)));
+    QVERIFY(legacy.open(QIODevice::ReadOnly));
+    QCOMPARE(legacy.readAll(), unsupported);
+}
+
+void NodeUiTests::previews_blob_formatting_without_replaying_outputs()
+{
+    namespace fs = std::filesystem;
+    const auto catalog = take(app::make_production_tool_registry());
+    QTemporaryDir scratch;
+    QVERIFY(scratch.isValid());
+    const auto root = fs::path(scratch.path().toStdWString());
+    const auto sample = fs::path(VISIONPRO_SAMPLES_DIRECTORY) / "formatting";
+    for (const auto* file : {"parts.png", "solution.json"}) { fs::copy_file(sample / file, root / file); }
+    EditorWindow window(take(make_empty_solution("Formatting sample")), catalog);
+    window.show();
+    window.open_document(root);
+    QTRY_VERIFY(!window.file_busy());
+    const auto& flow = window.draft().workflows.front();
+    QCOMPARE(flow.nodes.size(), 5u);
+    const auto formatter = flow.nodes.at(3).id;
+    auto& canvas = scene(window);
+    QVERIFY(canvas.reveal_node(formatter));
+    auto* controller = window.findChild<RunController*>();
+    window.findChild<QAction*>("runWorkflow")->trigger();
+    QTRY_VERIFY_WITH_TIMEOUT(controller->can_start() && controller->runs().size() == 1, 10000);
+    const auto first = controller->runs().front();
+    const auto progress = take(first.inspect());
+    QCOMPARE(progress.status, ExecutionStatus::Succeeded);
+    const auto record = result_for(first, formatter);
+    const auto payload = formatting_output(record);
+    QVERIFY(payload && *payload == "SN=000123,RESULT=NG,COUNT=3,AREA=62.000\r\nITEMS=(30,1)(20,1)(12,1)\r\n");
+    const auto files = root / "results" / "NG";
+    QVERIFY(fs::exists(files));
+    const auto outputs = [&] {
+        std::map<fs::path, fs::file_time_type> stamps;
+        for (const auto& file : fs::directory_iterator(files)) { stamps.emplace(file.path(), file.last_write_time()); }
+        return stamps;
+    };
+    const auto original = outputs();
+    QVERIFY(!original.empty());
+    QVERIFY(canvas.reveal_node(formatter));
+    window.findChild<QAction*>("showProperties")->trigger();
+    auto* editor = window.findChild<QDialog*>("propertiesDialog");
+    QVERIFY(editor && editor->isVisible());
+    auto* hint = editor->findChild<QLabel*>("formatHint");
+    QVERIFY(hint);
+    editor->resize(860, editor->height());
+    editor->activateWindow();
+    QCoreApplication::processEvents();
+    QTest::keyClick(editor, Qt::Key_F5);
+    QTRY_COMPARE(hint->text(), visible_format_text(QString::fromUtf8(payload->data(), payload->size())));
+    const auto directory = qEnvironmentVariable("VISIONPRO_FORMAT_SCREENSHOTS");
+    if (!directory.isEmpty()) {
+        QVERIFY(QDir().mkpath(directory));
+        QVERIFY(editor->grab().save(directory + "/sample-860.png"));
+    }
+    QCOMPARE(controller->runs().size(), 1u);
+    QCOMPARE(take(first.inspect()).call_order, progress.call_order);
+    QVERIFY(outputs() == original);
+    editor->findChild<QComboBox*>("formatGroups")->setEditText("[]");
+    QTest::keyClick(editor, Qt::Key_F5);
+    QTRY_VERIFY(hint->text().endsWith("ITEMS=[30,1][20,1][12,1]\\r\\n"));
+    QVERIFY(outputs() == original);
+    editor->findChild<QPushButton*>("formatSave")->click();
+    QVERIFY2(!editor->isVisible(), qPrintable(hint->text()));
+    window.findChild<QAction*>("runWorkflow")->trigger();
+    QTRY_VERIFY_WITH_TIMEOUT(controller->can_start() && controller->runs().size() == 2, 10000);
+    const auto changed = result_for(controller->runs().back(), formatter);
+    const auto current = formatting_output(changed);
+    QVERIFY(current && current->ends_with("ITEMS=[30,1][20,1][12,1]\r\n"));
+    QVERIFY(formatting_output(record) == payload);
 }
 
 void NodeUiTests::edits_and_reopens_send_node()

@@ -71,11 +71,9 @@ Solution create_target(std::string name, const Listener& server, const fs::path&
     auto& flow = solution.workflows.front();
     solution.graph = SolutionGraph{{flow.id}, {}, {}};
     Node node{take(IdFactory::generate<NodeId>()), "value",
-        ToolConfiguration{take(SchemaIdFactory::parse<ToolTypeId>(fmt::tool_id)), 1}};
-    fmt::Rule literal{take(SchemaIdFactory::parse<InputId>("field"))};
-    literal.constant = take(ConfigValue::string("ok"));
-    const std::array groups{fmt::Group{take(SchemaIdFactory::parse<SchemaId>("message")), "Message", {literal}}};
-    node.bindings.push_back({take(SchemaIdFactory::parse<ParameterId>("groups")), {take(fmt::encode_groups(groups))}});
+        ToolConfiguration{take(SchemaIdFactory::parse<ToolTypeId>(fmt::tool_id)), fmt::version}};
+    const fmt::Configuration settings{{fmt::Row{{std::string("ok")}}}};
+    node.bindings.push_back({take(SchemaIdFactory::parse<ParameterId>("settings")), {take(fmt::encode(settings))}});
     flow.entries = {node.id};
     flow.nodes = {node};
     auto resource = server.resource("visionpro.tcp");

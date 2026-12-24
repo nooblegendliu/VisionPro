@@ -1,5 +1,7 @@
 #include "formatting.hpp"
 #include "integer_branch.hpp"
+#include "condition_detection.hpp"
+#include <visionpro/infrastructure/solution_file.hpp>
 
 #include <visionpro/core/id_factory.hpp>
 #include <visionpro/core/runtime_id_factory.hpp>
@@ -10,6 +12,8 @@
 #include <array>
 #include <chrono>
 #include <iostream>
+#include <iomanip>
+#include <sstream>
 #include <limits>
 #include <stdexcept>
 
@@ -28,129 +32,201 @@ template<class T> T take(Result<T> result)
 }
 template<SchemaIdentity T> T key(std::string_view id) { return take(SchemaIdFactory::parse<T>(id)); }
 template<UuidIdentity T> T fresh() { return take(IdFactory::generate<T>()); }
-Rule field(std::string_view id, Scalar type, std::string_view spec)
-{
-    Rule rule{key<InputId>(id)};
-    rule.type = type;
-    rule.format = take(parse_spec(spec));
-    return rule;
-}
-Rule literal(std::string_view id, std::string_view text)
-{
-    auto rule = field(id, Scalar::String, "s");
-    rule.constant = take(ConfigValue::string(text));
-    return rule;
-}
-Group group(std::string_view id, std::vector<Rule> rules)
-{ return {key<SchemaId>(id), std::string(id), std::move(rules)}; }
-std::string render(const Configuration& c, const std::vector<FixedToolInput>& inputs = {})
-{ return take(render_format(take(compile_format(c)), inputs)); }
-FixedToolInput input(const Rule& r, DataValue v) { return {r.id, DataValue::some(std::move(v))}; }
+
+std::string render(const Configuration& config, const std::vector<FixedToolInput>& inputs = {})
+{ return take(render_format(take(compile_format(config)),inputs)); }
 
 void scalars()
 {
-    const auto sn = field("serial", Scalar::String, "s"), verdict = field("result", Scalar::String, "s");
-    auto count = field("count", Scalar::Integer, "d"), area = field("area", Scalar::Real, ".3f");
-    Configuration c{{group("inspection", {literal("l1","SN="),sn,literal("l2",",RESULT="),verdict,
-        literal("l3",",COUNT="),count,literal("l4",",AREA="),area})}};
-    c.terminator = Terminator::CRLF;
-    check(render(c, {input(sn, take(DataValue::string("000123"))), input(verdict, take(DataValue::string("NG"))),
-        input(count, DataValue::integer(3)), input(area, take(DataValue::real(62)))}) == "SN=000123,RESULT=NG,COUNT=3,AREA=62.000\r\n",
-        "Mixed inspection message must match byte-for-byte.");
-    area.format = take(parse_spec("%10.3f"));
-    count.format = take(parse_spec("6d"));
-    auto constant = area;
-    constant.id = key<InputId>("constant");
-    constant.constant = take(ConfigValue::real(1.14));
-    auto big = field("big", Scalar::Integer, "3d");
-    big.constant = ConfigValue::integer(std::numeric_limits<std::int64_t>::max());
-    c = {{group("numbers",{area,literal("divide1","|"),constant,literal("divide2","|"),count,literal("divide3","|"),big})}};
-    const std::vector<FixedToolInput> values{input(area, take(DataValue::real(1.14))), input(count, DataValue::integer(-12))};
-    check(render(c, values) == "000001.140|000001.140|-00012|9223372036854775807", "Zero padding or Int64 precision changed.");
-    c.zero_fill = false;
-    check(render(c, values) == "     1.140|     1.140|   -12|9223372036854775807", "Space padding must respect signed width.");
-    area.constant = take(ConfigValue::real(62.));
-    area.format = take(parse_spec(".1E"));
-    auto general = area;
-    general.id = key<InputId>("general");
-    general.format = take(parse_spec(".3g"));
-    c.groups = {group("forms",{area, literal("bar","|"),general})};
-    check(render(c) == "6.2E+01|62", "Float formats must use locale-independent significant/exponent rendering.");
-    for (auto invalid : {"%*d",".3s","0.0g","1.f","%n","999999999999d","2.3.4f","d%d"}) {
-        check(std::holds_alternative<Diagnostic>(parse_spec(invalid)), "Invalid format shorthand was accepted.");
+    const Subscription count{key<InputId>("count"),Scalar::Integer,false,false,"%03d"};
+    const Subscription area{key<InputId>("area"),Scalar::Real,false,false,"%08.3f"};
+    Configuration config{{Row{{count}},Row{{area},Terminator::CRLF},Row{{std::string("C")},Terminator::CR}},","};
+    std::vector<FixedToolInput> inputs{{count.id,DataValue::integer(-7)},{area.id,take(DataValue::real(12.5))}};
+    check(render(config,inputs)=="-07,0012.500\r\nC\r","Signed padding or control characters.");
+    inputs.front().value=DataValue::integer(7);
+    check(render(config,inputs)=="007,0012.500\r\nC\r","Integer padding.");
+    auto& number = std::get<Subscription>(config.rows[0].parts[0]);
+    number.format="%3d";
+    check(render(config,inputs).starts_with("  7,"),"Space padding.");
+    inputs.front().value=DataValue::integer(std::numeric_limits<std::int64_t>::min());
+    check(render(config,inputs).starts_with("-9223372036854775808,"),"Integer precision lost.");
+    for (auto bad : {"%e","%g","%1.13f","%100.2f","%d","%1.-3f","%f","%.3f+"}) {
+        check(!valid_format(Scalar::Real,bad),"Invalid real format accepted.");
     }
-    auto entry = registration();
-    entry.descriptor.parameters.clear();
-    const auto incomplete = take(ToolExecutionConfiguration::create({fresh<SolutionSessionId>(),
-        take(RuntimeIdFactory::from_value<ConfigSnapshotId>(1)),fresh<WorkflowId>(),fresh<NodeId>(),entry.descriptor,{}, {}}));
-    check(std::get<Diagnostic>(entry.factory->create(incomplete)).code == ErrorCode::InvalidDescriptor,
-          "A direct factory caller with a mismatched descriptor must receive a diagnostic.");
+    check(!valid_format(Scalar::Integer,"%s") && !valid_format(Scalar::String,"%4s") &&
+          valid_format(Scalar::Real,"%09.12f"),"Format type check.");
+    number.format="%s";
+    const auto invalid = encode(config);
+    const auto* failure = std::get_if<Diagnostic>(&invalid);
+    check(failure && failure->location.path.size() == 4 && failure->location.parameter == key<ParameterId>("settings") &&
+          std::get<DiagnosticElementIndex>(failure->location.path.front()).value == 0 &&
+          std::get<DiagnosticElementIndex>(failure->location.path[2]).value == 0, "Invalid format not localized.");
+    config.rows[0].parts={std::string("A")};
+    config.rows[1].parts={std::string("B")};
+    check(render(config)=="A,B\r\nC\r","Separator override.");
+    config.rows[1].end=Terminator::None;
+    check(render(config)=="A,B,C\r","Separator restoration.");
+    config.separator="";
+    config.rows.front().parts={std::string("中文\\n")};
+    check(render(config)=="中文\\nBC\r","Literal escape sequence changed.");
+    check(std::holds_alternative<Diagnostic>(render_format(take(compile_format({})),{})),"Empty draft executed.");
 }
 
+DataValue reals(std::initializer_list<double> input)
+{
+    std::vector<DataValue> values;
+    for (auto n : input) { values.push_back(take(DataValue::real(n))); }
+    return take(DataValue::list(DataType::real(),values));
+}
 void arrays_and_control_text()
 {
-    auto array = field("array",Scalar::Integer,"d");
-    array.list = true;
-    const auto numbers = take(DataValue::list(DataType::integer(), {DataValue::integer(10), DataValue::integer(20), DataValue::integer(30)}));
-    for (const auto& [selector, expected] : {std::pair{"*","10,20,30"}, {"2,0,9","30,10"}, {"2,0,2","30,10,30"},
-            {"1~99","20,30"},{"~1","10,20"},{"9~",""}}) {
-        array.selection = selector;
-        check(render({{group("list",{array})}}, {input(array,numbers)}) == expected, "Unexpected list selection.");
+    const Subscription status{key<InputId>("status"),Scalar::Integer,false,false,"%0d"};
+    const Subscription score{key<InputId>("score"),Scalar::Real,true,false,"%1.3f"};
+    const Subscription x{key<InputId>("x"),Scalar::Real,true,false,"%1.3f"};
+    const Subscription y{key<InputId>("y"),Scalar::Real,true,false,"%1.3f"};
+    const auto ix=key<InputId>("ix");
+    Configuration config{{Row{{std::string("匹配结果："),status}},
+        Row{{std::string("匹配分数："),score},Terminator::CRLF},
+        Row{{std::string("匹配点："),Array{{x,y}}},Terminator::CR}}};
+    std::vector<FixedToolInput> values{{status.id,DataValue::integer(1)},{score.id,reals({1.0,0.98})},
+        {x.id,reals({1733.151,571.757})},{y.id,reals({1007.865,1001.634})},{ix,DataValue::integer(1)}};
+    auto& array=std::get<Array>(config.rows.back().parts.back());
+    const std::string header="匹配结果：1;匹配分数：1.000\r\n匹配点：";
+    const std::string a="(1733.151;1007.865)", b="(571.757;1001.634)";
+    const auto compare_bytes = [&](std::string_view test, const std::string& actual, const std::string& expected,
+                                   std::size_t size) {
+        const auto hex = [](const std::string& bytes) {
+            std::ostringstream out;
+            out << std::hex << std::setfill('0');
+            for (unsigned char byte : bytes) { out << std::setw(2) << static_cast<unsigned>(byte); }
+            return out.str();
+        };
+        std::cout << test << " bytes=" << actual.size() << "\nexpected=" << hex(expected) << "\nactual=" << hex(actual) << '\n';
+        check(actual == expected && actual.size() == size, test);
+    };
+    compare_bytes("A03 all groups", render(config, values), header + a + b + "\r", 89);
+    array.index=0u;
+    compare_bytes("A05 fixed index 0", render(config, values), header + a + "\r", 71);
+    array.index=ix;
+    check(take(decode(take(encode(config))))==config,"Typed settings roundtrip.");
+    const auto program=take(compile_format(config));
+    compare_bytes("A05 subscribed index 1", take(render_format(program, values)), header + b + "\r", 70);
+    for (auto bad : {DataValue::integer(-1), DataValue::integer(2), reals({1})}) {
+        values.back().value=bad;
+        check(std::holds_alternative<Diagnostic>(render_format(program,values)),"Invalid dynamic index accepted.");
     }
-    for (auto invalid : {"-1", "2~0", "1,2x", "1,"}) {
-        array.selection = invalid;
-        check(std::holds_alternative<Diagnostic>(compile_format({{group("list",{array})}})), "Invalid list index was accepted.");
+    values.pop_back();
+    check(std::holds_alternative<Diagnostic>(render_format(program,values)),"Reused missing dynamic index.");
+    values.push_back({ix,DataValue::integer(0)});
+    values[3].value=reals({1007.865});
+    for (const Index& pick : {Index{},Index{0u},Index{ix}}) {
+        array.index=pick;
+        const auto result=render_format(take(compile_format(config)),values);
+        const auto* error=std::get_if<Diagnostic>(&result);
+        check(error && error->location.input==y.id && error->message.find("第 2 行")!=std::string::npos &&
+              error->message.find("2 项")!=std::string::npos && error->message.find("1 项")!=std::string::npos,"Unequal arrays.");
     }
-    auto words = field("words", Scalar::String, "2s");
-    words.string_split = ",";
-    words.array_separator = "/";
-    words.selection = "2,0,3,1";
-    using namespace std::string_literals;
-    const auto raw = "C:\\temp\\part.png\t\0"s;
-    auto raw_text = field("raw", Scalar::String, "s");
-    Configuration c{{group("split",{words}),group("source",{raw_text})}, false, true, "|", Terminator::LF};
-    check(render(c, {input(words,take(DataValue::string("甲,,乙,"))),input(raw_text,take(DataValue::string(raw)))})
-          == " 乙/ 甲/  /  |" + raw + "\n", "UTF-8 scalar width, empty split fields, NUL or literal backslashes were changed.");
-    array.selection = "*";
-    c = {{group("list",{array})}, false,true,"|",Terminator::CRLF};
-    check(render(c,{input(array,take(DataValue::list(DataType::integer(),{})))}).empty(), "Empty content must not produce a lone ending.");
-    c.groups.push_back(group("tail",{literal("label","x\r\n")}));
-    check(render(c,{input(array,take(DataValue::list(DataType::integer(),{})))}) == "|x\r\n\r\n",
-        "An empty array is present and explicitly configured duplicate endings remain intact.");
-    auto encoded = take(encode_groups(c.groups));
-    check(take(encode_groups(take(decode_groups(encoded)))) == encoded, "Typed format groups failed to roundtrip.");
-    auto strings = field("strings", Scalar::String, "s");
-    strings.list = true;
-    strings.array_separator = "/";
-    const auto words_list = take(DataValue::list(DataType::string(), {take(DataValue::string("甲,乙")),take(DataValue::string("丙"))}));
-    check(render({{group("texts",{strings})}}, {input(strings,words_list)}) == "甲,乙/丙", "String list elements must not be split implicitly.");
-    c.groups = {group("empty",{})};
-    check(render(c).empty(), "An explicitly configured empty group must not produce a lone terminator.");
+    values[3].value=reals({1007.865,1001.634});
+    array.index=std::monostate{};
+    check(render(config,values)==header+a+b+"\r","Recovery after failed render.");
+    values[2].value=values[3].value=reals({});
+    check(render(config,values)==header+"\r","Empty arrays should produce zero groups.");
+    array.index=0u;
+    check(std::holds_alternative<Diagnostic>(render_format(take(compile_format(config)),values)),"Empty array indexed.");
+    array.items.clear();
+    check(std::holds_alternative<Diagnostic>(compile_format(config)),"Empty array configuration.");
+    array.items={x,x};
+    check(std::holds_alternative<Diagnostic>(compile_format(config)),"Duplicate source identity.");
+    const Subscription optional{key<InputId>("label"),Scalar::String,false,true,"%s"};
+    const Configuration repeated{{Row{{Array{{std::string("值"),optional,x},":"}}}},"","|"};
+    values.push_back({optional.id,DataValue::some(take(DataValue::string("NG")))});
+    values[2].value=reals({1,2});
+    check(render(repeated,values)=="值:NG:1.000|值:NG:2.000","Repeat literal and scalar for each group.");
+    values.back().value=DataValue::none(DataType::string());
+    check(std::holds_alternative<Diagnostic>(render_format(take(compile_format(repeated)),values)),"Missing optional measurement.");
 }
-
-void optional_sources()
+void paired_bindings()
 {
-    auto measurement = field("optional", Scalar::Real, "f");
-    measurement.optional = true;
-    Configuration c{{group("head",{literal("only","A")}),group("measure",{literal("label","B="),measurement})},
-        true,true,";",Terminator::None};
-    const DataValue absent = DataValue::none(source_type(measurement));
-    check(render(c, {{measurement.id,absent}}) == "A", "Unselected group retained its label or separator.");
-    c.groups.erase(c.groups.begin());
-    c.terminator = Terminator::CRLF;
-    check(render(c, {{measurement.id,absent}}).empty(), "All groups skipped must leave the message empty.");
-    const auto program = take(compile_format(c));
-    const std::vector<FixedToolInput> none{input(measurement,DataValue::none(DataType::real()))};
-    check(std::get<Diagnostic>(render_format(program,none)).code == ErrorCode::InputUnavailable,
-          "A present producer with no measurement must fail, even with combine enabled.");
-    check(std::get<Diagnostic>(render_format(program,{})).code == ErrorCode::InputUnavailable,
-          "Unresolved input in draft preview cannot pass as an unselected branch.");
-    check(render(c, {input(measurement,DataValue::some(take(DataValue::real(0))))}) == "B=0.000\r\n",
-          "Some(Some(0)) is an actual measurement.");
-    auto active = field("active", Scalar::String, "s");
-    c.groups.front().rules.push_back(active);
-    check(render(c, {{measurement.id,absent}, input(active,take(DataValue::string("present")))}) == "B=present\r\n",
-          "A partially selected group retains its configured literal fragments.");
+    namespace conditions = visionpro::tools::condition_detection;
+    namespace files = visionpro::infrastructure;
+    namespace fs = std::filesystem;
+    const auto registry = take(ToolRegistry::create(std::array{registration(), conditions::registration()}));
+    const auto engine = take(WorkflowEngine::create(registry));
+    const auto flow = fresh<WorkflowId>();
+    const auto x = fresh<NodeId>(), y = fresh<NodeId>(), first = fresh<NodeId>(), second = fresh<NodeId>();
+    const auto producer = [](NodeId id, bool both, bool shorten = false) {
+        std::vector<conditions::Row> checks{{key<InputId>("one"), "One", {}, IntegerRange{0, 1}},
+                                            {key<InputId>("two"), "Two", {}, IntegerRange{0, 1}}};
+        if (shorten) { checks.pop_back(); }
+        Node node{id, both ? "Y" : "X", ToolConfiguration{key<ToolTypeId>(conditions::tool_id), 1},
+            {{key<ParameterId>("conditions"), {take(conditions::encode_rows(checks))}}}};
+        for (const auto& row : checks) {
+            node.bindings.push_back({row.id, {ConfigValue::integer(both || row.id == checks.front().id ? 1 : 2)},
+                BindingCardinality::SingleSource, ConversionKind::WrapOptional});
+        }
+        return node;
+    };
+    const Subscription a{key<InputId>("a"), Scalar::Integer, true};
+    const Subscription b{key<InputId>("b"), Scalar::Integer, true};
+    const auto index = key<InputId>("which");
+    const auto formatter = [&](NodeId id, NodeId selector) {
+        const Configuration config{{Row{{Array{{a, b}, ";", index}}}}};
+        const auto ref = [&](NodeId origin, const char* port) { return OutputReference{flow, origin, key<OutputId>(port), {}}; };
+        return Node{id, id == first ? "First" : "Second", ToolConfiguration{key<ToolTypeId>(tool_id), version},
+            {{key<ParameterId>("settings"), {take(encode(config))}}, {a.id, {ref(x, "condition_statuses")}},
+             {b.id, {ref(y, "condition_statuses")}}, {index, {ref(selector, "result_int")}}}};
+    };
+    Workflow test{flow, "Paired", {key<SchemaId>("format.paired"), 1},
+        {producer(x, false), producer(y, true), formatter(first, x), formatter(second, y)},
+        {{fresh<ControlLinkId>(), x, {}, y}, {fresh<ControlLinkId>(), y, {}, first},
+         {fresh<ControlLinkId>(), first, {}, second}}, {}, {x}};
+    Solution model{fresh<SolutionId>(), "Paired", files::solution_format_version, 1, {test}};
+    std::uint64_t revision{};
+    const auto run = [&](const Solution& config, bool mismatch = false) {
+        const auto snapshot = take(ConfigSnapshot::capture(config, registry.descriptors(),
+            {engine->session(), take(RuntimeIdFactory::from_value<ConfigSnapshotId>(++revision))}));
+        const auto request = take(RunRequest::create(snapshot, WorkflowTarget{flow}, {},
+            {TriggerKind::Manual, key<SchemaId>("format.paired")}));
+        auto submitted = engine->submit(request);
+        if (const auto* rejected = std::get_if<RunRejected>(&submitted)) { throw std::runtime_error(rejected->diagnostic.message); }
+        const auto handle = std::get<RunHandle>(submitted);
+        const auto done = take(handle.wait(RunWaitTarget::Quiescence, std::chrono::steady_clock::now() + 5s)).progress;
+        const auto result = [&](NodeId id) {
+            const auto found = std::ranges::find(done.nodes, id, &RunNodeProgress::node);
+            check(found != done.nodes.end() && found->invocation, "Expected formatting invocation.");
+            return take(handle.lookup(*found->invocation)).value();
+        };
+        if (mismatch) {
+            const auto failed = result(first);
+            const auto* text = failed.output(key<OutputId>("text"));
+            check(done.status == ExecutionStatus::Failed && (!text || !std::holds_alternative<DataValue>(text->content)),
+                  "Failed array published old text.");
+            check(std::ranges::find(done.nodes, second, &RunNodeProgress::node)->invocation == std::nullopt,
+                  "Failure did not stop the downstream node.");
+            return;
+        }
+        check(done.status == ExecutionStatus::Succeeded, "Paired sources failed.");
+        for (const auto& [id, expected] : {std::pair{first, "(1;1)"}, std::pair{second, "(0;1)"}}) {
+            const auto record = result(id);
+            check(*std::get<DataValue>(record.output(key<OutputId>("text"))->content).as_string() == expected,
+                  "Dynamic index or array was bound to a different source.");
+        }
+    };
+    run(model);
+    auto& nodes = model.workflows.front().nodes;
+    nodes[1] = producer(y, true, true);
+    run(model, true);
+    nodes[1] = producer(y, true);
+    for (auto& node : nodes) { node.name += " renamed"; }
+    std::ranges::reverse(nodes);
+    struct Scratch {
+        fs::path path = fs::temp_directory_path() / ("visionpro-format-" + fresh<MessageId>().to_string());
+        ~Scratch() { std::error_code ignored; fs::remove_all(path, ignored); }
+    } scratch;
+    take(files::write_new_solution(scratch.path, model));
+    const auto reopened = take(files::load_solution(scratch.path, registry));
+    check(reopened.diagnostics().empty(), "Reopened format failed validation.");
+    run(reopened.solution());
 }
 
 void branch_runs()
@@ -163,22 +239,19 @@ void branch_runs()
     const auto port = key<OutputId>("text");
     const auto yes = key<ControlOutputId>("first"), no = key<ControlOutputId>("second");
     const auto type = key<ToolTypeId>(tool_id);
-    const auto rules_id = key<ParameterId>("groups");
-    const auto rules = [&](std::vector<Group> groups) { return Binding{rules_id,{take(encode_groups(groups))}}; };
-    const auto first = field("a", Scalar::String,"s"), second = field("b", Scalar::String,"s");
+    const auto rules = [&](Row row) { return Binding{key<ParameterId>("settings"),{take(encode(Configuration{{row}}))}}; };
+    const Subscription first{key<InputId>("a")},second{key<InputId>("b")};
     const auto subscribe = [&](InputId id, NodeId producer) {
-        return Binding{id,{OutputReference{flow_id,producer,port,{}}}, BindingCardinality::SingleSource,
-            ConversionKind::WrapOptional, {{MissingReason::NotSelected}}};
+        return Binding{id,{OutputReference{flow_id,producer,port,{}}}};
     };
     const std::vector<branch::Route> routes{{yes,"A",0},{no,"B",1}};
     const Node split{choose,"分支",ToolConfiguration{key<ToolTypeId>(branch::tool_id),1},
         {{flag,{ScopedInputReference{flow_id,{},flag,{}}}}, {key<ParameterId>("mode"),{branch::mode_value(branch::Mode::Bit)}},
          {key<ParameterId>("routes"),{take(branch::encode_routes(routes))}}}};
-    const Node left{a,"A",ToolConfiguration{type,1},{rules({group("left",{literal("alpha","A")})})}};
-    const Node right{b,"B",ToolConfiguration{type,1},{rules({group("right",{literal("beta","B")})})}};
-    Node formatter{merge,"结果",ToolConfiguration{type,1},
-        {rules({group("A",{first}),group("B",{second})}), subscribe(first.id,a), subscribe(second.id,b),
-         {key<ParameterId>("group_separator"),{take(ConfigValue::string(";"))}}}};
+    const Node left{a,"A",ToolConfiguration{type,version},{rules(Row{{std::string("NG")}})}};
+    const Node right{b,"B",ToolConfiguration{type,version},{rules(Row{{std::string("B")}})}};
+    Node formatter{merge,"结果",ToolConfiguration{type,version},
+        {rules(Row{{first,std::string(";"),second}}), subscribe(first.id,a), subscribe(second.id,b)}};
     InputDescriptor parameter{flag,"flag",DataType::integer()};
     Workflow flow{flow_id,"合并",{key<SchemaId>("format.test"),1,{parameter}},{split,left,right,formatter},
         {{fresh<ControlLinkId>(),choose,yes,a},{fresh<ControlLinkId>(),choose,no,b},
@@ -198,17 +271,22 @@ void branch_runs()
               "Formatting run did not finish.");
         return handle;
     };
-    auto strict = capture();
-    auto failed = take(run(strict,1).inspect());
-    check(failed.status == ExecutionStatus::Failed && std::ranges::any_of(failed.diagnostics,[&](auto& d) {
-        return d.code == ErrorCode::InputUnavailable && d.location.input == second.id;
-    }),"Without combine the unselected source must be reported.");
-    model.workflows.front().nodes.back().bindings.push_back({key<ParameterId>("format_combine"),{ConfigValue::boolean(true)}});
     const auto snapshot = capture();
-    for (const auto& [mask,expected] : {std::pair{1,"A"},{2,"B"},{3,"A;B"},{1,"A"}}) {
-        const auto handle = run(snapshot,mask);
-        const auto done = take(handle.inspect());
-        check(done.status == ExecutionStatus::Succeeded, "Combined branch workflow did not succeed.");
+    for (int mask : {3,1,2,3}) {
+        const auto handle=run(snapshot,mask);
+        const auto done=take(handle.inspect());
+        if (mask!=3) {
+            const auto missing=mask==1?second.id:first.id;
+            check(done.status==ExecutionStatus::Failed && std::ranges::any_of(done.diagnostics,[&](const auto& d){
+                return d.code==ErrorCode::InputUnavailable && d.location.input==missing;
+            }),"Missing subscription did not fail the current invocation.");
+            continue;
+        }
+        const std::string expected="NG;B";
+        const auto business = *take(handle.lookup(*std::ranges::find(done.nodes,a,&RunNodeProgress::node)->invocation));
+        check(*std::get<DataValue>(business.output(key<OutputId>("module_status"))->content).as_int64() == 1 &&
+              *std::get<DataValue>(business.output(key<OutputId>("elapsed_ms"))->content).as_float64() >= 0, "NG is valid business text.");
+        check(done.status==ExecutionStatus::Succeeded,"Both sources should be available.");
         const auto call = std::ranges::find(done.nodes,merge,&RunNodeProgress::node);
         const auto record = *take(handle.lookup(*call->invocation));
         const auto value = [&](std::string_view name) -> const DataValue& { return std::get<DataValue>(record.output(key<OutputId>(name))->content); };
@@ -218,17 +296,6 @@ void branch_runs()
         check(record.data().elapsed && *value("elapsed_ms").as_float64() == std::chrono::duration<double,std::milli>(*record.data().elapsed).count(),
               "Output and history durations differ.");
     }
-    auto& new_node = model.workflows.front().nodes.back();
-    new_node.bindings.clear();
-    // A newly inserted formatter has no configured rules. Even a requested CRLF leaves its output empty.
-    new_node.bindings.push_back({key<ParameterId>("terminator"),{terminator_value(Terminator::CRLF)}});
-    const auto empty_handle = run(capture(),1);
-    const auto empty_run = take(empty_handle.inspect());
-    check(empty_run.status == ExecutionStatus::Succeeded, "A formatter with default groups must execute.");
-    const auto found = std::ranges::find(empty_run.nodes,merge,&RunNodeProgress::node);
-    const auto empty_record = *take(empty_handle.lookup(*found->invocation));
-    const auto* empty_text = std::get<DataValue>(empty_record.output(port)->content).as_string();
-    check(empty_text && empty_text->empty(), "Default rules must emit a zero-byte string.");
 }
 } // namespace
 
@@ -237,9 +304,9 @@ int main()
     try {
         scalars();
         arrays_and_control_text();
-        optional_sources();
+        paired_bindings();
         branch_runs();
-        std::cout << "Formatting scalars, lists, control characters and branch combinations passed.\n";
+        std::cout << "Formatting scalars, lists, control characters and strict subscriptions passed.\n";
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

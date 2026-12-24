@@ -16,8 +16,10 @@ python -B samples/send-data/receive.py --port 19123
 $cli = 'out/build/desktop-release/source/app/visionpro_cli.exe'
 $sample = 'samples/send-data'
 $model = Get-Content "$sample/solution.json" -Raw -Encoding utf8 | ConvertFrom-Json
-& $cli run --solution "$sample/solution.json" --workflow $model.workflows[0].id --input sn=000123
+& $cli run --solution "$sample/solution.json" --workflow $model.workflows[0].id
 ```
+
+三个流程的图像源分别从 123 开始计数。格式化订阅本轮图像源的 `sn`，使用 `%06d` 补足六位。每次启动新的 CLI 会话，首次输出的工件号为 `000123`。
 
 接收端显示正文的十六进制字节。将这些字节按 UTF-8 读取，内容为 `SN=000123,RESULT=NG,COUNT=3,AREA=62.000`，末尾紧跟 `0D 0A`，共 **41 字节**。设备节点在 `receipt.payload` 中保存相同的正文。将命令中的流程下标换成 `1` 或 `2` 可单独运行队列或变量样例。
 

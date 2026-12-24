@@ -25,6 +25,7 @@
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QScopeGuard>
+#include <QSplitter>
 #include <QTemporaryDir>
 #include <QTimer>
 #include <QToolBar>
@@ -341,8 +342,23 @@ void RunLifecycleTests::routes_one_camera_stream_across_busy_workflows() try
     auto& stop = control<QToolButton>(window, "stopWorkflowTrigger");
     QTRY_VERIFY(stop.isVisible() && stop.isEnabled() && stop.text().contains("撤防 Lane A"));
     auto& route_status = control<QLabel>(window, "workflowTriggerStatus");
-    QTRY_VERIFY(route_status.isVisible() && route_status.text().contains("Lane B")
-        && route_status.width() >= route_status.fontMetrics().horizontalAdvance(route_status.text()));
+    const auto fits = [&] {
+        return route_status.isVisible() && route_status.text().contains("Lane B")
+            && route_status.width() >= route_status.fontMetrics().horizontalAdvance(route_status.text()) + route_status.indent();
+    };
+    QTRY_VERIFY(fits());
+    auto& columns = control<QSplitter>(window, "workspaceSplitter");
+    const auto original = columns.sizes();
+    QCOMPARE(original.size(), 3);
+    auto narrow = original;
+    narrow[1] -= 80;
+    narrow[2] += 80;
+    columns.setSizes(narrow);
+    QTRY_VERIFY(columns.sizes()[1] < original[1]);
+    QTRY_VERIFY(stop.isVisible() && route_status.isVisible() && control<QToolButton>(window, "workflowList").isVisible());
+    QVERIFY(route_status.toolTip().contains("Lane B"));
+    columns.setSizes(original);
+    QTRY_VERIFY(fits());
     const auto pulse=[&] {
         if (!camera->wait_until_armed(std::chrono::steady_clock::now()+2s)) { return false; }
         camera->pulse(); return true;

@@ -79,7 +79,8 @@ def check_measurements(root, flow, run, case):
         assert item["area"] == size and int(item["item_status"]) == status, (part, item)
         assert item["item_judgement"]["member"] == ("OK" if status else "NG"), (part, item)
     assert next(n for n in run["nodes"] if n["id"] == flow["nodes"][2]["id"])["judgement"] == verdict, part
-    assert formatted["text"] == message, part
+    assert set(formatted) == {"text", "module_status", "elapsed_ms"} and formatted["text"] == message, part
+    assert int(formatted["module_status"]) == 1 and formatted["elapsed_ms"] >= 0, part
     return message
 
 
@@ -355,4 +356,5 @@ def exercise(cli, sample, root):
 if __name__ == "__main__":
     sys.stdout.reconfigure(encoding="utf-8")
     with tempfile.TemporaryDirectory() as folder:
-        exercise(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve(), Path(folder) / "station")
+        # Windows TEMP can use an 8.3 alias while the CLI reports the full path.
+        exercise(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve(), Path(folder).resolve() / "station")

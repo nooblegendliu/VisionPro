@@ -256,9 +256,9 @@ const EditorRegistration* registration(const ToolDescriptor& tool)
         {"visionpro.logic.branch", 1, [](auto& spec, const auto&, const auto&) {
             spec.pages.front().sections = {{Part::BranchRoutes}};
         }},
-        {"visionpro.logic.format", 1, [](auto& spec, const auto&, const auto&) {
+        {"visionpro.logic.format", 2, [](auto& spec, const auto&, const auto&) {
             spec.pages.front().sections = {{Part::FormatRules}};
-            result_page(spec);
+            spec.add(Page::Result, QObject::tr("结果显示")).sections = {{Part::Graphics}};
         }},
         {"visionpro.communication.send_data", 1, [](auto& spec, const auto&, const auto&) {
             spec.active_debug = true;

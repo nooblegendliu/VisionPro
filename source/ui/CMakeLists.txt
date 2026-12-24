@@ -16,7 +16,10 @@ add_library(visionpro_ui STATIC
     condition_branch_dialog.cpp condition_branch_dialog.hpp
     branch_editor.cpp branch_editor.hpp
     send_data_editor.cpp send_data_editor.hpp
+    formatting_dialog.cpp formatting_dialog.hpp
     formatting_editor.cpp formatting_editor.hpp formatting_text.cpp formatting_text.hpp
+    formatting_part_dialog.cpp formatting_part_dialog.hpp formatting_source.hpp
+    formatting_display.cpp formatting_display.hpp
     condition_result_model.cpp condition_result_model.hpp
     module_preview.cpp module_preview.hpp
     module_config.cpp module_config.hpp module_display.cpp module_display.hpp preview_image.hpp

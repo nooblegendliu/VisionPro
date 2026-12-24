@@ -26,39 +26,50 @@ std::optional<std::string_view> formatting_output(const workflow::NodeResult& re
 
 QString formatting_snapshot_text(const workflow::Node& node, std::span<const workflow::RunBindingTrace> bindings)
 {
-    const bool combine = source_flag(node, "format_combine");
-    const auto* separator = source_value(node, "group_separator");
-    const auto group_separator = separator && separator->as_string() ? QString::fromUtf8(*separator->as_string()) : QString{};
-    QStringList lines{QObject::tr("组间分隔符「%1」 · 结束符 %2 · 补零%3 · 合并%4")
-        .arg(visible_format_text(group_separator), QString::fromUtf8(source_enum(node, "terminator", "None")),
-            source_flag(node, "zero_fill", true) ? QObject::tr("开") : QObject::tr("关"),
-            combine ? QObject::tr("开") : QObject::tr("关"))};
-    if (const auto* configured = source_value(node, "groups")) {
-        const auto decoded = tools::formatting::decode_groups(*configured);
-        if (const auto* groups = std::get_if<std::vector<tools::formatting::Group>>(&decoded)) {
-            for (const auto& group : *groups) {
-                QStringList rules;
-                int subscribed = 0, skipped = 0;
-                for (const auto& rule : group.rules) {
-                    QString name = QString::fromUtf8(rule.id.text());
-                    if (rule.constant) {
-                        if (const auto* s = rule.constant->as_string()) { name = QObject::tr("「%1」").arg(visible_format_text(QString::fromUtf8(*s))); }
-                        else if (const auto* i = rule.constant->as_int64()) { name = QString::number(*i); }
-                        else if (const auto* f = rule.constant->as_float64()) { name = QString::number(*f, 'g', 17); }
-                    } else if (combine) {
-                        ++subscribed;
-                        const auto bound = std::ranges::find(bindings, workflow::BindingTarget{rule.id}, &workflow::RunBindingTrace::target);
-                        if (bound != bindings.end() && std::ranges::any_of(bound->sources, [](const workflow::SourceTrace& source) {
-                            return !source.selector_step && source.accepted_absence == workflow::MissingReason::NotSelected;
-                        })) { ++skipped; }
-                    }
-                    rules.append(name + QStringLiteral(" (") + QString::fromStdString(tools::formatting::spec_text(rule.format)) + u')');
+    using namespace tools::formatting;
+    const auto* stored = source_value(node, "settings");
+    if (!stored) { return QObject::tr("尚未添加数据"); }
+    const auto parsed = decode(*stored);
+    if (const auto* error = std::get_if<core::Diagnostic>(&parsed)) { return QString::fromStdString(error->message); }
+    const auto& config = std::get<Configuration>(parsed);
+    const auto literal = [](const auto& s) { return visible_format_text(QString::fromStdString(s)); };
+    QStringList lines{QObject::tr("分隔符「%1」 · 数组间分隔符「%2」")
+        .arg(literal(config.separator),literal(config.array_separator))};
+    const auto label = [&](core::InputId id) {
+        const auto trace = std::ranges::find(bindings, workflow::BindingTarget{id}, &workflow::RunBindingTrace::target);
+        const auto bound = std::ranges::find(node.bindings, workflow::BindingTarget{id}, &workflow::Binding::target);
+        QString field = QString::fromUtf8(id.text());
+        if (bound != node.bindings.end() && bound->sources.size() == 1) {
+            if (const auto* output = std::get_if<workflow::OutputReference>(&bound->sources.front())) {
+                if (const auto* key = std::get_if<core::OutputId>(&output->output)) {
+                    field = QString::fromStdString(output->node.to_string()).left(8) + u'.' + QString::fromUtf8(key->text());
                 }
-                auto name = QString::fromUtf8(group.name);
-                if (subscribed && skipped == subscribed) { name += QObject::tr("（本轮未选中）"); }
-                lines.append(name + QStringLiteral(" · ") + rules.join(QStringLiteral("、")));
             }
         }
+        if (!bindings.empty() && trace == bindings.end()) { field += QObject::tr("（无本次输入）"); }
+        return field;
+    };
+    const auto describe = [&](const auto& item, bool standalone) {
+        if (const auto* s = std::get_if<std::string>(&item)) { return QStringLiteral("「") + literal(*s) + u'」'; }
+        const auto& ref = std::get<Subscription>(item);
+        auto name = label(ref.id) + u'(' + QString::fromStdString(ref.format) + u')';
+        if (standalone && ref.list) { name += QStringLiteral("[%1]").arg(ref.index); }
+        return name;
+    };
+    const QString ends[]{QString(),QStringLiteral("\\r"),QStringLiteral("\\n"),QStringLiteral("\\r\\n")};
+    for (const auto& row : config.rows) {
+        QStringList parts;
+        for (const auto& part : row.parts) {
+            if (const auto* array = std::get_if<Array>(&part)) {
+                QStringList columns;
+                for (const auto& item : array->items) { columns.append(describe(item,false)); }
+                QString index = "*";
+                if (const auto* fixed = std::get_if<std::uint32_t>(&array->index)) { index = QString::number(*fixed); }
+                if (const auto* source = std::get_if<core::InputId>(&array->index)) { index = label(*source); }
+                parts.append(u'{' + columns.join(literal(array->separator)) + "}[" + index + u']');
+            } else { parts.append(describe(part,true)); }
+        }
+        lines.append(QString::number(lines.size()-1) + QStringLiteral(" · ") + parts.join(u' ') + ends[static_cast<int>(row.end)]);
     }
     return lines.join(u'\n');
 }

@@ -1,4 +1,5 @@
 #include "editor_window.hpp"
+#include "formatting_dialog.hpp"
 #include "editor_inspector.hpp"
 #include "condition_dialog.hpp"
 #include "condition_inputs.hpp"
@@ -728,7 +729,7 @@ void EditorWindow::refresh_condition_preview()
     present_workspace_image();
 }
 
-void EditorWindow::open_condition_editor(NodeTarget target)
+void EditorWindow::open_logic_editor(NodeTarget target, int canvas_width)
 {
     const auto preview = [this, target](const BindingSource& source) {
         const auto sample = condition_sample(*module_history_, target, condition_dialog_.data());
@@ -743,6 +744,22 @@ void EditorWindow::open_condition_editor(NodeTarget target)
         return QStringLiteral("—");
     };
     const auto* flow = find_workflow(draft(), target.workflow);
+    if (flow && is_formatting(find_node(*flow, target.node))) {
+        if (formatting_dialog_) { formatting_dialog_->raise(); return; }
+        const auto sample = condition_sample(*module_history_, target, nullptr);
+        const auto read = sample.run && sample.call && sample.call->node == target.node
+            ? display_value_reader(*sample.run, *sample.call) : DisplayValueReader{};
+        properties_dialog_->setObjectName("standardPropertiesDialog");
+        formatting_dialog_ = new FormattingDialog(this, *model_, *scene_, target, read, canvas_width, inspector_->isEnabled());
+        formatting_dialog_->setAttribute(Qt::WA_DeleteOnClose);
+        connect(formatting_dialog_.data(), &QDialog::finished, this, [this] {
+            formatting_dialog_->setObjectName("closedFormattingDialog");
+            formatting_dialog_ = nullptr;
+            properties_dialog_->setObjectName("propertiesDialog");
+        });
+        formatting_dialog_->open();
+        return;
+    }
     if (flow && is_condition_branch(find_node(*flow, target.node))) {
         if (branch_dialog_) { branch_dialog_->raise(); return; }
         properties_dialog_->setObjectName("standardPropertiesDialog");

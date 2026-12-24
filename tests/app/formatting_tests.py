@@ -1,5 +1,6 @@
-"""Run both shipped formatting workflows, including image annotation and branch text merging."""
+"""Replay v2 rows, paired Blob columns, image annotations and independent branch outputs."""
 
+import copy
 import json
 from pathlib import Path
 import shutil
@@ -9,6 +10,25 @@ import tempfile
 
 from blob_analysis_tests import outputs, set_fields, real
 from condition_detection_tests import field, value
+from image_output_cli_tests import identifier, subscribe
+
+
+def add_text_join(flow, source, output):
+    """Attach a normal formatter to both arms. Its one input is always required."""
+    _, left, right = flow["nodes"]
+    join = copy.deepcopy(left)
+    join.update(id=identifier(), name="订阅文本")
+    row, = field(value(join, "settings"), "rows")["value"]
+    part, = field(row, "parts")["value"]
+    item, = field(part, "items")["value"]
+    field(item, "text")["value"] = ""
+    field(item, "input")["value"] = "message"
+    field(item, "format")["value"] = "%s"
+    join["bindings"].append(subscribe(flow["id"], source["id"], output, "message"))
+    flow["nodes"].append(join)
+    for node in (left, right):
+        flow["control_links"].append({"id": identifier(), "source": node["id"], "output": None, "target": join["id"]})
+    return join
 
 
 def exercise(cli, folder):
@@ -24,14 +44,19 @@ def exercise(cli, folder):
     def record(report, node):
         return next(n for n in report["nodes"] if n["id"] == node["id"])
 
+    header = "SN=000123,RESULT=NG,COUNT=3,AREA=62.000\r\n"
+    detail = "ITEMS=(30,1)(20,1)(12,1)\r\n"
+
     def replay():
         model = json.loads(manifest.read_bytes())
         a, b = model["workflows"]
-        _, _, condition, formatter, image = a["nodes"]
-        branch, left, right, merge = b["nodes"]
+        source, blob, condition, formatter, image = a["nodes"]
+        branch, left, right = b["nodes"]
         inspection, *cases = command("replay", "--sequence", folder / "runs.json")["runs"]
         data = outputs(inspection, formatter)
-        assert data["text"].encode("utf-8") == b"SN=000123,RESULT=NG,COUNT=3,AREA=62.000\r\n"
+        assert int(outputs(inspection, source)["sn"]) == 123
+        assert outputs(inspection, blob)["areas"] == [30, 20, 12]
+        assert data["text"].encode("utf-8") == (header + detail).encode("utf-8")
         assert set(data) == {"text", "module_status", "elapsed_ms"} and int(data["module_status"]) == 1
         assert data["elapsed_ms"] >= 0 and record(inspection, formatter)["judgement"] == "NotEvaluated"
         assert outputs(inspection, condition)["result_text"] == "NG" and value(image, "trigger")["node"] == condition["id"]
@@ -40,46 +65,75 @@ def exercise(cli, folder):
         path = Path(receipt["rendered_path"]) / receipt["rendered_name"]
         assert path.parent.samefile(folder / "results/NG") and path.read_bytes().startswith(b"\x89PNG")
 
-        appearance = bytes.fromhex("41 3d e5 a4 96 e8 a7 82 e5 a4 8d e6 a0 b8")  # A=外观复核
-        dimension = bytes.fromhex("42 3d e5 b0 ba e5 af b8 e5 a4 8d e6 a0 b8")  # B=尺寸复核
-        expected = [(["appearance"], appearance), (["dimension"], dimension),
-                    (["appearance", "dimension"], appearance + b";" + dimension), ([], None)]
+        expected = [["appearance"], ["dimension"], ["appearance", "dimension"], []]
         assert len(cases) == len(expected)
-        for report, (selected, expected_bytes) in zip(cases, expected):
+        for report, selected in zip(cases, expected):
             assert record(report, branch)["selected_outputs"] == selected
-            for route, node in (("appearance", left), ("dimension", right)):
-                assert record(report, node)["status"] == ("Succeeded" if route in selected else "Skipped")
-            if expected_bytes is None:
-                assert record(report, merge)["status"] == "Skipped" and not outputs(report, merge)
-                continue
-            assert report["call_order"].count(merge["id"]) == 1
-            assert outputs(report, merge)["text"].encode("utf-8") == expected_bytes
+            for route, node, text in (("appearance", left, "A=外观复核"), ("dimension", right, "B=尺寸复核")):
+                trace = record(report, node)
+                if route in selected:
+                    assert trace["status"] == "Succeeded" and report["call_order"].count(node["id"]) == 1
+                    assert outputs(report, node)["text"] == text
+                else:
+                    assert trace["status"] == "Skipped" and trace["invocation"] is None and not outputs(report, node)
         return model, path.read_bytes()
 
     replay()
-    command("save")
+    assert command("save")["status"] == "Committed"
     model, first_png = replay()
     a, b = model["workflows"]
-    _, blob, condition, formatter, image = a["nodes"]
-    _, _, _, merge = b["nodes"]
+    source, blob, condition, formatter, image = a["nodes"]
+
+    def write():
+        manifest.write_text(json.dumps(model, ensure_ascii=False), encoding="utf-8")
 
     def run(flow, *args, error=None):
-        manifest.write_text(json.dumps(model, ensure_ascii=False), encoding="utf-8")
+        write()
         return command("run", "--workflow", flow["id"], *args, error=error)
 
-    alternate = run(a, "--input", "sn=ABC789")
-    assert outputs(alternate, formatter)["text"].startswith("SN=ABC789,RESULT=NG,")
+    # A save must not rewrite an unsupported formatter as an empty v2 configuration.
+    formatter["configuration"]["config_version"] = 1
+    write()
+    previous = manifest.read_bytes()
+    command("save", error="UnsupportedSolutionContent")
+    assert manifest.read_bytes() == previous
+    formatter["configuration"]["config_version"] = 2
+
+    value(source, "sn_initial")["value"] = "789"
+    alternate = run(a)
+    assert outputs(alternate, formatter)["text"] == header.replace("000123", "000789") + detail
     changed_image = outputs(alternate, image)
     assert (Path(changed_image["rendered_path"]) / changed_image["rendered_name"]).read_bytes() != first_png
+    value(source, "sn_initial")["value"] = "123"
 
-    value(merge, "format_combine")["value"] = False
-    strict = run(b, "--input", "flags=1", error="InputUnavailable")
-    assert record(strict, merge)["status"] == "Failed" and not outputs(strict, merge)
-    strict_both = run(b, "--input", "flags=5")
-    assert outputs(strict_both, merge)["text"] == "A=外观复核;B=尺寸复核"
+    # The second line shares an index across both columns, including when it is subscribed.
+    main, items = field(value(formatter, "settings"), "rows")["value"]
+    pair = field(items, "parts")["value"][1]
+    field(pair, "index")["value"] = "1"
+    assert outputs(run(a), formatter)["text"] == header + "ITEMS=(20,1)\r\n"
+    field(pair, "index")["value"] = ""
+    field(pair, "index_source")["value"] = "which"
+    selector = subscribe(a["id"], condition["id"], "result_int", "which")
+    formatter["bindings"].append(selector)
+    assert outputs(run(a), formatter)["text"] == header + "ITEMS=(30,1)\r\n"
+    formatter["bindings"].remove(selector)
+    field(pair, "index_source")["value"] = ""
+    field(pair, "index")["value"] = "0"
 
-    # Format selections may ignore an out-of-range index. Ordinary output paths still fail.
-    value(formatter, "format_combine")["value"] = True
+    # Three areas but only two condition statuses. Even index zero must reject the entire message.
+    statuses = value(formatter, "item_statuses")
+    statuses["node"] = condition["id"]
+    statuses["output"]["id"] = "condition_statuses"
+    mismatch = run(a, error="InvalidValue")
+    assert len(outputs(mismatch, condition)["condition_statuses"]) == 2
+    assert record(mismatch, formatter)["status"] == "Failed" and "text" not in outputs(mismatch, formatter)
+    assert any(d["code"] == "InvalidValue" and d["location"]["input"] == "item_statuses"
+               for d in record(mismatch, formatter)["diagnostics"])
+    assert record(mismatch, image)["status"] == "Skipped" and not outputs(mismatch, image)
+    statuses["node"] = blob["id"]
+    statuses["output"]["id"] = "item_statuses"
+    field(pair, "index")["value"] = "*"
+
     measure = value(formatter, "area")
     measure["output"]["id"] = "items"
     measure["selector"] = [{"kind": "element", "index": "99"}, {"kind": "field", "field": "centroid"},
@@ -87,22 +141,30 @@ def exercise(cli, folder):
     failed = run(a, error="IndexOutOfRange")
     assert not outputs(failed, formatter) and not outputs(failed, image)
 
-    # An actual Optional measurement that is empty has an available producer.
+    # A real Optional output is typed as such, with no absence wrapper on the binding.
     measure.update(output={"kind": "port", "id": "largest_area"}, selector=[])
-    rows = field(value(formatter, "groups")["value"][0], "rules")["value"]
-    field(next(r for r in rows if field(r, "rule_id")["value"] == "area"), "optional")["value"] = True
+    item, = field(field(main, "parts")["value"][-1], "items")["value"]
+    assert field(item, "input")["value"] == "area"
+    field(item, "optional")["value"] = True
+    assert outputs(run(a), formatter)["text"] == header.replace("62.000", "30.000") + detail
     set_fields(blob, real("area_min", 99))
     empty = run(a, error="InputUnavailable")
     assert record(empty, blob)["status"] == "Succeeded" and outputs(empty, blob)["largest_area"] is None
     assert record(empty, condition)["status"] == "Succeeded" and record(empty, formatter)["status"] == "Failed"
-    assert "text" not in outputs(empty, formatter) and not outputs(empty, image)
-    assert any(d["code"] == "InputUnavailable" and d["location"]["input"] == "area"
-               for d in record(empty, formatter)["diagnostics"])
+    # The required binding fails before a formatting invocation is admitted.
+    assert record(empty, formatter)["invocation"] is None and not outputs(empty, formatter) and not outputs(empty, image)
+    assert any(d["code"] == "InputUnavailable" and d["location"]["node"] == formatter["id"]
+               and d["location"]["input"] == "area" for d in empty["diagnostics"])
 
-    # A hand-edited solution cannot silently treat another absence as an unselected branch.
-    target = next(v for v in merge["bindings"] if v["target"]["id"] == "appearance")
-    target["accepted_absence"] = ["disabled"]
-    run(b, "--input", "flags=5", error="InvalidBinding")
+    # A join that requires the right arm cannot substitute or silently omit it.
+    join = add_text_join(b, b["nodes"][2], "text")
+    both = run(b, "--input", "flags=5")
+    assert both["call_order"].count(join["id"]) == 1 and outputs(both, join)["text"] == "B=尺寸复核"
+    missing = run(b, "--input", "flags=1", error="InputUnavailable")
+    assert record(missing, join)["status"] == "Failed" and not outputs(missing, join)
+    for reason in ("not_selected", "disabled"):
+        join["bindings"][-1]["accepted_absence"] = [reason]
+        run(b, "--input", "flags=5", error="InvalidBinding")
 
 
 if __name__ == "__main__":

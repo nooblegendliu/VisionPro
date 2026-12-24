@@ -104,7 +104,9 @@ void migrate_default_image_source_name(const ToolRegistry& registry)
     custom.name = "工位 A 的图像元";
     flow.nodes.push_back(custom);
     const auto other_id = fresh<NodeId>();
-    flow.nodes.push_back({other_id, "图像元", ToolConfiguration{key<ToolTypeId>("visionpro.logic.format"),1}, {}, {}});
+    const auto* formatter = registry.find_descriptor(key<ToolTypeId>("visionpro.logic.format"));
+    check(formatter && formatter->config_version == 2, "Expected the current formatter in the production catalog.");
+    flow.nodes.push_back({other_id, "图像元", ToolConfiguration{formatter->id, formatter->config_version}, {}, {}});
     take(write_new_solution(scratch.path, model));
     const auto loaded = take(load_solution(scratch.path, registry));
     const auto& migrated = loaded.solution().workflows.front();

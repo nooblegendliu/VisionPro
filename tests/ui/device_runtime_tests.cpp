@@ -9,6 +9,7 @@
 #include "send_data.hpp"
 #include "production_tool_catalog.hpp"
 #include "empty_solution.hpp"
+#include "formatting.hpp"
 #include "editor_inspector.hpp"
 #include <visionpro/infrastructure/solution_devices.hpp>
 #include <visionpro/infrastructure/camera_trigger.hpp>
@@ -468,7 +469,9 @@ Solution plc_fixture()
     auto draft = take(make_empty_solution("PLC 测试"));
     auto& flow = draft.workflows.front();
     const auto id = take(IdFactory::generate<NodeId>());
-    flow.nodes.push_back({id, "格式化", ToolConfiguration{key<ToolTypeId>("visionpro.logic.format"), 1}});
+    namespace fmt = tools::formatting;
+    flow.nodes.push_back({id, "格式化", ToolConfiguration{key<ToolTypeId>(fmt::tool_id), fmt::version},
+        {{key<ParameterId>("settings"), {take(fmt::encode({{fmt::Row{{std::string("OK")}}}}))}}}});
     flow.entries = {id};
     draft.resources.push_back({take(IdFactory::generate<ResourceId>()), "PLC", ResourceKind::Device,
         DeviceResource{key<SchemaId>("visionpro.modbus.tcp"),

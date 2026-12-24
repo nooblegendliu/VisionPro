@@ -441,7 +441,10 @@ void ImageView::style_caption(QGraphicsSimpleTextItem& label, const workflow::Te
     label.setBrush(overlay_color(display.layer.style, "#FFFFFF", ok));
     label.setOpacity(display.layer.style.opacity / 100.0);
     auto font = this->font();
-    font.setPixelSize(display.font_size);
+    // Keep glyphs bounded when a formatter uses a very large image-space font.
+    const auto pixels = std::clamp(display.font_size, 1, 512);
+    font.setPixelSize(pixels);
+    label.setScale(static_cast<qreal>(display.font_size) / pixels);
     label.setFont(font);
     label.setPos(position + QPointF(pixel_edge, pixel_edge));
 }

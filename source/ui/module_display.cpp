@@ -22,8 +22,8 @@ const Text labels{"labels", "逐体文字", "blob", "blobLabelTemplate", "逐体
     {false, {{}, {}, 100, 1, "#FFFFFF"}}, "{ordinal} · {area} px²", false, true};
 const Text condition_text{"text", "综合结果", "condition", "conditionPrefix", "文本内容", "",
     {true, {"#66FF00", "#FF0000", 100, 1, {}}}, "结果：", true};
-const Text format_text{"text", "格式化结果", "format", "formatCaption", "文本模板", "使用 {text} 引用本次格式化结果",
-    region_text.initial, "{text}"};
+const Text format_text{"text", "文本", "format", "formatCaption", "内容", "使用 {格式化结果} 引用本次格式化结果",
+    {true, {"#88FF3B", "#FF0000", 100, 1, {}}}, "格式化结果:{格式化结果}"};
 
 const Text* result_text(const Node* node)
 {
@@ -122,6 +122,9 @@ TextDisplayItem initial_text(const Text& spec)
         item.font_size = 26;
         item.text_x = 12;
         item.text_y = 10;
+    } else if (&spec == &format_text) {
+        item.text_x = 14;
+        item.text_y = 12;
     }
     return item;
 }

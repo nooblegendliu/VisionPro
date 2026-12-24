@@ -10,260 +10,155 @@
 namespace visionpro::tools::formatting {
 using namespace core;
 using detail::issue;
+
 namespace {
-Diagnostic invalid(std::string message)
-{ return issue(ErrorCode::ConstraintViolation, std::move(message)); }
-
-template<class T> std::optional<T> natural(std::string_view digits)
-{
-    if (digits.empty() || digits.front() < '0' || digits.front() > '9') { return {}; }
-    T value{};
-    const auto last = digits.data() + digits.size();
-    const auto parsed = std::from_chars(digits.data(), last, value);
-    if (parsed.ec != std::errc{} || parsed.ptr != last) { return {}; }
-    return value;
-}
-
-Result<std::monostate> valid_spec(const FormatSpec& spec)
-{
-    if (std::string_view("sdfgeE").find(spec.conversion) == std::string_view::npos) { return invalid("不支持该格式字母。"); }
-    if (spec.width < 0 || spec.width > max_format_extent) { return invalid("宽度超出可用范围。"); }
-    if (spec.precision) {
-        if (spec.conversion == 's' || spec.conversion == 'd') { return invalid("字符串和整数格式不能设置精度。"); }
-        if (*spec.precision < (spec.conversion == 'g' ? 1 : 0) || *spec.precision > max_format_extent) {
-            return invalid("精度超出该格式的可用范围。");
-        }
-    }
-    return std::monostate{};
-}
-
-struct Indices { std::vector<std::uint64_t> values; };
-struct Interval { std::uint64_t first{}; std::optional<std::uint64_t> last; };
-using Selection = std::variant<Interval, Indices>; // Unbounded interval starting at zero selects all.
-
-std::string_view trimmed(std::string_view value)
-{
-    const auto first = value.find_first_not_of(" \t");
-    if (first == std::string_view::npos) { return {}; }
-    return value.substr(first, value.find_last_not_of(" \t") - first + 1);
-}
-
-Result<Selection> parse_selection(std::string_view value)
-{
-    value = trimmed(value);
-    if (value == "*") { return Selection{Interval{}}; }
-    const auto split = value.find('~');
-    if (split != std::string_view::npos) {
-        Interval interval;
-        const auto left = trimmed(value.substr(0, split)), right = trimmed(value.substr(split + 1));
-        if (left.empty() && right.empty()) { return invalid("选择全部元素请使用 *。"); }
-        if (!left.empty()) {
-            const auto n = natural<std::uint64_t>(left);
-            if (!n) { return invalid("区间起点必须是非负整数。"); }
-            interval.first = *n;
-        }
-        if (!right.empty()) {
-            interval.last = natural<std::uint64_t>(right);
-            if (!interval.last || *interval.last < interval.first) { return invalid("区间终点必须是大于等于起点的整数。"); }
-        }
-        return Selection{interval};
-    }
-    Indices indices;
-    for (;;) {
-        const auto comma = value.find(',');
-        const auto n = natural<std::uint64_t>(trimmed(value.substr(0, comma)));
-        if (!n) { return invalid("数组下标必须是以逗号分隔的非负整数。"); }
-        indices.values.push_back(*n);
-        if (comma == std::string_view::npos) { break; }
-        value.remove_prefix(comma + 1);
-    }
-    return Selection{std::move(indices)};
-}
-
-struct CompiledRule {
-    Rule rule;
-    Selection selection;
-    DataType port_type;
-    std::optional<DataValue> literal;
-    std::chars_format float_format;
-    int precision;
+struct Format {
+    bool zero{};
+    unsigned width{};
+    std::optional<unsigned> precision;
 };
 
-Result<CompiledRule> compile_rule(const Rule& rule)
+std::optional<Format> parse(Scalar type, std::string_view fmt)
 {
-    const auto& spec = rule.format;
-    if (auto checked = valid_spec(spec); auto* error = std::get_if<Diagnostic>(&checked)) { return *error; }
-    if ((spec.conversion == 's') != (rule.type == Scalar::String) ||
-        (spec.conversion == 'd') != (rule.type == Scalar::Integer)) { return invalid("格式与输入数据类型不符。"); }
-    if (rule.string_split && (rule.type != Scalar::String || rule.list || rule.string_split->empty())) {
-        return invalid("只有标量字符串可以拆分，拆分符不能为空。");
+    if (type != Scalar::Integer && type != Scalar::Real && type != Scalar::String) { return {}; }
+    if (fmt.empty()) { return Format{}; }
+    if (type == Scalar::String) { return fmt == "%s" ? std::optional{Format{}} : std::nullopt; }
+    if (fmt.size() < 2 || fmt.front() != '%' || fmt.back() != (type == Scalar::Integer ? 'd' : 'f')) { return {}; }
+    fmt.remove_prefix(1);
+    fmt.remove_suffix(1);
+    Format result;
+    result.zero = fmt.starts_with('0');
+    if (result.zero) { fmt.remove_prefix(1); }
+    const auto number = [](std::string_view s, unsigned& value) {
+        if (s.empty() || s.size() > 2) { return false; }
+        const auto end = s.data() + s.size();
+        const auto r = std::from_chars(s.data(), end, value);
+        return r.ec == std::errc{} && r.ptr == end;
+    };
+    if (type == Scalar::Real) {
+        const auto dot = fmt.find('.');
+        unsigned digits{};
+        if (dot == fmt.npos || !number(fmt.substr(dot + 1), digits) || digits > 12) { return {}; }
+        result.precision = digits;
+        fmt = fmt.substr(0, dot);
     }
-    if (!rule.list && !rule.string_split && trimmed(rule.selection) != "*") { return invalid("只有数组和已拆分的字符串可以选择下标。"); }
-    auto selection = parse_selection(rule.selection);
-    if (auto* error = std::get_if<Diagnostic>(&selection)) { return *error; }
-    if (!is_valid_utf8(rule.array_separator) || (rule.string_split && !is_valid_utf8(*rule.string_split))) {
-        return issue(ErrorCode::InvalidUtf8, "分隔符必须是 UTF-8 文本。");
-    }
-    std::optional<DataValue> literal;
-    if (rule.constant) {
-        if (rule.list || rule.optional || rule.constant->type() != source_type(rule)) { return invalid("常量必须与规则的标量类型相符。"); }
-        if (const auto* i = rule.constant->as_int64()) { literal = DataValue::integer(*i); }
-        else if (const auto* f = rule.constant->as_float64()) { literal = std::get<DataValue>(DataValue::real(*f)); }
-        else { literal = std::get<DataValue>(DataValue::string(*rule.constant->as_string())); }
-    }
-    const auto float_format = spec.conversion == 'f' ? std::chars_format::fixed :
-        spec.conversion == 'g' ? std::chars_format::general : std::chars_format::scientific;
-    return CompiledRule{rule, std::get<Selection>(std::move(selection)), DataType::optional(source_type(rule)), std::move(literal),
-                        float_format, spec.precision.value_or(spec.conversion == 'f' ? 3 : 6)};
+    if (!fmt.empty() && !number(fmt, result.width)) { return {}; }
+    return result;
 }
 
-void append_text(std::string& out, std::string_view value, const FormatSpec& spec)
+struct Field {
+    Subscription source;
+    Format format;
+    DataType type;
+};
+using Column = std::variant<std::string, Field>;
+struct Segment {
+    std::vector<Column> columns;
+    std::string separator;
+    std::optional<Index> index;
+};
+struct Line {
+    std::vector<Segment> segments;
+    std::string tail;
+};
+
+std::pair<std::string, std::string> wrapping(std::string_view separator)
 {
-    if (spec.width > 0) {
-        // In valid UTF-8 every byte outside 10xxxxxx begins one Unicode scalar.
-        const auto count = std::ranges::count_if(value, [](unsigned char c) { return (c & 0xc0) != 0x80; });
-        if (count < spec.width) { out.append(static_cast<std::size_t>(spec.width - count), ' '); }
+    constexpr std::pair<std::string_view,std::string_view> pairs[]{
+        {"(",")"}, {"[","]"}, {"{","}"}, {"<",">"}, {"（","）"}, {"【","】"}, {"「","」"}, {"《","》"}, {"\"","\""}, {"'","'"}};
+    for (const auto& [left,right] : pairs) {
+        if (separator.starts_with(left) && separator.substr(left.size()) == right) {
+            return {std::string(left), std::string(right)};
+        }
     }
-    out.append(value);
+    return {};
 }
 
-Result<std::monostate> append_scalar(std::string& out, const DataValue& value, const CompiledRule& compiled, bool zero_fill)
+void append_scalar(std::string& out, const DataValue& value, const Format& fmt)
 {
-    const auto& spec = compiled.rule.format;
-    if (const auto* s = value.as_string()) { append_text(out, *s, spec); return std::monostate{}; }
-    std::string digits;
-    if (const auto* integer = value.as_int64()) {
-        char buffer[std::numeric_limits<std::int64_t>::digits10 + 3];
-        const auto converted = std::to_chars(std::begin(buffer), std::end(buffer), *integer);
-        digits.assign(buffer, converted.ptr);
-    } else {
-        digits.resize(static_cast<std::size_t>(compiled.precision) + std::numeric_limits<double>::max_exponent10 + 16);
-        const auto converted = std::to_chars(digits.data(), digits.data() + digits.size(), *value.as_float64(),
-                                             compiled.float_format, compiled.precision);
-        if (converted.ec != std::errc{}) { return issue(ErrorCode::InvalidValue, "浮点数格式化失败。"); }
-        digits.resize(static_cast<std::size_t>(converted.ptr - digits.data()));
-        if (spec.conversion == 'E') { std::ranges::replace(digits, 'e', 'E'); }
-    }
-    if (digits.size() < static_cast<std::size_t>(spec.width)) {
-        const auto padding = static_cast<std::size_t>(spec.width) - digits.size();
-        digits.insert(zero_fill && digits.front() == '-' ? 1 : 0, padding, zero_fill ? '0' : ' ');
+    if (const auto* text = value.as_string()) { out += *text; return; }
+    // Enough for a sign, the entire integral part of DBL_MAX, point and up to 12 decimals.
+    char buffer[std::numeric_limits<double>::max_exponent10 + 32];
+    auto* end = std::end(buffer);
+    auto result = value.as_int64() ? std::to_chars(buffer, end, *value.as_int64()) :
+        fmt.precision ? std::to_chars(buffer, end, *value.as_float64(), std::chars_format::fixed, static_cast<int>(*fmt.precision)) :
+                        std::to_chars(buffer, end, *value.as_float64(), std::chars_format::fixed);
+    std::string_view digits(buffer, static_cast<std::size_t>(result.ptr - buffer));
+    if (digits.size() < fmt.width) {
+        const auto padding = fmt.width - digits.size();
+        if (fmt.zero && digits.starts_with('-')) { out += '-'; digits.remove_prefix(1); }
+        out.append(padding, fmt.zero ? '0' : ' ');
     }
     out += digits;
-    return std::monostate{};
-}
-
-template<class Append> Result<std::monostate> append_selected(std::string& out, std::size_t size,
-    const CompiledRule& compiled, Append append)
-{
-    bool first = true;
-    const auto one = [&](std::size_t index) {
-        if (!first) { out += compiled.rule.array_separator; }
-        first = false;
-        return append(index);
-    };
-    if (const auto* indices = std::get_if<Indices>(&compiled.selection)) {
-        for (const auto i : indices->values) {
-            if (i >= size) { continue; }
-            if (auto r = one(static_cast<std::size_t>(i)); auto* error = std::get_if<Diagnostic>(&r)) { return *error; }
-        }
-    } else {
-        const auto& range = std::get<Interval>(compiled.selection);
-        const auto end = range.last && *range.last < size ? *range.last + 1 : size;
-        for (auto i = range.first; i < end; ++i) {
-            if (auto r = one(static_cast<std::size_t>(i)); auto* error = std::get_if<Diagnostic>(&r)) { return *error; }
-        }
-    }
-    return std::monostate{};
-}
-
-Result<std::monostate> append_value(std::string& out, const CompiledRule& compiled, const DataValue& value, bool zero_fill)
-{
-    const auto& rule = compiled.rule;
-    if (rule.list) {
-        const auto& elements = *value.elements();
-        return append_selected(out, elements.size(), compiled, [&](std::size_t i) {
-            return append_scalar(out, elements[i], compiled, zero_fill);
-        });
-    }
-    if (!rule.string_split) { return append_scalar(out, value, compiled, zero_fill); }
-    std::string_view remaining{*value.as_string()};
-    std::vector<std::string_view> elements;
-    for (;;) {
-        const auto at = remaining.find(*rule.string_split);
-        elements.push_back(remaining.substr(0, at));
-        if (at == std::string_view::npos) { break; }
-        remaining.remove_prefix(at + rule.string_split->size());
-    }
-    return append_selected(out, elements.size(), compiled, [&](std::size_t i) -> Result<std::monostate> {
-        append_text(out, elements[i], rule.format);
-        return std::monostate{};
-    });
 }
 } // namespace
 
 struct FormatProgram::Data {
-    std::vector<std::vector<CompiledRule>> groups;
-    bool combine;
-    bool zero_fill;
+    std::vector<Line> lines;
     std::string separator;
-    std::string ending;
+    std::pair<std::string, std::string> wrap;
+    bool has_content{};
 };
 
-Result<FormatSpec> parse_spec(std::string_view value)
+std::string default_format(Scalar type)
 {
-    if (value.starts_with('%')) { value.remove_prefix(1); }
-    if (value.empty()) { return invalid("请输入格式字母。"); }
-    FormatSpec spec{value.back()};
-    value.remove_suffix(1);
-    const auto dot = value.find('.');
-    const auto width = value.substr(0, dot);
-    if (!width.empty()) {
-        const auto n = natural<int>(width);
-        if (!n) { return invalid("宽度必须是非负整数。"); }
-        spec.width = *n;
-    }
-    if (dot != std::string_view::npos) {
-        spec.precision = natural<int>(value.substr(dot + 1));
-        if (!spec.precision) { return invalid("小数点后需要填写精度。"); }
-    }
-    auto checked = valid_spec(spec);
-    if (auto* error = std::get_if<Diagnostic>(&checked)) { return *error; }
-    return spec;
+    return type == Scalar::Integer ? "%0d" : type == Scalar::Real ? "%1.3f" : "%s";
 }
-std::string spec_text(const FormatSpec& spec)
-{
-    std::string value;
-    if (spec.width) { value += std::to_string(spec.width); }
-    if (spec.precision) { value += "." + std::to_string(*spec.precision); }
-    return value + spec.conversion;
-}
+bool valid_format(Scalar type, std::string_view format) { return parse(type, format).has_value(); }
 
 Result<FormatProgram> compile_format(const Configuration& config)
 {
-    static constexpr std::string_view endings[]{"", "\r", "\n", "\r\n"};
-    if (!is_valid_utf8(config.group_separator)) {
-        DiagnosticLocation where; where.parameter = detail::key<ParameterId>("group_separator");
-        return Diagnostic{ErrorCode::InvalidUtf8, Severity::Error, std::move(where), "组间分隔符必须是 UTF-8 文本。"};
+    if (!is_valid_utf8(config.separator) || !is_valid_utf8(config.array_separator)) {
+        return issue(ErrorCode::InvalidUtf8, "分隔符必须是有效的 UTF-8 文本。");
     }
     auto program = std::make_shared<FormatProgram::Data>();
-    program->combine = config.format_combine;
-    program->zero_fill = config.zero_fill;
-    program->separator = config.group_separator;
-    program->ending = endings[static_cast<int>(config.terminator)];
-    std::set<SchemaId> group_ids;
-    std::set<InputId> rule_ids;
-    for (std::size_t g = 0; g < config.groups.size(); ++g) {
-        const auto& group = config.groups[g];
-        if (!group_ids.insert(group.id).second) { return issue(ErrorCode::DuplicateIdentity, "规则组标识重复。", g, {}, "group_id"); }
-        std::vector<CompiledRule> rules;
-        for (const auto& rule : group.rules) {
-            const auto r = rules.size();
-            if (!rule_ids.insert(rule.id).second) { return issue(ErrorCode::DuplicateIdentity, "格式项标识重复。", g, r, "rule_id"); }
-            auto compiled = compile_rule(rule);
-            if (auto* error = std::get_if<Diagnostic>(&compiled)) { return issue(error->code, std::move(error->message), g, r); }
-            rules.push_back(std::get<CompiledRule>(std::move(compiled)));
+    program->wrap = wrapping(config.array_separator);
+    if (program->wrap.first.empty()) { program->separator = config.array_separator; }
+    std::set<InputId> ids;
+    constexpr std::string_view endings[]{"", "\r", "\n", "\r\n"};
+    constexpr auto limit = std::numeric_limits<std::int32_t>::max();
+    for (const auto& row : config.rows) {
+        const auto i = program->lines.size();
+        Line line;
+        if (static_cast<unsigned>(row.end) >= std::size(endings)) { return issue(ErrorCode::InvalidValue,"结束符无效。",i); }
+        program->has_content |= !row.parts.empty() || row.end != Terminator::None;
+        if (row.end != Terminator::None) { line.tail = endings[static_cast<int>(row.end)]; }
+        else if (i + 1 < config.rows.size()) { line.tail = config.separator; }
+        for (const auto& part : row.parts) {
+            const auto j = line.segments.size();
+            Segment segment;
+            const auto add = [&](const auto& item) -> std::optional<Diagnostic> {
+                if (const auto* literal = std::get_if<std::string>(&item)) {
+                    if (literal->empty() || !is_valid_utf8(*literal)) { return issue(ErrorCode::InvalidValue, "请输入有效文本。",i,j); }
+                    segment.columns.emplace_back(*literal);
+                } else {
+                    const auto& sub = std::get<Subscription>(item);
+                    const auto fmt = parse(sub.type, sub.format);
+                    if (!fmt) { return issue(ErrorCode::InvalidValue, "数据格式与订阅类型不符。",i,j,"format"); }
+                    if (!ids.insert(sub.id).second) { return issue(ErrorCode::DuplicateIdentity,"订阅标识重复。",i,j); }
+                    if (sub.index > limit || (sub.index && (segment.index || !sub.list))) {
+                        return issue(ErrorCode::InvalidValue,"订阅下标无效。",i,j,"index");
+                    }
+                    segment.columns.emplace_back(Field{sub, *fmt, source_type(sub)});
+                }
+                return {};
+            };
+            if (const auto* array = std::get_if<Array>(&part)) {
+                if (array->items.empty()) { return issue(ErrorCode::InvalidValue,"请添加数组内容。",i,j); }
+                if (!is_valid_utf8(array->separator)) { return issue(ErrorCode::InvalidUtf8,"数组分隔符无效。",i,j); }
+                if (const auto* id = std::get_if<InputId>(&array->index); id && !ids.insert(*id).second) {
+                    return issue(ErrorCode::DuplicateIdentity,"下标订阅标识重复。",i,j);
+                }
+                if (const auto* n = std::get_if<std::uint32_t>(&array->index); n && *n > limit) {
+                    return issue(ErrorCode::InvalidValue,"数组下标超出范围。",i,j);
+                }
+                segment.index = array->index;
+                segment.separator = array->separator;
+                for (const auto& item : array->items) { if (auto error = add(item)) { return *error; } }
+            } else if (auto error = add(part)) { return *error; }
+            line.segments.push_back(std::move(segment));
         }
-        program->groups.push_back(std::move(rules));
+        program->lines.push_back(std::move(line));
     }
     return FormatProgram{std::move(program)};
 }
@@ -271,45 +166,81 @@ Result<FormatProgram> compile_format(const Configuration& config)
 Result<std::string> render_format(const FormatProgram& program, std::span<const FixedToolInput> inputs)
 {
     const auto& data = *program.data_;
-    std::map<InputId, const DataValue*> resolved;
-    for (const auto& input : inputs) { resolved.emplace(input.id, &input.value); }
-    std::string message;
-    bool first_group = true;
-    for (std::size_t g = 0; g < data.groups.size(); ++g) {
-        const auto& group = data.groups[g];
-        std::string fragments;
-        bool subscribed = false, present = false;
-        for (std::size_t r = 0; r < group.size(); ++r) {
-            const auto& compiled = group[r];
-            const auto& rule = compiled.rule;
-            const DataValue* value;
-            if (compiled.literal) {
-                value = &*compiled.literal;
-            } else {
-                subscribed = true;
-                const auto failure = [&](ErrorCode code, std::string text) {
-                    auto d = issue(code, std::move(text), g, r);
-                    d.location.input = rule.id;
-                    return d;
-                };
-                const auto input = resolved.find(rule.id);
-                if (input == resolved.end()) { return failure(ErrorCode::InputUnavailable, "等待本轮输入。"); }
-                if (input->second->type() != compiled.port_type) { return failure(ErrorCode::TypeMismatch, "本轮输入类型与格式项不一致。"); }
-                value = input->second->optional_value();
-                if (!value && data.combine) { continue; }
-                if (value && rule.optional) { value = value->optional_value(); }
-                if (!value) { return failure(ErrorCode::InputUnavailable, "本轮格式项没有可用值。"); }
-                present = true;
-            }
-            auto appended = append_value(fragments, compiled, *value, data.zero_fill);
-            if (auto* error = std::get_if<Diagnostic>(&appended)) { return issue(error->code, std::move(error->message), g, r); }
-        }
-        if (group.empty() || (subscribed && !present)) { continue; }
-        if (!first_group) { message += data.separator; }
-        first_group = false;
-        message += fragments;
+    if (!data.has_content) { return issue(ErrorCode::InvalidValue,"请先添加数据。"); }
+    std::map<InputId, const DataValue*> values;
+    for (const auto& input : inputs) {
+        if (!values.emplace(input.id, &input.value).second) { return issue(ErrorCode::DuplicateIdentity,"输入标识重复。"); }
     }
-    if (!message.empty()) { message += data.ending; }
-    return message;
+    std::string out;
+    for (std::size_t i = 0; i < data.lines.size(); ++i) {
+        const auto& line = data.lines[i];
+        for (std::size_t j = 0; j < line.segments.size(); ++j) {
+            const auto& segment = line.segments[j];
+            auto fail = [&](ErrorCode code, std::string message, std::optional<InputId> id = {}) {
+                auto error = issue(code, std::move(message), i, j);
+                error.location.input = id;
+                return error;
+            };
+            std::vector<const DataValue*> resolved;
+            std::optional<std::size_t> length;
+            std::size_t first_column{};
+            std::optional<std::size_t> pick;
+            // Check the complete set of columns even when only one group is requested.
+            for (const auto& column : segment.columns) {
+                const auto* field = std::get_if<Field>(&column);
+                if (!field) { resolved.push_back(nullptr); continue; }
+                const auto& sub = field->source;
+                auto it = values.find(sub.id);
+                if (it == values.end()) { return fail(ErrorCode::InputUnavailable,"前序模块尚无本次结果。",sub.id); }
+                const auto* value = it->second;
+                if (value->type() != field->type) { return fail(ErrorCode::TypeMismatch,"订阅值类型错误。",sub.id); }
+                if (sub.optional) { value = value->optional_value(); }
+                if (!value) { return fail(ErrorCode::InputUnavailable,"订阅值为空。",sub.id); }
+                if (sub.list) {
+                    const auto n = value->elements()->size();
+                    if (length && *length != n) {
+                        return fail(ErrorCode::InvalidValue,"数组长度不一致，第 " + std::to_string(first_column) + " 列有 " +
+                            std::to_string(*length) + " 项，第 " + std::to_string(resolved.size()) + " 列有 " +
+                            std::to_string(n) + " 项。",sub.id);
+                    }
+                    if (!length) { first_column = resolved.size(); length = n; }
+                    if (!segment.index) { pick = sub.index; }
+                }
+                resolved.push_back(value);
+            }
+            if (segment.index) {
+                if (const auto* id = std::get_if<InputId>(&*segment.index)) {
+                    const auto it = values.find(*id);
+                    if (it == values.end()) { return fail(ErrorCode::InputUnavailable,"下标来源尚无本次结果。",*id); }
+                    const auto* number = it->second->as_int64();
+                    if (!number) { return fail(ErrorCode::TypeMismatch,"下标必须订阅 int 单值。",*id); }
+                    if (*number < 0 || *number > std::numeric_limits<std::int32_t>::max()) {
+                        return fail(ErrorCode::IndexOutOfRange,"下标必须是有效的非负整数。",*id);
+                    }
+                    pick = static_cast<std::size_t>(*number);
+                } else if (const auto* number = std::get_if<std::uint32_t>(&*segment.index)) { pick = *number; }
+            }
+            const auto count = length.value_or(1);
+            if (pick && *pick >= count) {
+                return fail(ErrorCode::IndexOutOfRange,"下标 " + std::to_string(*pick) + " 越界，共 " + std::to_string(count) + " 项。");
+            }
+            const auto begin = pick.value_or(0);
+            for (std::size_t k = begin; k < (pick ? begin + 1 : count); ++k) {
+                if (k != begin) { out += data.separator; }
+                if (segment.index) { out += data.wrap.first; }
+                for (std::size_t c=0; c<segment.columns.size(); ++c) {
+                    if (c) { out += segment.separator; }
+                    const auto& column = segment.columns[c];
+                    if (const auto* s = std::get_if<std::string>(&column)) { out += *s; continue; }
+                    const auto* value = resolved[c];
+                    if (const auto* list = value->elements()) { value = &(*list)[k]; }
+                    append_scalar(out, *value, std::get<Field>(column).format);
+                }
+                if (segment.index) { out += data.wrap.second; }
+            }
+        }
+        out += line.tail;
+    }
+    return out;
 }
 } // namespace visionpro::tools::formatting

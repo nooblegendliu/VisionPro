@@ -655,7 +655,7 @@ Check validate_camera_trigger_route_shape(const Solution& solution, const Camera
 }
 
 namespace {
-Check validate_module_display(const Workflow& flow, const NodePlacement& placement)
+Check validate_module_display(const Workflow& flow, const Node& owner, const NodePlacement& placement)
 {
     const auto parent = [&](core::NodeId node) -> std::optional<core::NodeId> {
         const auto found = std::ranges::find(flow.containment, node, &Containment::child);
@@ -679,11 +679,17 @@ Check validate_module_display(const Workflow& flow, const NodePlacement& placeme
     for (const auto& graphic : placement.display.graphics) {
         if (auto checked = layer(graphic); failed(checked)) { return checked; }
     }
+    const auto* tool = std::get_if<ToolConfiguration>(&owner.configuration);
+    const bool formatted = tool && tool->type.text() == "visionpro.logic.format" && tool->config_version == 2;
     for (const auto& text : placement.display.texts) {
         if (auto checked = layer(text); failed(checked)) { return checked; }
-        if (text.font_size < 1 || text.font_size > 512 || text.text_x < 0 || text.text_y < 0
+        const bool format_caption = formatted && text.item.text() == "text";
+        if (text.font_size < 1 || text.font_size > (format_caption ? 4096 : 512)
+            || (!format_caption && (text.text_x < 0 || text.text_y < 0))
             || !core::is_valid_utf8(text.caption)) {
-            return error(core::ErrorCode::ConstraintViolation, "Display text needs UTF-8, a font size of 1 to 512 and nonnegative coordinates.");
+            return error(core::ErrorCode::ConstraintViolation, format_caption
+                ? "格式化显示文本需要有效的 UTF-8 内容和 1 至 4096 的字号。"
+                : "Display text needs UTF-8, a font size of 1 to 512 and nonnegative coordinates.");
         }
         const auto check_reference = [&](const IndexOutputReference& source) -> Check {
             if (!local(source)) {
@@ -789,8 +795,9 @@ Check validate_global_invariants(const Solution& solution)
         const auto* flow = find_workflow(solution, layout.workflow);
         for (const auto& placement : layout.nodes) {
             if (placement.display.empty()) { continue; }
-            auto checked = flow && find_node(*flow, placement.node)
-                ? validate_module_display(*flow, placement)
+            const auto* owner = flow ? find_node(*flow, placement.node) : nullptr;
+            auto checked = owner
+                ? validate_module_display(*flow, *owner, placement)
                 : Check{error(core::ErrorCode::UnknownTarget, "A module display needs an existing workflow and node.")};
             if (auto* failure = std::get_if<core::Diagnostic>(&checked)) {
                 failure->location.workflow = layout.workflow;

@@ -30,7 +30,7 @@
 | [条件检测](design/condition-detection-node.md) | [区间判定及分流](../samples/condition-detection/solution.json) |
 | [条件分支](design/condition-branch-node.md) | [圆和直线分别选路](../samples/condition-branch/solution.json) |
 | [分支模块](design/integer-branch-node.md) | [按值和按位分派](../samples/integer-branch/solution.json) |
-| [格式化](design/formatting-node.md) | [分支结果合并及文字标注](../samples/formatting/solution.json) |
+| [格式化](design/formatting-node.md) · [v2 验收](acceptance/formatting.md) | [检验消息、数组配对与分支独立输出](../samples/formatting/solution.json) |
 | [发送数据](design/send-data-node.md) | [检验消息](../samples/send-data/README.md)、[TCP 和 PLC](../samples/s6-communication/README.md) |
 | [输出图像](design/image-output-node.md) | [标注图与判定目录](../samples/condition-detection/solution.json) |
 

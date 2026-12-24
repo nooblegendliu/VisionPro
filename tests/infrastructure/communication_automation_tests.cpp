@@ -38,14 +38,12 @@ void until(const auto& predicate)
 Workflow flow(std::string name, DataType type, const ResourceDefinition* blocker = nullptr)
 {
     namespace format = visionpro::tools::formatting;
-    Node node{id<NodeId>(), "step", ToolConfiguration{key<ToolTypeId>(blocker ? receive_gate_type : format::tool_id), 1}};
+    Node node{id<NodeId>(), "step", ToolConfiguration{key<ToolTypeId>(blocker ? receive_gate_type : format::tool_id), blocker ? 1u : format::version}};
     if (blocker) {
         node.resources.push_back({key<SchemaId>("endpoint"), {blocker->id, ResourceKind::Device, {}}});
     } else {
-        format::Rule literal{key<InputId>("field")};
-        literal.constant = take(ConfigValue::string("ok"));
-        const std::array groups{format::Group{key<SchemaId>("message"), "Message", {literal}}};
-        node.bindings.push_back({key<ParameterId>("groups"), {take(format::encode_groups(groups))}});
+        const format::Configuration config{{format::Row{{std::string("ok")}}}};
+        node.bindings.push_back({key<ParameterId>("settings"), {take(format::encode(config))}});
     }
     return {id<WorkflowId>(), std::move(name), {key<SchemaId>("test.event.input"), 1, {{input, "data", type, true}}},
         {node}, {}, {}, {node.id}};
@@ -532,13 +530,20 @@ void fields_across_workflows()
     }
     auto a=flow("快速",DataType::string()),b=flow("延后处理",DataType::string(),&gate);
     for (auto* f:{&a,&b}) {f->interface.inputs.push_back({number,"序号",DataType::integer(),true});}
-    namespace format = visionpro::tools::formatting;
-    const format::Rule text{key<InputId>("part")};
-    const std::array groups{format::Group{key<SchemaId>("part_text"), "Part", {text}}};
-    a.nodes.front().bindings={{key<ParameterId>("groups"),{take(format::encode_groups(groups))}},
-        {text.id,{ScopedInputReference{a.id,{},input,{}}},BindingCardinality::SingleSource,ConversionKind::WrapOptional,
-            {{MissingReason::NotSelected}}}};
+    // Capture the public event column using the production shared-variable writer.
+    namespace send_data = visionpro::tools::send_data;
+    const auto captured = id<VariableId>();
+    send_data::Configuration settings;
+    settings.destination = send_data::Destination::GlobalVariables;
+    settings.rows = {{key<InputId>("data.part")}};
+    ToolConfiguration sender{key<ToolTypeId>(send_data::tool_id),1};
+    sender.shared_targets = {captured};
+    a.nodes.front().configuration = sender;
+    a.nodes.front().bindings={{key<ParameterId>("settings"),{take(send_data::encode(settings))}},
+        {settings.rows.front().id,{ScopedInputReference{a.id,{},input,{}}},BindingCardinality::SingleSource,ConversionKind::WrapOptional,
+            {send_data::accepted_absence(false)}}};
     Solution sol{id<SolutionId>(),"按列接收",1,1,{a,b},{source,gate}};
+    sol.variables.push_back({captured,"Captured",DataType::string(),take(ConfigValue::string(""))});
     sol.communication_events.push_back({id<CommunicationEventId>(),"两流程",true,source.id,TcpFrameEvent{{},parser},
         {{a.id,{},{{seq,number},{code,input}}},{b.id,{},{{code,input},{seq,number}}}},TcpEventReply{{'+'}}});
     // The file is actually saved, loaded and revalidated by Host before arming.
@@ -561,8 +566,9 @@ void fields_across_workflows()
         if (i%2==0) {
             const auto progress=take(run.inspect());
             const auto result=take(run.lookup(*progress.nodes.front().invocation)).value();
-            const auto& value=std::get<DataValue>(result.output(key<OutputId>("text"))->content);
-            check(*value.as_string()==expected,"The tool did not consume its own captured public input.");
+            const auto& receipt=std::get<DataValue>(result.output(key<OutputId>("receipt"))->content);
+            const auto& item=receipt.field(key<FieldId>("items"))->elements()->at(0);
+            check(*item.field(key<FieldId>("summary"))->as_string()==expected,"The tool did not consume its own captured public input.");
         }
     }
 }

@@ -43,7 +43,7 @@ inline bool is_condition_detection(const workflow::Node* node)
 inline bool is_formatting(const workflow::Node* node)
 {
     const auto* tool = node ? std::get_if<workflow::ToolConfiguration>(&node->configuration) : nullptr;
-    return tool && tool->type.text() == "visionpro.logic.format" && tool->config_version == 1;
+    return tool && tool->type.text() == "visionpro.logic.format" && tool->config_version == 2;
 }
 
 inline bool is_send_data(const workflow::Node* node)
