@@ -80,6 +80,9 @@ Result<NodeResult> checked_record(const ConfigSnapshot& snapshot, const NodeResu
             }
         }
     }
+    if (result.software_trigger_timed_out() && (!tool || tool->id.text() != "visionpro.image.source" ||
+        data.outputs.size() != outputs.size()))
+        return fail(ErrorCode::InvalidNodeResult, "A software trigger timeout must account for every image source output.");
     if (data.status == ExecutionStatus::Succeeded) {
         for (const auto& declaration : outputs) {
             const auto* slot = result.output(declaration.id);

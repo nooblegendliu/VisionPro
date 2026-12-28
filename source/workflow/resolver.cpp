@@ -249,7 +249,7 @@ Check Resolution::validate_context()
         const auto* diagnostic = std::get_if<Diagnostic>(&known_run)) { return *diagnostic; }
     flow_ = find_workflow(snapshot_.solution(), context_.run.workflow);
     node_ = flow_ ? find_node(*flow_, context_.consumer.node) : nullptr;
-    if (!flow_ || !flow_->enabled || !node_ || !node_->enabled) {
+    if (!flow_ || !snapshot_.workflow_enabled(flow_->id) || !node_ || !node_->enabled) {
         return error(ErrorCode::InvalidResolutionContext, "Resolution consumer must be an enabled node in the current workflow.");
     }
     scope_ = find(context_.scopes, context_.consumer.scope);

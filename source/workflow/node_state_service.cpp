@@ -245,7 +245,7 @@ Result<std::monostate> NodeStateService::prepare_solution(const ConfigSnapshot& 
         const auto id = pending.back(); pending.pop_back();
         if (!visited.insert(id).second) { continue; }
         const auto* flow = find_workflow(solution, id);
-        if (!flow || !flow->enabled) { continue; } // Graph endpoints were checked before pinning.
+        if (!flow || !snapshot.workflow_enabled(id)) { continue; } // Graph endpoints were checked before pinning.
         auto result = prepare_workflow_state(snapshot, *flow, staged, last);
         if (const auto* failure = std::get_if<Diagnostic>(&result)) { return *failure; }
         if (const auto it = successors.find(id); it != successors.end()) {

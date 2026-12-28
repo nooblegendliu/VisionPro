@@ -58,6 +58,7 @@ public:
         std::span<const WorkflowRunInputs> inputs, RunTrigger trigger,
         std::span<const core::GlobalVariableEntry> globals = {});
     [[nodiscard]] const ConfigSnapshot& snapshot() const noexcept;
+    [[nodiscard]] bool still_enabled() const noexcept;
     [[nodiscard]] const RunTarget& target() const noexcept;
     [[nodiscard]] std::span<const FixedRunInput> inputs() const noexcept;
     [[nodiscard]] const FixedRunInput* input(const core::InputId& id) const noexcept;
@@ -134,6 +135,7 @@ public:
     NodeResult& operator=(NodeResult&& other) noexcept { data_ = other.data_; return *this; }
     [[nodiscard]] static core::Result<NodeResult> create(const NodeResultData& data);
     [[nodiscard]] const NodeResultData& data() const noexcept { return *data_; }
+    [[nodiscard]] bool software_trigger_timed_out() const noexcept;
     [[nodiscard]] const OutputSlot* output(const core::OutputId& id) const noexcept;
 private:
     explicit NodeResult(std::shared_ptr<const NodeResultData> data) : data_(std::move(data)) {}

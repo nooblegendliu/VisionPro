@@ -696,8 +696,9 @@ void EditorWindow::set_switch_runtime(bool active)
             RunDocument document{source_, directory_, roots_, workspace_image_selection_->edit_generation};
             if (launch->mode == SwitchRuntime::LaunchMode::ArmTrigger) {
                 const auto* flow = trigger_target(draft());
+                if (flow && run_controller_->uses_camera_reception(flow->id)) return;
                 if (!flow || !run_controller_->can_arm_trigger(*flow)) {
-                    emit run_controller_->trigger_notice(tr("目标流程无法布防。"));
+                    emit run_controller_->trigger_notice(tr("目标流程无法启动触发。"));
                     return;
                 }
                 run_controller_->arm_trigger(draft(), std::move(document), flow->id);

@@ -4,6 +4,7 @@
 
 #include <string>
 #include <filesystem>
+#include <optional>
 #include <vector>
 
 namespace visionpro::infrastructure {
@@ -14,6 +15,9 @@ struct MvsCameraInfo {
     std::string firmware;
     std::string transport;
     std::string interface_id{}, device_id{};
+    std::string local_ip{}, camera_ip{}, subnet_mask{};
+    // Native inventory probes exclusive access. GenTL does not expose this probe.
+    std::optional<bool> accessible{}, same_subnet{};
 };
 struct MvsCameraInventory {
     std::string sdk_version;

@@ -77,10 +77,12 @@ public:
     bool can_arm_trigger(const workflow::Workflow& flow) const;
     bool can_send_frame(core::WorkflowId workflow) const;
     bool can_stop_trigger(core::WorkflowId workflow) const;
-    std::vector<std::pair<core::WorkflowId,QString>> armed_camera_flows(core::ResourceId camera) const;
     QString trigger_status(core::WorkflowId workflow) const;
     QString camera_status(core::WorkflowId workflow) const;
-    static QString camera_route_order(const workflow::Solution&,core::WorkflowId);
+    bool uses_camera_reception(core::WorkflowId) const;
+    bool is_camera_receiver(core::WorkflowId) const;
+    bool is_camera_receiver_for(core::ResourceId id) const { return reception_.contains(id); }
+    bool set_workflow_enabled(std::uint64_t document_generation, core::WorkflowId, bool);
     void start_communication_events(workflow::Solution draft, RunDocument document,
         infrastructure::MachineSwitchPolicy policy = {});
     bool can_attach_machine_switch() const;
@@ -96,7 +98,9 @@ public:
     core::Result<std::optional<SessionSharedPreview>> shared_preview() const;
     bool can_reset_state(const workflow::NodeTarget& target) const;
     core::Result<std::monostate> reset_state(const workflow::NodeTarget& target);
-    void reset_document();
+    void reset_document(bool same_document = false);
+    std::uint64_t document_generation() const noexcept { return camera_document_generation_; }
+    void reconcile_cameras(const workflow::Solution& draft, const std::filesystem::path& directory);
     void document_installed(const infrastructure::SolutionDocument& document, std::uint64_t edit_generation,
         bool station_switch = false);
     StationPhase station_phase() const noexcept { return station_phase_; }
@@ -117,7 +121,7 @@ public:
     bool can_start() const noexcept { return station_phase_ == StationPhase::Idle && !preparing_ && !retiring_ && !continuous_ && active_.empty(); }
     bool can_submit(const workflow::Workflow& flow) const noexcept;
     bool can_cancel(const workflow::RunHandle& run) const noexcept;
-    bool has_session_work() const noexcept { return session_ || preparing_ || retiring_; }
+    bool has_session_work() const noexcept { return session_ || devices_ || preparing_ || retiring_; }
     const std::vector<workflow::RunHandle>& runs() const noexcept { return runs_; }
     std::uint64_t dropped() const noexcept { return dropped_; }
     std::size_t history_limit() const noexcept { return history_limit_; }
@@ -155,16 +159,29 @@ private:
         std::shared_ptr<infrastructure::CameraTriggerStream> stream;
         workflow::ConfigSnapshot snapshot;
         std::vector<core::WorkflowId> members;
-        std::set<core::WorkflowId> armed, draining;
-        bool closing{},camera_closed{};
-        QString last_frame,last_accepted,fault;
+        std::uint64_t connection{};
+        bool closing{};
+        QString last_frame,last_accepted;
     };
     std::map<core::ResourceId,std::shared_ptr<ArmedCameraRoute>> camera_routes_;
     std::shared_ptr<ArmedCameraRoute> route_for(core::WorkflowId) const;
     void next_route_frame(const std::shared_ptr<ArmedCameraRoute>&);
     void show_route_status(const ArmedCameraRoute&,const QString& ended = {});
-    void stop_route(const std::shared_ptr<ArmedCameraRoute>&,std::optional<core::WorkflowId>,workflow::TriggerStopMode,QString fault = {});
+    void stop_route(std::shared_ptr<ArmedCameraRoute>, QString fault = {});
     bool camera_routes_compatible(const workflow::Solution&) const;
+    void update_reception_plan();
+    void reconcile_camera_reception();
+    void refresh_camera_flows(const workflow::Solution&);
+    void start_reception(core::ResourceId, std::uint64_t connection);
+    std::optional<workflow::ConfigSnapshot> camera_snapshot_;
+    std::map<core::ResourceId, std::vector<core::WorkflowId>> reception_;
+    std::set<core::WorkflowId> draft_camera_receivers_;
+    std::map<core::WorkflowId, bool> flow_flags_;
+    std::set<core::ResourceId> camera_opening_, stale_bindings_;
+    std::map<core::ResourceId, std::uint64_t> reception_faults_;
+    std::uint64_t reception_revision_{};
+    bool observing_cameras_{};
+    QTimer camera_refresh_;
 
     core::ToolRegistry registry_;
     std::shared_ptr<workflow::WorkflowSession> session_;
@@ -194,7 +211,12 @@ private:
     };
     std::map<core::WorkflowId, ArmedTrigger> triggers_;
     std::map<core::WorkflowId, QString> camera_status_;
+    // Save As retires execution callbacks but keeps the camera owner and its document token.
     std::uint64_t document_generation_{};
+    std::uint64_t camera_document_generation_{};
+    bool retain_devices_{};
+    std::vector<core::ResourceDefinition> camera_catalog_;
+    std::stop_source camera_catalog_update_;
     std::uint64_t stop_generation_{};
     StationPhase station_phase_{StationPhase::Idle};
     QString station_fault_;

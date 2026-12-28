@@ -426,6 +426,74 @@ void dynamic_resources()
     }
 }
 
+void transfer_grabber_references()
+{
+    Fixture fixture;
+    const auto relative = fs::path(u8"卡 配置/左 路.ccf");
+    const auto local = fixture.package / relative;
+    const auto external = fixture.scratch.path / u8"外部 文件/右 路.dcf";
+    write(local, "opaque vendor data");
+    write(external, "other vendor data");
+    auto model = fixture.model();
+    model.resources.push_back({id<ResourceId>('9'), "Global", ResourceKind::Device,
+        DeviceResource{key<SchemaId>("visionpro.camera.simulated"),
+            take(camera_device_config("SIM-001", 0, {}, CameraConnectionSettings{false}))}, 2});
+    take(write_new_solution(fixture.package, model));
+    const auto initial = take(load_solution(fixture.package, fixture.registry, fixture.roots));
+    auto edited = initial.solution();
+    edited.frame_grabber_cameras = {
+        {id<FrameGrabberCameraId>('a'), 1, "左路", 0, ResourcePath{PathBase::SolutionDirectory, utf8(relative), {}}, DalsaConfig{8}},
+        {id<FrameGrabberCameraId>('b'), 9, "右路", 2, ResourcePath{PathBase::Absolute, utf8(external), {}},
+            MatroxConfig{30., 1000., 0., MatroxGainMode::Off}},
+        {id<FrameGrabberCameraId>('c'), 7, "命名根", 3, ResourcePath{PathBase::NamedRoot, "缺失 文件.hcf", key<SchemaId>("missing.root")},
+            HkrConfig{1024, 512}}};
+    const auto saved = take(save_solution(initial, edited));
+    const auto source = take(reload_saved_solution(fixture.package, saved.solution, fixture.registry, fixture.roots));
+    check(source.solution().frame_grabber_cameras == edited.frame_grabber_cameras,
+        "In-place save preserves all card IDs, mixed row positions and dormant vendor references.");
+
+    for (const bool independent : {false, true}) {
+        const auto target = fixture.scratch.path / (independent ? u8"独立 副本" : u8"另存 方案");
+        write(target / relative, "wrong file");
+        auto draft = source.solution();
+        // A legacy global camera must skip the number 1 reserved by the first card.
+        if (independent) { draft.resources.back().camera_id.reset(); }
+        const auto result = take(transfer_solution(target, draft,
+            independent ? SolutionTransfer::IndependentCopy : SolutionTransfer::SaveAs, &source));
+        if (!independent) {
+            fs::rename(local, fixture.scratch.path / "moved.ccf");
+            fs::rename(external, fixture.scratch.path / "moved.dcf");
+        }
+        const auto document = take(reload_saved_solution(target, result.solution, fixture.registry, fixture.roots));
+        const auto& reopened = document.solution();
+        auto expected = edited.frame_grabber_cameras;
+        expected.front().file->path = utf8(local.lexically_relative(target));
+        check(reopened.frame_grabber_cameras.size() == expected.size(), "Transfer retains every card.");
+        if (independent) {
+            for (std::size_t i = 0; i < expected.size(); ++i) {
+                const auto fresh = reopened.frame_grabber_cameras[i].id;
+                check(std::ranges::find(edited.frame_grabber_cameras, fresh, &FrameGrabberCamera::id) ==
+                    edited.frame_grabber_cameras.end(), "Independent copies allocate fresh card IDs.");
+                expected[i].id = fresh;
+            }
+        }
+        check((reopened.id != edited.id) == independent && reopened.frame_grabber_cameras == expected &&
+            draft.frame_grabber_cameras == edited.frame_grabber_cameras,
+            "Rebasing must point to the original file, preserve absolute and named-root paths, and leave the draft unchanged.");
+        check(read(target / relative) == "wrong file" && std::ranges::count_if(fs::recursive_directory_iterator(target),
+            [](const auto& entry) { return entry.path().extension() == ".ccf" || entry.path().extension() == ".dcf"; }) == 1,
+            "A transfer must not stage vendor files or overwrite a namesake at the destination.");
+        const auto& global = reopened.resources.back();
+        check((global.id != edited.resources.back().id) == independent && global.camera_id == edited.resources.back().camera_id &&
+            global.location == edited.resources.back().location && !document.offline_device_draft(),
+            "Card references do not replace or renumber the global camera or force a migration.");
+        auto execution = take(open_solution_execution(document, fixture.registry));
+        const auto run = take(RunRequest::create(execution.snapshot, WorkflowTarget{reopened.workflows.front().id},
+            {}, {TriggerKind::Manual, key<SchemaId>("s37.test")}));
+        output_is(execution.engine->submit(run), 'a');
+    }
+}
+
 void publication()
 {
     const auto gate = std::make_shared<ProbeGate>();
@@ -599,7 +667,7 @@ int main(int argc, char** argv)
         else if (test == "external-execution") { external_execution(); }
         else if (test == "dynamic-resources") { dynamic_resources(); }
         else if (test == "external-diagnostics") { diagnostics(ResourceFixtures::ExternalFiles); }
-        else if (test == "publication") { publication(); }
+        else if (test == "publication") { publication(); transfer_grabber_references(); }
         else { throw std::runtime_error("Unknown solution file test case."); }
         std::cout << test << ": " << checks << " checks passed\n";
         return 0;

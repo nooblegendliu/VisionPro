@@ -44,6 +44,7 @@ public:
     [[nodiscard]] core::Result<std::monostate> close();
 private:
     friend class WorkflowSession;
+    void set_workflow_enabled(const ConfigSnapshot& capture, core::WorkflowId workflow, bool enabled);
     [[nodiscard]] bool on_worker_thread() const noexcept;
     struct SolutionCapture;
     [[nodiscard]] core::Result<std::shared_ptr<SolutionCapture>> pin_solution(const ConfigSnapshot& capture,

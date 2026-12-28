@@ -33,6 +33,8 @@ class FormattingTextView;
 class ImagePanel;
 class ImageComparison;
 class RunController;
+class CameraCommonForm;
+class CameraTuning;
 
 // All result pages use the run selected by the history panel.
 class WorkspaceResults final : public QObject {
@@ -43,6 +45,8 @@ public:
     QTabBar* result_tabs() const { return result_tabs_; }
     using ResourceSubject = std::variant<std::monostate, core::ResourceId, core::QueueId>;
     void set_resource(RunController* controller, ResourceSubject subject = {});
+    void set_camera_tuning(CameraTuning*);
+    const ResourceSubject& resource_subject() const noexcept { return resource_; }
     void set_flow_inspection(bool enabled);
     void clear_records();
     void reset_document();
@@ -50,14 +54,13 @@ public:
         const core::ToolRegistry& registry, std::uint64_t edit_generation, const QString& context, bool editable);
 signals:
     void view_changed();
-    void camera_settings_requested(core::ResourceId camera);
     void source_preview_requested(const core::OutputId& output);
     void source_variable_requested(core::WorkflowId flow, core::NodeId node, core::OutputId output, QString field_name);
     void condition_requested(core::WorkflowId flow, core::NodeId node, QString condition_id);
 
 private:
     using Port = std::pair<core::NodeId, core::OutputId>;
-    void update_resource(const workflow::Solution& draft);
+    void update_resource(const workflow::Solution& draft, std::uint64_t edit_generation, bool editable);
     void show_queue_selection();
     void show_pages(bool flow, QString current_label);
     void show_flow_outputs(const workflow::Workflow* flow, const std::optional<workflow::RunHandle>& run,
@@ -92,7 +95,9 @@ private:
     ModuleHistoryPanel::QueueHistory queue_history_;
     std::optional<workflow::ResultIdentity> camera_frame_;
     QLabel* resource_status_;
-    QPushButton* camera_settings_;
+    CameraCommonForm* camera_form_;
+    QString camera_error_;
+    std::uint64_t camera_edit_generation_{};
     QLabel* branch_detail_;
     QDockWidget* lower_;
     QMenu* records_menu_;

@@ -65,7 +65,7 @@ if ($LASTEXITCODE -ne 0) { throw '基础 CLI 构建失败' }
 
 默认构建只包含轻量 CTest 所需的测试程序。在 PowerShell 7.2 及以上的 MSVC 开发终端运行 `./tests/run_regression.ps1 -BuildDir out/build/desktop-release -Group all -ListOnly` 查看离线回归范围。去掉 `-ListOnly` 后构建并运行，另可选择[压力与设备专项](../tests/README.md#分组回归)。
 
-在当前 `PATH` 中加入所用 Qt、OpenCV Release 和 MVS 的实际 DLL 目录。遇到 Qt 平台插件加载失败，检查同一 Qt 安装下的 `platforms/qwindows.dll` 是否可用。GUI 不带参数时打开空方案，位置参数接受方案目录或 `solution.json`。
+Windows 桌面目标 `visionpro_gui` 链接后会在程序旁部署 Qt 运行库、`platforms/qwindows.dll` 等插件和构建所用的 OpenCV DLL。可以直接从资源管理器启动，无需把 Qt、OpenCV 开发目录加入系统 `PATH`。启用 MVS 时仍需安装厂商的 x64 运行库。GUI 不带参数时打开空方案，位置参数接受方案目录或 `solution.json`。CLI 和独立测试程序按各自依赖设置运行库搜索路径。
 
 ```powershell
 & ./out/build/desktop-release/source/ui/visionpro_gui.exe ./samples/blob-analysis/solution.json
@@ -76,16 +76,18 @@ CLI 的 `run` 按流程 ID 运行，输入用 `--input id=value`。`run-solution
 
 ## 桌面版安装验证
 
-在新的安装目录验证部署，避免加载上一次构建留下的 DLL。以下命令使用非 MVS 版本，验证 MVS 版本时将 `$tree` 改为 `desktop-mvs-release`。
+在新的安装目录验证部署，避免加载上一次构建留下的 DLL。以下命令更新支持真机的安装版。使用非 MVS 版本时将 `$tree` 改为 `desktop-release`。仅构建程序不会更新 `out/install`。
 
 ```powershell
-$tree = 'desktop-release'
+$tree = 'desktop-mvs-release'
+cmake --build "out/build/$tree" --target visionpro_gui --parallel 4
+if ($LASTEXITCODE -ne 0) { throw '桌面构建失败' }
 cmake --install "out/build/$tree" --config Release --component VisionProGui --prefix "$PWD/out/install/$tree"
 if ($LASTEXITCODE -ne 0) { throw '桌面安装失败' }
-& "./out/install/$tree/bin/visionpro_gui.exe" --help
+& "./out/install/$tree/bin/visionpro_gui.exe"
 ```
 
-安装目录包含 `bin/qt.conf`、Qt 与 OpenCV 运行库和 `plugins/platforms/qwindows.dll`。目标机器需提供 MSVC 运行库，MVS 版还需 x64 相机运行库。复核时从当前进程的 `PATH` 去掉 Qt 与 OpenCV 的开发目录，清除 Qt 插件路径覆盖。`--help` 验证启动与参数解析，编辑操作另跑[桌面回归](../tests/README.md#分组回归)。
+安装目录包含 `bin/qt.conf`、Qt 与 OpenCV 运行库和 `plugins/platforms/qwindows.dll`。复制安装版时应保留整个目录结构。目标机器需提供 MSVC 运行库，MVS 版还需 x64 相机运行库。复核时从当前进程的 `PATH` 去掉 Qt 与 OpenCV 的开发目录，清除 Qt 插件路径覆盖。确认主窗口打开、界面可响应并正常退出，编辑操作另跑[桌面回归](../tests/README.md#分组回归)。
 
 ## 验证和排查
 

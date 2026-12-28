@@ -1,4 +1,5 @@
 #include "image_source.hpp"
+#include "condition_detection.hpp"
 #include "image_fixtures.hpp"
 #include <visionpro/core/id_factory.hpp>
 #include <visionpro/core/schema_id_factory.hpp>
@@ -14,6 +15,7 @@
 #include <fstream>
 #include <future>
 #include <iostream>
+#include <source_location>
 #include <stdexcept>
 
 namespace {
@@ -66,17 +68,26 @@ struct Fixture {
         take(session->activate(solution));
         return session;
     }
-    NodeResult run(WorkflowSession& session, const std::vector<RunInput>& inputs = {}) const {
+    NodeResult run(WorkflowSession& session, const std::vector<RunInput>& inputs = {},
+        ExecutionStatus expected = ExecutionStatus::Succeeded,
+        const std::source_location& caller = std::source_location::current()) const {
         auto request = take(RunRequest::create(*session.inspect().active, WorkflowTarget{fid}, inputs,
             {TriggerKind::Manual, key<SchemaId>("test")}));
         auto submitted = session.submit(request);
         if (const auto* bad = std::get_if<RunRejected>(&submitted)) { throw std::runtime_error(bad->diagnostic.message); }
         auto handle = std::get<RunHandle>(submitted);
         auto waited = take(handle.wait(RunWaitTarget::Quiescence, std::chrono::steady_clock::now() + 5s));
-        if (waited.progress.status != ExecutionStatus::Succeeded && !waited.progress.diagnostics.empty()) {
-            throw std::runtime_error(waited.progress.diagnostics.front().message);
+        if (waited.progress.status != expected) {
+            std::string why = "Image source test at line " + std::to_string(caller.line()) + ", expected status " +
+                std::to_string(static_cast<int>(expected)) + ", got " + std::to_string(static_cast<int>(waited.progress.status));
+            for (const auto& diagnostic : waited.progress.diagnostics) why += "\n" + diagnostic.message;
+            for (const auto& step : waited.progress.nodes) {
+                for (const auto& attempt : step.attempts) {
+                    for (const auto& diagnostic : attempt.diagnostics) why += "\n" + diagnostic.message;
+                }
+            }
+            throw std::runtime_error(why);
         }
-        check(waited.progress.status == ExecutionStatus::Succeeded, "Image source invocation failed");
         return *take(handle.lookup(*waited.progress.nodes.front().invocation));
     }
 };
@@ -383,12 +394,72 @@ void sdk() {
         "Second stitched frame uses previous accepted unstitched pixels");
     check(output(second,"image").as_image()->image.coordinate_frame() == f.joined, "Composite uses its own pixel coordinate system");
 }
+void strobe_frames() {
+    Fixture source;
+    SimulatedCamera camera(true);
+    take(camera.connect());
+    check(camera.capabilities().strobe_counts == std::vector<unsigned>{1, 2}, "Offered an indivisible light count");
+    CameraCaptureRequest request{fresh<ResourceId>(), source.raw, CameraMode::Software, 500ms, {}, 3};
+    const auto before = camera.connection_counts();
+    const auto bad_height = camera.capture(request, {});
+    check(std::get_if<Diagnostic>(&bad_height) && std::get<Diagnostic>(bad_height).code == ErrorCode::InvalidImage &&
+        camera.connection_counts().software_triggers == before.software_triggers,
+        "Reject indivisible strobe heights before triggering");
+    CameraBaseSettings base;
+    base.setup.height = 6;
+    take(camera.apply_base(base));
+    check(camera.capabilities().strobe_counts == std::vector<unsigned>{1, 2, 3}, "Missing simulated light counts");
+    auto delivered = Fixture{};
+    delivered.select("source_type", "Camera");
+    delivered.select("camera_input", "Delivered");
+    delivered.image_input();
+    auto session = delivered.activate();
+    for (unsigned count : {1u, 3u}) {
+        request.strobe_channels = count;
+        const auto captured = take(camera.capture(request, {}));
+        auto main = captured.image;
+        main.acquisition = ImageAcquisitionInfo{"SIM-002", captured.timestamp_source};
+        check(captured.strobe_images.size() == count && main.image.height() == 6, "Strobe camera lost sensor rows");
+        for (unsigned i = 0; i < count; ++i) {
+            const auto& plane = captured.strobe_images[i];
+            check(plane.frame == main.frame && plane.captured_at == main.captured_at &&
+                plane.image.height() == 6 / count && !plane.image.shares_storage_with(main.image),
+                "Strobe exposure metadata or ownership changed");
+            for (unsigned row = 0; row < plane.image.height(); ++row) {
+                check(std::ranges::equal(take(plane.image.row(row)), take(main.image.row(row * count + i))),
+                    "Incorrect simulated strobe line order");
+            }
+            main.acquisition->strobe_channels.push_back(plane.image);
+        }
+        const auto run = [&](ExecutionStatus expected) {
+            return delivered.run(*session, {{key<InputId>("image"), take(DataValue::image(main))}}, expected);
+        };
+        const auto result = run(ExecutionStatus::Succeeded);
+        check(output(result, "image").as_image()->image.shares_storage_with(main.image) &&
+            (count == 1 ? absent(result, "image_2") : *output(result, "image_3_height").as_int64() == 2),
+            "Strobe output count or raw image changed");
+        if (count == 3) {
+            auto& planes = main.acquisition->strobe_channels;
+            planes[2] = planes[1];
+            check(absent(run(ExecutionStatus::Failed), "image_1"), "Duplicate exposure storage was accepted");
+            planes.pop_back();
+            check(absent(run(ExecutionStatus::Failed), "image"), "Incomplete strobe set published a stale main image");
+        }
+    }
+    take(camera.finish());
+}
+
 void camera() {
     Fixture f;
-    const auto unavailable = open_camera({fresh<ResourceId>(),"MVS",ResourceKind::Device,
+    // Adapter construction is lazy. Only the device's actual readback can
+    // establish whether a connected MVS camera supports a given mapping.
+    auto adapter = open_camera({fresh<ResourceId>(),"MVS",ResourceKind::Device,
         DeviceResource{key<SchemaId>("visionpro.camera.mvs"),take(camera_device_config("MISSING", 2))}});
-    const auto* unsupported = std::get_if<Diagnostic>(&unavailable);
-    check(unsupported && unsupported->code == ErrorCode::MissingCapability, "Unverified hardware strobe mappings report the missing capability");
+    if (auto* unsupported = std::get_if<Diagnostic>(&adapter)) {
+        check(unsupported->code == ErrorCode::MissingCapability, "MVS-disabled builds must report the missing capability");
+    } else {
+        take(std::get<std::shared_ptr<CameraLease>>(adapter)->finish());
+    }
     f.select("source_type","Camera"); f.coordinate("frame_origin", f.raw);
     const auto device = fresh<ResourceId>();
     simulated_camera()->set_periodic_hardware_pulses(false);
@@ -434,6 +505,14 @@ void camera() {
         && *output(capture,"image_1_width").as_int64() == 2 && *output(capture,"image_2_pixel_format").as_int64() == 17301505
         && output(capture,"image_1").as_image()->image.copy_pixels() != output(capture,"image_2").as_image()->image.copy_pixels(),
         "Strobe channels correspond to independently simulated exposures");
+    const auto& first = *output(capture, "image_1").as_image();
+    const auto& second = *output(capture, "image_2").as_image();
+    check(frame.image.height() == 2 && first.image.height() == 1 && second.image.height() == 1 &&
+        first.frame == frame.frame && second.captured_at == frame.captured_at &&
+        !first.image.shares_storage_with(second.image) && !second.image.shares_storage_with(frame.image) &&
+        std::ranges::equal(take(frame.image.row(0)), take(first.image.row(0))) &&
+        std::ranges::equal(take(frame.image.row(1)), take(second.image.row(0))),
+        "Acquisition must retain the raw image and return ordered independent planes from the same capture");
     Fixture d;
     d.select("source_type","Camera"); d.select("camera_input","Delivered"); d.image_input();
     const auto delivered_sn = fresh<VariableId>();
@@ -467,19 +546,141 @@ void camera() {
         && absent(one,"gray_image") && absent(one,"image_1") && absent(one,"image_2_width"),
         "Mono8 output on a strobe camera publishes only the monochrome main image");
     simulated_camera()->fail_next(1002);
-    bool failed = false;
-    try { (void)f.run(*session); } catch (const std::runtime_error&) { failed = true; }
-    check(failed, "A failed camera acquisition must fail the run");
+    const auto timeout = f.run(*session, {}, ExecutionStatus::TimedOut);
+    const auto& failed = timeout.data();
+    check(timeout.software_trigger_timed_out() && failed.judgement == Judgement::NG &&
+        failed.selected_control_outputs.empty() && failed.outputs.size() == f.tool.descriptor.outputs.size() &&
+        std::ranges::all_of(failed.outputs, [](const OutputSlot& slot) {
+            if (slot.module_completion) return *std::get<DataValue>(slot.content).as_int64() == 0;
+            const auto* missing = std::get_if<NotProduced>(&slot.content);
+            return missing && missing->reason == OutputAbsenceReason::TimedOut;
+        }), "A missing software-trigger frame must report NG without pixels, channels or frame metadata");
+    const auto& primary = failed.diagnostics.front();
+    check(primary.code == ErrorCode::SourceTimedOut && primary.software_trigger_timeout &&
+        primary.software_trigger_timeout->timeout == 1200ms && primary.location.resource == device &&
+        primary.location.node == f.id && primary.location.invocation == failed.identity.invocation &&
+        primary.external && primary.external->raw_code == 1002, "Keep the device, request, timeout and SDK failure");
+    const auto status = take(project_output_value(timeout, {f.fid, f.id, SystemField::ExecutionStatus, {}}));
+    const auto verdict = take(project_output_value(timeout, {f.fid, f.id, SystemField::Judgement, {}}));
+    const auto missing_image = project_output_value(timeout, {f.fid, f.id, key<OutputId>("image"), {}});
+    check(status.as_enum() && status.as_enum()->text() == "TimedOut" && verdict.as_enum() &&
+        verdict.as_enum()->text() == "NG" && std::holds_alternative<Diagnostic>(missing_image),
+        "Consumers can inspect the current failed judgement without acquiring a historical frame");
+    const auto invalid_timeout = [](const NodeResultData& data) {
+        return std::holds_alternative<Diagnostic>(NodeResult::create(data));
+    };
+    auto forged = failed;
+    forged.diagnostics.front().software_trigger_timeout.reset();
+    check(invalid_timeout(forged), "An ordinary timeout cannot claim an inspection verdict");
+    forged = failed;
+    forged.diagnostics.front().location.invocation = capture.data().identity.invocation;
+    check(invalid_timeout(forged), "A different request's timeout cannot justify NG");
+    forged = failed;
+    forged.outputs.front().content = InvalidOutput{primary};
+    check(invalid_timeout(forged), "Timeout slots must be explicitly NotProduced, not invalid or historical values");
+    forged = failed;
+    forged.selected_control_outputs.push_back(key<ControlOutputId>("success"));
+    check(invalid_timeout(forged), "An acquisition timeout cannot take a normal control outlet");
     const auto recovered = f.run(*session);
     check(*output(recovered,"acquire_failures").as_int64() == 1
         && *output(recovered,"sn").as_int64() == *output(capture,"sn").as_int64() + 1,
         "The next physical frame reports the intervening failure without consuming an image SN");
+    check(output(capture, "image").as_image()->image.copy_pixels() != output(recovered, "image").as_image()->image.copy_pixels()
+        && absent(timeout, "image") && absent(timeout, "gray_image") && absent(timeout, "image_2_width"),
+        "A late frame cannot alter the failed call or replace the next requested image");
     const auto after = simulated_camera()->connection_counts();
+    check(after.software_triggers == before.software_triggers + 3 &&
+        after.discarded_software_frames == before.discarded_software_frames + 1,
+        "Three requests issue exactly three commands and discard the late frame once");
     check(after.opens == before.opens + 1 && after.closes == before.closes,
         "Delivered frames and recovery from a single timeout must not open or close the active source's camera");
+    simulated_camera()->fail_next_software_command(1002);
+    const auto command = f.run(*session, {}, ExecutionStatus::Failed);
+    check(command.data().judgement == Judgement::NotEvaluated && !command.software_trigger_timed_out() &&
+        !command.data().diagnostics.front().software_trigger_timeout &&
+        command.data().diagnostics.front().external &&
+        command.data().diagnostics.front().external->operation == "TriggerSoftware",
+        "Even a native timeout during command submission is not a frame timeout");
     session.reset();
     check(simulated_camera()->connection_counts().closes == before.closes + 1,
         "The active source's session must close its physical camera exactly once on exit");
+}
+void camera_inspection_result()
+{
+    namespace detection = visionpro::tools::condition_detection;
+    Fixture f;
+    f.select("source_type", "Camera");
+    f.coordinate("frame_origin", f.raw);
+    const auto resource = fresh<ResourceId>();
+    f.resources.push_back({resource, "Test camera", ResourceKind::Device,
+        DeviceResource{key<SchemaId>("visionpro.camera.simulated"),
+            take(camera_device_config("SIM-001", 0, CameraAcquisitionSettings{CameraMode::Software, 1s}))}});
+    f.node.resources.push_back({key<SchemaId>("camera"), {resource, ResourceKind::Device, {}}});
+    const auto detector = detection::registration();
+    const auto registry = take(ToolRegistry::create(std::array{f.tool, detector}));
+    const auto check_id = fresh<NodeId>();
+    const auto input = key<InputId>("condition_a");
+    const std::array checks{detection::Row{input, "Int0", "First image", IntegerRange{1, 1}}};
+    f.flow.nodes.push_back({check_id, "Check image SN", ToolConfiguration{detector.descriptor.id, 1},
+        {{key<ParameterId>("conditions"), {take(detection::encode_rows(checks))}},
+         {input, {OutputReference{f.fid, f.id, key<OutputId>("sn"), {}}},
+            BindingCardinality::SingleSource, ConversionKind::WrapOptional}}});
+    f.flow.control_links.push_back({fresh<ControlLinkId>(), f.id, {}, check_id});
+    auto session = f.activate(&registry);
+    for (const auto verdict : {Judgement::OK, Judgement::NotEvaluated, Judgement::NG}) {
+        if (verdict == Judgement::NotEvaluated) simulated_camera()->fail_next(1002);
+        const auto request = take(RunRequest::create(*session->inspect().active, WorkflowTarget{f.fid}, {},
+            {TriggerKind::Manual, key<SchemaId>("test")}));
+        auto submitted = session->submit(request);
+        if (const auto* rejected = std::get_if<RunRejected>(&submitted)) throw std::runtime_error(rejected->diagnostic.message);
+        const auto run = std::get<RunHandle>(submitted);
+        const auto progress = take(run.wait(RunWaitTarget::Quiescence, std::chrono::steady_clock::now() + 5s)).progress;
+        const auto source = std::ranges::find(progress.nodes, f.id, &RunNodeProgress::node);
+        const auto inspection = std::ranges::find(progress.nodes, check_id, &RunNodeProgress::node);
+        check(source != progress.nodes.end() && source->invocation && inspection != progress.nodes.end(), "Missing camera flow calls");
+        const auto result = take(run.lookup(*source->invocation));
+        if (verdict == Judgement::NotEvaluated) {
+            check(progress.status == ExecutionStatus::TimedOut && result && result->software_trigger_timed_out() &&
+                !inspection->invocation && inspection->status == ExecutionStatus::Skipped,
+                "Frame timeout must not execute the detector with the last successful image");
+        } else {
+            check(progress.status == ExecutionStatus::Succeeded && result && output(*result, "image").as_image() &&
+                inspection->invocation && take(run.lookup(*inspection->invocation))->data().judgement == verdict,
+                "Only a fresh frame may reach inspection and a normal NG keeps its valid source image");
+        }
+    }
+}
+
+void camera_failure_boundaries()
+{
+    const auto device = simulated_camera();
+    const auto acquire = [&](CameraMode mode, int failure, ExecutionStatus expected, bool fail_stop = false) {
+        Fixture source;
+        source.select("source_type", "Camera");
+        source.coordinate("frame_origin", source.raw);
+        const auto resource = fresh<ResourceId>();
+        source.resources.push_back({resource, "Camera fault fixture", ResourceKind::Device,
+            DeviceResource{key<SchemaId>("visionpro.camera.simulated"),
+                take(camera_device_config("SIM-001", 0, CameraAcquisitionSettings{mode, 500ms}))}});
+        source.node.resources.push_back({key<SchemaId>("camera"), {resource, ResourceKind::Device, {}}});
+        auto session = source.activate();
+        device->fail_next(failure);
+        if (fail_stop) device->fail_next_restore(9911);
+        return source.run(*session, {}, expected);
+    };
+    for (const auto& record : {acquire(CameraMode::Hardware, 1002, ExecutionStatus::TimedOut),
+             acquire(CameraMode::Software, 1003, ExecutionStatus::Cancelled),
+             acquire(CameraMode::Software, 1001, ExecutionStatus::Failed)}) {
+        check(record.data().judgement == Judgement::NotEvaluated && !record.software_trigger_timed_out() &&
+            !record.data().diagnostics.front().software_trigger_timeout,
+            "Hardware waits, cancellation and disconnects do not imply a software-trigger NG");
+    }
+    const auto both = acquire(CameraMode::Software, 1002, ExecutionStatus::TimedOut, true);
+    const auto& errors = both.data().diagnostics;
+    check(both.software_trigger_timed_out() && errors.size() >= 2 && errors.front().software_trigger_timeout &&
+        errors.front().external && errors.front().external->raw_code == 1002 &&
+        errors[1].external && errors[1].external->raw_code == 9911,
+        "A cleanup failure must retain the camera timeout as the primary cause");
 }
 #ifdef VISIONPRO_WITH_OPENCV
 struct Files {
@@ -614,7 +815,7 @@ void sequence() {
 }
 int main() {
     try {
-        sdk(); camera(); sdk_order(); result_variables(); group_result_variables();
+        sdk(); strobe_frames(); camera(); camera_inspection_result(); camera_failure_boundaries(); sdk_order(); result_variables(); group_result_variables();
 #ifdef VISIONPRO_WITH_OPENCV
         sequence();
         sparse_sequence();

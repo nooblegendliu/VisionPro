@@ -15,6 +15,9 @@ struct DeviceMigrationReport {
 };
 
 [[nodiscard]] bool has_solution_devices(const workflow::Solution&);
+using LegacyCameraNumbers = std::map<core::CommunicationSignalId, core::CameraId>;
+[[nodiscard]] core::Result<std::monostate> migrate_camera_ids(workflow::Solution& draft,
+    const LegacyCameraNumbers& legacy = {}, bool require_explicit = false);
 void migrate_plc_read_order(core::ResourceDefinition&, DeviceMigrationReport&);
 void review_device_settings(const workflow::Solution&, DeviceMigrationReport&);
 [[nodiscard]] core::Result<std::monostate> validate_device_design(const workflow::Solution&);

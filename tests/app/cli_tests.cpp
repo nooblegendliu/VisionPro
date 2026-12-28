@@ -1,5 +1,8 @@
 #include <visionpro/core/id_factory.hpp>
 #include <visionpro/core/schema_id_factory.hpp>
+#include <visionpro/infrastructure/camera_trigger_route.hpp>
+#include <visionpro/infrastructure/device_migration.hpp>
+#include <visionpro/infrastructure/solution_devices.hpp>
 #include <visionpro/infrastructure/solution_file.hpp>
 #include <visionpro/infrastructure/subgraph_package.hpp>
 #include <visionpro/workflow/trigger_control.hpp>
@@ -9,6 +12,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <chrono>
 #include <fstream>
 #include <iostream>
 #include <iterator>
@@ -181,6 +185,147 @@ void rejected(const CommandResult& result, DWORD exit_code, std::string_view cod
         "Errors preserve the diagnostic code.");
 }
 
+std::vector<FrameGrabberCamera> grabber_cards()
+{
+    const auto id = [] { return take(IdFactory::generate<FrameGrabberCameraId>()); };
+    // References deliberately do not resolve: no driver or vendor file is needed for execution.
+    return {
+        {id(), 12, "HKR", 0, ResourcePath{PathBase::SolutionDirectory, "未安装/line.hcf", {}}, HkrConfig{}},
+        {id(), 14, "Dalsa", 1, ResourcePath{PathBase::SolutionDirectory, "未安装/area.ccf", {}}, DalsaConfig{4}},
+        {id(), 16, "Matrox", 2, {}, MatroxConfig{}}
+    };
+}
+
+void run_external_image(const fs::path& executable, const fs::path& working, const fs::path& manifest)
+{
+    const auto supplied = success(invoke(executable, working, {L"run", L"--solution", manifest.native(),
+        L"--workflow", L"5ca4f87a-ea1e-4d62-89b0-000000061020", L"--input", L"frame=1",
+        L"--input", LR"(image={"format":"Mono8","width":1,"height":2,"stride":2,"coordinates":"camera","pixels":"04ff08"})"}));
+    const auto& pixels = produced(supplied.at("nodes").front(), "image");
+    check(supplied.at("quiescent") == true && supplied.at("call_order").size() == 1 &&
+        pixels.at("samples").at("minimum") == 4 && pixels.at("samples").at("maximum") == 8,
+        "CLI public Image inputs preserve declared row strides and exclude padding from samples.");
+}
+
+void cards_only(const fs::path& executable, const fs::path& working, const ToolRegistry& registry, Solution draft)
+{
+    // Retain only the public image input workflow. It has no trigger or resource binding.
+    draft.workflows.erase(draft.workflows.begin());
+    draft.layouts.clear();
+    draft.resources.clear();
+    draft.frame_grabber_cameras = grabber_cards();
+    const auto directory = working / "cards_only";
+    const auto manifest = directory / solution_manifest_name;
+    take(write_new_solution(directory, draft));
+    const auto reload = [&](const Solution& expected) {
+        const auto disk = Json::parse(read_file(manifest));
+        check(!disk.contains("device_format_version") && disk.at("resources").empty() &&
+            disk.at("frame_grabber_cameras").at("items").size() == 3,
+            "Offline cards created a device format marker or endpoint.");
+        auto document = take(load_solution(directory, registry));
+        const auto& saved = document.solution();
+        check(document.can_save() && !document.offline_device_draft() && !has_solution_devices(saved) &&
+            saved.resources.empty() && take(camera_id_catalog(saved)).empty() &&
+            saved.frame_grabber_cameras == expected.frame_grabber_cameras,
+            "Cards migrated, became cameras or changed after loading.");
+        const auto execution = take(open_solution_execution(document, registry));
+        const auto& active = execution.snapshot.solution();
+        check(active.frame_grabber_cameras.empty() && active.resources.empty() && active.camera_trigger_routes.empty() &&
+            active.workflows.size() == 1 && !active.workflows.front().trigger && active.workflows.front().nodes.front().resources.empty(),
+            "Editor-only cards entered the execution snapshot or acquired a hardware dependency.");
+        return document;
+    };
+    const auto loaded = reload(draft);
+    auto edited = loaded.solution();
+    std::get<DalsaConfig>(edited.frame_grabber_cameras.at(1).config).buffer_count = 8;
+    take(save_solution(loaded, edited));
+    const auto saved = reload(edited);
+    const auto before = read_file(manifest);
+    run_external_image(executable, working, manifest);
+    check(saved.matches_manifest(before) && read_file(manifest) == before,
+        "CLI execution must not rewrite the card-only solution.");
+}
+
+void mixed_camera_and_cards(const ToolRegistry& registry, const SolutionDocument& document)
+{
+    const auto& source = document.solution();
+    const auto& camera = source.resources.at(0);
+    const auto& binding = source.workflows.at(0).nodes.at(0).resources.at(0);
+    const auto numbers = take(camera_id_catalog(source));
+    check(numbers.size() == 1 && camera.camera_id && binding.resource.id == camera.id &&
+        std::get<DeviceResource>(camera.location).adapter.text() == "visionpro.camera.simulated",
+        "Isolation fixture requires exactly one bound simulated camera.");
+
+    std::stop_source lifetime;
+    const auto devices = std::make_shared<SolutionDevices>(lifetime.get_token());
+    const auto setup = take(devices->begin_camera_setup(camera, document.directory(), 1));
+    take(devices->commit_camera_setup(setup, 1));
+    auto session = take(WorkflowSession::create(registry));
+    auto active = take(activate_solution(*session, document, devices));
+    const auto access = take(devices->camera_debug(camera));
+    const auto generation = devices->status(camera).camera_generation;
+    const auto sim = simulated_camera();
+    // Bound the card edits by two explicit operations on the original simulated
+    // global camera. An extra successful capture in any mode advances its sequence.
+    const auto sequence = [&] {
+        const auto sample = take(access->next(CameraMode::Single, std::chrono::seconds(2), false, {}));
+        check(!sample.passive && sample.frame && sample.frame->image.frame,
+            "Unexpected passive frame or loss of the simulated camera.");
+        return sample.frame->image.frame->sequence;
+    };
+    const auto first_frame = sequence();
+    const auto before = sim->connection_counts();
+    const auto output = devices->output_status();
+    check(generation != 0 && sim->connected() && access->same_connection(), "Missing confirmed camera connection.");
+
+    auto draft = source;
+    const auto apply_cards = [&] {
+        take(validate_frame_grabber_cameras(draft));
+        const auto batch = take(devices->prepare_camera_setups({}, draft.resources, 1));
+        batch->commit();
+        take(batch->cleanup());
+        take(devices->reconcile_camera_setups(draft.resources, 1, document.directory()));
+        auto execution = draft;
+        take(derive_camera_triggers(execution, registry));
+        const auto provider = take(FileResourceProvider::create(execution, document.directory(), {}, {}, devices));
+        active = take(session->publish(active, execution, provider));
+        const auto& running = active.solution();
+        check(take(camera_id_catalog(draft)) == numbers && take(camera_id_catalog(running)) == numbers &&
+            running.frame_grabber_cameras.empty() && running.resources.size() == 1 &&
+            running.resources.front().id == camera.id && running.resources.front().location == camera.location,
+            "Card edits changed the camera catalog or reached production resources.");
+        const auto& bound = running.workflows.at(0).nodes.at(0).resources.at(0);
+        const auto& delivered = running.workflows.at(1).trigger;
+        check(bound.slot == binding.slot && bound.resource == binding.resource &&
+            delivered && delivered->camera && delivered->camera->device == camera.id &&
+            running.camera_trigger_routes.size() == 1 && running.camera_trigger_routes.front().camera == camera.id,
+            "Card edits changed an acquisition binding, delivered trigger or camera route.");
+        auto lease = take(devices->camera(camera, active.identity()));
+        check(lease->serial() == "SIM-001", "Published access no longer points at the original camera.");
+        take(lease->finish());
+        const auto status = devices->status(camera);
+        const auto after = sim->connection_counts();
+        const auto notifications = devices->output_status();
+        check(status.phase == DevicePhase::Connected && status.camera_generation == generation && access->same_connection() &&
+            before.opens == after.opens && before.closes == after.closes && before.applications == after.applications &&
+            before.loads == after.loads && before.saves == after.saves && before.writes == after.writes &&
+            before.software_triggers == after.software_triggers && before.discarded_software_frames == after.discarded_software_frames &&
+            before.output_commands == after.output_commands && notifications.sent == output.sent &&
+            notifications.failed == output.failed && notifications.skipped == output.skipped,
+            "Card edits replaced the camera, accessed hardware controls or emitted notifications.");
+    };
+    draft.frame_grabber_cameras = grabber_cards();
+    // A global camera between card entries keeps its own resource ID and display number.
+    ++draft.frame_grabber_cameras[1].order;
+    ++draft.frame_grabber_cameras[2].order;
+    apply_cards();
+    draft.frame_grabber_cameras.clear();
+    apply_cards();
+    check(sequence() == first_frame + 1, "Card edits consumed an extra global camera frame.");
+    take(session->close());
+    devices->close();
+}
+
 void cameras(const fs::path& executable)
 {
     ScratchDirectory scratch;
@@ -202,12 +347,20 @@ void cameras(const fs::path& executable)
         bindings.erase(removed, bindings.end());
     }
     const auto legacy = original.dump();
-    write_file(manifest, legacy);
+    auto soft = original;
+    auto& settings = soft.at("resources").at(0).at("location").at("configuration").at("value");
+    const auto mode = std::ranges::find_if(settings, [](const Json& field) { return field.at("id") == "mode"; });
+    check(mode != settings.end(), "Missing acquisition mode.");
+    mode->at("value").at("value") = "Software";
+    write_file(manifest, soft.dump());
     const auto single = success(invoke(executable, scratch.path, {L"run", L"--solution", manifest.native(),
         L"--workflow", L"5ca4f87a-ea1e-4d62-89b0-000000061010"}));
     const auto& call = single.at("nodes").at(0);
     check(single.at("quiescent") == true && produced(call, "frame_number") == "1" && produced(call, "serial") == "SIM-001"
         && produced(call, "image").at("samples").at("minimum") == 7, "Single capture returned the first simulated frame.");
+    write_file(manifest, legacy);
+    rejected(invoke(executable, scratch.path, {L"run", L"--solution", manifest.native(),
+        L"--workflow", L"5ca4f87a-ea1e-4d62-89b0-000000061010"}), 1, "MissingRequiredValue");
     const auto stream = success(invoke(executable, scratch.path, {L"trigger", L"--solution", manifest.native(),
         L"--workflow", L"5ca4f87a-ea1e-4d62-89b0-000000061020", L"--camera-frames", L"2"}));
     const auto& stats = stream.at("camera");
@@ -231,7 +384,7 @@ void cameras(const fs::path& executable)
     check(read_file(manifest) == legacy, "Reading and executing a legacy camera solution must never write its manifest.");
     const auto registry = take(visionpro::app::make_production_tool_registry());
     const auto loaded = take(load_solution(package, registry));
-    // The requested CLI workflow selects the camera group. Only its saved candidate list determines priority.
+    // The requested workflow selects one physical camera. Priority follows the solution's workflow order.
     {
         auto fixture = sample;
         auto second = fixture.at("workflows").at(1);
@@ -254,20 +407,22 @@ void cameras(const fs::path& executable)
                 L"--workflow", L"5ca4f87a-ea1e-4d62-89b0-000000061020", L"--camera-frames", L"1"});
         };
         write_file(file, fixture.dump());
-        const auto before = run();
-        rejected(before, 1, "InvalidResource");
-        check(before.output.empty() && Json::parse(before.error).at("stage") == "trigger" && read_file(file) == fixture.dump(),
-            "Shared camera triggers must fail without running or saving an implicit route.");
+        const auto before = success(run());
+        const std::string direct = fixture.at("workflows").at(0).at("id");
+        const std::vector expected{direct, first_id, second_id};
+        check(before.at("camera").at("candidate_order") == expected &&
+            before.at("events").front().at("workflow") == direct && read_file(file) == fixture.dump(),
+            "Direct acquisition and delivered camera entries did not share the derived route.");
         for (const auto& order : {std::vector{second_id,first_id}, std::vector{first_id,second_id}}) {
             fixture["camera_trigger_routes"] = Json::array({{{"camera",second.at("trigger").at("camera").at("device")},{"workflows",order}}});
             write_file(file, fixture.dump());
             const auto armed = success(run());
             const auto& event = armed.at("events").front();
-            check(armed.at("events").size() == 1 && armed.at("camera").at("candidate_order") == order &&
+            check(armed.at("events").size() == 1 && armed.at("camera").at("candidate_order") == expected &&
                 armed.at("camera").at("accepted") == 1 && armed.at("camera").at("all_busy_not_inspected") == 0 &&
-                event.at("workflow") == order.front() && event.at("source") == (order.front() == first_id ? "s610.camera" : "test.camera.b") &&
+                event.at("workflow") == direct && event.at("source") == "camera." + direct &&
                 event.at("camera").at("device_frame_number") == "1" && event.at("admission") == "immediate" &&
-                read_file(file) == fixture.dump(), "CLI did not honor the saved route, selected source or frame identity.");
+                read_file(file) == fixture.dump(), "CLI priority changed with the legacy route or the selected source lost its frame identity.");
         }
     }
     {
@@ -282,12 +437,9 @@ void cameras(const fs::path& executable)
         selected = take(ConfigValue::enumeration(selected.type(), key<EnumMemberId>("SDK")));
         const auto sdk_package = scratch.path / "sdk";
         take(write_new_solution(sdk_package, sdk));
-        const auto supplied = success(invoke(executable, scratch.path, {L"run", L"--solution", (sdk_package / solution_manifest_name).native(),
-            L"--workflow", L"5ca4f87a-ea1e-4d62-89b0-000000061020", L"--input", L"frame=1",
-            L"--input", LR"(image={"format":"Mono8","width":1,"height":2,"stride":2,"coordinates":"camera","pixels":"04ff08"})"}));
-        const auto& pixels = produced(supplied.at("nodes").front(), "image");
-        check(pixels.at("samples").at("minimum") == 4 && pixels.at("samples").at("maximum") == 8,
-            "CLI public Image inputs preserve declared row strides and exclude padding from samples.");
+        run_external_image(executable, scratch.path, sdk_package / solution_manifest_name);
+        cards_only(executable, scratch.path, registry, std::move(sdk));
+        mixed_camera_and_cards(registry, loaded);
     }
     for (std::size_t i = 0; i < 2; ++i) {
         const auto& flow = loaded.solution().workflows.at(i);
@@ -329,6 +481,9 @@ void cameras(const fs::path& executable)
     const auto serial = std::ranges::find_if(fields, [](const Json& field) { return field.at("id") == "serial"; });
     check(serial != fields.end() && serial->at("value").at("value") == "SIM-001", "Missing simulated camera serial.");
     serial->at("value").at("value") = "unavailable";
+    for (auto& field : fields) {
+        if (field.at("id") == "mode") { field.at("value").at("value") = "Software"; }
+    }
     write_file(manifest, absent.dump());
     rejected(invoke(executable, scratch.path, {L"run", L"--solution", manifest.native(),
         L"--workflow", L"5ca4f87a-ea1e-4d62-89b0-000000061010"}), 1, "ResourceNotFound");

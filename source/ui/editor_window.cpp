@@ -5,6 +5,8 @@
 #include "image_archive_dialogs.hpp"
 
 #include "control_scene.hpp"
+#include "camera_management_dialog.hpp"
+#include "camera_tuning.hpp"
 #include "editor_inspector.hpp"
 #include "condition_dialog.hpp"
 #include "image_panel.hpp"
@@ -277,6 +279,7 @@ EditorWindow::EditorWindow(Solution draft, ToolRegistry registry, QWidget* paren
 EditorWindow::~EditorWindow()
 {
     // The parameter editors borrow the inspector and the active document.
+    for (auto* dialog : findChildren<CameraManagementDialog*>()) { delete dialog; }
     delete branch_dialog_.data();
     delete formatting_dialog_.data();
     delete condition_dialog_.data();
@@ -339,7 +342,7 @@ void EditorWindow::create_actions()
     resource_copy_ = action(file, tr("复制资源到方案…"), "copyResource", [this] { choose_resource_copy(); });
     resource_root_ = action(file, tr("设置资源根目录…"), "setResourceRoot", [this] { choose_resource_root(); });
     resources_ = action(file, tr("方案资源…"), "solutionResources", [this] { show_solution_resources(); });
-    cameras_ = action(file, tr("全局相机管理…"), "globalCameraManagement",
+    cameras_ = action(file, tr("相机管理…"), "globalCameraManagement",
         [this] { show_solution_resources(ResourceView::Cameras); }, QKeySequence(Qt::ALT | Qt::Key_C));
     communication_ = action(file, tr("通信管理…"), "communicationManagement", [this] { show_solution_resources(ResourceView::Communication); });
     file.addSeparator();
@@ -972,9 +975,6 @@ void EditorWindow::create_docks()
         // Hiding the results body changes its minimum width. Keep the user's horizontal split.
         columns->setSizes(widths);
     });
-    connect(results_, &WorkspaceResults::camera_settings_requested, this, [this](ResourceId id) {
-        show_solution_resources(ResourceView::Cameras, id);
-    });
     connect(results_, &WorkspaceResults::view_changed, this, &EditorWindow::refresh_workspace_statistics);
     connect(results_, &WorkspaceResults::source_variable_requested, this, &EditorWindow::map_source_variable);
     connect(results_, &WorkspaceResults::condition_requested, this, [this](WorkflowId flow, NodeId node, const QString& id) {
@@ -1061,7 +1061,7 @@ void EditorWindow::create_docks()
     });
 }
 
-void EditorWindow::replace_canvas(Solution replacement, bool editable)
+void EditorWindow::replace_canvas(Solution replacement, bool editable, bool same_document)
 {
     const auto initial = replacement.workflows.empty() ? std::optional<WorkflowId>{} : replacement.workflows.front().id;
     auto model = std::make_unique<ControlGraphModel>(std::move(replacement), initial, registry_);
@@ -1074,7 +1074,7 @@ void EditorWindow::replace_canvas(Solution replacement, bool editable)
     });
     auto inspector = std::make_unique<EditorInspector>(*model, *scene, registry_, nullptr,
         [this](const QString& path, std::function<void(std::string)> apply) { hash_resource_file(path, std::move(apply)); },
-        [this](std::optional<ResourceId> id) { if (!busy_) { show_solution_resources(ResourceView::Cameras, id); } },
+        [this](CameraBindingTarget origin) { show_solution_resources(ResourceView::Cameras, origin.original, origin); },
         [this](std::optional<ResourceId> id) { if (!busy_) { show_solution_resources(ResourceView::Communication, id); } },
         [this] { if (!busy_ && writable()) { show_solution_resources(); } });
     for (auto* registered : view->actions()) {
@@ -1083,7 +1083,7 @@ void EditorWindow::replace_canvas(Solution replacement, bool editable)
     view->setObjectName(QStringLiteral("workflowCanvas"));
     // The replacement is ready. Cancel unsent work for the old document before
     // exposing any widgets or definitions from the new one.
-    run_controller_->cancel_installed_document();
+    if (!same_document) { run_controller_->cancel_installed_document(); }
     if (scene_) {
         close_runtime_windows();
         delete comprehensive_.data();
@@ -1092,7 +1092,8 @@ void EditorWindow::replace_canvas(Solution replacement, bool editable)
         results_->set_resource(nullptr);
         inspect_flow_->setChecked(false);
     }
-    for (auto name : {QStringLiteral("solutionResourcesDialog"), QStringLiteral("cameraManagementDialog"), QStringLiteral("communicationManagementDialog")}) {
+    for (auto* dialog : findChildren<CameraManagementDialog*>()) { delete dialog; }
+    for (auto name : {QStringLiteral("solutionResourcesDialog"), QStringLiteral("communicationManagementDialog")}) {
         for (auto* dialog : findChildren<QDialog*>(name)) { dialog->close(); }
     }
     if (condition_dialog_) { condition_dialog_->done(QDialog::Rejected); }
@@ -1141,7 +1142,10 @@ void EditorWindow::replace_canvas(Solution replacement, bool editable)
     run_error_.reset();
     module_history_->clear();
     run_panel_->clear();
-    run_controller_->reset_document();
+    run_controller_->reset_document(same_document);
+    camera_tuning_ = new CameraTuning(*scene_, *model_, *run_controller_);
+    results_->set_camera_tuning(camera_tuning_);
+    run_controller_->reconcile_cameras(draft(), {});
     shown_workflow_.reset();
     shown_scope_.reset();
     canvas_views_.clear();
@@ -1190,6 +1194,7 @@ void EditorWindow::replace_canvas(Solution replacement, bool editable)
     });
     connect(&scene_->undoStack(), &QUndoStack::indexChanged, this, [this] {
         ++workspace_image_selection_->edit_generation;
+        run_controller_->reconcile_cameras(draft(), directory_.value_or(std::filesystem::path{}));
         run_controller_->prune_display(draft());
         refresh_workspace_statistics();
         queue_diagnostics();
@@ -1490,6 +1495,7 @@ void EditorWindow::refresh_actions()
     resource_root_->setEnabled(available);
     resources_->setEnabled(available);
     cameras_->setEnabled(available);
+    for (auto* dialog : findChildren<CameraManagementDialog*>()) { dialog->setEnabled(available); }
     communication_->setEnabled(available);
     global_triggers_->setEnabled(available);
     const bool listening = run_controller_->communication_events_running();
@@ -1543,42 +1549,31 @@ void EditorWindow::refresh_actions()
     const auto detail_run = run_panel_->selected_run();
     run_panel_->set_cancel_enabled(!close_confirmed_ && run_dock_->isVisible() && detail_run && run_controller_->can_cancel(*detail_run));
     arm_trigger_->setEnabled(editable && flow && run_controller_->can_arm_trigger(*flow));
-    const auto route_order=flow ? RunController::camera_route_order(draft(),flow->id) : QString{};
-    const auto arm_label=route_order.isEmpty() ? tr("启动当前流程触发源") : tr("按顺序布防相机路由 · %1").arg(route_order);
+    const bool receiver = flow && run_controller_->uses_camera_reception(flow->id);
+    const auto arm_label = tr("启动当前流程触发源");
     arm_trigger_->setText(arm_label);
     arm_trigger_->setToolTip(arm_label);
+    arm_trigger_->setVisible(!receiver);
+    send_frame_->setVisible(!receiver);
+    drain_trigger_->setVisible(!receiver);
+    cancel_trigger_->setVisible(!receiver);
     workspace_trigger_->setToolTip(arm_label);
+    workspace_trigger_->setIconText(tr("启动触发"));
     const bool armed = available && flow && run_controller_->can_stop_trigger(flow->id);
-    workspace_trigger_->setIconText(route_order.isEmpty() ? tr("启动触发")
-        : armed ? tr("已布防") : tr("布防 %1").arg(fontMetrics().elidedText(route_order, Qt::ElideMiddle, 114)));
-    workspace_trigger_->setEnabled(editable && flow && (!flow->trigger || arm_trigger_->isEnabled()));
+    workspace_trigger_->setVisible(!receiver);
+    workspace_trigger_->setEnabled(editable && flow && !receiver && (!flow->trigger || arm_trigger_->isEnabled()));
     run_panel_->set_camera_status(flow ? run_controller_->camera_status(flow->id) : QString{});
     send_frame_->setEnabled(available && flow && run_controller_->can_send_frame(flow->id));
     drain_trigger_->setText(tr("停止“%1”触发并等待在途运行").arg(flow_name));
-    drain_trigger_->setIconText(route_order.isEmpty() ? tr("停止接收") :
-        tr("撤防 %1").arg(fontMetrics().elidedText(flow_name, Qt::ElideMiddle, 108)));
-    drain_trigger_->setToolTip(route_order.isEmpty() ? drain_trigger_->text()
-        : tr("仅撤防“%1”并等待在途运行，其他流程保持布防状态").arg(flow_name));
+    drain_trigger_->setIconText(tr("停止接收"));
+    drain_trigger_->setToolTip(drain_trigger_->text());
     cancel_trigger_->setText(tr("停止“%1”触发并取消在途运行").arg(flow_name));
     drain_trigger_->setEnabled(armed);
     cancel_trigger_->setEnabled(armed);
     QString state, state_details;
-    if (flow && flow->trigger) {
-        const auto trigger = run_controller_->trigger_status(flow->id);
-        state_details = tr("%1 · %2").arg(flow_name, trigger);
-        state = trigger;
-        if (!route_order.isEmpty() && flow->trigger->camera) {
-            QStringList others;
-            for (const auto& [id, name] : run_controller_->armed_camera_flows(flow->trigger->camera->device)) {
-                if (id != flow->id) { others << name; }
-            }
-            if (armed && others.isEmpty()) { state = tr("%1 已布防").arg(flow_name); }
-            if (!others.isEmpty()) {
-                const auto members = others.join(QStringLiteral(" → "));
-                state = armed ? tr("%1 也已布防").arg(members) : tr("%1 仍布防").arg(members);
-                state_details += QStringLiteral(" · ") + state;
-            }
-        }
+    if (flow && (flow->trigger || receiver)) {
+        state = run_controller_->trigger_status(flow->id);
+        state_details = tr("%1 · %2").arg(flow_name, state);
     }
     trigger_stop_button_->setVisible(armed);
     route_status_widget_->setVisible(!state.isEmpty());

@@ -1114,17 +1114,18 @@ void DebugConfiguration::refresh()
         if (!flow) { close(); return; }
         execute_->setEnabled(enabled && controller.can_submit(*flow));
         repeat_->setEnabled(enabled && controller.can_arm_trigger(*flow));
-        const auto route = RunController::camera_route_order(editor_.draft(), *flow_);
-        repeat_->setText(route.isEmpty() ? tr("启动触发") : tr("布防相机路由"));
-        stop_->setText(route.isEmpty() ? tr("停止接收并等待") : tr("撤防本流程"));
+        const bool receiver = controller.uses_camera_reception(*flow_);
+        repeat_->setVisible(!receiver);
+        stop_->setVisible(!receiver);
+        repeat_->setText(tr("启动触发"));
+        stop_->setText(tr("停止接收并等待"));
         stop_->setEnabled(controller.can_stop_trigger(*flow_));
         const auto manual = controller.cancellable_workflow_runs(*flow_);
         cancel_manual_->setText(tr("取消手动运行（%1）").arg(manual.size()));
         cancel_manual_->setEnabled(!manual.empty());
         cancel_manual_->setToolTip(manual.size() > 1 ? tr("选择要取消的一轮") : tr("仅取消本流程的手动运行"));
         auto context = tr("触发 · %1").arg(controller.trigger_status(*flow_));
-        if (!route.isEmpty()) { context += tr(" · 布防顺序 %1").arg(route); }
-        else if (!flow->trigger && !repeat_->isEnabled() && !stop_->isEnabled() && controller.can_start()) {
+        if (!receiver && !flow->trigger && !repeat_->isEnabled() && !stop_->isEnabled() && controller.can_start()) {
             context += tr(" · 可在通信触发页设置");
         }
         command_context_->setText(context);

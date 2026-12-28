@@ -30,10 +30,9 @@ public:
     ~CameraTriggerStream();
     core::Result<workflow::TriggerReceipt> next(std::stop_token stop = {});
     void request_stop();
-    [[nodiscard]] core::Result<std::monostate> disarm_candidate(core::WorkflowId);
-    [[nodiscard]] std::vector<core::WorkflowId> armed_candidates() const;
+    // Stop the entire subscription. Individual workflow eligibility belongs to WorkflowSession.
     [[nodiscard]] core::Result<workflow::RunWaitOutcome> stop_candidates(workflow::TriggerStopMode,
-        workflow::TriggerControl::Clock::time_point deadline, std::optional<core::WorkflowId> candidate = {});
+        workflow::TriggerControl::Clock::time_point deadline);
     core::Result<std::monostate> close();
     [[nodiscard]] CameraStreamStatistics statistics() const;
 private:

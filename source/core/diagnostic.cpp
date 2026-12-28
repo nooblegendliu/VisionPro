@@ -9,6 +9,12 @@ bool is_valid_diagnostic(const Diagnostic& diagnostic) noexcept
     if (diagnostic.severity < Severity::Info || diagnostic.severity > Severity::Error || !valid_text(diagnostic.message)) {
         return false;
     }
+    if (diagnostic.software_trigger_timeout && (diagnostic.code != ErrorCode::SourceTimedOut ||
+        diagnostic.severity != Severity::Error || !diagnostic.location.resource ||
+        diagnostic.software_trigger_timeout->timeout.count() <= 0)) return false;
+    for (const auto& related : diagnostic.related) {
+        if (related.software_trigger_timeout || !is_valid_diagnostic(related)) return false;
+    }
     if (!diagnostic.external) { return true; }
     const auto& external = *diagnostic.external;
     return external.domain >= ExternalStatusDomain::Unknown && external.domain <= ExternalStatusDomain::Judgement

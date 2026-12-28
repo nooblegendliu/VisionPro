@@ -2,6 +2,7 @@
 
 #include <visionpro/core/runtime_id.hpp>
 
+#include <chrono>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -145,6 +146,12 @@ struct ExternalDiagnostic {
     std::optional<std::string> backend_version{};
 };
 
+// The trigger was accepted. Its new frame did not arrive within the request.
+// A command failure, queue wait or unrelated timeout must not set this detail.
+struct SoftwareTriggerFrameTimeout {
+    std::chrono::milliseconds timeout;
+};
+
 struct Diagnostic {
     ErrorCode code;
     Severity severity;
@@ -153,6 +160,10 @@ struct Diagnostic {
     std::optional<ExternalDiagnostic> external{};
     // Identifies the logical operation across attempts when its external effect is uncertain.
     std::optional<SessionInvocationKey> operation_key{};
+    std::optional<SoftwareTriggerFrameTimeout> software_trigger_timeout{};
+    // Secondary errors (e.g. stopping a stream) do not replace a primary
+    // capture failure when an adapter can return only one Diagnostic.
+    std::vector<Diagnostic> related{};
 
     [[nodiscard]] ErrorCategory category() const noexcept { return error_category(code); }
 };

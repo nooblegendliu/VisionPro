@@ -43,12 +43,12 @@ void camera_connection_edges()
     const auto before = sim->connection_counts();
     const auto camera = ResourceDefinition{take(IdFactory::generate<ResourceId>()), "测试相机", ResourceKind::Device,
         DeviceResource{take(SchemaIdFactory::parse<SchemaId>("visionpro.camera.simulated")),
-            take(camera_device_config("SIM-001", 0, {}, CameraConnectionSettings{false, true, 5s}))}};
+            take(camera_device_config("SIM-001", 0, {}, CameraConnectionSettings{false, true, 5s}))}, 0};
     Listener listener;
     const auto target = listener.resource("visionpro.tcp", CommunicationSettings{true, false});
     const auto make = [&](CameraSignalState state, std::uint8_t prefix) {
         return CommunicationSignalRule{take(IdFactory::generate<CommunicationSignalId>()), "camera", true, target.id,
-            CameraStateSignal{state, camera.id, 0}, TcpSignalPayload{{prefix}, {'|'}}};
+            CameraStateSignal{state, camera.id}, TcpSignalPayload{{prefix}, {'|'}}};
     };
     const std::vector rules{make(CameraSignalState::Connected, '+'), make(CameraSignalState::Disconnected, '-')};
     SolutionDevices owner;

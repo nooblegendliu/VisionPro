@@ -683,7 +683,10 @@ ModuleHistoryPanel::RunSummary ModuleHistoryPanel::summarize(const RunHandle& ru
                     row.tooltip += tr(" · 尝试 %1").arg(published.identity.attempt.value());
                     if (published.judgement == Judgement::OK) { row.cells[Verdict] = QStringLiteral("OK"); }
                     else if (published.judgement == Judgement::NG) { row.cells[Verdict] = QStringLiteral("NG"); }
-                    if (is_send_data(definition)) {
+                    if ((*record)->software_trigger_timed_out()) {
+                        row.cells[Summary] = run_diagnostic_hint(published.diagnostics.front());
+                        row.summary_tooltip = run_diagnostic_text(published.diagnostics.front());
+                    } else if (is_send_data(definition)) {
                         row.cells[Summary] = send_result_text(**record).section(u'\n', 0, 0);
                     } else if (is_formatting(definition)) {
                         if (const auto raw = formatting_output(**record)) {

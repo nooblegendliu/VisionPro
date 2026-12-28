@@ -40,12 +40,35 @@ struct CameraControlCapability {
     bool operator==(const CameraControlCapability&) const = default;
 };
 struct CameraAxis { int minimum{}, maximum{}, increment{1}; bool operator==(const CameraAxis&) const = default; };
+// Read from the open device. A locator such as ip:... is not a serial number.
+struct CameraIdentity {
+    std::string serial, model;
+};
 struct CameraCurrentSettings {
     std::optional<double> exposure_us{}, gain{}, frame_rate{}, delay_us{};
     std::optional<int> width{},height{};
     std::optional<std::string> pixel_format{};
 };
 enum class CameraStreamUse { Idle, Manual, Preview, Production };
+enum class CameraControlField { Mode, Source, Inverted, ActiveHigh, LightEnabled, LightMode, Delay, Duration, Advance };
+struct CameraControlChange {
+    CameraControlField field;
+    CameraFeatureValue value;
+};
+// The selector belongs to this read/write transaction. An absent field is
+// unavailable. An empty line requests the inventory and global light only.
+struct CameraControlState {
+    std::vector<std::string> lines, outputs;
+    std::string line;
+    std::optional<CameraFeature> mode, source, inverted, active_high;
+    std::optional<CameraFeature> light_enabled, light_mode, delay_us, duration_us, advance_us;
+    bool can_pulse{};
+};
+[[nodiscard]] bool camera_control_legacy_key(std::string_view key);
+[[nodiscard]] const CameraFeature* camera_control_field(const CameraControlState&, CameraControlField);
+[[nodiscard]] core::Result<std::monostate> merge_camera_control(CameraDeviceControls&,
+    const CameraControlChange&, const CameraControlState&);
+
 struct CameraCapabilities {
     CameraControlCapability exposure, gain;
     std::vector<std::string> trigger_lines;
@@ -58,6 +81,11 @@ struct CameraCapabilities {
     bool multicast{}, software_output{};
     CameraStreamUse stream_use{CameraStreamUse::Idle};
     CameraAccessRole role{CameraAccessRole::Exclusive};
+    bool trigger_software{}, trigger_writable{};
+    std::optional<core::CameraMode> trigger_mode{};
+    std::optional<std::string> trigger_source{};
+    std::optional<double> trigger_delay_us{};
+    std::vector<unsigned> strobe_counts{};
     bool operator==(const CameraCapabilities&) const = default;
 };
 
@@ -74,6 +102,10 @@ struct CameraCaptureRequest {
     std::chrono::milliseconds timeout;
     CameraCaptureControls controls{};
     unsigned strobe_channels{};
+    // Checked synchronously at the device boundary, immediately before issuing TriggerSoftware.
+    std::function<bool()> still_enabled{};
+    // A new receiver must not consume frames buffered by independent manual acquisition.
+    bool first_stream_wait{};
 };
 
 struct CameraFrame {
@@ -98,12 +130,20 @@ public:
     virtual ~CameraDevice() = default;
     [[nodiscard]] virtual core::Result<std::monostate> connect() = 0;
     [[nodiscard]] virtual bool connected() const = 0;
+    [[nodiscard]] virtual CameraIdentity identity() const { return {}; }
     [[nodiscard]] virtual CameraCapabilities capabilities() const { return {}; }
+    [[nodiscard]] virtual core::Result<CameraCapabilities> refresh_features() const;
+    [[nodiscard]] virtual core::Result<std::monostate> write_feature(const CameraFeatureSetting&, std::stop_token);
+    [[nodiscard]] virtual core::Result<std::monostate> set_trigger(core::CameraMode mode,
+        const std::optional<std::string>& line, std::optional<double> delay_us, std::stop_token stop);
     [[nodiscard]] virtual core::Result<std::monostate> user_set(bool save);
     [[nodiscard]] virtual CameraCurrentSettings current_settings() const { return {}; }
     [[nodiscard]] virtual core::Result<std::monostate> apply_base(const CameraBaseSettings&) = 0;
     [[nodiscard]] virtual core::Result<std::monostate> start_stream(core::CameraMode);
     [[nodiscard]] virtual core::Result<std::monostate> pulse_output();
+    [[nodiscard]] virtual core::Result<CameraControlState> device_controls(std::string_view line,
+        std::optional<CameraControlChange> change, std::stop_token stop);
+    [[nodiscard]] virtual core::Result<std::monostate> pulse_output(std::string_view line, std::stop_token stop);
     [[nodiscard]] virtual bool acquiring() const { return false; }
     [[nodiscard]] virtual core::Result<std::monostate> stop_stream() { return std::monostate{}; }
     [[nodiscard]] virtual core::Result<std::monostate> stop_preview() { return stop_stream(); }
@@ -125,29 +165,48 @@ public:
     void set_connect_latency(std::chrono::milliseconds latency);
     [[nodiscard]] bool wait_until_connecting(std::chrono::steady_clock::time_point deadline);
     void set_periodic_hardware_pulses(bool enabled);
+    void set_multicast_supported(bool supported);
     void pulse(std::optional<std::uint64_t> device_frame_number = {});
     [[nodiscard]] bool wait_until_armed(std::chrono::steady_clock::time_point deadline);
     void fail_next(std::int64_t native_code);
     void fail_next_finish(std::int64_t native_code);
     void fail_next_restore(std::int64_t native_code);
+    void fail_next_feature(std::int64_t native_code);
+    void fail_next_user_set(std::int64_t native_code);
+    void fail_next_software_command(std::int64_t native_code);
+    void fail_next_output_command(std::int64_t native_code);
     struct Observation {
         double exposure_us{}, gain{};
         bool continuous_exposure{}, continuous_gain{};
         std::uint64_t exposure_once_commands{}, gain_once_commands{};
         std::optional<std::string> hardware_line;
+        std::optional<std::string> last_output_line{};
+        bool last_output_inverted{};
     };
     [[nodiscard]] Observation observation() const;
     [[nodiscard]] core::Result<std::monostate> connect() override;
     [[nodiscard]] bool connected() const override;
+    [[nodiscard]] CameraIdentity identity() const override;
     [[nodiscard]] CameraCapabilities capabilities() const override;
+    [[nodiscard]] core::Result<CameraCapabilities> refresh_features() const override;
+    [[nodiscard]] core::Result<std::monostate> write_feature(const CameraFeatureSetting&, std::stop_token) override;
+    [[nodiscard]] core::Result<std::monostate> set_trigger(core::CameraMode mode,
+        const std::optional<std::string>& line, std::optional<double> delay_us, std::stop_token stop) override;
     [[nodiscard]] core::Result<std::monostate> user_set(bool save) override;
     [[nodiscard]] CameraCurrentSettings current_settings() const override;
     [[nodiscard]] core::Result<std::monostate> apply_base(const CameraBaseSettings&) override;
     [[nodiscard]] core::Result<std::monostate> start_stream(core::CameraMode) override;
     [[nodiscard]] core::Result<std::monostate> pulse_output() override;
+    [[nodiscard]] core::Result<CameraControlState> device_controls(std::string_view line,
+        std::optional<CameraControlChange> change, std::stop_token stop) override;
+    [[nodiscard]] core::Result<std::monostate> pulse_output(std::string_view line, std::stop_token stop) override;
     [[nodiscard]] bool acquiring() const override;
     [[nodiscard]] core::Result<std::monostate> stop_stream() override;
-    struct ConnectionCounts { std::uint64_t opens{}, closes{}; };
+    struct ConnectionCounts {
+        std::uint64_t opens{}, closes{}, loads{}, saves{}, applications{}, writes{};
+        std::uint64_t software_triggers{}, discarded_software_frames{};
+        std::uint64_t output_commands{};
+    };
     [[nodiscard]] ConnectionCounts connection_counts() const;
     [[nodiscard]] core::Result<CameraFrame> capture(const CameraCaptureRequest& request, std::stop_token stop) override;
     [[nodiscard]] core::Result<std::monostate> finish() override;
@@ -181,6 +240,8 @@ struct CameraStatus {
     std::size_t reconnect_attempts{};
     std::optional<core::Diagnostic> last_error{};
     std::optional<CameraLoadProgress> loading{};
+    std::uint64_t camera_generation{};
+    bool acquisition_enabled{}, manual_acquisition{};
 };
 [[nodiscard]] core::Result<core::ConfigValue> camera_device_config(std::string_view serial, unsigned strobe_channels = 0,
     std::optional<CameraAcquisitionSettings> acquisition = {}, std::optional<CameraConnectionSettings> connection = CameraConnectionSettings{},
@@ -206,7 +267,7 @@ public:
     [[nodiscard]] core::Result<std::monostate> finish() const;
     [[nodiscard]] core::Result<CameraFrame> capture(const core::CoordinateSystemId& coordinates,
         core::CameraMode mode, std::chrono::milliseconds timeout, std::stop_token stop = {},
-        CameraCaptureControls controls = {}) const;
+        CameraCaptureControls controls = {}, std::function<bool()> still_enabled = {}) const;
 private:
     friend class ManagedCamera;
     friend core::Result<std::shared_ptr<CameraLease>> open_camera(const core::ResourceDefinition&,const std::filesystem::path&);
@@ -232,21 +293,66 @@ public:
     virtual ~CameraDebugSession() = default;
     // Generation fence only; never calls the driver. Safe on the UI thread.
     [[nodiscard]] virtual bool same_connection() const = 0;
+    [[nodiscard]] virtual CameraIdentity identity() const = 0;
+    [[nodiscard]] virtual core::Result<CameraCapabilities> refresh_features() const = 0;
+    [[nodiscard]] virtual core::Result<CameraCapabilities> write_feature(const CameraFeatureSetting&,
+        std::stop_token stop = {}) = 0;
+    [[nodiscard]] virtual core::Result<CameraCapabilities> set_trigger(const CameraAcquisitionSettings&,
+        std::optional<std::string> line, std::optional<double> delay_us, std::stop_token stop = {}) = 0;
     [[nodiscard]] virtual core::Result<std::monostate> save_user_set() = 0;
     [[nodiscard]] virtual core::Result<CameraCurrentSettings> current_settings() const = 0;
     [[nodiscard]] virtual bool current() const = 0;
     [[nodiscard]] virtual core::Result<std::monostate> set_acquisition(bool start) = 0;
+    [[nodiscard]] virtual core::Result<std::monostate> stop_preview() = 0;
+    [[nodiscard]] virtual bool manual_acquisition() const = 0;
     [[nodiscard]] virtual core::Result<std::monostate> pulse_output() = 0;
+    [[nodiscard]] virtual core::Result<CameraControlState> device_controls(std::string_view line,
+        std::optional<CameraControlChange> change, std::stop_token stop) = 0;
+    [[nodiscard]] virtual core::Result<std::monostate> pulse_output(std::string_view line, std::stop_token stop) = 0;
     [[nodiscard]] virtual bool acquiring() const = 0;
     [[nodiscard]] virtual CameraCapabilities capabilities() const = 0;
     [[nodiscard]] virtual core::Result<CameraDebugFrame> next(core::CameraMode mode,
         std::chrono::milliseconds timeout, bool continuous_preview, std::stop_token stop) = 0;
 };
 
+// One setup operation on a worker thread. Dropping an uncommitted session closes
+// only its temporary connection. A borrowed connection remains with its owner.
+class CameraSetupSession final {
+public:
+    ~CameraSetupSession();
+    CameraSetupSession(const CameraSetupSession&) = delete;
+    CameraSetupSession& operator=(const CameraSetupSession&) = delete;
+    [[nodiscard]] bool temporary() const noexcept;
+    [[nodiscard]] bool same_connection() const;
+    [[nodiscard]] core::Result<CameraIdentity> identity() const;
+    [[nodiscard]] core::Result<CameraCapabilities> refresh_features() const;
+    [[nodiscard]] core::Result<CameraCapabilities> write_feature(const CameraFeatureSetting&, std::stop_token stop = {});
+    [[nodiscard]] core::Result<CameraCapabilities> set_trigger(const CameraAcquisitionSettings&,
+        std::optional<std::string> line, std::optional<double> delay_us, std::stop_token stop = {});
+    [[nodiscard]] core::Result<std::monostate> save_user_set();
+    [[nodiscard]] core::Result<CameraControlState> device_controls(std::string_view line,
+        std::optional<CameraControlChange> change = {}, std::stop_token stop = {});
+    [[nodiscard]] core::Result<std::monostate> pulse_output(std::string_view line, std::stop_token stop = {});
+    [[nodiscard]] core::Result<CameraCurrentSettings> current_settings() const;
+    [[nodiscard]] core::Result<CameraDebugFrame> preview(core::CameraMode mode, std::chrono::milliseconds timeout,
+        std::stop_token stop = {});
+    [[nodiscard]] core::Result<std::monostate> stop_preview();
+    [[nodiscard]] core::Result<std::monostate> set_acquisition(bool start);
+    [[nodiscard]] bool acquiring() const;
+    [[nodiscard]] CameraCapabilities capabilities() const;
+    [[nodiscard]] core::Result<std::monostate> close();
+private:
+    friend class SolutionDevices;
+    friend class CameraSetupCommit;
+    struct State;
+    explicit CameraSetupSession(std::unique_ptr<State> state);
+    std::unique_ptr<State> state_;
+};
+
 class ManagedCamera final {
 public:
     [[nodiscard]] static core::Result<std::shared_ptr<ManagedCamera>> create(const core::ResourceDefinition& resource,
-        const std::filesystem::path& solution_directory = {});
+        const std::filesystem::path& solution_directory = {}, std::stop_token document_lifetime = {});
     ~ManagedCamera();
     // Future physical connection edges only. Registering does not open the camera.
     void observe_connection(std::function<void(bool)> observer);
@@ -257,13 +363,32 @@ public:
     [[nodiscard]] core::Result<std::shared_ptr<CameraDebugSession>> debug();
     [[nodiscard]] std::optional<CameraCapabilities> capabilities() const;
     [[nodiscard]] core::Result<std::monostate> update_base(const core::ResourceDefinition& resource);
-    [[nodiscard]] core::Result<std::monostate> connect();
-    [[nodiscard]] core::Result<std::monostate> disconnect();
+    // Same physical target only. No device commands or connection lifecycle changes.
+    [[nodiscard]] core::Result<std::monostate> update_policy(const core::ResourceDefinition& resource,
+        const std::filesystem::path& directory);
+    [[nodiscard]] bool in_production() const;
+    // Cancel executor borrows while retaining the physical session and manual stream.
+    void retire_borrowers();
+    [[nodiscard]] core::Result<std::monostate> stop_acquisition();
+    [[nodiscard]] core::Result<std::monostate> connect(std::stop_token stop = {});
+    [[nodiscard]] core::Result<std::monostate> disconnect(bool require_idle = false, bool* accepted = nullptr);
     [[nodiscard]] bool connected() const;
 private:
+    friend class SolutionDevices;
+    [[nodiscard]] core::Result<std::shared_ptr<CameraLease>> borrow_snapshot(bool trigger_stream,
+        const core::ResourceDefinition* published);
+    [[nodiscard]] bool matches_live_recipe(const core::ResourceDefinition&) const;
     struct State;
     explicit ManagedCamera(std::unique_ptr<State>);
     std::unique_ptr<State> state_;
 };
+
+// One typed change, validated against a fresh read of this connection.
+[[nodiscard]] core::Result<std::monostate> validate_camera_feature(
+    const CameraCapabilities& capabilities, const CameraFeatureSetting& change);
+// Merge only the successful field (and its hardware dependencies), never
+// persist the whole directory, a command or a transient automatic reading.
+[[nodiscard]] core::Result<std::monostate> merge_camera_feature(CameraBaseSettings& base,
+    const CameraFeatureSetting& change, const CameraCapabilities& readback);
 
 } // namespace visionpro::infrastructure

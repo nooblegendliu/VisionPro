@@ -505,6 +505,41 @@ core::Result<std::unique_ptr<WorkflowSession>> WorkflowSession::create(const Too
     }
 }
 
+const ToolRegistry& WorkflowSession::registry() const noexcept { return impl_->registry; }
+
+bool WorkflowSession::workflow_enabled(WorkflowId workflow) const
+{
+    const std::lock_guard lock(impl_->mutex);
+    return impl_->progress.status == WorkflowSessionStatus::Active &&
+        impl_->progress.active->workflow_enabled(workflow);
+}
+
+Result<std::monostate> WorkflowSession::set_workflow_enabled(const ConfigSnapshot& capture,
+    WorkflowId workflow, bool enabled)
+{
+    const std::lock_guard lock(impl_->mutex);
+    if (impl_->progress.status != WorkflowSessionStatus::Active ||
+        !capture.same_capture(*impl_->progress.active)) {
+        return error(ErrorCode::ResultIdentityMismatch, "流程开关不属于当前生效的方案。", capture.solution().id, workflow);
+    }
+    if (auto issue = impl_->devices.failure(capture, workflow)) { return *issue; }
+    if (impl_->progress.operation || !find_workflow(capture.solution(), workflow)) {
+        return error(ErrorCode::InvalidState, "当前方案正在切换或目标流程不存在。", capture.solution().id, workflow);
+    }
+    if (capture.workflow_enabled(workflow) == enabled) { return std::monostate{}; }
+    if (enabled && capture.solution().graph) {
+        // Validate only the installed graph, never unpublished editor changes.
+        auto check = capture.solution();
+        for (auto& flow : check.workflows) {
+            flow.enabled = flow.id == workflow || capture.workflow_enabled(flow.id);
+        }
+        auto result = validate_solution_graph(check);
+        if (auto* invalid = std::get_if<Diagnostic>(&result)) { return *invalid; }
+    }
+    impl_->engine->set_workflow_enabled(capture, workflow, enabled);
+    return std::monostate{};
+}
+
 core::Result<ConfigSnapshot> WorkflowSession::activate(const Solution& candidate)
 {
     return activate(candidate, {});

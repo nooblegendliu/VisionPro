@@ -1,7 +1,8 @@
 #include "workspace_results.hpp"
+#include "camera_feature_widgets.hpp"
+#include "camera_tuning.hpp"
 #include "preview_image.hpp"
 #include "background_result.hpp"
-#include "camera_profile_editor.hpp"
 #include "run_controller.hpp"
 #include "send_data_editor.hpp"
 #include "blob_result_model.hpp"
@@ -32,6 +33,8 @@
 #include <QDateTime>
 #include <QDialog>
 #include <QDockWidget>
+#include <QDoubleSpinBox>
+#include <QFormLayout>
 #include <QFileDialog>
 #include <QHeaderView>
 #include <QLabel>
@@ -57,6 +60,7 @@
 
 #include <algorithm>
 #include <iterator>
+#include <limits>
 
 namespace visionpro::ui {
 namespace {
@@ -237,6 +241,102 @@ constexpr SourceResultField source_result_fields[] = {
     {"lost_packets", "丢包数", "Camera"}, {"acquire_failures", "相机获取失败次数", "Camera"}, {"sn", "SN 码"}
 };
 } // namespace
+
+// This compact view only borrows existing connections. Selection never opens a
+// device, publishes a snapshot or modifies an image source binding.
+class CameraCommonForm final : public QScrollArea {
+public:
+    explicit CameraCommonForm(QWidget* parent) : QScrollArea(parent)
+    {
+        setObjectName("resourceCameraParameters");
+        setWidgetResizable(true);
+        setFrameShape(QFrame::NoFrame);
+        auto* content = new QWidget(this);
+        auto* form = new QFormLayout(content);
+        form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+        form->setRowWrapPolicy(QFormLayout::WrapLongRows);
+        form->setContentsMargins(10, 8, 10, 8);
+        form->setVerticalSpacing(7);
+        selector = new QComboBox(content);
+        selector->setObjectName("resourceCameraSelection");
+        selector->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+        selector->setMinimumContentsLength(6);
+        form->addRow(tr("选择相机"), selector);
+        const auto add = [&](const char* key, const char* name, const QString& label) {
+            auto* field = new CameraFeatureEditor(key, name, content);
+            field->write_feature = [this](const auto& change) {
+                if (tuning && definition && session && editable && !tuning->busy(definition->id))
+                    tuning->write_result(*definition, session, change);
+            };
+            field->validation_error = [this](const auto& reason) { if (report) report(reason); };
+            fields_.push_back(field);
+            form->addRow(label, field);
+        };
+        add("Width", "resourceCameraWidth", tr("图像宽度"));
+        add("Height", "resourceCameraHeight", tr("图像高度"));
+        add("ExposureTime", "resourceCameraExposure", tr("曝光时间"));
+        add("Gain", "resourceCameraGain", tr("增益"));
+        add("PixelFormat", "resourceCameraPixelFormat", tr("像素格式"));
+        setWidget(content);
+    }
+
+    void select(const Solution& solution, ResourceId id)
+    {
+        const QSignalBlocker block(selector);
+        int row = 0, active = -1;
+        ids_.clear();
+        for (const auto& r : solution.resources) {
+            if (!is_camera_resource(r)) { continue; }
+            const auto label = QString::fromStdString(camera_display_name(solution, r));
+            const auto key = QString::fromStdString(r.id.to_string());
+            if (row >= selector->count()) { selector->addItem(label, key); }
+            else if (selector->itemText(row) != label || selector->itemData(row).toString() != key) {
+                selector->setItemText(row, label);
+                selector->setItemData(row, key);
+            }
+            ids_.push_back(r.id);
+            if (r.id == id) { active = row; }
+            ++row;
+        }
+        while (selector->count() > row) { selector->removeItem(row); }
+        selector->setCurrentIndex(active);
+        selector->setToolTip(selector->currentText());
+    }
+
+    std::optional<ResourceId> camera_at(int index) const
+    {
+        if (index < 0 || static_cast<std::size_t>(index) >= ids_.size()) { return {}; }
+        return ids_[index];
+    }
+
+    void render()
+    {
+        const bool pending = tuning && definition && tuning->busy(definition->id);
+        for (auto* field : fields_) {
+            field->display(features ? &*features : nullptr, editable && tuning && session, pending);
+        }
+    }
+
+    void clear_device()
+    {
+        for (auto* field : fields_) field->discard_edit();
+        definition.reset();
+        features.reset();
+        session.reset();
+        render();
+    }
+
+    QComboBox* selector;
+    QPointer<CameraTuning> tuning;
+    std::optional<ResourceDefinition> definition;
+    std::shared_ptr<infrastructure::CameraDebugSession> session;
+    std::optional<infrastructure::CameraCapabilities> features;
+    std::function<void(const QString&)> report;
+    bool editable{};
+private:
+    std::vector<ResourceId> ids_;
+    std::vector<CameraFeatureEditor*> fields_;
+};
 
 WorkspaceResults::WorkspaceResults(QDockWidget& upper, QDockWidget& lower, ImagePanel& image, ModuleHistoryPanel& history)
     : QObject(&upper), history_(history)
@@ -598,13 +698,17 @@ WorkspaceResults::WorkspaceResults(QDockWidget& upper, QDockWidget& lower, Image
         resource_status_->setText(tr("正在读取队列…"));
         emit view_changed();
     });
-    camera_settings_ = new QPushButton(tr("相机管理…"), resource);
-    camera_settings_->setObjectName("resourceCameraSettings");
-    connect(camera_settings_, &QPushButton::clicked, this, [this] {
-        if (const auto* id = std::get_if<ResourceId>(&resource_)) { emit camera_settings_requested(*id); }
+    camera_form_ = new CameraCommonForm(resource);
+    camera_form_->report = [this](const QString& message) {
+        camera_error_ = message;
+        resource_status_->setText(message);
+        resource_status_->setToolTip(message);
+    };
+    connect(camera_form_->selector, &QComboBox::activated, this, [this](int index) {
+        if (const auto id = camera_form_->camera_at(index)) { set_resource(controller_, *id); }
     });
-    row->addWidget(camera_settings_);
     resource_layout->addLayout(row);
+    resource_layout->addWidget(camera_form_, 1);
     resource_table_ = new QTreeWidget(resource);
     resource_table_->setObjectName("resourceResultTable");
     resource_table_->setRootIsDecorated(false);
@@ -769,7 +873,7 @@ void WorkspaceResults::update(const Solution& draft, const Workflow* draft_flow,
 {
     if (controller_ && !std::holds_alternative<std::monostate>(resource_)) {
         browse_bar_->hide();
-        update_resource(draft);
+        update_resource(draft, edit_generation, editable);
         return;
     }
     const auto run = history_.selected_run();
@@ -915,9 +1019,34 @@ void WorkspaceResults::update(const Solution& draft, const Workflow* draft_flow,
     else if (output_run_) { output_run_.reset(); rendered_outputs_.reset(); rendered_flow_.reset(); outputs_->clear(); }
 }
 
+void WorkspaceResults::set_camera_tuning(CameraTuning* tuning)
+{
+    if (camera_form_->tuning) disconnect(camera_form_->tuning, nullptr, this, nullptr);
+    camera_form_->tuning = tuning;
+    connect(tuning, &CameraTuning::started, this, [this](ResourceId id) {
+        if (resource_ != ResourceSubject{id}) return;
+        ++resource_generation_;
+        resource_reading_ = false;
+        resource_timer_->stop();
+        camera_error_.clear();
+        camera_form_->render();
+    });
+    connect(tuning, &CameraTuning::finished, this, [this](ResourceId id, const QString& message) {
+        if (resource_ != ResourceSubject{id}) return;
+        camera_error_ = message;
+        ++resource_generation_;
+        resource_reading_ = false;
+        resource_timer_->stop();
+        emit view_changed();
+    });
+}
+
 void WorkspaceResults::set_resource(RunController* controller, ResourceSubject subject)
 {
-    if (resource_ == subject && controller_ == controller) { return; }
+    if (std::holds_alternative<ResourceId>(subject)) {
+        const QSignalBlocker block(result_tabs_);
+        result_tabs_->setCurrentIndex(0);
+    } else if (resource_ == subject && controller_ == controller) { return; }
     controller_ = controller;
     resource_ = std::move(subject);
     ++resource_generation_;
@@ -929,6 +1058,8 @@ void WorkspaceResults::set_resource(RunController* controller, ResourceSubject s
     resource_table_->clear();
     resource_history_->clear();
     resource_status_->clear();
+    camera_error_.clear();
+    camera_form_->clear_device();
     camera_frame_.reset();
     camera_image_->clear_frame();
     output_run_.reset();
@@ -950,6 +1081,9 @@ struct ResourceRows {
     std::vector<QStringList> rows;
     int pages{1};
     std::vector<ModuleHistoryPanel::QueueObservation> messages;
+    std::shared_ptr<infrastructure::CameraDebugSession> camera{};
+    std::optional<infrastructure::CameraCapabilities> features;
+    std::optional<ResourceDefinition> definition;
 };
 
 void fill_table(QTreeWidget& table, const QStringList& columns, const std::vector<QStringList>& rows)
@@ -998,44 +1132,21 @@ ResourceRows camera_rows(const ResourceDefinition& definition, const std::shared
 {
     using namespace infrastructure;
     ResourceRows result;
-    result.columns = {QObject::tr("常用参数"), QObject::tr("方案设置"), QObject::tr("生效值"), QObject::tr("可写范围")};
-    auto configured = camera_draft_base_settings(definition);
-    const auto* base = std::get_if<std::optional<CameraBaseSettings>>(&configured);
-    const auto saved = base ? base->value_or(CameraBaseSettings{}) : CameraBaseSettings{};
-    const bool published = devices && devices->matches_running_settings(definition);
-    const auto capabilities = published ? devices->camera_capabilities(definition) : std::nullopt;
-    const auto* caps = capabilities ? &*capabilities : nullptr;
-    result.status = !published ? QObject::tr("草稿尚未生效") : !caps ? QObject::tr("未连接")
-        : caps->role == CameraAccessRole::MulticastMonitor ? QObject::tr("组播监听，只读")
-        : caps->stream_use != CameraStreamUse::Idle ? QObject::tr("采集中，部分参数需停止后设置") : QObject::tr("已连接");
-    const auto setting = [](const CameraControlSetting& control) {
-        if (control.value) { return QString::number(*control.value); }
-        switch (control.mode) {
-        case CameraControlMode::Once: return QObject::tr("一次自动");
-        case CameraControlMode::Continuous: return QObject::tr("连续自动");
-        default: return QObject::tr("沿用设备");
-        }
-    };
-    const auto append = [&](const char* key, QString title, QString planned) {
-        QString current = QStringLiteral("—"), range = QStringLiteral("—");
-        if (caps) {
-            const auto feature = std::ranges::find(caps->features, key, &CameraFeature::key);
-            if (feature != caps->features.end()) {
-                if (const auto* n = std::get_if<double>(&feature->current)) { current = QString::number(*n); }
-                if (const auto* text = std::get_if<std::string>(&feature->current)) { current = QString::fromStdString(*text); }
-                if (feature->minimum && feature->maximum) { range = QObject::tr("%1 至 %2").arg(*feature->minimum).arg(*feature->maximum); }
-                if (!feature->writable || caps->role == CameraAccessRole::MulticastMonitor) { range = QObject::tr("只读"); }
-            }
-        }
-        result.rows.push_back({title, planned, current, range});
-    };
-    append("ExposureTime", QObject::tr("曝光 (µs)"), setting(saved.exposure));
-    append("Gain", QObject::tr("增益"), setting(saved.gain));
-    append("TriggerSource", QObject::tr("触发源"), saved.trigger_line ? QString::fromStdString(*saved.trigger_line) : QObject::tr("沿用设备"));
-    if (!saved.setup.profile.favorites.empty()) {
-        for (const auto& entry : camera_favorite_details(saved.setup.profile, capabilities)) {
-            result.rows.push_back({QObject::tr("收藏"), entry});
-        }
+    result.definition = definition;
+    result.status = QObject::tr("未连接");
+    if (!devices) { return result; }
+    auto debug = devices->camera_debug(definition);
+    auto* access = std::get_if<std::shared_ptr<CameraDebugSession>>(&debug);
+    if (!access) { return result; }
+    result.camera = *access;
+    auto values = result.camera->refresh_features();
+    if (const auto* failure = std::get_if<Diagnostic>(&values)) {
+        result.status = run_diagnostic_text(*failure);
+        result.camera.reset();
+    } else {
+        result.features = std::get<CameraCapabilities>(std::move(values));
+        result.status = result.features->role == CameraAccessRole::MulticastMonitor
+            ? QObject::tr("组播监听，只读") : QObject::tr("已连接");
     }
     return result;
 }
@@ -1072,11 +1183,29 @@ void WorkspaceResults::show_queue_selection()
     outputs_->setToolTip(output_origin_->text());
 }
 
-void WorkspaceResults::update_resource(const Solution& draft)
+void WorkspaceResults::update_resource(const Solution& draft, std::uint64_t edit_generation, bool editable)
 {
     const auto* camera = std::get_if<ResourceId>(&resource_);
     show_pages(false, camera ? tr("常用参数") : tr("数据队列"));
-    camera_settings_->setVisible(camera != nullptr);
+    camera_form_->setVisible(camera != nullptr);
+    resource_table_->setVisible(!camera);
+    if (camera) {
+        camera_form_->select(draft, *camera);
+        camera_form_->setToolTip(editable ? QString{} : tr("方案只读"));
+        if (camera_form_->editable != editable) {
+            camera_form_->editable = editable;
+            camera_form_->render();
+        }
+        if (camera_edit_generation_ != edit_generation) {
+            camera_edit_generation_ = edit_generation;
+            ++resource_generation_;
+            resource_reading_ = false;
+            resource_timer_->stop();
+            const auto it = std::ranges::find(draft.resources, *camera, &ResourceDefinition::id);
+            if (it == draft.resources.end() || !camera_form_->definition || it->location != camera_form_->definition->location)
+                camera_form_->clear_device();
+        }
+    }
     resource_page_->setVisible(!camera && resource_page_->maximum() > 1);
     context_->setVisible(!camera && pages_->currentIndex() == ResourceHistory);
     if (!camera) {
@@ -1096,14 +1225,21 @@ void WorkspaceResults::update_resource(const Solution& draft)
         : tr("功能　查看流程间传递的待取数据，浏览时保留队列内容。\n操作\n"
              "1. 在方案资源中配置队列类型和容量。\n2. 运行发送流程。\n3. 按消息序号复核记录，跨队列按关联键核对工件。\n"
              "历史结果保留最近 500 条已观察到的消息。"));
-    if (resource_reading_ || resource_timer_->isActive()) { return; }
+    // A device poll can still be in flight when the current run times out.
+    // Its parameter refresh must not delay invalidating the run's old pixels.
+    const bool defer_poll = resource_reading_ || resource_timer_->isActive() ||
+        (camera && camera_form_->tuning && camera_form_->tuning->busy(*camera));
+    if (defer_poll && !camera) return;
     const auto generation = resource_generation_;
-    const auto finish = [this, generation](Result<ResourceRows> outcome) {
+    const auto document = controller_->document_generation();
+    const auto finish = [this, generation, document](Result<ResourceRows> outcome) {
         if (generation != resource_generation_) { return; }
         resource_reading_ = false;
+        if (!controller_ || document != controller_->document_generation()) { return; }
         resource_timer_->start();
         if (const auto* issue = std::get_if<Diagnostic>(&outcome)) {
             resource_status_->setText(run_diagnostic_text(*issue));
+            camera_form_->clear_device();
             resource_table_->clear();
             show_queue_selection();
             return;
@@ -1132,17 +1268,34 @@ void WorkspaceResults::update_resource(const Solution& draft)
                 missing_history_message_);
             show_queue_selection();
         } else {
-            fill_table(*resource_table_, data.columns, data.rows);
-            resource_table_->header()->setStretchLastSection(false);
-            resource_table_->header()->setSectionResizeMode(QHeaderView::Stretch);
+            if (!data.camera || !data.camera->same_connection()) {
+                camera_form_->clear_device();
+                if (data.camera) resource_status_->setText(tr("未连接"));
+            } else {
+                camera_form_->definition = std::move(data.definition);
+                camera_form_->session = std::move(data.camera);
+                camera_form_->features = std::move(data.features);
+                camera_form_->render();
+                if (!camera_error_.isEmpty()) camera_form_->report(camera_error_);
+            }
         }
     };
     if (camera) {
         const auto device = std::ranges::find(draft.resources, *camera, &ResourceDefinition::id);
-        if (device == draft.resources.end()) { resource_status_->setText(tr("相机已移除")); return; }
-        output_origin_->setText(tr("%1 · 相机采集记录").arg(QString::fromStdString(device->name)));
+        if (device == draft.resources.end() || !is_camera_resource(*device)) {
+            camera_form_->clear_device();
+            resource_history_->clear();
+            outputs_->clear();
+            camera_image_->clear_frame();
+            camera_frame_.reset();
+            resource_status_->setText(tr("相机已移除"));
+            output_origin_->clear();
+            return;
+        }
+        output_origin_->setText(tr("%1 · 相机采集记录").arg(QString::fromStdString(camera_display_name(draft, *device))));
         std::vector<QStringList> observations;
         std::optional<ResultIdentity> newest;
+        bool current_request = false;
         QStringList current_frame;
         const auto collect = [&](const RunHandle& run, bool history) {
             const auto state = run.inspect();
@@ -1151,18 +1304,47 @@ void WorkspaceResults::update_resource(const Solution& draft)
             if (!progress || !flow) { return; }
             for (auto pos = progress->nodes.rbegin(); pos != progress->nodes.rend(); ++pos) {
                 const auto& call = *pos;
-                if (!call.invocation || !history_.record_visible(run.identity(), call)
-                    || !is_image_source(find_node(*flow, call.node))) { continue; }
+                const auto* source = find_node(*flow, call.node);
+                if (!history_.record_visible(run.identity(), call) || !is_image_source(source)) continue;
+                const bool bound = std::ranges::any_of(source->resources, [&](const auto& binding) {
+                    return binding.resource.id == *camera;
+                });
+                if (!call.invocation) {
+                    if (!history && bound && call.status == ExecutionStatus::Running) { current_request = true; return; }
+                    continue;
+                }
                 const auto found = run.lookup(*call.invocation);
                 const auto* record = std::get_if<std::optional<NodeResult>>(&found);
-                const auto* slot = record && *record ? (*record)->output(source_key<OutputId>("image")) : nullptr;
+                if (!record || !*record) {
+                    if (!history && bound) { current_request = true; return; }
+                    continue;
+                }
+                const auto& identity = (*record)->data().identity;
+                if (bound && (*record)->data().status != ExecutionStatus::Succeeded) {
+                    auto reason = node_execution_text(call);
+                    if ((*record)->software_trigger_timed_out())
+                        reason = tr("NG · %1").arg(run_diagnostic_hint((*record)->data().diagnostics.front()));
+                    QStringList row{QString::number(identity.run.run.value()), QStringLiteral("—"), reason};
+                    if (history) { observations.push_back(std::move(row)); continue; }
+                    current_request = true;
+                    newest = identity;
+                    current_frame = std::move(row);
+                    camera_image_->clear_frame();
+                    camera_image_->set_provenance(tr("%1 · 第 %2 轮 · %3")
+                        .arg(QString::fromStdString(device->name)).arg(identity.run.run.value()).arg(reason));
+                    return;
+                }
+                const auto* slot = (*record)->output(source_key<OutputId>("image"));
                 const auto* data = slot ? std::get_if<DataValue>(&slot->content) : nullptr;
                 const auto* frame = data ? data->as_image() : nullptr;
-                if (!frame || !frame->frame || frame->frame->source != *camera) { continue; }
-                const auto& identity = (*record)->data().identity;
+                if (!frame || !frame->frame || frame->frame->source != *camera) {
+                    if (!history && bound) { current_request = true; return; }
+                    continue;
+                }
                 QStringList row{QString::number(identity.run.run.value()), QString::number(frame->frame->sequence),
                     tr("%1 × %2 px").arg(frame->image.width()).arg(frame->image.height())};
                 if (history) { observations.push_back(std::move(row)); continue; }
+                current_request = true;
                 current_frame = std::move(row);
                 newest = identity;
                 if (newest == camera_frame_) { return; }
@@ -1173,20 +1355,22 @@ void WorkspaceResults::update_resource(const Solution& draft)
                 return;
             }
         };
-        const auto runs = history_.retained_runs();
-        for (auto it = runs.rbegin(); it != runs.rend(); ++it) { collect(*it, true); }
         const auto current = controller_->displayed_runs();
-        for (auto it = current.rbegin(); it != current.rend() && !newest; ++it) {
+        for (auto it = current.rbegin(); it != current.rend() && !current_request; ++it) {
             collect(*it, false);
         }
+        if (defer_poll && newest == camera_frame_) return;
         camera_frame_ = newest;
         if (!newest) { camera_image_->clear_frame(); camera_image_->set_provenance(tr("暂无此相机交付的画面")); }
+        const auto runs = history_.retained_runs();
+        for (auto it = runs.rbegin(); it != runs.rend(); ++it) { collect(*it, true); }
         fill_table(*resource_history_, {tr("执行序号"), tr("帧号"), tr("图像")}, observations);
         outputs_->clear();
         if (newest) {
             new QTreeWidgetItem(outputs_, {tr("帧号"), current_frame[1]});
             new QTreeWidgetItem(outputs_, {tr("图像"), current_frame[2]});
         }
+        if (defer_poll) return;
         resource_reading_ = true;
         on_worker(this, [definition = *device, devices = controller_->existing_device_manager()]() -> Result<ResourceRows> {
             return camera_rows(definition, devices);
@@ -1376,6 +1560,7 @@ void WorkspaceResults::update_outputs(const Node* node, const ToolDescriptor* to
         const auto verdict = result->data().judgement;
         title += tr(" · 执行状态：%1　检测判定：%2").arg(execution_status_text(result->data().status),
             verdict == Judgement::OK ? QStringLiteral("OK") : verdict == Judgement::NG ? QStringLiteral("NG") : tr("未评价"));
+        if (result->software_trigger_timed_out()) title += QStringLiteral(" · ") + run_diagnostic_hint(result->data().diagnostics.front());
         if (!is_image_source(node)) {
             title += tr(" · 作用域 %1 · 调用 %2 · 尝试 %3").arg(id.invocation.scope.value())
                 .arg(id.invocation.invocation.value()).arg(id.attempt.value());
@@ -1727,6 +1912,10 @@ void WorkspaceResults::update_flow_image(const Workflow* flow, const ToolRegistr
         return;
     }
     const auto& result = **published;
+    if (result.software_trigger_timed_out()) {
+        clear(origin + QStringLiteral(" · NG · ") + run_diagnostic_hint(result.data().diagnostics.front()));
+        return;
+    }
     const auto* slot = result.output(port);
     if (!slot) { clear(origin + tr(" · 本轮未产出该端口")); return; }
     if (const auto* omitted = std::get_if<NotProduced>(&slot->content)) {

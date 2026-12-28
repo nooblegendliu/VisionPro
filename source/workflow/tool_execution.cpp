@@ -437,6 +437,17 @@ core::Result<NodeResult> checked_node_result(const PreparedInvocation& invocatio
     case core::ToolJudgement::NG: data.judgement = Judgement::NG; break;
     default: return error(core::ErrorCode::InvalidNodeResult, "Unknown tool judgement.", invocation.snapshot, configuration.workflow, configuration.node);
     }
+    if (data.status == ExecutionStatus::TimedOut && !data.diagnostics.empty() &&
+        data.diagnostics.front().software_trigger_timeout) {
+        auto& cause = data.diagnostics.front();
+        if (configuration.tool.id.text() != "visionpro.image.source" || !completion.outputs.empty() ||
+            context.resources.size() != 1 || !context.resources.front().lease ||
+            context.resources.front().lease->reference().id != cause.location.resource ||
+            cause.location.invocation != completion.identity.invocation)
+            return fail("Software trigger timeout must refer to this image source request.");
+        cause.location.solution = invocation.snapshot.solution().id;
+        data.judgement = Judgement::NG;
+    }
     // Attach the producer's reference once, before any binding selects a field
     // or a group exports the value. No result keeps an extra pixel buffer alive.
     std::shared_ptr<const core::ImageProvenance> provenance;

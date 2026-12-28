@@ -80,6 +80,25 @@ private:
     const std::vector<ToolOutput> outputs_;
 };
 
+void software_timeout_summary()
+{
+    const auto camera = id<ResourceId>();
+    Diagnostic timeout{ErrorCode::SourceTimedOut, Severity::Error, {}, "Frame unavailable",
+        ExternalDiagnostic{key<SchemaId>("test.camera"), "Receive", ExternalStatusDomain::Call, 1002}};
+    timeout.location.resource = camera;
+    timeout.software_trigger_timeout = SoftwareTriggerFrameTimeout{std::chrono::milliseconds{1250}};
+    timeout.related.push_back({ErrorCode::InvalidResource, Severity::Error, {}, "Stop failed"});
+    const auto item = visionpro::app::diagnostics_json(std::span{&timeout, 1}).at(0);
+    if (item.at("code") != "SourceTimedOut" || item.at("reason") != "SoftwareTriggerFrameTimeout" ||
+        item.at("timeout_ms") != 1250 || item.at("external").at("raw_code") != "1002" ||
+        item.at("location").at("resource") != camera.to_string() ||
+        item.at("related").at(0).at("message") != "Stop failed")
+        throw std::runtime_error("CLI lost software-trigger primary or cleanup diagnostics.");
+    timeout.software_trigger_timeout.reset();
+    if (visionpro::app::diagnostics_json(std::span{&timeout, 1}).at(0).contains("reason"))
+        throw std::runtime_error("An ordinary timeout acquired a frame-timeout reason.");
+}
+
 void scalar_and_mask_summary()
 {
     const auto enum_schema = key<SchemaId>("test.summary.mode");
@@ -153,6 +172,7 @@ void scalar_and_mask_summary()
 int main()
 {
     try {
+        software_timeout_summary();
         scalar_and_mask_summary();
         return 0;
     } catch (const std::exception& error) {

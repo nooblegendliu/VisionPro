@@ -1,12 +1,16 @@
 add_library(visionpro_ui STATIC
-    camera_debug_panel.cpp camera_debug_panel.hpp communication_debug.cpp communication_debug.hpp
+    communication_debug.cpp communication_debug.hpp
     communication_workspace.cpp communication_workspace.hpp
     named_send_editor.cpp named_send_editor.hpp send_composition.cpp send_composition.hpp
     communication_package_dialog.cpp communication_package_dialog.hpp
     communication_field_editor.cpp communication_field_editor.hpp
     background_result.hpp camera_editor.cpp camera_editor.hpp
-    camera_profile_editor.cpp camera_profile_editor.hpp
-    camera_trigger_route_editor.cpp camera_trigger_route_editor.hpp
+    camera_binding_target.hpp camera_management_dialog.cpp camera_management_dialog.hpp
+    camera_management_model.cpp camera_management_model.hpp
+    camera_management_forms.cpp camera_management_forms.hpp
+    camera_card_forms.cpp camera_card_forms.hpp camera_form_layout.hpp
+    camera_feature_widgets.cpp camera_feature_widgets.hpp
+    camera_tuning.cpp camera_tuning.hpp
     canvas_overview.cpp canvas_overview.hpp
     binary_editor.cpp binary_editor.hpp endpoint_editor.cpp endpoint_editor.hpp
     blob_result_model.cpp blob_result_model.hpp blob_graphics.cpp blob_graphics.hpp
@@ -90,6 +94,24 @@ endif()
 
 qt_add_executable(visionpro_gui WIN32 main.cpp)
 target_link_libraries(visionpro_gui PRIVATE visionpro_ui visionpro_product_catalog visionpro_build_options)
+
+# Explorer launches the build-tree executable without a developer PATH.
+# Stage the matching Qt plugins as well as the DLLs needed by the loader.
+if(WIN32)
+    add_custom_command(TARGET visionpro_gui POST_BUILD
+        COMMAND Qt6::windeployqt --release --no-translations --no-compiler-runtime
+                --qtpaths "$<TARGET_FILE:Qt6::qtpaths>"
+                --dir "$<TARGET_FILE_DIR:visionpro_gui>" "$<TARGET_FILE:visionpro_gui>"
+        VERBATIM)
+    if(VISIONPRO_WITH_OPENCV)
+        # A world build maps all three imported components to the same DLL.
+        set(gui_opencv_dlls "$<TARGET_FILE:opencv_core>;$<TARGET_FILE:opencv_imgproc>;$<TARGET_FILE:opencv_imgcodecs>")
+        add_custom_command(TARGET visionpro_gui POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                    "$<REMOVE_DUPLICATES:${gui_opencv_dlls}>" "$<TARGET_FILE_DIR:visionpro_gui>"
+            COMMAND_EXPAND_LISTS VERBATIM)
+    endif()
+endif()
 
 # Standard buttons and context menus must also be translated in a portable install.
 set(qt_zh_cn "${QT6_INSTALL_PREFIX}/${QT6_INSTALL_TRANSLATIONS}/qtbase_zh_CN.qm")

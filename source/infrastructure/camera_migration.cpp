@@ -120,15 +120,6 @@ void migrate_one(Solution& draft, ResourceDefinition& resource, DeviceMigrationR
     const auto saved = std::get<std::optional<CameraAcquisitionSettings>>(acquisition);
     std::vector<Source> sources;
     if (saved) { sources.push_back({"相机「" + resource.name + "」的统一参数", *saved}); }
-    const auto entries = std::ranges::count_if(draft.workflows, [&](const auto& flow) {
-        return flow.trigger && flow.trigger->camera && flow.trigger->camera->device == resource.id;
-    });
-    const bool has_order = std::ranges::find(draft.camera_trigger_routes, resource.id, &CameraTriggerRoute::camera)
-        != draft.camera_trigger_routes.end();
-    const bool ambiguous_routes = !has_order && entries > 1 && std::ranges::any_of(draft.workflows, [&](const auto& flow) {
-        return flow.trigger && flow.trigger->camera && flow.trigger->camera->device == resource.id &&
-            !flow.trigger->camera->settings_from_device;
-    });
     for (auto& flow : draft.workflows) {
         const auto flow_name = "流程「" + flow.name + "」(" + flow.id.to_string() + ")";
         if (flow.trigger && flow.trigger->camera && flow.trigger->camera->device == resource.id) {
@@ -142,11 +133,6 @@ void migrate_one(Solution& draft, ResourceDefinition& resource, DeviceMigrationR
                 const auto effective = trigger.settings_from_device ? *saved :
                     CameraAcquisitionSettings{trigger.mode, std::chrono::milliseconds{trigger.timeout_ms}};
                 sources.push_back({location, effective, nullptr, &trigger});
-                if (ambiguous_routes) {
-                    problem(location, "触发源 " + std::string(flow.trigger->source.text()) + "，帧号输入 " +
-                        std::string(flow.trigger->frame_input.text()) + "，图像输入 " + std::string(trigger.image_input.text()) +
-                        "，" + describe(effective) + "。旧方案未记录这些入口的相机分派优先顺序，保留原路由和显式布防方式。");
-                }
             }
         }
         for (auto& node : flow.nodes) {

@@ -26,12 +26,13 @@ struct Binding {
     Lease lease;
     std::optional<PlcAddressItem> dest;
     std::stop_token lifetime;
+    std::optional<CameraId> camera_id;
     std::stop_source stop{};
     detail::HeartbeatClock heartbeat{};
     bool same(const Binding& next) const {
         return rule.id == next.rule.id && rule.device == next.rule.device && rule.source == next.rule.source &&
             rule.output == next.rule.output && lifetime == next.lifetime && lease->shares_connection(*next.lease) &&
-            dest == next.dest;
+            dest == next.dest && camera_id == next.camera_id;
     }
 };
 using Bound = std::shared_ptr<Binding>;
@@ -47,9 +48,8 @@ Check send(const Job& job) {
     if (b.stop.stop_requested()) { return issue(ErrorCode::SourceCancelled, "方案已关闭，取消本次发送。", b.rule.device); }
     if (const auto* p = std::get_if<TcpSignalPayload>(&b.rule.output)) {
         auto bytes = job.alternate && p->alternate ? *p->alternate : p->bytes;
-        std::optional<std::uint32_t> wire_id;
+        std::optional<std::uint32_t> wire_id = b.camera_id;
         if (const auto* w = std::get_if<WorkflowStateSignal>(&b.rule.source)) { wire_id = w->wire_id; }
-        if (const auto* c = std::get_if<CameraStateSignal>(&b.rule.source)) { wire_id = c->wire_id; }
         if (wire_id) {
             bytes.insert(bytes.end(), p->separator.begin(), p->separator.end());
             const auto ascii = std::to_string(*wire_id);
@@ -166,7 +166,8 @@ struct CommunicationOutput::Impl {
 
 CommunicationOutput::CommunicationOutput() : impl_(std::make_unique<Impl>()) {}
 CommunicationOutput::~CommunicationOutput() { clear(); }
-void CommunicationOutput::publish(SnapshotIdentity identity, const std::vector<Rule>& rules, const Targets& targets, std::stop_token lifetime)
+void CommunicationOutput::publish(SnapshotIdentity identity, const std::vector<Rule>& rules, const Targets& targets,
+    std::stop_token lifetime, std::span<const ResourceDefinition> resources)
 {
     std::map<ResourceId, std::map<CommunicationSignalId, Bound>> next;
     std::vector<Diagnostic> preparation_issues;
@@ -174,6 +175,7 @@ void CommunicationOutput::publish(SnapshotIdentity identity, const std::vector<R
         std::lock_guard lock(impl_->mutex);
         if (impl_->cancelled == identity.session || lifetime.stop_requested()) { return; }
     }
+    const auto ids = camera_id_catalog(resources);
     for (const auto& rule : rules) {
         if (!rule.enabled || lifetime.stop_requested()) { continue; }
         const auto it = targets.find(rule.device);
@@ -187,7 +189,18 @@ void CommunicationOutput::publish(SnapshotIdentity identity, const std::vector<R
             if (const auto* d = std::get_if<Diagnostic>(&resolved)) { preparation_issues.push_back(*d); continue; }
             dest = std::get<PlcAddressItem>(std::move(resolved));
         }
-        next[rule.device].emplace(rule.id, std::make_shared<Binding>(Binding{rule, lease, std::move(dest), lifetime}));
+        std::optional<CameraId> camera_id;
+        if (const auto* edge = std::get_if<CameraStateSignal>(&rule.source)) {
+            if (const auto* d = std::get_if<Diagnostic>(&ids)) { preparation_issues.push_back(*d); continue; }
+            const auto& catalog = std::get<CameraIdCatalog>(ids);
+            const auto number = catalog.find(edge->camera);
+            if (number == catalog.end()) {
+                preparation_issues.push_back(issue(ErrorCode::ResourceNotFound, "未找到通知来源相机的编号。", edge->camera));
+                continue;
+            }
+            camera_id = number->second;
+        }
+        next[rule.device].emplace(rule.id, std::make_shared<Binding>(Binding{rule, lease, std::move(dest), lifetime, camera_id}));
     }
     std::vector<std::unique_ptr<Channel>> retired;
     std::lock_guard lock(impl_->mutex);

@@ -5,6 +5,7 @@
 #include "image_roi.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <set>
 
 namespace visionpro::workflow {
@@ -14,6 +15,7 @@ struct ConfigSnapshot::Storage {
     std::vector<core::ToolDescriptor> tools;
     SnapshotIdentity identity;
     std::map<core::NodeId, core::ToolDescriptor> specializations;
+    mutable std::map<core::WorkflowId, std::atomic<std::uint64_t>> admission;
 };
 
 core::Result<ConfigSnapshot> ConfigSnapshot::capture(const Solution& solution,
@@ -35,7 +37,17 @@ core::Result<ConfigSnapshot> ConfigSnapshot::capture(const Solution& solution,
     }
     // Copy mutable containers even for rvalue arguments. Shared ConfigValue nodes
     // already enforce read-only ownership, so their payloads need no further copy.
-    Storage storage{solution, std::vector<core::ToolDescriptor>(tools.begin(), tools.end()), identity, {}};
+    Storage storage{solution, std::vector<core::ToolDescriptor>(tools.begin(), tools.end()), identity, {}, {}};
+    if (!storage.solution.frame_grabber_cameras.empty()) {
+        // Preserve legacy implicit numbers before removing editor-only rows.
+        const auto ids = camera_id_catalog(solution);
+        if (const auto* d = std::get_if<core::Diagnostic>(&ids)) return *d;
+        const auto& catalog = std::get<CameraIdCatalog>(ids);
+        for (auto& r : storage.solution.resources) {
+            if (auto it = catalog.find(r.id); it != catalog.end()) r.camera_id = it->second;
+        }
+        storage.solution.frame_grabber_cameras.clear();
+    }
     if (supports_current_image_output(tools)) {
         auto upgraded = migrate_image_outputs(storage.solution);
         if (auto* failure = std::get_if<core::Diagnostic>(&upgraded)) { return std::move(*failure); }
@@ -49,6 +61,7 @@ core::Result<ConfigSnapshot> ConfigSnapshot::capture(const Solution& solution,
     auto projected = detail::project_image_rois(storage.solution, tools);
     if (auto* failure = std::get_if<core::Diagnostic>(&projected)) { return std::move(*failure); }
     for (const auto& flow : storage.solution.workflows) {
+        storage.admission.try_emplace(flow.id, flow.enabled ? 1u : 0u);
         for (const auto& node : flow.nodes) {
             const auto* config = std::get_if<ToolConfiguration>(&node.configuration);
             if (!config) { continue; }
@@ -63,6 +76,19 @@ core::Result<ConfigSnapshot> ConfigSnapshot::capture(const Solution& solution,
 
 const SnapshotIdentity& ConfigSnapshot::identity() const noexcept { return storage_->identity; }
 const Solution& ConfigSnapshot::solution() const noexcept { return storage_->solution; }
+std::uint64_t ConfigSnapshot::workflow_generation(core::WorkflowId workflow) const noexcept
+{
+    const auto found = storage_->admission.find(workflow);
+    return found == storage_->admission.end() ? 0 : found->second.load();
+}
+bool ConfigSnapshot::workflow_enabled(core::WorkflowId workflow) const noexcept
+{ return (workflow_generation(workflow) & 1u) != 0; }
+
+void ConfigSnapshot::change_admission(core::WorkflowId workflow, bool enabled) const
+{
+    // Serialized with engine admission. Readers never edit the configuration.
+    if (workflow_enabled(workflow) != enabled) { ++storage_->admission.at(workflow); }
+}
 std::span<const core::ToolDescriptor> ConfigSnapshot::tools() const noexcept { return storage_->tools; }
 const core::ToolDescriptor* ConfigSnapshot::find_tool(const core::ToolTypeId& type) const noexcept
 {

@@ -287,6 +287,11 @@ json diagnostic_json(const Diagnostic& diagnostic)
     if (!source.path.empty()) { location["path"] = diagnostic_path_json(source.path); }
     json result{{"code", error_code_name(diagnostic.code)}, {"severity", name(diagnostic.severity)},
         {"message", diagnostic.message}, {"location", std::move(location)}};
+    if (const auto& timeout = diagnostic.software_trigger_timeout) {
+        result["reason"] = "SoftwareTriggerFrameTimeout";
+        result["timeout_ms"] = timeout->timeout.count();
+    }
+    if (!diagnostic.related.empty()) result["related"] = array_json(diagnostic.related, diagnostic_json);
     if (const auto& key = diagnostic.operation_key) {
         const auto& call = key->key;
         result["operation_key"] = {{"session", id_text(key->session)}, {"run", id_text(call.workflow_run)},

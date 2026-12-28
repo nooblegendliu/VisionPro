@@ -313,7 +313,7 @@ void EditorWindow::begin_save(Continuation after)
         },
         [this, generation = workspace_image_selection_->edit_generation, after = std::move(after)](CommittedDocument committed) {
             committed.current_edit = generation == workspace_image_selection_->edit_generation;
-            accept_committed(std::move(committed), false, after);
+            accept_committed(std::move(committed), std::nullopt, after);
         });
 }
 
@@ -403,15 +403,20 @@ void EditorWindow::begin_transfer(const fs::path& directory, SolutionTransfer op
             }
             return CommittedDocument{std::move(result.solution), directory, registry, roots, std::move(notices)};
         },
-        [this, after = std::move(after)](CommittedDocument committed) {
-            accept_committed(std::move(committed), true, after);
+        [this, operation, after = std::move(after)](CommittedDocument committed) {
+            accept_committed(std::move(committed), operation, after);
         });
 }
 
-void EditorWindow::accept_committed(CommittedDocument committed, bool replace, const Continuation& after)
+void EditorWindow::accept_committed(CommittedDocument committed, std::optional<SolutionTransfer> transfer,
+    const Continuation& after)
 {
+    const bool replace = transfer.has_value();
     const bool first_install=replace || !source_ || source_->offline_device_draft();
-    if (replace) { replace_canvas(committed.saved); }
+    if (replace) {
+        const bool same = transfer == SolutionTransfer::SaveAs && committed.saved.id == draft().id;
+        replace_canvas(committed.saved, true, same);
+    }
     model_->accept_saved_revision(committed.saved, committed.current_edit && !replace);
     if (committed.current_edit) { scene_->undoStack().setClean(); }
     else { scene_->undoStack().resetClean(); }

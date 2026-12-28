@@ -4,6 +4,7 @@
 #include <visionpro/core/tool_descriptor.hpp>
 
 #include <chrono>
+#include <functional>
 #include <atomic>
 #include <thread>
 #include <memory>
@@ -132,6 +133,8 @@ struct InvocationContextData {
     std::shared_ptr<ImageArchiveWriter> image_archive_writer{};
     std::shared_ptr<ImageArchiveWriter> image_storage_writer{};
     std::vector<ResolvedDisplayItem> display_items{};
+    // Side-effecting calls can recheck admission just before issuing a device command.
+    std::function<bool()> still_enabled{};
 };
 class InvocationContext final {
 public:

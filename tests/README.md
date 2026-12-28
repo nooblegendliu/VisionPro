@@ -32,12 +32,12 @@
 | `compatibility` | 四套历史方案、读写、另存、子图、冲突和迁移。启用 OpenCV 后增加输出图像兼容及 Blob 图层。另存和独立复制覆盖通信目标。 |
 | `runtime` | 目标准入、取消、并发与排队、会话发布、文件资源、模拟相机租约、触发采集与路由预检 |
 | `communication` | 发送数据、通知、轮询、PLC 协议、通信包和自动化，以及 CLI 结束符、切换方案和设备迁移回环 |
-| `camera` | 模拟设备、采集流、相机路由、信号和 CLI 硬触发分派。MVS 构建另测离线帧转换。 |
+| `camera` | 未发布配置会话、模拟设备、采集流、相机路由、信号和 CLI 硬触发分派。MVS 构建另测离线帧转换。 |
 | `storage` | 本地及打包归档、FTP 回环与恢复补传。启用 OpenCV 后增加 CLI 图像输出。 |
 | `vision` | 图像源、判定、格式化与分支。启用 OpenCV 后增加算法、ROI、图像工具、样例执行和跳过缺图后的条目对应检查。 |
 | `ui` | 发送格式与图像预览、流程画布、运行生命周期、设备编辑及运行、ROI 手势、模块配置、节点工作台、流程设置、综合配置、运行界面及 Windows 通信切换回环 |
 | `stress` | 重复设备安装和发布、连接释放、回调重入及异常、并发准入、分支汇合、相机租约、路由和 CLI 的方案、监听与触发预检。默认 20 轮。 |
-| `hardware` | 仅显式选择时在 MVS 构建运行设备枚举，需具备现场条件。 |
+| `hardware` | MVS 构建显式执行定位与预留离线校验、SDK 枚举和不存在的序列号校验。枚举允许零设备。 |
 | `all` | 默认选择，按清单运行当前配置的全部离线测试，重叠用例只跑一次。压力重复与实机枚举单独运行。 |
 
 [测试清单](regression_suites.csv)登记测试程序、所需能力和参数模式。新增测试目标时同步更新。脚本先将清单与当前 `build.ninja` 的测试可执行目标核对，单列迁移夹具。`-ListOnly` 只检查和列出用例，不构建或运行。`-ReportPath` 将程序清单、排除原因、各次退出码和 Qt 跳过数写入 JSON，父目录需已存在。
@@ -105,6 +105,86 @@ try {
 }
 ```
 
+### 正式入口与交付核验（阶段 7）
+
+在 `desktop-mvs-release` 和 `desktop-release` 分别执行 `tests/run_regression.ps1` 的 `camera` 组、方案往返、图像源和通信输出测试。按下列用例名选择 Qt 测试，使用上文的运行库路径和 `-platform offscreen`。涉及首帧序号的保存重开用例分别用新进程运行。
+
+- **7A** 在 `visionpro_device_runtime_tests` 运行 `camera_configuration_entry_points camera_reference_removal camera_feature_favorites camera_card_management camera_card_forms camera_card_serial`。对照 VM 4.4.3 Lite 图 5-1～5-3、5-8、10-13、10-16、13-3，检查四处入口、设备编号、长名称、两个页签顺序、分组编辑与切页不重发命令、三类卡单页及确认。将 `VISIONPRO_STAGE7_SCREENSHOT` 设为 PNG 路径可输出常用页下半部、触发页和分组窗口。分别在 1280×720 的 100% 和 1920×1080 的 150% 下核对。
+- **7B** 在同一目标分别运行 `configures_and_acquires_saved_camera`、`receives_saved_camera_after_reconnect`、`multicast_listener_keeps_preview_read_only`、`binds_camera_trigger_and_frame_as_one_edit` 和 `camera_tuning_and_user_set`。从正式入口修改参数、保存再打开，按各自采集会话核对桌面及 CLI 的新帧、来源和像素。检查掉线后的首个新脉冲、监听角色只读取流和旧绑定一次撤销。
+- 在 `visionpro_device_editor_tests` 运行 `camera_order_follows_solution_and_legacy_references previews_and_applies_only_equivalent_camera_settings software_timeout_clears_current_result browses_resource_definitions_and_edits_an_endpoint saves_and_discards_managed_device_intent configures_notifications_and_heartbeats_without_sending opens_communication_management_at_the_bound_device edits_plc_addresses_and_rebinds_by_id`。在 `visionpro_run_lifecycle_tests` 运行阶段 4 列出的两项，在 `visionpro_runtime_view_tests` 运行 `designer_preview_and_saved_controls`。核对旧方案顺序兼容、忙时跳过、流程开关、非相机触发和通知编号。检查菜单、快捷键和命令注册，确认无排序、布防列表与定位、单独布撤防、组播高级设置或试拍入口。用 `visionpro_node_ui_tests toolbox_search_add_and_compact_view workflow_and_clipboard_share_history` 核对搜索和流程管理。
+- **7C** 按 [HW-006](../docs/plans/device-management-follow-up.md#hw-006-第七阶段真实工作流) 单独记录实机、命令和帧证据。离屏截图、替身测试和空枚举均不计入真机通过。
+
+### 采集卡表单与方案持久化（阶段 6）
+
+在 `desktop-release`（关闭 MVS）和 `desktop-mvs-release` 分别按以下目标验证。所有用例均不需要接入采集卡或串口。
+
+- `visionpro_solution_roundtrip_tests` 和 `visionpro_solution_save_tests failures` 验证方案版本 1、2、旧设备编号迁移、同类多条、未知内容保护、非法配置和注入保存失败后重开。
+- `visionpro_copy_tests copy_solution` 和 `visionpro_solution_file_tests publication` 检查独立复制与另存的标识、混排位置、中文空格路径、外部引用、命名根、同名文件及文件移走后的流程执行。
+- `visionpro_cli_camera_tests <visionpro_cli.exe 的绝对路径>` 会保存并重载仅含卡配置的无硬件方案，调用实际 CLI 执行图像流程。另用已有模拟全局相机比较卡增删前后的资源、触发、连接代次、计数和帧号。
+- Qt 离屏运行 `visionpro_device_runtime_tests camera_card_forms camera_card_serial camera_card_management`。检查选文件、取消与错误后缀、面阵和线阵选择器、未填值与零增益、模式切换、串口禁用、图像源引用保留、同类多条独立编辑、重命名、删除、关闭、撤销重做、设备计数和移走 .dcf 后从磁盘重载到管理窗口的控件状态。设置 `VISIONPRO_CARDS_SCREENSHOT` 为 PNG 路径可按页面分别输出截图。
+
+### 相机设备控制和特殊成像（阶段 5）
+
+- 桌面 MVS 和无 SDK 构建分别运行 `./tests/run_regression.ps1 -BuildDir out/build/desktop-mvs-release -Group camera -Parallel 4` 与同命令的 `out/build/desktop-release` 版本。`visionpro_camera_tests setup` 检查选线、占用、只读、反相、电平发令次数、结果未知、掉线和光源权限。仅 MVS 构建运行 `visionpro_mvs_frame_tests` 核对时间单位和已知图案的离线拆分。
+- 分别运行 `visionpro_solution_roundtrip_tests` 和 `visionpro_image_source_tests`，验证多线路、旧配置与非法值，及同帧独立通道、缺路、尺寸错误与 Mono8 互斥。
+- Qt 离屏运行 `visionpro_device_runtime_tests camera_device_controls`，检查类别联动、触发源列表、OFF 禁发、重复点击保护、切线、换机、光源时序和拆图保存重开。设置 `VISIONPRO_CONTROLS_SCREENSHOT` 可保存设备控制区截图。实际脉冲、光源和光路顺序按 [HW-004](../docs/plans/device-management-follow-up.md#hw-004-第五阶段设备控制与分时频闪) 验收。
+
+### 采集与触发（阶段 4）
+
+- 在桌面构建运行 `./tests/run_regression.ps1 -BuildDir out/build/desktop-mvs-release -Group camera -Parallel 4`。另跑 `visionpro_image_source_tests` 核对成功、软触发超时 NG、恢复新帧以及错误区分。MVS 格式测试使用内存图案，不能代替相机实拍。
+- `visionpro_device_runtime_tests` 分别运行 `configures_and_acquires_saved_camera`、`receives_saved_camera_after_reconnect`、`camera_trigger_settings`，检查软触发单次、硬触发重连首帧、来源和延迟回读及条件参数。设置 `VISIONPRO_TRIGGER_SCREENSHOT` 可保存触发页截图。
+- `visionpro_device_editor_tests` 运行 `camera_order_follows_solution_and_legacy_references previews_and_applies_only_equivalent_camera_settings software_timeout_clears_current_result`，核对历史顺序兼容、预览与流程复用、超时清图及历史隔离。
+- `visionpro_run_lifecycle_tests` 运行 `routes_one_camera_stream_across_busy_workflows trigger_busy_diagnostic_and_cancel_wait_for_cleanup`，核对同机单流、忙时跳过、重连期间流程开关和非相机触发。实机按 [HW-001～003](../docs/status.md) 单独记录。
+
+### 未发布相机直连与释放
+
+在已初始化 MSVC 的 PowerShell 中执行。第二条需要启用 MVS 并安装运行库。
+
+```powershell
+./tests/run_regression.ps1 -BuildDir out/build/desktop-mvs-release -Group camera
+./tests/run_regression.ps1 -BuildDir out/build/desktop-mvs-release -Group hardware
+```
+
+- **1A、1B**　[setup](infrastructure/camera_tests.cpp) 用既有测试适配器核对一次打开和一次释放、正式借用不中断、取消 A 后选择 B、旧文档与旧连接拒绝访问。检查未发布时节点和流无权借用，无采集和通信输出。
+- **1C**　初始化和关闭失败应保留资源 ID 与原因，关闭后可重新预留。[`--offline`](infrastructure/mvs_inventory_tests.cpp) 验证序列号、IP、GenTL 的占用冲突，重复提交无效 IP 和缺失 CTI 应得到原始错误。默认枚举另以不可能存在的序列号检查真实 SDK 的未找到路径。
+- **1D**　确认后不运行，测试断线时自动恢复、关闭重连、超时、重试中断开或移除、文档停止和关闭。确认旧会话失效，新连接不启动采集。
+
+实机验收时，显式指定现场设备。以下为独立的测试程序参数，不在分组中自动执行。
+
+```powershell
+$probe = 'out/build/desktop-mvs-release/tests/infrastructure/visionpro_mvs_inventory_tests.exe'
+& $probe --setup-serial $serial
+& $probe --setup-ip $localIp $cameraIp
+& $probe --cti $absoluteCtiPath
+& $probe --setup-cti $absoluteCtiPath $interfaceId $deviceId
+```
+
+逐路径核对铭牌序列号、型号及实读曝光，检查 SDK 打开和释放计数。指定的 CTI 须支持 `MV_CC_EnumInterfacesByGenTL`。测试使用当前参数，不加载或保存用户集。另需在现场验证实际竞争占用、同机多路径、拔线重连及原地址换机拒绝恢复。空枚举和离线计数均不能证明实机验收通过。
+
+### 统一相机 ID、管理窗口、草稿与配置入口
+
+| 检查范围 | 关键用例与预期 |
+| --- | --- |
+| 连接归属和复用 | `visionpro_camera_tests setup` 包含移交、批量确认失败、替换、失效借用和释放。`visionpro_camera_stream_tests` 检查同方案发布失败和过期清单不会释放已确认连接。桌面 `visionpro_device_runtime_tests camera_document_handoff` 分别先保存和先运行，确认仅预览取流、独立采集两种初态，经过另存、再次发布和连续运行，检查两个图像源分别得到新帧、一次打开、中途无关闭、切到独立副本时退出旧连接。 |
+| 入口与一次编辑 | 同一 Qt 目标的 `camera_configuration_entry_points`、`camera_reference_removal`、`configures_and_acquires_saved_camera`、`binds_camera_trigger_and_frame_as_one_edit` 和 `tracks_queue_message_across_eviction`。核对四入口、绑定作用域、重名、三类采集卡单页、无效定位、删除改绑与放弃、撤销、结果视图隔离和预览。可将 `VISIONPRO_CAMERA_SCREENSHOT` 设为 PNG 文件路径，使用系统字体对照设备列表、页签、底栏。 |
+| 编号与真实回环 | `visionpro_solution_roundtrip_tests`、`visionpro_solution_save_tests transfer` 和 `conflict` 检查迁移、冲突保护与编号稳定。通信输出、通信包、相机通知生命周期专项检查两个接收目标、改绑、旧队列和 PLC。桌面 `visionpro_device_editor_tests configures_notifications_and_heartbeats_without_sending` 检查预览。 |
+
+离屏测试只通过原有模拟资源验证采集。另在关闭 MVS 的桌面构建运行相机入口用例。实机需分别从顶栏与图像源新建不同设备，检查立即连接与确认回填、撤销新增、跨网段和 GenTL、重复保存和运行期间 SDK 打开与关闭次数、用户集调用次数与参数保持。与阶段 1 一并保留实机记录。
+
+### 实时调参与自定义参数
+
+在启用和关闭 MVS 的构建中使用已有测试适配器。设备层执行 `visionpro_camera_tests setup`。桌面层向 `visionpro_device_runtime_tests` 传入下表中的用例名。设置 `VISIONPRO_TUNING_SCREENSHOT` 为 PNG 路径可检查已连接时的管理窗。
+
+| 阶段 | 关键验证 |
+| --- | --- |
+| 3A | `setup` 内的 `live_features` 核对写入计数、拒写、模式与实值、采集中禁止改幅面、预览间隙改曝光、放弃和撤销。启用 MVS 时，`visionpro_mvs_frame_tests` 使用离线转换句柄，核对四种 Bayer8 排列与四档插值共 16 种组合的 BGR 通道。桌面 `camera_tuning_permissions` 检查增益联动、Gamma、Bayer 插值及输入后直接点「确定」。 |
+| 3B | `setup` 检查连接、重连、重新加载、监听角色和失败边界。`camera_tuning_and_user_set` 检查修改加载策略不立即加载，显式保存失败不重试，再点一次仅执行一次。与 `camera_document_handoff` 一起核对保存、发布和运行。 |
+| 3C | `camera_feature_favorites` 从目录收藏曝光和字符串属性，重复添加被拒。新增组、整组移动、取消删除不写设备，收藏编辑与专用字段同步。另存重开核对顺序和显式值，换机保留收藏并清空旧机设置。 |
+| 3D | `camera_tuning_and_user_set` 检查结果区独立修改、单次撤销、共编时双向回读、× 放弃与一次确定。验证没有第二次写入或重复打开。 |
+| 3E | `camera_tuning_isolation` 保留未完成的输入和焦点，写入后立即切换相机，核对迟到回读、拒写、历史结果和帮助页保持。再验证另一台相机的管理窗确认不会覆盖独立编辑。 |
+
+实机验收保留前三阶段项目。第三阶段需逐机核对属性目录、读写权限、步长与量化、自动调节结束时间、行频及实际帧率、各像素格式图像与插值、预览调参和监听限制。用 SDK 调用记录核对加载策略开关、物理断线重连、显式保存失败和重试次数，并确认窗口放弃后相机维持现场值。
+
 ### 其他专项与回归报告
 
 额外的长时间检查在已配置桌面运行依赖的 PowerShell 中执行。`continuous_history_is_bounded` 默认跑 6 轮，可用环境变量指定 6 到 5000 轮。使用临时目录中的 Blob 样例，关闭存图，核对快照、轮序、历史上限和清空结果。`--timeout` 关闭回环监听端口，实测 30 秒等待期。
@@ -167,8 +247,8 @@ if ($LASTEXITCODE -ne 0) { throw '默认 CTest 失败' }
 | CMake 目标 | 可执行文件所在目录与参数 | 验证范围 |
 | --- | --- | --- |
 | `visionpro_camera_route_tests` | `tests/app`，无参数 | 模拟相机优先分派、全忙、重连 |
-| `visionpro_camera_stream_tests` | `tests/app`，无参数或 `migration`、`route-preflight` | 采集生命周期、旧相机配置、受理前撤防 |
-| `visionpro_camera_tests` | `tests/infrastructure`，传 `lease` 或 `workflow` | 模拟相机借用、重连、预览、基础设置、取消后重新布防、两次采集共用一个连接 |
+| `visionpro_camera_stream_tests` | `tests/app`，无参数或 `migration`、`route-preflight` | 采集生命周期、条件批次、旧相机配置、直接关联派生、流程启用代次 |
+| `visionpro_camera_tests` | `tests/infrastructure`，传 `lease`、`workflow` 或 `setup` | 模拟相机借用、重连、预览、基础设置、停采与恢复、未发布直连与释放 |
 | `visionpro_cli_camera_tests` | `tests/app`，传 `visionpro_cli.exe` 路径 | 相机和触发的独立 CLI 对照 |
 | `visionpro_plc_protocol_tests`、`visionpro_plc_poll_tests` | `tests/infrastructure`，无参数 | 固定字节向量、本机 TCP/UDP、模拟串口时序及轮询 |
 | `visionpro_communication_automation_tests` | `tests/infrastructure`，分别执行 `tcp`、`rules`、`plc`、`disable` | 规则观察、动作、回复、停用及重连，回环对端自分配端口 |

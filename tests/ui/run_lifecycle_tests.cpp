@@ -31,6 +31,7 @@
 #include <QToolBar>
 #include <QToolButton>
 #include <QTreeWidget>
+#include <QUndoStack>
 #include <QtTest>
 
 #include <algorithm>
@@ -317,119 +318,122 @@ void RunLifecycleTests::routes_one_camera_stream_across_busy_workflows() try
     camera->set_periodic_hardware_pulses(false);
     const auto before=camera->connection_counts();
     const auto cleanup=qScopeGuard([&]{ camera->set_connected(true); camera->set_periodic_hardware_pulses(true); driver->drain(); });
+    auto& controller=control<RunController>(window,"runController");
+    const auto manual_trigger_hidden=[&] {
+        for (const auto* name : {"armWorkflowTrigger", "startWorkspaceTrigger", "sendExternalFrame",
+                 "drainWorkflowTrigger", "cancelWorkflowTrigger"}) {
+            const auto& action=control<QAction>(window,name);
+            if (action.isVisible() || action.isEnabled()) return false;
+        }
+        return !control<QToolButton>(window,"stopWorkflowTrigger").isVisible();
+    };
+    QTRY_VERIFY(controller.uses_camera_reception(a) && manual_trigger_hidden());
+    QVERIFY(!controller.is_camera_receiver(a));
+    auto& scene=dynamic_cast<ControlScene&>(*control<QGraphicsView>(window,"workflowCanvas").scene());
+    QVERIFY(scene.edit_draft(QStringLiteral("Change to ordinary trigger"), [](Solution& edited) -> Result<std::monostate> {
+        edited.camera_trigger_routes.clear();
+        auto& flow = edited.workflows.front();
+        const auto delivered = flow.trigger->camera->image_input;
+        flow.trigger->camera.reset();
+        // An ordinary external trigger supplies just the frame number.
+        std::erase_if(flow.interface.inputs, [delivered](const auto& port) { return port.id == delivered; });
+        ++flow.interface.version;
+        return std::monostate{};
+    }));
+    QTRY_VERIFY(control<QAction>(window,"armWorkflowTrigger").isVisible() && !controller.uses_camera_reception(a));
+    scene.undoStack().undo();
+    QTRY_VERIFY(controller.uses_camera_reception(a) && manual_trigger_hidden());
+    QCOMPARE(camera->connection_counts().opens,before.opens);
     window.open_document(root);
     QTRY_VERIFY(!window.file_busy());
-    auto& controller=control<RunController>(window,"runController");
-    auto& arm=control<QAction>(window,"armWorkflowTrigger");
-    QTRY_VERIFY(arm.text().contains("Lane B → Lane A") && arm.isEnabled() && controller.existing_device_manager());
-    QTRY_VERIFY(controller.existing_device_manager()->status(solution.resources.front()).phase==DevicePhase::Connected);
-    auto& overview = control<QAction>(window,"showSolutionOverview");
-    overview.trigger();
-    const auto card_trigger = [&]() -> QToolButton* {
-        for (auto* button : window.findChildren<QToolButton*>("flowCardTrigger")) {
-            if (button->isVisible() && button->parentWidget()->property("workflowId").toString() == QString::fromStdString(a.to_string())) {
-                return button;
-            }
-        }
+    QTRY_VERIFY(controller.is_camera_receiver(a) && controller.is_camera_receiver(b) && manual_trigger_hidden());
+    const auto devices=controller.existing_device_manager();
+    QVERIFY(devices);
+    const auto ready=[&] { return camera->wait_until_armed(std::chrono::steady_clock::now()+20ms); };
+    const auto finish=[&](int index) {
+        const auto call=driver->call(index).value();
+        take(call.completion.complete(succeeded(call)));
+        take(call.completion.mark_exited());
+    };
+    QTRY_VERIFY(ready());
+    camera->pulse(701);
+    QTRY_VERIFY(driver->call(0) && controller.runs().size()==1);
+    QCOMPARE(controller.runs()[0].identity().workflow,a);
+    QTRY_VERIFY(ready());
+    camera->pulse(702);
+    QTRY_VERIFY(driver->call(1) && controller.runs().size()==2);
+    QCOMPARE(controller.runs()[1].identity().workflow,b);
+    QTRY_VERIFY(ready());
+    camera->pulse(703);
+    QTRY_VERIFY(controller.camera_status(a).contains(QStringLiteral("全忙未检 1")));
+    const auto busy=controller.camera_status(b);
+    QVERIFY(busy.contains(QStringLiteral("本帧未检")) && busy.contains(QStringLiteral("相机原始帧号 703"))
+        && busy.contains(QStringLiteral("采集关联 camera.route / ")));
+    QCOMPARE(camera->connection_counts().opens,before.opens+1);
+    finish(0);
+    QTRY_VERIFY(controller.can_submit(window.draft().workflows.front()));
+    QCOMPARE(controller.runs().size(),2u);
+    QTRY_VERIFY(ready());
+    camera->pulse(704);
+    QTRY_VERIFY(driver->call(2) && controller.runs().size()==3);
+    QCOMPARE(controller.runs()[2].identity().workflow,a);
+    finish(2);
+    finish(1);
+    QTRY_VERIFY(controller.can_start());
+
+    control<QAction>(window,"showSolutionOverview").trigger();
+    const auto toggle=[&](WorkflowId id) -> QCheckBox* {
+        for (auto* box : window.findChildren<QCheckBox*>("flowCardEnabled"))
+            if (box->isVisible() && box->parentWidget()->property("workflowId").toString()==QString::fromStdString(id.to_string()))
+                return box;
         return nullptr;
     };
-    QTRY_VERIFY(card_trigger() && card_trigger()->isEnabled());
-    QVERIFY(card_trigger()->accessibleName().contains("布防 Lane B → Lane A"));
-    card_trigger()->click();
-    QTRY_VERIFY(controller.can_stop_trigger(a) && controller.can_stop_trigger(b));
-    QTRY_VERIFY(card_trigger() && card_trigger()->accessibleName() == QStringLiteral("撤防 Lane A"));
-    overview.trigger();
-    auto& stop = control<QToolButton>(window, "stopWorkflowTrigger");
-    QTRY_VERIFY(stop.isVisible() && stop.isEnabled() && stop.text().contains("撤防 Lane A"));
-    auto& route_status = control<QLabel>(window, "workflowTriggerStatus");
-    const auto fits = [&] {
-        return route_status.isVisible() && route_status.text().contains("Lane B")
-            && route_status.width() >= route_status.fontMetrics().horizontalAdvance(route_status.text()) + route_status.indent();
-    };
-    QTRY_VERIFY(fits());
-    auto& columns = control<QSplitter>(window, "workspaceSplitter");
-    const auto original = columns.sizes();
-    QCOMPARE(original.size(), 3);
-    auto narrow = original;
-    narrow[1] -= 80;
-    narrow[2] += 80;
-    columns.setSizes(narrow);
-    QTRY_VERIFY(columns.sizes()[1] < original[1]);
-    QTRY_VERIFY(stop.isVisible() && route_status.isVisible() && control<QToolButton>(window, "workflowList").isVisible());
-    QVERIFY(route_status.toolTip().contains("Lane B"));
-    columns.setSizes(original);
-    QTRY_VERIFY(fits());
-    const auto pulse=[&] {
-        if (!camera->wait_until_armed(std::chrono::steady_clock::now()+2s)) { return false; }
-        camera->pulse(); return true;
-    };
-    QVERIFY(pulse());
-    QTRY_VERIFY(driver->call(0) && controller.runs().size()==1);
-    QCOMPARE(controller.runs()[0].identity().workflow,b);
-    QVERIFY(pulse());
-    QTRY_VERIFY(driver->call(1) && controller.runs().size()==2);
-    QCOMPARE(controller.runs()[1].identity().workflow,a);
-    QVERIFY(controller.camera_status(b).contains(QStringLiteral("受理流程 Lane A")));
-    QVERIFY(pulse());
-    QTRY_VERIFY(controller.camera_status(a).contains(QStringLiteral("全忙未检 1")));
-    QVERIFY(controller.camera_status(b).contains(QStringLiteral("本帧未检")));
-    const auto busy_frame=controller.camera_status(b).section(QLatin1Char('\n'),-1);
-    QVERIFY(busy_frame.contains(QStringLiteral("相机原始帧号")) && busy_frame.contains(QStringLiteral("采集关联 camera.route / ")));
-    QCOMPARE(controller.runs().size(),std::size_t{2});
-    QCOMPARE(camera->connection_counts().opens,before.opens+1);
-    auto& canvas=control<QGraphicsView>(window,"workflowCanvas");
-    QVERIFY(dynamic_cast<ControlScene&>(*canvas.scene()).select_workflow(b));
-    control<QAction>(window,"globalCameraManagement").trigger();
-    auto& manager=control<QDialog>(window,"cameraManagementDialog");
-    auto& tree=control<QTreeWidget>(manager,"solutionResourceTree");
-    const auto rows=tree.findItems("Camera",Qt::MatchExactly|Qt::MatchRecursive,0);
-    QCOMPARE(rows.size(),1);tree.setCurrentItem(rows.front());
-    auto& owners=control<QComboBox>(manager,"armedCameraWorkflows");
-    QTRY_COMPARE(owners.count(),2);
-    owners.setCurrentIndex(owners.findData(QString::fromStdString(a.to_string())));
-    control<QPushButton>(manager,"disarmCameraWorkflow").click();
-    QTRY_VERIFY(!controller.can_stop_trigger(a) && controller.can_stop_trigger(b));
-    QVERIFY(controller.camera_status(a).contains(QStringLiteral("Lane B 仍布防")));
-    QTRY_VERIFY(route_status.text().contains("Lane B"));
-    QTRY_COMPARE(owners.count(),1);
-    QCOMPARE(owners.currentData().toString(),QString::fromStdString(b.to_string()));
-    for (const auto i : {0,1}) {
-        const auto call=driver->call(i).value();
-        take(call.completion.complete(succeeded(call))); take(call.completion.mark_exited());
+    const auto status=[&] { return devices->status(solution.resources.front()); };
+    QTRY_VERIFY(toggle(a) && toggle(a)->isEnabled());
+    for (auto* button : window.findChildren<QToolButton*>("flowCardTrigger")) {
+        QVERIFY(!button->isVisible() && !button->isEnabled());
     }
-    QTRY_VERIFY(controller.can_start() && controller.trigger_status(a).contains(QStringLiteral("已撤防")));
-    QVERIFY(pulse());
-    QTRY_VERIFY(driver->call(2) && controller.runs().size()==3);
-    QCOMPARE(controller.runs()[2].identity().workflow,b);
-    QCOMPARE(camera->connection_counts().closes,before.closes);
-    manager.close();
-    const auto call=driver->call(2).value();
-    take(call.completion.complete(succeeded(call))); take(call.completion.mark_exited());
-    QVERIFY(camera->wait_until_armed(std::chrono::steady_clock::now()+2s));
+    control<QToolButton>(window,"openFlowSettings").click();
+    auto& settings=control<QDialog>(window,"workflowSettingsDialog");
+    QTRY_VERIFY(settings.isVisible());
+    for (const auto* name : {"debugRepeat", "debugStop"}) {
+        const auto& button=control<QPushButton>(settings,name);
+        QVERIFY(!button.isVisible() && !button.isEnabled());
+    }
+    settings.close();
     camera->set_connected(false);
-    QTRY_VERIFY(controller.camera_status(b).contains(QStringLiteral("请手动重新布防")) && !controller.can_stop_trigger(b));
-    const auto devices=controller.existing_device_manager();
-    // The read failure revokes the route immediately. The independent connection
-    // monitor may still show the previous online sample until it retires that handle.
-    QTRY_VERIFY(devices->status(solution.resources.front()).phase==DevicePhase::Reconnecting &&
-        camera->connection_counts().closes==before.closes+1);
+    QTRY_VERIFY(status().phase==DevicePhase::Reconnecting);
+    toggle(a)->click();
+    QTRY_VERIFY(!window.draft().workflows.front().enabled && window.draft().workflows.back().enabled);
     camera->set_connected(true);
-    QTRY_VERIFY(camera->connection_counts().opens==before.opens+2);
-    QTRY_VERIFY(devices->status(solution.resources.front()).phase==DevicePhase::Connected && arm.isEnabled());
-    QVERIFY(!controller.can_stop_trigger(a) && !controller.can_stop_trigger(b));
-    camera->pulse(800);
-    QCOMPARE(controller.runs().size(),std::size_t{3});
-    arm.trigger();
-    QTRY_VERIFY(controller.can_stop_trigger(a) && controller.can_stop_trigger(b));
-    QVERIFY(camera->wait_until_armed(std::chrono::steady_clock::now()+2s));camera->pulse(801);
+    QTRY_VERIFY(status().phase==DevicePhase::Connected && ready());
+    QCOMPARE(camera->connection_counts().opens,before.opens+2);
+    QCOMPARE(controller.runs().size(),3u);
+    camera->pulse(801);
     QTRY_VERIFY(driver->call(3) && controller.runs().size()==4);
     QCOMPARE(controller.runs()[3].identity().workflow,b);
     QTRY_VERIFY(controller.camera_status(b).contains(QStringLiteral("相机原始帧号 801")));
-    const auto restored=driver->call(3).value();
-    take(restored.completion.complete(succeeded(restored)));take(restored.completion.mark_exited());
-    controller.stop_trigger(a,TriggerStopMode::Drain);
-    controller.stop_trigger(b,TriggerStopMode::Drain);
-    QTRY_VERIFY(arm.isEnabled() && controller.camera_status(b).startsWith(QStringLiteral("已撤防")));
+    finish(3);
+    QTRY_VERIFY(controller.can_start() && toggle(b) && toggle(b)->isEnabled());
+    toggle(b)->click();
+    QTRY_VERIFY(!window.draft().workflows.back().enabled && !ready());
+    QCOMPARE(status().phase,DevicePhase::Connected);
+    camera->pulse(802);
+    QTRY_VERIFY(toggle(a) && toggle(a)->isEnabled());
+    toggle(a)->click();
+    QTRY_VERIFY(ready());
+    QCOMPARE(controller.runs().size(),4u);
+    camera->pulse(803);
+    QTRY_VERIFY(driver->call(4) && controller.runs().size()==5);
+    QCOMPARE(controller.runs()[4].identity().workflow,a);
+    QTRY_VERIFY(controller.camera_status(a).contains(QStringLiteral("相机原始帧号 803")));
+    finish(4);
+    QTRY_VERIFY(controller.can_start());
+    QCOMPARE(camera->connection_counts().opens,before.opens+2);
+    QCOMPARE(camera->connection_counts().closes,before.closes+1);
+    take(write_new_solution(root/"updated",window.draft()));
+    const auto reopened=take(load_solution(root/"updated",registry));
+    QVERIFY(reopened.solution().workflows[0].enabled && !reopened.solution().workflows[1].enabled);
 }
 catch(const std::exception& error) { QFAIL(error.what()); }
 
@@ -487,8 +491,12 @@ void RunLifecycleTests::trigger_busy_diagnostic_and_cancel_wait_for_cleanup()
     auto& arm = control<QAction>(window, "armWorkflowTrigger");
     auto& send = control<QAction>(window, "sendExternalFrame");
     auto& controller = control<RunController>(window, "runController");
+    QVERIFY(!controller.uses_camera_reception(flow.id));
+    QVERIFY(arm.isVisible() && send.isVisible() && arm.isEnabled());
     arm.trigger();
     QTRY_VERIFY(send.isEnabled());
+    QVERIFY(control<QAction>(window, "drainWorkflowTrigger").isEnabled());
+    QVERIFY(control<QAction>(window, "cancelWorkflowTrigger").isEnabled());
     controller.send_frame(flow.id, 11);
     QTRY_VERIFY(send.isEnabled() && controller.runs().size() == 1 && driver->call(0));
     const auto run = controller.runs().front();

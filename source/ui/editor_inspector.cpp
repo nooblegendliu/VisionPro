@@ -1209,7 +1209,7 @@ struct InspectorContext {
     const EditorInspector::HashFile& hash_file;
     const bool& refresh_pending;
     const std::optional<NodeTarget>& pin;
-    const EditorInspector::DeviceManager& camera_manager;
+    const EditorInspector::CameraManager& camera_manager;
     const EditorInspector::DeviceManager& communication_manager;
     EditorInspector* inspector{};
 
@@ -1369,8 +1369,7 @@ void edit_trigger(const InspectorContext& context, WorkflowId id)
             }
         }
         if (trigger != current) {
-            context.edit_flow(id, QStringLiteral("Change workflow trigger"), [&](Solution& solution, Workflow& draft) -> Check {
-                if (trigger && trigger->camera && camera->new_device()) { solution.resources.push_back(*camera->new_device()); }
+            context.edit_flow(id, QStringLiteral("Change workflow trigger"), [&](Solution&, Workflow& draft) -> Check {
                 draft.trigger = trigger;
                 return std::monostate{};
             });
@@ -2100,7 +2099,7 @@ void select_resource(const InspectorContext& context, const WorkflowId& id, cons
     Choices<std::optional<ResourceReference>> choices{{QStringLiteral("Unbound"), std::nullopt}};
     std::size_t current = 0;
     for (const auto& resource : solution.resources) {
-        if (resource.kind != slot.kind || (camera && !is_camera_device(resource))) { continue; }
+        if (resource.kind != slot.kind || (camera && !is_camera_resource(resource))) { continue; }
         auto pin = old && old->id == resource.id ? old->revision : std::nullopt;
         if ((slot.kind == ResourceKind::Calibration || slot.kind == ResourceKind::Template) && !pin) {
             if (const auto* file = std::get_if<ManagedResource>(&resource.location)) { pin = file->revision; }
@@ -2169,13 +2168,10 @@ void resource_row(QFormLayout& form, QWidget* owner, const InspectorContext& con
         cameras->addItem(QObject::tr("未关联"));
         const auto& resources = context.model.draft().resources;
         for (const auto& resource : resources) {
-            if (!is_camera_device(resource)) { continue; }
-            const auto label = qtext(resource.name);
+            if (!is_camera_resource(resource)) { continue; }
+            const auto label = qtext(camera_display_name(context.model.draft(), resource));
             const auto id = qtext(resource.id.to_string());
-            const bool duplicate = std::ranges::any_of(resources, [&](const auto& other) {
-                return other.id != resource.id && other.name == resource.name && is_camera_device(other);
-            });
-            cameras->addItem(duplicate ? QStringLiteral("%1 [%2]").arg(label, short_id(resource.id)) : label, id);
+            cameras->addItem(label, id);
             cameras->setItemData(cameras->count() - 1, QStringLiteral("%1\n%2").arg(label, id), Qt::ToolTipRole);
         }
         if (bound != node.resources.end()) {
@@ -2192,7 +2188,7 @@ void resource_row(QFormLayout& form, QWidget* owner, const InspectorContext& con
                     std::optional<ResourceReference> ref;
                     if (!id.isEmpty()) {
                         const auto found = std::ranges::find_if(solution.resources, [&](const auto& r) {
-                            return qtext(r.id.to_string()) == id && is_camera_device(r);
+                            return qtext(r.id.to_string()) == id && is_camera_resource(r);
                         });
                         if (found == solution.resources.end()) { return error(ErrorCode::UnknownTarget, "Camera resource is unavailable."); }
                         ref = ResourceReference{found->id, ResourceKind::Device, {}};
@@ -2246,22 +2242,6 @@ void resource_row(QFormLayout& form, QWidget* owner, const InspectorContext& con
             [context, id = flow.id, selected = node.id, slot] { select_external_file(context, id, selected, slot); }));
     }
     if (source_camera) {
-        const auto save_device = [context, id = flow.id, selected = node.id, slot](std::optional<ResourceId> original) {
-            const auto& catalog = context.model.draft().resources;
-            const auto found = original ? std::ranges::find(catalog, *original, &ResourceDefinition::id) : catalog.end();
-            if (original && (found == catalog.end() || !is_camera_device(*found))) { return; }
-            const auto* previous = original ? &*found : nullptr;
-            auto edited = edit_camera_device(context.owner, previous, &context.model.draft());
-            if (!edited) { return; }
-            context.edit_node(id, selected, QStringLiteral("Configure camera device"),
-                [&](Solution& solution, Workflow&, Node& draft) -> Check {
-                const auto entry = std::ranges::find(solution.resources, edited->id, &ResourceDefinition::id);
-                if (entry == solution.resources.end()) { solution.resources.push_back(*edited); }
-                else { *entry = *edited; }
-                write_resource_binding(draft, slot, ResourceReference{edited->id, ResourceKind::Device, {}});
-                return std::monostate{};
-            });
-        };
         const auto& open = context.camera_manager;
         if (open) {
             auto* manager = new QToolButton(owner);
@@ -2273,15 +2253,11 @@ void resource_row(QFormLayout& form, QWidget* owner, const InspectorContext& con
             manager->setToolTip(QObject::tr("相机管理"));
             manager->setAccessibleName(manager->toolTip());
             QObject::connect(manager, &QToolButton::clicked, owner, [context, open, id = flow.id, selected = node.id, slot] {
-                guarded(context.owner, [&] { open(bound_device(context.model, id, selected, slot.slot)); });
+                guarded(context.owner, [&] {
+                    open({id, selected, slot.slot, bound_device(context.model, id, selected, slot.slot)});
+                });
             });
             row->addWidget(manager);
-        } else {
-            row->addWidget(action(owner, QStringLiteral("New…"), "newCameraDevice", [save_device] { save_device({}); }));
-            if (bound != node.resources.end()) {
-                row->addWidget(action(owner, QStringLiteral("Edit device…"), "editCameraDevice",
-                    [save_device, resource = bound->resource.id] { save_device(resource); }));
-            }
         }
     }
     form.addRow(!row_label.isEmpty() ? row_label : source_camera ? QObject::tr("关联相机") : id_text(slot.slot), row);
@@ -2486,7 +2462,6 @@ void edit_source_camera_trigger(const InspectorContext& context, WorkflowId flow
     const WorkflowTrigger next{TriggerMode::External, source_id, source_key<InputId>(utf8(number->currentData().toString())), 0, chosen};
     context.edit_node(flow_id, node_id, QObject::tr("配置相机帧触发与节点绑定"), [&](Solution& draft, Workflow& workflow, Node& target) -> Check {
         if (workflow.trigger != current) { return error(ErrorCode::InvalidState, "Workflow trigger changed during editing."); }
-        if (const auto* added = setup->new_device()) { draft.resources.push_back(*added); }
         if (std::ranges::find(draft.coordinates, chosen.coordinate_frame, &CoordinateFrameDefinition::id) == draft.coordinates.end()) {
             const auto coordinate = std::ranges::find(choices.coordinates, chosen.coordinate_frame, &CoordinateFrameDefinition::id);
             if (coordinate == choices.coordinates.end()) { return error(ErrorCode::InvalidCoordinate, "Missing camera pixel coordinates."); }
@@ -2670,8 +2645,8 @@ void image_source_settings(QVBoxLayout& panel, const InspectorContext& context, 
                 const auto& resources = context.model.draft().resources;
                 const auto id = flow.trigger->camera->device;
                 const auto device = std::ranges::find(resources, id, &ResourceDefinition::id);
-                const auto name = device != resources.end() && is_camera_device(*device)
-                    ? qtext(device->name) : QObject::tr("相机不可用 [%1]").arg(short_id(id));
+                const auto name = device != resources.end() && is_camera_resource(*device)
+                    ? qtext(camera_display_name(context.model.draft(), *device)) : QObject::tr("相机不可用 [%1]").arg(short_id(id));
                 origin->setText(QObject::tr("%1（流程触发相机）").arg(name));
                 origin->setToolTip(QObject::tr("在流程的触发设置中更换相机。"));
             }
@@ -4306,7 +4281,7 @@ QString output_field_label(const RoiEditContext& context, const workflow::Output
 }
 
 EditorInspector::EditorInspector(ControlGraphModel& model, ControlScene& scene, const core::ToolRegistry& registry,
-    QWidget* parent, HashFile hash_file, DeviceManager camera_manager, DeviceManager communication_manager, std::function<void()> resource_manager)
+    QWidget* parent, HashFile hash_file, CameraManager camera_manager, DeviceManager communication_manager, std::function<void()> resource_manager)
     : QWidget(parent), model_(model), scene_(scene), registry_(registry), hash_file_(std::move(hash_file)),
       camera_manager_(std::move(camera_manager)), communication_manager_(std::move(communication_manager)),
       resource_manager_(std::move(resource_manager)), scroll_(new QScrollArea(this))

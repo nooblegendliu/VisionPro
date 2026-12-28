@@ -130,6 +130,7 @@ QString module_status(const std::optional<RunHandle>& run, const std::optional<N
         status += QObject::tr(" · 调用 %1 · %2").arg(data.identity.invocation.invocation.value()).arg(execution_status_text(data.status));
         if (data.elapsed) { status += QObject::tr(" · %1 ms").arg(std::chrono::duration<double, std::milli>(*data.elapsed).count(), 0, 'f', 1); }
         if (data.judgement != Judgement::NotEvaluated) { status += data.judgement == Judgement::OK ? QObject::tr(" · OK") : QObject::tr(" · NG"); }
+        if (result->software_trigger_timed_out()) status += QStringLiteral(" · ") + run_diagnostic_hint(data.diagnostics.front());
     } else {
         const auto inspected = run->inspect();
         const auto* progress = std::get_if<RunProgress>(&inspected);
@@ -581,6 +582,12 @@ void EditorWindow::present_workspace_image()
         };
         if (!selected) {
             no_result(module_history_->selection_message());
+            return;
+        }
+        if (selected->software_trigger_timed_out()) {
+            display.consumer.reset();
+            images_->set_sources({}, -1);
+            no_result(QStringLiteral("NG · ") + run_diagnostic_hint(selected->data().diagnostics.front()));
             return;
         }
         const bool live_style = module_history_->following_latest();

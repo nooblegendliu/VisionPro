@@ -19,7 +19,7 @@
 | 原走查项目 | 可核对的后续证据 |
 | --- | --- |
 | 同名设备和地址绑定、字符串读取与原始 Byte 顺序 | 上表保留退役前的设备改绑回环及读写实测。当前实现的导入冲突、字符串切片和报文边界可分别追到配置包、PLC 字段和 TCP 测试。 [配置包](https://github.com/nooblegendliu/VisionPro/blob/70169d28cf8931ed18681eee48496bca120f9d59/tests/infrastructure/communication_package_tests.cpp) · [PLC 字段与回复](https://github.com/nooblegendliu/VisionPro/blob/70169d28cf8931ed18681eee48496bca120f9d59/tests/infrastructure/communication_automation_tests.cpp) · [报文边界](https://github.com/nooblegendliu/VisionPro/blob/70169d28cf8931ed18681eee48496bca120f9d59/tests/infrastructure/tcp_delimiter_tests.cpp) |
-| 布防占用与撤防、组播权限、收藏及首次连接进度 | 上表记录撤防与重连模拟结果。权限、收藏和进度可在现行表单与适配层核对，实机连接、访问权限与采集效果分别取证。 [相机配置](../../source/ui/camera_editor.cpp) · [收藏编辑](../../source/ui/camera_profile_editor.cpp) · [连接进度](../../source/infrastructure/camera.cpp) |
+| 布防占用与撤防、组播权限、收藏及首次连接进度 | 上表记录撤防与重连模拟结果。权限、收藏和进度可在现行表单与适配层核对，实机连接、访问权限与采集效果分别取证。 [相机配置](../../source/ui/camera_management_dialog.cpp) · [收藏编辑](../../source/ui/camera_management_forms.cpp) · [连接进度](../../source/infrastructure/camera.cpp) |
 | 控制器首次绑定与电平、PLC 地址跟随详情 | 上表记录模拟 IO4 的保存与重开。地址表可查看独立、跟随或关闭轮询，以及站号、类型和其他地址定义；真实 IO 与串口待取证。 [控制器配置](../../source/ui/controller_editor.cpp) · [设备详情](../../source/ui/solution_resources.cpp) |
 | 仅观察、逐规则结果、逗号直发和按发送定义看线上结果 | 上表记录条码从观察到绑定再解除的回环。实际发送页、逐事件显示分别复用运行记录，清屏限于当前显示。 [事件界面](../../source/ui/communication_automation_editor.cpp) · [发送定义](../../source/ui/named_send_editor.cpp) |
 

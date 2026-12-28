@@ -24,6 +24,12 @@ struct TriggerReceipt {
     std::optional<CameraEventInfo> camera{};
 };
 
+// Remember which workflows could receive a frame at capture, before batching.
+struct CameraFrameAdmission {
+    SnapshotIdentity snapshot;
+    std::vector<std::uint64_t> generations;
+};
+
 // One subscription to the configured entry of one active solution session.
 // Hosts capture this object in callbacks. A new start creates a distinct subscription.
 class TriggerControl final {
@@ -59,10 +65,13 @@ public:
     [[nodiscard]] TriggerReceipt external(std::int64_t frame, std::optional<core::CorrelationId> correlation = {});
     [[nodiscard]] TriggerReceipt camera_frame(std::int64_t number, const core::ImageFrame& image, core::CorrelationId correlation,
         const WorkflowSession::AdmissionGate* source_gate = nullptr);
-    // Dispatches one captured frame to at most one armed member, in the saved route order.
+    [[nodiscard]] std::optional<CameraFrameAdmission> camera_admission(
+        std::span<const core::WorkflowId> candidates = {}) const;
+    // Dispatch one captured frame to at most one eligible workflow in solution order.
     [[nodiscard]] static core::Result<TriggerReceipt> dispatch_camera_frame(const struct CameraTriggerRoute& route,
         const std::vector<std::shared_ptr<TriggerControl>>& controls, std::int64_t number, const core::ImageFrame& image,
-        core::CorrelationId correlation, std::stop_token stream_stop = {}, const WorkflowSession::AdmissionGate* source_gate = nullptr);
+        core::CorrelationId correlation, std::stop_token stream_stop = {}, const WorkflowSession::AdmissionGate* source_gate = nullptr,
+        const CameraFrameAdmission* captured = nullptr);
     [[nodiscard]] bool matches_camera(core::WorkflowId workflow, const WorkflowTrigger& entry,
         const core::ResourceDefinition& device) const;
     // At most one frame per tick. A delayed host resumes its interval from now.

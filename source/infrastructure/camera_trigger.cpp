@@ -35,11 +35,10 @@ std::optional<std::uint64_t> forward_distance(std::uint64_t previous, std::uint6
 }
 
 struct CameraTriggerStream::Impl {
-    struct Candidate { WorkflowId id; std::shared_ptr<TriggerControl> control; bool armed{true}; };
     WorkflowTrigger entry;
     CorrelationDomainId domain;
     CameraStreamId stream;
-    std::vector<Candidate> candidates;
+    std::vector<std::shared_ptr<TriggerControl>> controls;
     std::shared_ptr<CameraLease> device;
     CameraAcquisitionSettings acquisition;
     std::stop_source stop{};
@@ -51,8 +50,13 @@ struct CameraTriggerStream::Impl {
     std::weak_ptr<WorkflowSession> session{};
     std::optional<ConfigSnapshot> original{};
     std::optional<SnapshotIdentity> checked{}; // Only the reader calls current_route().
-    std::mutex membership{};
-    struct TimedFrame { CameraFrame frame; std::chrono::microseconds duration; };
+    std::mutex admission_gate{};
+    bool stopping{};
+    struct TimedFrame {
+        CameraFrame frame;
+        std::chrono::microseconds duration;
+        CameraFrameAdmission admission;
+    };
     CameraSetup setup{};
     std::mutex batches{};
     std::condition_variable_any changed{};
@@ -65,10 +69,28 @@ struct CameraTriggerStream::Impl {
     bool batched() const { return acquisition.mode==CameraMode::Hardware && setup.batch_size>1; }
     Result<TimedFrame> capture(std::chrono::milliseconds timeout) {
         const auto begin=std::chrono::steady_clock::now();
-        auto result=device->capture(entry.camera->coordinate_frame,acquisition.mode,timeout,stop.get_token());
+        // Older external entries may issue a software trigger through a
+        // single-camera stream. Apply the same command gate as a source node.
+        const auto& control=controls.front();
+        std::optional<CameraFrameAdmission> requested;
+        std::function<bool()> enabled;
+        if (acquisition.mode!=CameraMode::Hardware) {
+            requested=control->camera_admission();
+            if (!requested || !(requested->generations.front()&1u)) {
+                return error(ErrorCode::SourceCancelled,"流程已禁用，取图请求已取消。");
+            }
+            enabled=[control,identity=requested->snapshot,generation=requested->generations.front()] {
+                const auto current=control->camera_admission();
+                return current && current->snapshot==identity && current->generations.front()==generation;
+            };
+        }
+        auto result=device->capture(entry.camera->coordinate_frame,acquisition.mode,timeout,stop.get_token(),{},std::move(enabled));
         if (auto* d=std::get_if<Diagnostic>(&result)) return *d;
-        return TimedFrame{std::get<CameraFrame>(std::move(result)),
-            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-begin)};
+        const auto duration=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-begin);
+        auto admission=requested ? std::move(requested) : control->camera_admission(
+            route ? std::span<const WorkflowId>(route->workflows) : std::span<const WorkflowId>{});
+        if (!admission) return error(ErrorCode::SourceCancelled,"相机接收所属的方案已关闭。");
+        return TimedFrame{std::get<CameraFrame>(std::move(result)),duration,std::move(*admission)};
     }
     // Adjacent rejected frame IDs can share one trace entry.
     void skipped(const CameraFrame& frame) {
@@ -100,6 +122,24 @@ struct CameraTriggerStream::Impl {
         for (const auto& item:collecting) skipped(item.frame);
         ready.clear(); collecting.clear(); sealed=false;
     }
+    // Called with both batch and counter locks. A toggle cannot let the old
+    // partial batch fill the new one, or erase another flow's usable frames.
+    void discard_expired(const CameraFrameAdmission& now) {
+        const auto* last=!collecting.empty() ? &collecting.back() : !ready.empty() ? &ready.back() : nullptr;
+        if (!last || (last->admission.snapshot==now.snapshot && last->admission.generations==now.generations)) return;
+        const auto expired=[&](const TimedFrame& item) {
+            if (item.admission.snapshot==now.snapshot) {
+                for (std::size_t i=0;i<now.generations.size();++i) {
+                    if ((now.generations[i]&1u) && item.admission.generations[i]==now.generations[i]) return false;
+                }
+            }
+            skipped(item.frame);
+            return true;
+        };
+        std::erase_if(ready,expired);
+        std::erase_if(collecting,expired);
+        if (collecting.empty()) sealed=false;
+    }
     void collect() {
         using namespace std::chrono;
         while (!stop.stop_requested()) {
@@ -127,6 +167,10 @@ struct CameraTriggerStream::Impl {
             {
                 std::lock_guard count(counts);
                 const bool ordered=note(next.frame);
+                discard_expired(next.admission);
+                if (std::ranges::none_of(next.admission.generations,[](auto generation){return (generation&1u)!=0;})) {
+                    skipped(next.frame); continue;
+                }
                 const auto occupied=ready.size()+collecting.size();
                 if(ordered && statistics.buffer_capacity && occupied>=statistics.buffer_capacity){
                     ++statistics.capacity_hits;statistics.last_capacity_frame=next.frame.device_frame_number.value_or(next.frame.image.frame->sequence);
@@ -168,7 +212,7 @@ struct CameraTriggerStream::Impl {
         if (ready.empty()) delivering=false;
         changed.wait(lock,stop.get_token(),[&]{ return !ready.empty() || sealed || batch_error; });
         if (batch_error) return *batch_error;
-        if (stop.stop_requested()) return error(ErrorCode::SourceCancelled,"条件触发已撤防。");
+        if (stop.stop_requested()) return error(ErrorCode::SourceCancelled,"条件触发已停止。");
         if (ready.empty()) { ready.swap(collecting); sealed=false; }
         delivering=true;
         auto next=std::move(ready.front()); ready.pop_front();
@@ -197,7 +241,7 @@ struct CameraTriggerStream::Impl {
         for (const auto flow : route->workflows) {
             const auto* a = find_workflow(old,flow);
             const auto* b = find_workflow(now,flow);
-            if (!a || !b || a->trigger != b->trigger || a->enabled != b->enabled) { return {}; }
+            if (!a || !b || a->trigger != b->trigger) { return {}; }
         }
         checked=progress.active->identity(); return checked;
     }
@@ -211,17 +255,17 @@ Result<std::shared_ptr<CameraTriggerStream>> CameraTriggerStream::open(const Sol
 {
     const auto* flow = find_workflow(solution, id);
     if (!control || !flow || !flow->trigger || !flow->trigger->camera) {
-        return error(ErrorCode::InvalidRunRequest, "Opening a camera stream requires an armed camera entry.");
+        return error(ErrorCode::InvalidRunRequest, "相机接收需要有效的触发入口。");
     }
     const auto& entry = *flow->trigger;
     for (const auto& r : solution.camera_trigger_routes) {
         if (r.camera == entry.camera->device && std::ranges::find(r.workflows,id) != r.workflows.end()) {
-            return error(ErrorCode::InputUnavailable, "此流程已列入相机硬触发路由，请按路由顺序布防。");
+            return error(ErrorCode::InputUnavailable, "此相机由多个流程共享，不能重复创建接收任务。");
         }
     }
     const auto resource = std::ranges::find(solution.resources, entry.camera->device, &ResourceDefinition::id);
     if (resource == solution.resources.end()) { return error(ErrorCode::ResourceNotFound, "Camera resource is absent."); }
-    if (!control->matches_camera(id, entry, *resource)) { return error(ErrorCode::ResultIdentityMismatch, "Camera source differs from the armed entry."); }
+    if (!control->matches_camera(id, entry, *resource)) { return error(ErrorCode::ResultIdentityMismatch, "相机来源与生效的流程入口不符。"); }
     auto domain = SchemaIdFactory::parse<CorrelationDomainId>(entry.source.text());
     if (auto* failure = std::get_if<Diagnostic>(&domain)) { return *failure; }
     auto stream = IdFactory::generate<CameraStreamId>();
@@ -234,11 +278,15 @@ Result<std::shared_ptr<CameraTriggerStream>> CameraTriggerStream::open(const Sol
         if (!selected) { return error(ErrorCode::InvalidResource, "This camera entry requires acquisition settings on its solution camera."); }
         acquisition = *selected;
     }
-    if(!devices)return error(ErrorCode::InvalidState,"相机布防需要当前方案的设备管理器。");
-    auto lease = devices->camera_stream(*resource);
+    if(!devices)return error(ErrorCode::InvalidState,"相机接收需要当前方案的设备管理器。");
+    const auto admission=control->camera_admission();
+    if (!admission || !(admission->generations.front()&1u)) {
+        return error(ErrorCode::InputUnavailable,"目标流程未启用，不能启动相机接收。");
+    }
+    auto lease = devices->camera_stream(*resource,admission->snapshot);
     if (auto* failure = std::get_if<Diagnostic>(&lease)) { return *failure; }
     std::unique_ptr<Impl> impl(new Impl{entry, std::get<CorrelationDomainId>(domain), std::get<CameraStreamId>(stream),
-        {{id,std::move(control)}}, std::get<std::shared_ptr<CameraLease>>(std::move(lease)), acquisition});
+        {std::move(control)}, std::get<std::shared_ptr<CameraLease>>(std::move(lease)), acquisition});
     impl->configure(*resource);
     return std::shared_ptr<CameraTriggerStream>(new CameraTriggerStream(std::move(impl)));
 }
@@ -249,7 +297,7 @@ Result<std::shared_ptr<CameraTriggerStream>> CameraTriggerStream::open_route(con
     const auto issue = [&](ErrorCode code, std::string text) {
         auto d = error(code, std::move(text)); d.location.resource = camera; return d;
     };
-    if (!session || !devices) { return issue(ErrorCode::InvalidState, "路由布防需要正在运行的方案及其设备管理器。"); }
+    if (!session || !devices) { return issue(ErrorCode::InvalidState, "相机接收需要当前方案及其设备管理器。"); }
     auto routes = [&](const Solution& s) { return std::ranges::find(s.camera_trigger_routes,camera,&CameraTriggerRoute::camera); };
     const auto route = routes(solution);
     if (route == solution.camera_trigger_routes.end()) { return issue(ErrorCode::ResourceNotFound, "未配置该相机的硬触发路由。"); }
@@ -261,19 +309,20 @@ Result<std::shared_ptr<CameraTriggerStream>> CameraTriggerStream::open_route(con
     if (active.id != solution.id) { return issue(ErrorCode::ResourceVersionMismatch,"所选路由不属于当前方案。"); }
     const auto published = routes(active);
     if (published == active.camera_trigger_routes.end() || published->workflows != route->workflows) {
-        return issue(ErrorCode::ResourceVersionMismatch, "路由顺序与活动方案不符，请重新发布后布防。");
+        return issue(ErrorCode::ResourceVersionMismatch, "相机绑定与活动方案不符，请检查已发布方案。");
     }
     const auto resource = std::ranges::find(solution.resources,camera,&ResourceDefinition::id);
     if (resource == solution.resources.end()) { return issue(ErrorCode::ResourceNotFound, "找不到路由引用的相机。"); }
     const Workflow* first{};
-    std::vector<Impl::Candidate> controls;
+    std::vector<std::shared_ptr<TriggerControl>> controls;
     for (const auto id : route->workflows) {
         const auto* flow = find_workflow(solution,id);
         const auto* actual = find_workflow(active,id);
         if (!flow || !actual || !flow->trigger || actual->enabled != flow->enabled || actual->trigger != flow->trigger) {
             return issue(ErrorCode::ResourceVersionMismatch,"候选流程或入口与活动方案不符。");
         }
-        if (!flow->enabled) { continue; }
+        // Keep the candidate set stable. The session checks the live enable
+        // bit at admission, including candidates initially disabled.
         auto armed = TriggerControl::start(session,id);
         if (auto* d = std::get_if<Diagnostic>(&armed)) { return *d; }
         const auto& control = std::get<std::shared_ptr<TriggerControl>>(armed);
@@ -281,9 +330,10 @@ Result<std::shared_ptr<CameraTriggerStream>> CameraTriggerStream::open_route(con
             return issue(ErrorCode::ResourceVersionMismatch,"候选使用的相机定义或采集配置已变更。");
         }
         if (!first) { first = flow; }
-        controls.push_back({id,control});
+        controls.push_back(control);
     }
-    if (!first) { return issue(ErrorCode::InputUnavailable,"路由没有已启用的候选流程。"); }
+    if (!first || std::ranges::none_of(route->workflows, [&](auto id) { return session->workflow_enabled(id); }))
+        return issue(ErrorCode::InputUnavailable,"没有已启用的相机流程。");
     const auto acquisition = camera_route_acquisition(solution,*first);
     if (const auto* d = std::get_if<Diagnostic>(&acquisition)) { return *d; }
     auto stream = IdFactory::generate<CameraStreamId>();
@@ -310,12 +360,21 @@ Result<TriggerReceipt> CameraTriggerStream::next(std::stop_token stop)
     const auto observed = s.route ? s.current_route() : std::optional<SnapshotIdentity>{};
     if (s.route && !observed) {
         request_stop();
-        return error(ErrorCode::ResourceVersionMismatch,"活动方案的相机、路由或触发入口已变更，请重新布防。");
+        return error(ErrorCode::ResourceVersionMismatch,"活动方案的相机或触发入口已变更。");
     }
     const auto& binding = *s.entry.camera;
     auto capture=s.batched() ? s.next_batch() : s.capture(s.acquisition.timeout);
+    // A hardware pulse may arrive much later than the SDK wait interval.
+    // Keep this lease and stream identity while waiting. A cancelled or
+    // replaced subscription cannot deliver an in-flight frame.
+    while (s.acquisition.mode == CameraMode::Hardware && !s.batched() && !s.stop.stop_requested()) {
+        const auto* failure = std::get_if<Diagnostic>(&capture);
+        if (!failure || failure->code != ErrorCode::SourceTimedOut || !s.device->while_stream_current([] {})) break;
+        if (s.route && !s.current_route()) break;
+        capture = s.capture(s.acquisition.timeout);
+    }
     if (auto* failure = std::get_if<Diagnostic>(&capture)) { request_stop(); return *failure; }
-    const auto& [frame,duration]=std::get<Impl::TimedFrame>(capture);
+    const auto& [frame,duration,admission]=std::get<Impl::TimedFrame>(capture);
     if (!frame.image.frame || !frame.image.acquisition || frame.image.frame->sequence > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())
         || frame.image.frame->source != binding.device || frame.image.image.coordinate_frame() != binding.coordinate_frame) {
         request_stop();
@@ -342,32 +401,35 @@ Result<TriggerReceipt> CameraTriggerStream::next(std::stop_token stop)
         if (duplicate) { return rejected(error(ErrorCode::ResultIdentityMismatch, "Repeated or out-of-order device frame in the same camera stream.")); }
         if (!s.route) {
             WorkflowSession::AdmissionGate gate=[&](const auto& admit) -> RunSubmission {
-                RunSubmission result=RunRejected{error(ErrorCode::SourceCancelled,"相机已撤防或连接已更换。")};
-                if (!s.stop.stop_requested()) (void)s.device->while_stream_current([&]{result=admit();});
+                RunSubmission result=RunRejected{error(ErrorCode::SourceCancelled,"相机已停止接收或连接已更换。")};
+                // Check before taking the device gate. The engine rechecks the request's
+                // own epoch under its scheduler lock at the final admission point.
+                const auto current=s.controls.front()->camera_admission();
+                if (current && current->snapshot==admission.snapshot && current->generations==admission.generations &&
+                    !s.stop.stop_requested()) (void)s.device->while_stream_current([&]{result=admit();});
                 return result;
             };
-            auto one=s.candidates.front().control->camera_frame(sequence,frame.image,correlation,s.batched() ? &gate : nullptr);
+            auto one=s.controls.front()->camera_frame(sequence,frame.image,correlation,&gate);
             if (const auto* refused=std::get_if<RunRejected>(&one.submission);
                 refused && refused->diagnostic.code==ErrorCode::ResourceVersionMismatch) { return refused->diagnostic; }
             return one;
         }
-        std::vector<std::shared_ptr<TriggerControl>> armed;
-        {
-            std::lock_guard lock(s.membership);
-            for (auto& c : s.candidates) { if (c.armed) { armed.push_back(c.control); } }
-        }
-        if (armed.empty()) { return error(ErrorCode::SourceCancelled, "硬触发路由已撤防。"); }
         const WorkflowSession::AdmissionGate gate = [&](const auto& admit) -> RunSubmission {
-            RunSubmission result = RunRejected{error(ErrorCode::SourceCancelled, "相机连接或布防候选已变更，旧帧不再接收。")};
-            std::lock_guard lock(s.membership);
-            if (!s.stop.stop_requested() && std::ranges::any_of(s.candidates,&Impl::Candidate::armed)) {
+            RunSubmission result = RunRejected{error(ErrorCode::SourceCancelled, "相机连接或候选流程已变更，旧帧不再接收。")};
+            std::lock_guard lock(s.admission_gate);
+            if (!s.stopping) {
                 (void)s.device->while_stream_current([&] { result = admit(); });
             }
             return result;
         };
         const auto before_admission=s.current_route();
         if (!before_admission) { return error(ErrorCode::ResourceVersionMismatch,"本帧的相机路由已变更。"); }
-        auto result = TriggerControl::dispatch_camera_frame(*s.route,armed,sequence,frame.image,correlation,s.stop.get_token(),&gate);
+        auto result = TriggerControl::dispatch_camera_frame(*s.route,s.controls,sequence,frame.image,correlation,
+            s.stop.get_token(),&gate,&admission);
+        if (const auto* d=std::get_if<Diagnostic>(&result); d && d->code==ErrorCode::SourceCancelled &&
+            !s.stop.stop_requested() && s.device->while_stream_current([] {})) {
+            return rejected(*d); // A disabled candidate cannot stop another candidate's physical stream.
+        }
         if (const auto* d=std::get_if<Diagnostic>(&result); d && !s.stop.stop_requested() &&
             (d->code==ErrorCode::ResourceVersionMismatch || d->code==ErrorCode::ResultIdentityMismatch)) {
             const auto latest=s.current_route();
@@ -403,55 +465,27 @@ Result<TriggerReceipt> CameraTriggerStream::next(std::stop_token stop)
 
 void CameraTriggerStream::request_stop()
 {
+    // Serialize with final admission. Fire cancellation callbacks outside this lock.
     {
-        std::lock_guard lock(impl_->membership);
-        for (auto& c : impl_->candidates) { c.armed = false; }
+        std::lock_guard lock(impl_->admission_gate);
+        impl_->stopping = true;
     }
     impl_->stop.request_stop();
-    for (const auto& c : impl_->candidates) { c.control->disarm(); }
+    for (const auto& control : impl_->controls) { control->disarm(); }
 }
 
-Result<std::monostate> CameraTriggerStream::disarm_candidate(WorkflowId id)
-{
-    // Candidate identity and control are immutable. Never take the membership lock
-    // while holding a control's admission lock.
-    auto it = std::ranges::find(impl_->candidates,id,&Impl::Candidate::id);
-    if (it == impl_->candidates.end()) { return error(ErrorCode::UnknownTarget,"此流程不属于已布防的相机候选。"); }
-    it->control->disarm();
-    bool last{};
-    {
-        std::lock_guard lock(impl_->membership);
-        it->armed = false;
-        last = std::ranges::none_of(impl_->candidates,&Impl::Candidate::armed);
-    }
-    if (last) { impl_->stop.request_stop(); }
-    return std::monostate{};
-}
-std::vector<WorkflowId> CameraTriggerStream::armed_candidates() const
-{
-    std::lock_guard lock(impl_->membership);
-    std::vector<WorkflowId> result;
-    for (const auto& c : impl_->candidates) { if (c.armed) { result.push_back(c.id); } }
-    return result;
-}
-Result<RunWaitOutcome> CameraTriggerStream::stop_candidates(TriggerStopMode mode, TriggerControl::Clock::time_point deadline,
-    std::optional<WorkflowId> candidate)
+Result<RunWaitOutcome> CameraTriggerStream::stop_candidates(TriggerStopMode mode, TriggerControl::Clock::time_point deadline)
 {
     if (mode != TriggerStopMode::Drain && mode != TriggerStopMode::Cancel) { return error(ErrorCode::InvalidEnumValue,"未知的相机候选停止方式。"); }
-    if (candidate) {
-        auto stopped = disarm_candidate(*candidate);
-        if (auto* d = std::get_if<Diagnostic>(&stopped)) { return *d; }
-    } else { request_stop(); }
+    request_stop();
     if (mode == TriggerStopMode::Cancel) {
         // Issue every cancellation before waiting for one flow's cleanup.
-        for (const auto& c : impl_->candidates) {
-            if (candidate && c.id != *candidate) { continue; }
-            (void)c.control->stop(mode, TriggerControl::Clock::now());
+        for (const auto& control : impl_->controls) {
+            (void)control->stop(mode, TriggerControl::Clock::now());
         }
     }
-    for (const auto& c : impl_->candidates) {
-        if (candidate && c.id != *candidate) { continue; }
-        auto stopped = c.control->stop(mode,deadline);
+    for (const auto& control : impl_->controls) {
+        auto stopped = control->stop(mode,deadline);
         if (const auto* d = std::get_if<Diagnostic>(&stopped)) { return *d; }
         if (std::get<RunWaitOutcome>(stopped) == RunWaitOutcome::DeadlineExpired) { return RunWaitOutcome::DeadlineExpired; }
     }

@@ -76,11 +76,15 @@ struct OutputPathResource {
 };
 using ResourceLocation = std::variant<ManagedResource, ExternalFileResource,
     ImageSequenceResource, DeviceResource, OutputPathResource>;
+// Stable solution-local number displayed to operators and emitted on byte channels.
+// ResourceId remains the identity used by all internal bindings.
+using CameraId = std::uint32_t;
 struct ResourceDefinition {
     ResourceId id;
     std::string name;
     ResourceKind kind;
     ResourceLocation location;
+    std::optional<CameraId> camera_id{};
 };
 
 [[nodiscard]] Result<std::monostate> validate_resource_path(const ResourcePath& path, bool confined = false);

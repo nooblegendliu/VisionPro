@@ -94,7 +94,7 @@ void show_solution_report(QWidget* owner, const SolutionRunReport& report, const
         if (const auto* progress = std::get_if<RunProgress>(&state)) {
             const auto* flow = find_workflow(child.request().snapshot().solution(), child.identity().workflow);
             for (const auto& call : progress->nodes) {
-                if (!call.invocation || call.status != ExecutionStatus::Succeeded) { continue; }
+                if (!call.invocation || (call.status != ExecutionStatus::Succeeded && call.status != ExecutionStatus::TimedOut)) { continue; }
                 const auto value = child.lookup(*call.invocation);
                 const auto* record = std::get_if<std::optional<NodeResult>>(&value);
                 if (!record || !*record || (*record)->data().judgement != Judgement::NG) { continue; }
@@ -102,6 +102,8 @@ void show_solution_report(QWidget* owner, const SolutionRunReport& report, const
                 lines << QObject::tr("  模块判定 NG · %1 · 作用域 %2 · 调用 %3")
                     .arg(QString::fromStdString(node ? node->name : call.node.to_string()))
                     .arg(call.invocation->scope.value()).arg(call.invocation->invocation.value());
+                if ((*record)->software_trigger_timed_out())
+                    lines.last() += QStringLiteral(" · ") + run_diagnostic_hint((*record)->data().diagnostics.front());
             }
         }
         const auto result = child.public_result();

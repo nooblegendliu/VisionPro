@@ -10,5 +10,6 @@ namespace visionpro::infrastructure::mvs_detail {
     std::optional<std::uint64_t> tick_frequency);
 
 [[nodiscard]] core::Result<CameraFrame> convert_frame(void* handle,BayerQuality quality,
-    const CameraCaptureRequest& request,const MV_FRAME_OUT& frame,std::optional<std::uint64_t> frequency);
+    const CameraCaptureRequest& request,const MV_FRAME_OUT& frame,std::optional<std::uint64_t> frequency,
+    std::optional<unsigned> verified_exposures = {});
 } // namespace visionpro::infrastructure::mvs_detail

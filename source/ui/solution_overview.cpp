@@ -6,7 +6,7 @@
 #include "workspace_toolbox.hpp"
 #include "workspace_icons.hpp"
 #include "workspace_results.hpp"
-#include "camera_editor.hpp"
+#include <visionpro/workflow/model.hpp>
 #include "control_scene.hpp"
 #include "run_image.hpp"
 
@@ -15,6 +15,7 @@
 #include <QGridLayout>
 #include <QGroupBox>
 #include <QLabel>
+#include <QMouseEvent>
 #include <QPushButton>
 #include <QToolButton>
 #include <QHeaderView>
@@ -25,6 +26,22 @@
 
 namespace visionpro::ui {
 using namespace workflow;
+
+namespace {
+class CameraCard final : public QPushButton {
+public:
+    using QPushButton::QPushButton;
+    std::function<void()> open;
+protected:
+    void mouseDoubleClickEvent(QMouseEvent* event) override
+    {
+        if (event->button() != Qt::LeftButton) { QPushButton::mouseDoubleClickEvent(event); return; }
+        event->accept();
+        setDown(false);
+        open();
+    }
+};
+} // namespace
 
 void EditorWindow::set_overview_visible(bool visible)
 {
@@ -109,7 +126,6 @@ void EditorWindow::rebuild_flow_cards()
         once->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
         repeat->setObjectName("flowCardTrigger");
         repeat->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-        const auto order = RunController::camera_route_order(draft(), id);
         auto* route = new QLabel(card);
         route->setTextFormat(Qt::PlainText);
         route->setWordWrap(true);
@@ -118,6 +134,7 @@ void EditorWindow::rebuild_flow_cards()
         stats->setObjectName("flowCardState");
         layout->addWidget(stats, 2, 0, 1, 2);
         auto* enabled = new QCheckBox(tr("启用"), card);
+        enabled->setObjectName("flowCardEnabled");
         enabled->setChecked(flow.enabled);
         layout->addWidget(enabled, 2, 2);
         connect(enabled, &QCheckBox::clicked, this, [this,id](bool state) {
@@ -127,23 +144,24 @@ void EditorWindow::rebuild_flow_cards()
                 return std::monostate{};
             });
         });
-        const auto update = [this,id,stats,once,repeat,enabled,route,order,name] {
+        const auto update = [this,id,stats,once,repeat,enabled,route] {
             const auto* current = model_ ? find_workflow(draft(), id) : nullptr;
             if (!current) { return; }
             const bool stop = run_controller_->can_stop_trigger(id);
-            enabled->setEnabled(writable() && !busy_ && !stop);
+            enabled->setEnabled(writable() && !busy_);
+            enabled->setChecked(current->enabled);
+            repeat->setVisible(!run_controller_->uses_camera_reception(id));
             once->setEnabled(writable() && !busy_ && run_controller_->can_submit(*current));
             repeat->setEnabled(stop || (writable() && !busy_ && run_controller_->can_arm_trigger(*current)));
             repeat->setIcon(workspace_toolbar_icon(stop ? WorkspaceIcon::Stop : WorkspaceIcon::Repeat));
-            const auto action = order.isEmpty() ? (stop ? tr("停止接收") : tr("启动触发"))
-                : (stop ? tr("撤防 %1").arg(name) : tr("布防 %1").arg(order));
+            const auto action = stop ? tr("停止接收") : tr("启动触发");
             repeat->setText(fontMetrics().elidedText(action, Qt::ElideRight, 108));
             repeat->setAccessibleName(action);
             repeat->setToolTip(stop ? tr("%1，等待该流程在途运行完成").arg(action)
                 : !current->trigger && !repeat->isEnabled() ? tr("请在流程属性中配置触发源") : action);
             const auto trigger_state = run_controller_->trigger_status(id);
-            route->setText(order.isEmpty() ? trigger_state : tr("路由 %1 · %2").arg(order, trigger_state));
-            route->setVisible(!order.isEmpty() || trigger_state != tr("未启动"));
+            route->setText(trigger_state);
+            route->setVisible(trigger_state != tr("未启动"));
             const auto& report = run_controller_->solution_report();
             const bool skipped = report && std::ranges::find(report->skipped, id) != report->skipped.end();
             QString latest = skipped ? tr("方案第 %1 轮 · 已跳过").arg(report->sequence) : tr("未执行");
@@ -167,11 +185,26 @@ void EditorWindow::rebuild_flow_cards()
         connect(button, &QPushButton::clicked, this, [this,id] { results_->set_resource(run_controller_, id); refresh_workspace_statistics(); });
         place(button);
     };
-    if (std::ranges::any_of(draft().resources, [](const auto& item) { return is_camera_device(item); })) {
+    if (std::ranges::any_of(draft().resources, [](const auto& item) { return is_camera_resource(item); })) {
         section(tr("全局相机"));
     }
     for (const auto& camera : draft().resources) {
-        if (is_camera_device(camera)) { resource(tr("全局相机 · ") + QString::fromStdString(camera.name), camera.id); }
+        if (!is_camera_resource(camera)) { continue; }
+        const auto id = camera.id;
+        const auto name = QString::fromStdString(camera_display_name(draft(), camera));
+        auto* button = new CameraCard(QString(name).replace("&", "&&"), flow_cards_);
+        button->setObjectName("globalCameraCard");
+        button->setProperty("resourceId", QString::fromStdString(id.to_string()));
+        button->setAccessibleName(name);
+        button->setCheckable(true);
+        const auto select = [this, button, id] {
+            button->setChecked(results_->resource_subject() == WorkspaceResults::ResourceSubject{id});
+        };
+        connect(results_, &WorkspaceResults::view_changed, button, select);
+        select();
+        connect(button, &QPushButton::clicked, this, [this, id] { results_->set_resource(run_controller_, id); });
+        button->open = [this, id] { show_solution_resources(ResourceView::Cameras, id); };
+        place(button);
     }
     if (!draft().queues.empty()) { section(tr("数据队列")); }
     for (const auto& queue : draft().queues) { resource(tr("数据队列 · ") + QString::fromStdString(queue.name), queue.id); }

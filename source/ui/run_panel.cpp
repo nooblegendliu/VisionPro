@@ -154,6 +154,7 @@ QString diagnostic_text(const Diagnostic& item)
     if (item.location.parameter) { location.append(QStringLiteral("parameter %1").arg(id_text(item.location.parameter))); }
     if (item.location.output) { location.append(QStringLiteral("output %1").arg(id_text(item.location.output))); }
     if (item.location.resource) { location.append(QStringLiteral("resource %1").arg(id_text(item.location.resource))); }
+    if (item.software_trigger_timeout) { location.append(run_diagnostic_hint(item)); }
     if (const auto& raw = item.external) {
         location.append(QStringLiteral("%1 · %2 · %3 · code %4 (%5)").arg(id_text(raw->provider), text(raw->operation),
             raw->provider_domain ? id_text(*raw->provider_domain) : enum_text(raw->domain, std::array{"Unknown", "Call", "Algorithm",
@@ -448,6 +449,8 @@ QString run_diagnostic_text(const core::Diagnostic& diagnostic) { return diagnos
 QString run_diagnostic_hint(const core::Diagnostic& item, const workflow::Solution* snapshot)
 {
     using core::ErrorCode;
+    if (const auto& timeout = item.software_trigger_timeout)
+        return QObject::tr("软触发等待新图像超时（%1 ms），本次无图").arg(timeout->timeout.count());
     QString resource;
     if (snapshot && item.location.resource) {
         const auto found = std::ranges::find(snapshot->resources, *item.location.resource, &core::ResourceDefinition::id);
@@ -869,7 +872,7 @@ void RunPanel::refresh_run()
             auto state = node_execution_text(node);
             if (node.status == ExecutionStatus::Failed) { issues_[0].rows.push_back(row); }
             else if (node.status == ExecutionStatus::TimedOut) { issues_[1].rows.push_back(row); }
-            else if (node.status == ExecutionStatus::Succeeded && node.invocation) {
+            if ((node.status == ExecutionStatus::Succeeded || node.status == ExecutionStatus::TimedOut) && node.invocation) {
                 const auto lookup = run->lookup(*node.invocation);
                 const auto* value = std::get_if<std::optional<NodeResult>>(&lookup);
                 if (value && *value && (*value)->data().judgement == Judgement::NG) {
@@ -1016,7 +1019,8 @@ void RunPanel::refresh_call()
                 lines.append(QStringLiteral("%1 · %2").arg(id_text(resource.slot), resource_text(resource.reference)));
             }
         }
-        const auto reported = displayed_result_ && displayed_result_->data().status == ExecutionStatus::Succeeded
+        const auto reported = displayed_result_ && (displayed_result_->data().status == ExecutionStatus::Succeeded ||
+            displayed_result_->software_trigger_timed_out())
             ? displayed_result_->data().judgement == Judgement::NG ? QStringLiteral("NG")
                 : displayed_result_->data().judgement == Judgement::OK ? QStringLiteral("OK") : tr("未判定")
             : QStringLiteral("—");
@@ -1029,7 +1033,9 @@ void RunPanel::refresh_call()
         set_text(*subject_, subject);
         review_->setEnabled(selected && node->invocation.has_value() && ready);
         QString finding = node ? node_execution_text(*node) : tr("请选择左侧模块查看本轮调用");
-        if (node && node->status == ExecutionStatus::TimedOut) {
+        if (displayed_result_ && displayed_result_->software_trigger_timed_out()) {
+            finding = run_diagnostic_hint(displayed_result_->data().diagnostics.front());
+        } else if (node && node->status == ExecutionStatus::TimedOut) {
             finding = tr("模块执行超时，请检查输入是否就绪以及超时设置。");
         } else if (node && node->status == ExecutionStatus::Failed) {
             const Diagnostic* cause = nullptr;

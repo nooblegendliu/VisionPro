@@ -34,6 +34,7 @@ struct SolutionIdTag;
 struct WorkflowIdTag;
 struct NodeIdTag;
 struct ResourceIdTag;
+struct FrameGrabberCameraIdTag;
 struct PlcAddressIdTag;
 struct SendDefinitionIdTag;
 struct CommunicationEventIdTag;
@@ -53,6 +54,7 @@ using SolutionId = detail::IdValue<detail::SolutionIdTag>;
 using WorkflowId = detail::IdValue<detail::WorkflowIdTag>;
 using NodeId = detail::IdValue<detail::NodeIdTag>;
 using ResourceId = detail::IdValue<detail::ResourceIdTag>;
+using FrameGrabberCameraId = detail::IdValue<detail::FrameGrabberCameraIdTag>;
 using PlcAddressId = detail::IdValue<detail::PlcAddressIdTag>;
 using SendDefinitionId = detail::IdValue<detail::SendDefinitionIdTag>;
 using CommunicationEventId = detail::IdValue<detail::CommunicationEventIdTag>;
@@ -67,7 +69,7 @@ using CameraStreamId = detail::IdValue<detail::CameraStreamIdTag>;
 
 template <class T>
 concept PersistentId = std::same_as<T, SolutionId> || std::same_as<T, WorkflowId>
-    || std::same_as<T, NodeId> || std::same_as<T, ResourceId>
+    || std::same_as<T, NodeId> || std::same_as<T, ResourceId> || std::same_as<T, FrameGrabberCameraId>
     || std::same_as<T, VariableId> || std::same_as<T, QueueId>
     || std::same_as<T, ControlLinkId> || std::same_as<T, RegionId> || std::same_as<T, PlcAddressId>
     || std::same_as<T, SendDefinitionId> || std::same_as<T, CommunicationEventId> || std::same_as<T, CommunicationSignalId>;

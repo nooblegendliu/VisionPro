@@ -391,6 +391,1009 @@ void camera_recovery_policy()
 }
 
 namespace {
+DeviceStatus wait_for_setup(const SolutionDevices& devices, const ResourceDefinition& camera, DevicePhase phase)
+{
+    const auto until = Clock::now() + 3s;
+    do {
+        auto status = devices.status(camera);
+        if (status.phase == phase) { return status; }
+        std::this_thread::sleep_for(5ms);
+    } while (Clock::now() < until);
+    throw std::runtime_error("Camera setup did not reach the expected connection state.");
+}
+
+void setup_ownership()
+{
+    const auto sim = simulated_camera();
+    const auto before = sim->connection_counts();
+    auto resource = device();
+    std::get<DeviceResource>(resource.location).configuration = take(camera_device_config(
+        "SIM-001", 0, {}, CameraConnectionSettings{}, CameraBaseSettings{{CameraControlMode::Fixed, 2500.0}}));
+    SolutionDevices devices;
+    auto setup = take(devices.begin_camera_setup(resource, {}, 0));
+    const auto identity = take(setup->identity());
+    check(setup->temporary() && setup->same_connection() && identity.serial == "SIM-001" && !identity.model.empty() &&
+        take(setup->current_settings()).exposure_us == 2500.0, "Setup did not read the open camera's identity and exposure.");
+    rejects(devices.camera(resource), ErrorCode::ResourceVersionMismatch);
+    rejects(devices.camera_stream(resource), ErrorCode::ResourceVersionMismatch);
+    rejects(devices.camera_debug(resource), ErrorCode::ResourceVersionMismatch);
+    const auto output = devices.output_status();
+    check(devices.status(resource).phase == DevicePhase::Connected && !sim->acquiring() &&
+        !output.sent && !output.failed && !output.skipped && !output.last_error,
+        "Opening setup started acquisition or emitted a workflow signal.");
+    auto alias = resource;
+    alias.id = fresh<ResourceId>();
+    alias.name = "Other logical camera";
+    check(rejects(devices.begin_camera_setup(alias, {}, 0), ErrorCode::InputUnavailable).location.resource == alias.id,
+        "Reservation conflict did not identify the requesting camera.");
+    take(setup->close());
+    check(!setup->same_connection() && devices.status(resource).phase == DevicePhase::Unpublished,
+        "Closed setup still refers to a live connection.");
+    setup.reset();
+    const auto closed = sim->connection_counts();
+    check(!sim->connected() && closed.opens == before.opens + 1 && closed.closes == before.closes + 1,
+        "Abandoning a temporary endpoint must release exactly one physical connection.");
+
+    const SnapshotIdentity revision{fresh<SolutionSessionId>(), take(RuntimeIdFactory::from_value<ConfigSnapshotId>(1))};
+    devices.activate(revision, std::span<const ResourceDefinition>(&resource, 1));
+    wait_for_setup(devices, resource, DevicePhase::Connected);
+    auto production = take(devices.camera(resource, revision));
+    auto borrowed = take(devices.begin_camera_setup(resource, {}, 0));
+    check(!borrowed->temporary() && borrowed->same_connection(), "Setup did not reuse the published camera.");
+    rejects(borrowed->current_settings(), ErrorCode::InputUnavailable);
+    borrowed.reset();
+    take(production->capture(coordinates, CameraMode::Single, 1s, {}));
+    take(production->finish());
+    const auto after = sim->connection_counts();
+    check(sim->connected() && after.opens == closed.opens + 1 && after.closes == closed.closes,
+        "Closing borrowed setup changed the published connection.");
+    take(take(devices.camera(resource, revision))->finish());
+}
+
+void setup_reselection()
+{
+    const auto first = simulated_camera();
+    const auto second = simulated_camera("SIM-002");
+    auto a = device(), b = a;
+    std::get<DeviceResource>(b.location).configuration = take(camera_device_config("SIM-002"));
+    SolutionDevices devices;
+    std::stop_source cancel;
+    first->set_connect_latency(300ms);
+    auto opening = std::async(std::launch::async, [&] {
+        return devices.begin_camera_setup(a, {}, 3, cancel.get_token());
+    });
+    check(first->wait_until_connecting(Clock::now() + 2s), "Camera A never started opening.");
+    check(devices.status(a).phase == DevicePhase::Connecting, "Pending setup did not expose its opening state.");
+    cancel.request_stop();
+    auto selected = take(devices.begin_camera_setup(b, {}, 3));
+    rejects(opening.get(), ErrorCode::SourceCancelled);
+    first->set_connect_latency(0ms);
+    check(!first->connected() && second->connected() && take(selected->identity()).serial == "SIM-002",
+        "The late open for A affected the replacement selection B.");
+    take(devices.reconcile_camera_setups(std::span<const ResourceDefinition>(&a, 1), 3));
+    check(!second->connected() && !selected->same_connection(), "An obsolete target kept its reservation.");
+    rejects(devices.commit_camera_setup(selected, 3), ErrorCode::ResourceVersionMismatch);
+    auto current = take(devices.begin_camera_setup(a, {}, 3));
+    devices.close();
+    check(!first->connected() && !current->same_connection(), "Closing a document left a live setup.");
+    take(open_camera(a));
+    take(open_camera(b));
+}
+
+void setup_explicit_disconnect()
+{
+    const auto resource = device();
+    const auto sim = simulated_camera();
+    SolutionDevices devices;
+    auto cancelled = take(devices.begin_camera_setup(resource, {}, 1));
+    take(devices.disconnect(resource));
+    check(!cancelled->same_connection() && !sim->connected(), "Explicit disconnect did not close temporary setup.");
+    auto setup = take(devices.begin_camera_setup(resource, {}, 1));
+    const auto opens = sim->connection_counts().opens;
+    take(devices.commit_camera_setup(setup, 1));
+    check(sim->connected() && sim->connection_counts().opens == opens, "Commit reopened the device.");
+    take(devices.disconnect(resource));
+    auto retry = take(devices.begin_camera_setup(resource, {}, 1));
+    take(devices.commit_camera_setup(retry, 1));
+    check(sim->connected() && sim->connection_counts().opens == opens + 1 && !sim->acquiring(),
+        "Selecting a disconnected camera failed to keep the new connection.");
+    const SnapshotIdentity current{fresh<SolutionSessionId>(), take(RuntimeIdFactory::from_value<ConfigSnapshotId>(1))};
+    devices.activate(current, {&resource, 1});
+    auto view = take(devices.camera_debug(resource));
+    take(devices.disconnect(resource, nullptr, true));
+    auto reopened = take(devices.begin_camera_setup(resource, {}, 1));
+    take(devices.commit_camera_setup(reopened, 1));
+    devices.activate(current, {&resource, 1});
+    take(take(devices.camera(resource, current))->finish());
+    check(!view->same_connection() && sim->connection_counts().opens == opens + 2,
+        "Reconnecting without a draft edit lost the current publication or revived an old view.");
+}
+
+void setup_open_failures()
+{
+    const auto sim = simulated_camera();
+    const auto before = sim->connection_counts();
+    const auto exposure = sim->current_settings().exposure_us;
+    auto resource = device();
+    auto& config = std::get<DeviceResource>(resource.location).configuration;
+    config = take(camera_device_config("SIM-001", 0, {}, CameraConnectionSettings{},
+        CameraBaseSettings{{CameraControlMode::Once, {}}}));
+    SolutionDevices devices;
+    std::stop_source cancel;
+    sim->set_connect_latency(200ms);
+    bool opening{};
+    std::jthread stopper([&] {
+        opening = sim->wait_until_connecting(Clock::now() + 2s);
+        cancel.request_stop();
+    });
+    auto late = devices.begin_camera_setup(resource, {}, 7, cancel.get_token());
+    stopper.join();
+    sim->set_connect_latency(0ms);
+    check(opening, "Setup did not enter the delayed driver open.");
+    rejects(std::move(late), ErrorCode::SourceCancelled);
+    const auto cancelled = sim->connection_counts();
+    check(cancelled.opens == before.opens + 1 && cancelled.closes == before.closes + 1 &&
+        !sim->connected() && sim->current_settings().exposure_us == exposure,
+        "A cancelled late open applied ONCE or leaked its handle.");
+
+    // Config validation accepts this width, but the open simulator cannot apply it.
+    CameraBaseSettings invalid;
+    invalid.setup.width = 5000;
+    config = take(camera_device_config("SIM-001", 0, {}, CameraConnectionSettings{}, invalid));
+    const auto error = rejects(devices.begin_camera_setup(resource, {}, 7), ErrorCode::ConstraintViolation);
+    check(error.location.resource == resource.id && !error.message.empty(), "Initialization error lost its context.");
+    const auto failed = sim->connection_counts();
+    check(!sim->connected() && failed.opens == cancelled.opens + 1 && failed.closes == cancelled.closes + 1,
+        "Setup initialization failure retained the physical camera.");
+    config = take(camera_device_config("SIM-001"));
+    auto retry = take(devices.begin_camera_setup(resource, {}, 7));
+    rejects(devices.commit_camera_setup(retry, 6), ErrorCode::ResourceVersionMismatch);
+    retry.reset();
+    check(!sim->connected(), "A stale commit retained the temporary camera.");
+    auto closing = take(devices.begin_camera_setup(resource, {}, 7));
+    sim->fail_next_finish(1001);
+    auto result = closing->close();
+    auto* failure = std::get_if<Diagnostic>(&result);
+    check(failure && failure->location.resource == resource.id && !closing->same_connection(),
+        "A failed close did not invalidate setup and report the correct camera.");
+    take(closing->close());
+    take(open_camera(resource));
+}
+
+void setup_recovery(bool reconnect)
+{
+    const auto sim = simulated_camera();
+    auto resource = device();
+    std::get<DeviceResource>(resource.location).configuration = take(camera_device_config(
+        "SIM-001", 0, {}, CameraConnectionSettings{true, reconnect, 600ms}));
+    SolutionDevices devices;
+    auto setup = take(devices.begin_camera_setup(resource, {}, 7));
+    take(devices.commit_camera_setup(setup, 7));
+    check(!setup->same_connection(), "Commit did not consume the setup session.");
+    setup.reset();
+    rejects(devices.begin_camera_setup(resource, {}, 6), ErrorCode::ResourceVersionMismatch);
+    rejects(devices.reconcile_camera_setups({}, 6), ErrorCode::ResourceVersionMismatch);
+    take(devices.reconcile_camera_setups(std::span<const ResourceDefinition>(&resource, 1), 7));
+    check(devices.status(resource).phase == DevicePhase::Connected && sim->connected(),
+        "The committed camera did not survive its setup window.");
+    rejects(devices.camera(resource), ErrorCode::ResourceVersionMismatch);
+    rejects(devices.camera_stream(resource), ErrorCode::ResourceVersionMismatch);
+    const auto opens = sim->connection_counts().opens;
+    auto old = take(devices.begin_camera_setup(resource, {}, 7));
+    check(!old->temporary() && old->same_connection(), "Reopening setup must borrow the committed camera.");
+    sim->set_connected(false);
+    if (reconnect) {
+        wait_for_setup(devices, resource, DevicePhase::Reconnecting);
+        sim->set_connected(true);
+        wait_for_setup(devices, resource, DevicePhase::Connected);
+        check(sim->connection_counts().opens == opens + 1 && !sim->acquiring() && !old->same_connection() &&
+            std::holds_alternative<Diagnostic>(old->current_settings()), "An old setup session crossed a reconnect.");
+        auto current = take(devices.begin_camera_setup(resource, {}, 7));
+        check(!current->temporary() && take(current->identity()).serial == "SIM-001",
+            "Setup could not borrow the recovered camera.");
+        sim->set_connected(false);
+    }
+    const auto offline = wait_for_setup(devices, resource, DevicePhase::Offline);
+    if (reconnect) {
+        check(offline.retries > 0 && offline.error && offline.error->code == ErrorCode::SourceTimedOut,
+            "The committed camera did not report its recovery deadline.");
+    } else {
+        check(offline.retries == 0 && !old->same_connection() && sim->connection_counts().opens == opens,
+            "A committed camera retried despite disabled automatic reconnection.");
+    }
+    sim->set_connected(true);
+    take(devices.connect(resource));
+    check(sim->connected() && !sim->acquiring(), "Explicit reconnect started an unsolicited stream.");
+}
+
+void setup_stop_during_retry()
+{
+    const auto sim = simulated_camera();
+    const auto resource = device();
+    for (const auto expected : {DevicePhase::Disabled, DevicePhase::Unpublished, DevicePhase::Offline}) {
+        SolutionDevices devices;
+        auto setup = take(devices.begin_camera_setup(resource, {}, 0));
+        take(devices.commit_camera_setup(setup, 0));
+        sim->set_connect_latency(200ms);
+        sim->set_connected(false);
+        check(sim->wait_until_connecting(Clock::now() + 2s), "Recovery never entered the simulated open.");
+        sim->set_connected(true);
+        if (expected == DevicePhase::Disabled) { take(devices.disconnect(resource)); }
+        else if (expected == DevicePhase::Unpublished) { take(devices.reconcile_camera_setups({}, 0)); }
+        else { devices.close(); }
+        sim->set_connect_latency(0ms);
+        check(devices.status(resource).phase == expected && !sim->connected(),
+            "Late recovery resurrected a disconnected, removed or closed camera.");
+        take(open_camera(resource)); // A fresh owner can reserve the endpoint again.
+    }
+    std::stop_source lifetime;
+    SolutionDevices devices(lifetime.get_token());
+    auto setup = take(devices.begin_camera_setup(resource, {}, 4));
+    take(devices.commit_camera_setup(setup, 4));
+    auto borrowed = take(devices.begin_camera_setup(resource, {}, 4));
+    lifetime.request_stop();
+    check(!borrowed->same_connection(), "A cancelled document kept its setup access.");
+    wait_for_setup(devices, resource, DevicePhase::Disabled);
+    devices.close();
+    check(!sim->connected(), "Document stop failed to release the confirmed handle.");
+    rejects(devices.begin_camera_setup(resource, {}, 4), ErrorCode::SourceCancelled);
+    take(open_camera(resource));
+}
+
+void trigger_controls_and_recovery()
+{
+    const auto sim = simulated_camera();
+    sim->set_periodic_hardware_pulses(false);
+    struct Restore {
+        ~Restore() {
+            simulated_camera()->set_periodic_hardware_pulses(true);
+            simulated_camera()->set_multicast_supported(true);
+            simulated_camera()->set_connected(true);
+        }
+    } restore;
+    auto resource = device();
+    auto& config = std::get<DeviceResource>(resource.location).configuration;
+    CameraBaseSettings base;
+    base.setup.load_user_set = true;
+    CameraAcquisitionSettings acquisition{CameraMode::Software, 1s};
+    const auto encode = [&] {
+        config = take(camera_device_config("SIM-001", 0, acquisition, CameraConnectionSettings{true,true,2s}, base));
+    };
+    encode();
+    std::stop_source document;
+    SolutionDevices devices(document.get_token());
+    auto setup = take(devices.begin_camera_setup(resource, {}, 10));
+    const auto initial = sim->connection_counts();
+    auto caps = take(setup->refresh_features());
+    check(caps.trigger_writable && caps.trigger_software && caps.trigger_delay.minimum == 0. &&
+        caps.trigger_delay.maximum == 1000000., "Trigger permissions or actual delay range are missing.");
+    sim->set_multicast_supported(false);
+    check(!take(setup->refresh_features()).multicast, "Unverified multicast was advertised.");
+    rejects(setup->preview(CameraMode::Software, 1s), ErrorCode::MissingCapability);
+    sim->set_multicast_supported(true);
+    take(setup->refresh_features());
+    take(setup->set_acquisition(true));
+    auto preview = take(setup->preview(CameraMode::Software, 1s));
+    check(preview.frame && preview.frame->received_in_stream && !preview.frame->lost_packets &&
+        sim->connection_counts().software_triggers == initial.software_triggers,
+        "Preview triggered software capture or fabricated network statistics.");
+    take(setup->stop_preview());
+    const auto missing = rejects(setup->preview(CameraMode::Hardware, 15ms), ErrorCode::SourceTimedOut);
+    check(!missing.software_trigger_timeout && setup->acquiring() && sim->acquiring(),
+        "A missing preview pulse returned an old frame or stopped independent acquisition.");
+    acquisition.mode = CameraMode::Hardware;
+    check(sim->acquiring() && !take(setup->refresh_features()).trigger_writable,
+        "Preview retired manual capture or allowed a streaming trigger change.");
+    rejects(setup->set_trigger(acquisition, "Line1", 20.), ErrorCode::InputUnavailable);
+    take(setup->set_acquisition(false));
+    rejects(setup->set_trigger(acquisition, "Line99", 20.), ErrorCode::MissingCapability);
+    rejects(setup->set_trigger(acquisition, "Line2", 1000001.), ErrorCode::ConstraintViolation);
+    caps = take(setup->set_trigger(acquisition, "Line2", 30.));
+    check(caps.trigger_source == "Line2" && caps.trigger_mode == CameraMode::Hardware && caps.trigger_delay_us == 30.,
+        "Saved trigger settings were not based on device readback.");
+    base.trigger_line = caps.trigger_source;
+    base.setup.trigger_delay_us = caps.trigger_delay_us;
+    base.setup.profile.buffer_capacity = 5;
+    base.setup.profile.load_wait_ms = 150;
+    base.setup.batch_size = 5;
+    base.setup.batch_wait = 400ms;
+    acquisition.timeout = 180ms;
+    encode();
+    auto batch = take(devices.prepare_camera_setups({&setup,1}, {&resource,1}, 10));
+    batch->commit();
+    take(batch->cleanup());
+    const SnapshotIdentity snapshot{fresh<SolutionSessionId>(), take(RuntimeIdFactory::from_value<ConfigSnapshotId>(1))};
+    devices.activate(snapshot, {&resource,1});
+    auto status = wait_for_setup(devices, resource, DevicePhase::Connected);
+    check(status.camera_generation && !status.acquisition_enabled && sim->connection_counts().opens == initial.opens &&
+        sim->connection_counts().applications == initial.applications && sim->connection_counts().loads == initial.loads,
+        "Publishing a trigger edit restarted the camera, repeated initialization or lost an explicit stop.");
+    rejects(devices.camera_stream(resource, snapshot), ErrorCode::InputUnavailable);
+    auto debug = take(devices.camera_debug(resource));
+    take(debug->set_acquisition(true));
+    auto stream = take(devices.camera_stream(resource, snapshot));
+    check(stream->acquisition_settings() == acquisition, "Published trigger or timeout was not adopted.");
+    auto wait = rejects(stream->capture(coordinates, CameraMode::Hardware, 10ms), ErrorCode::SourceTimedOut);
+    check(!wait.software_trigger_timeout && stream->while_stream_current([] {}) && sim->acquiring(),
+        "An idle external input became a software timeout or ended reception.");
+    rejects(debug->set_trigger(acquisition, "Line1", 2.), ErrorCode::InputUnavailable);
+    auto pending = std::async(std::launch::async, [&] { return stream->capture(coordinates, CameraMode::Hardware, 3s); });
+    check(sim->wait_until_armed(Clock::now() + 1s), "Hardware trigger did not arm before a stop.");
+    take(devices.stop_camera_acquisition(resource));
+    rejects(pending.get(), ErrorCode::SourceCancelled);
+    check(!stream->while_stream_current([] {}) && sim->connected() && !sim->acquiring() &&
+        !devices.status(resource).acquisition_enabled, "Stopping left a receiver active or disconnected the device.");
+    take(debug->set_acquisition(true));
+    auto active = take(devices.camera_stream(resource, snapshot));
+    take(stream->finish());
+    check(active->while_stream_current([] {}) && sim->acquiring(), "Old stream cleanup retired the new receiver.");
+    sim->set_connected(false);
+    wait_for_setup(devices, resource, DevicePhase::Reconnecting);
+    sim->set_connected(true);
+    auto resumed = wait_for_setup(devices, resource, DevicePhase::Connected);
+    check(resumed.camera_generation != status.camera_generation && resumed.manual_acquisition && sim->acquiring() &&
+        !active->while_stream_current([] {}) && sim->connection_counts().loads == initial.loads + 1,
+        "Manual capture was not restored exactly once on a fresh camera generation.");
+    auto fresh_stream = take(devices.camera_stream(resource, snapshot));
+    pending = std::async(std::launch::async, [&] { return fresh_stream->capture(coordinates, CameraMode::Hardware, 3s); });
+    check(sim->wait_until_armed(Clock::now() + 1s), "Reconnected receiver did not wait for a new pulse.");
+    sim->pulse(708);
+    check(take(pending.get()).device_frame_number == 708 && sim->observation().hardware_line == "Line2" &&
+        sim->connection_counts().software_triggers == initial.software_triggers, "Reconnected hardware source changed.");
+    sim->set_connected(false);
+    wait_for_setup(devices, resource, DevicePhase::Reconnecting);
+    take(devices.stop_camera_acquisition(resource));
+    sim->set_connected(true);
+    resumed = wait_for_setup(devices, resource, DevicePhase::Connected);
+    check(!resumed.manual_acquisition && !resumed.acquisition_enabled && !sim->acquiring(),
+        "A stop while offline was undone when the device returned.");
+    rejects(devices.camera_stream(resource, snapshot), ErrorCode::InputUnavailable);
+}
+
+void setup_device_controls()
+{
+    using Field = CameraControlField;
+    const auto sim = simulated_camera();
+    auto resource = device();
+    const CameraAcquisitionSettings hardware{CameraMode::Hardware, 1s};
+    CameraBaseSettings base;
+    base.trigger_line = "Line0";
+    base.setup.height = 2;
+    auto& profile = base.setup.profile;
+    profile.category = CameraCategory::Smart;
+    profile.settings = {{"LineSource", std::string{"SoftwareTrigger"}}, {"ActiveHigh", false}};
+    auto& controls = profile.controls;
+    controls.lines = {{"Line1", CameraLineMode::Input, CameraOutputSource::Off, false},
+                      {"Line2", CameraLineMode::Input, CameraOutputSource::Off, false}};
+    controls.light = {false, CameraLightMode::Constant};
+    const auto initial = base;
+    const auto configure = [&](const CameraBaseSettings& settings) {
+        std::get<DeviceResource>(resource.location).configuration =
+            take(camera_device_config("SIM-001", 0, hardware, CameraConnectionSettings{}, settings));
+    };
+    configure(base);
+    const auto before = sim->connection_counts();
+    SolutionDevices devices;
+    auto setup = take(devices.begin_camera_setup(resource, {}, 5));
+    const auto write = [&](std::string_view line, Field field, CameraFeatureValue value) {
+        const CameraControlChange change{field, std::move(value)};
+        auto state = take(setup->device_controls(line, change));
+        take(merge_camera_control(controls, change, state));
+        return state;
+    };
+    const auto trigger_can_use = [&](std::string_view line) {
+        const auto caps = take(setup->refresh_features());
+        return std::ranges::find(caps.trigger_lines, line) != caps.trigger_lines.end();
+    };
+    const auto inventory = take(setup->device_controls(""));
+    const auto input = take(setup->device_controls("Line0"));
+    check(inventory.lines.size() == 3 && inventory.outputs == std::vector<std::string>{"Line1", "Line2"} &&
+        !inventory.mode && input.mode && !input.mode->writable && !input.source && !input.can_pulse,
+        "Line inventory invented a selection or made an input-only line writable.");
+    rejects(setup->device_controls("Line9"), ErrorCode::MissingCapability);
+    const auto off = take(setup->device_controls("Line1"));
+    check(off.source && std::get<std::string>(off.source->current) == "Off" && !off.can_pulse &&
+        off.inverted && !off.inverted->writable && !off.active_high, "Legacy settings leaked into the selected line.");
+    rejects(setup->pulse_output("Line1"), ErrorCode::InputUnavailable);
+    rejects(setup->device_controls("Line1", CameraControlChange{Field::Inverted, true}), ErrorCode::InputUnavailable);
+    take(setup->set_trigger(hardware, "Line1", {}));
+    const auto writes = sim->connection_counts().writes;
+    // Line0 is now free of trigger ownership, so its own read-only capability is decisive.
+    rejects(setup->device_controls("Line0", CameraControlChange{Field::Mode, std::string{"Strobe"}}),
+        ErrorCode::InputUnavailable);
+    rejects(setup->device_controls("Line1", CameraControlChange{Field::Mode, std::string{"Strobe"}}),
+        ErrorCode::ConstraintViolation);
+    rejects(setup->device_controls("Line1", CameraControlChange{Field::Source, std::string{"SoftwareTrigger"}}),
+        ErrorCode::ConstraintViolation);
+    check(sim->connection_counts().writes == writes && trigger_can_use("Line1"),
+        "Changing the active hardware trigger to an output reached the camera.");
+    take(setup->set_trigger(hardware, "Line0", {}));
+    write("Line1", Field::Mode, std::string{"Strobe"});
+    check(!trigger_can_use("Line1") && trigger_can_use("Line2"), "Strobe did not remove just its own trigger candidate.");
+    rejects(setup->set_trigger(hardware, "Line1", {}), ErrorCode::MissingCapability);
+    write("Line1", Field::Mode, std::string{"Input"});
+    check(trigger_can_use("Line1"), "Restoring Input did not restore the trigger candidate.");
+    write("Line1", Field::Source, std::string{"SoftwareTrigger"});
+    write("Line1", Field::Inverted, true);
+    write("Line1", Field::ActiveHigh, false);
+    write("Line2", Field::Source, std::string{"SoftwareTrigger"});
+    const auto second = write("Line2", Field::Inverted, false);
+    const auto first = take(setup->device_controls("Line1"));
+    check(first.can_pulse && second.can_pulse && first.inverted && second.inverted &&
+        std::get<bool>(first.inverted->current) && !std::get<bool>(second.inverted->current) &&
+        first.active_high && !std::get<bool>(first.active_high->current) &&
+        controls.active_line == "Line1" && controls.active_high == false && !trigger_can_use("Line1") &&
+        !trigger_can_use("Line2"), "Changing output selection crossed line identities or changed polarity.");
+    std::stop_source cancel;
+    cancel.request_stop();
+    rejects(setup->pulse_output("Line1", cancel.get_token()), ErrorCode::SourceCancelled);
+    check(sim->connection_counts().output_commands == before.output_commands,
+        "Line configuration, OFF or a cancelled request sent an output command.");
+    take(setup->pulse_output("Line1"));
+    check(sim->observation().last_output_line == "Line1" && sim->observation().last_output_inverted &&
+        sim->connection_counts().output_commands == before.output_commands + 1, "Inverted pulse used the wrong line or count.");
+    take(setup->pulse_output("Line2"));
+    check(sim->observation().last_output_line == "Line2" && !sim->observation().last_output_inverted &&
+        sim->connection_counts().output_commands == before.output_commands + 2 &&
+        sim->connection_counts().software_triggers == before.software_triggers,
+        "A non-inverted output targeted the wrong line, was repeated or issued an image trigger.");
+    sim->fail_next_output_command(-804);
+    const auto unknown = rejects(setup->pulse_output("Line2"), ErrorCode::ExecutionBoundaryFailure);
+    check(unknown.location.resource == resource.id && unknown.external && unknown.external->operation == "LineTriggerSoftware" &&
+        unknown.external->raw_code == -804 && unknown.message.find("结果未知") != std::string::npos &&
+        sim->observation().last_output_line == "Line2" && !sim->observation().last_output_inverted &&
+        sim->connection_counts().output_commands == before.output_commands + 3,
+        "An uncertain pulse lost its native status, used the wrong inversion or was retried.");
+    const auto disabled = write("Line2", Field::Source, std::string{"Off"});
+    check(!disabled.can_pulse && trigger_can_use("Line2") && !trigger_can_use("Line1"),
+        "Disabling one output did not restore that line alone.");
+    rejects(setup->pulse_output("Line2"), ErrorCode::InputUnavailable);
+
+    check(inventory.light_enabled && !std::get<bool>(inventory.light_enabled->current) &&
+        inventory.light_mode && !inventory.light_mode->writable, "Disabled light exposed writable subordinate controls.");
+    rejects(setup->device_controls("", CameraControlChange{Field::LightMode, std::string{"Strobe"}}),
+        ErrorCode::InputUnavailable);
+    const auto constant = write("", Field::LightEnabled, true);
+    check(constant.light_mode && constant.light_mode->writable && constant.duration_us && !constant.duration_us->writable,
+        "Constant light unlocked strobe timing.");
+    rejects(setup->device_controls("", CameraControlChange{Field::Duration, 15.}), ErrorCode::InputUnavailable);
+    const auto strobe = write("", Field::LightMode, std::string{"Strobe"});
+    check(strobe.duration_us && strobe.duration_us->writable && strobe.duration_us->minimum == 1. &&
+        strobe.duration_us->maximum == 1000000., "Light timing lost its measured limits.");
+    rejects(setup->device_controls("", CameraControlChange{Field::Duration, 0.}), ErrorCode::ConstraintViolation);
+    rejects(setup->device_controls("", CameraControlChange{Field::Advance, 1000001.}), ErrorCode::ConstraintViolation);
+    write("", Field::Delay, 11.);
+    write("", Field::Duration, 55.);
+    write("", Field::Advance, 7.);
+    const auto observed = take(setup->device_controls("Line2"));
+    check(observed.delay_us && std::get<double>(observed.delay_us->current) == 11. &&
+        observed.duration_us && std::get<double>(observed.duration_us->current) == 55. &&
+        observed.advance_us && std::get<double>(observed.advance_us->current) == 7.,
+        "The global light changed when selecting a different line.");
+    configure(base);
+    // A software-only split must still match the actual layout at handoff.
+    check(take(setup->refresh_features()).strobe_counts == std::vector<unsigned>{1, 2},
+        "The two-row device reported the wrong split modes.");
+    auto split = resource;
+    std::get<DeviceResource>(split.location).configuration =
+        take(camera_device_config("SIM-001", 3, hardware, CameraConnectionSettings{}, base));
+    rejects(devices.prepare_camera_setups({&setup, 1}, {&split, 1}, 5), ErrorCode::MissingCapability);
+    check(setup->same_connection() && sim->connection_counts().output_commands == before.output_commands + 3,
+        "Rejecting an unsupported split disturbed the session or replayed a pulse.");
+    auto batch = take(devices.prepare_camera_setups({&setup, 1}, {&resource, 1}, 5));
+    batch->commit();
+    take(batch->cleanup());
+    rejects(setup->pulse_output("Line1"), ErrorCode::SourceCancelled);
+    auto retired = take(devices.begin_camera_setup(resource, {}, 5));
+    check(take(retired->device_controls("Line1")).can_pulse, "The saved line cannot be used before reconnect.");
+    sim->set_connected(false);
+    wait_for_setup(devices, resource, DevicePhase::Reconnecting);
+    sim->set_connected(true);
+    wait_for_setup(devices, resource, DevicePhase::Connected);
+    check(!retired->same_connection() && std::holds_alternative<Diagnostic>(retired->pulse_output("Line1")),
+        "A delayed pulse reached the new connection.");
+    auto recovered = take(devices.begin_camera_setup(resource, {}, 5));
+    const auto after = take(recovered->device_controls("Line1"));
+    check(after.can_pulse && after.active_high && !std::get<bool>(after.active_high->current) &&
+        sim->connection_counts().output_commands == before.output_commands + 3 &&
+        sim->connection_counts().software_triggers == before.software_triggers,
+        "Reconnect lost the idle level, replayed an output or triggered acquisition.");
+    take(recovered->close());
+    devices.close();
+
+    // Overwrite device state so retained hardware values cannot mask a missing recipe replay.
+    SolutionDevices reopened;
+    auto reset = initial;
+    reset.setup.profile.controls.lines.front().mode = CameraLineMode::Strobe;
+    reset.setup.profile.controls.active_line = "Line1";
+    reset.setup.profile.controls.active_high = true;
+    reset.setup.profile.controls.light = {false, CameraLightMode::Constant, 0., 1., 0.};
+    configure(reset);
+    auto clearing = take(reopened.begin_camera_setup(resource, {}, 6));
+    const auto cleared = take(clearing->device_controls("Line1"));
+    check(!cleared.can_pulse && cleared.active_high && std::get<bool>(cleared.active_high->current),
+        "Fixture did not clear the previous output and change polarity.");
+    take(clearing->close());
+    configure(base);
+    auto restored = take(reopened.begin_camera_setup(resource, {}, 6));
+    const auto actual = take(restored->device_controls("Line1"));
+    check(actual.can_pulse && actual.inverted && std::get<bool>(actual.inverted->current) &&
+        actual.active_high && !std::get<bool>(actual.active_high->current) &&
+        actual.light_enabled && std::get<bool>(actual.light_enabled->current) &&
+        actual.duration_us && actual.duration_us->writable && std::get<double>(actual.duration_us->current) == 55. &&
+        !take(restored->device_controls("Line2")).can_pulse &&
+        sim->connection_counts().output_commands == before.output_commands + 3 &&
+        sim->connection_counts().software_triggers == before.software_triggers,
+        "Opening a saved configuration lost line/light settings or replayed a manual pulse.");
+    take(restored->close());
+}
+
+void setup_device_control_permissions()
+{
+    using Field = CameraControlField;
+    SolutionDevices devices;
+    auto resource = device();
+    auto& config = std::get<DeviceResource>(resource.location).configuration;
+    CameraBaseSettings monitor;
+    auto& locator = monitor.setup.profile.locator;
+    locator.role = CameraAccessRole::MulticastMonitor;
+    locator.multicast_ip = "239.192.1.23";
+    locator.multicast_port = 1042;
+    config = take(camera_device_config("SIM-001", 0, {}, CameraConnectionSettings{}, monitor));
+    const auto before = simulated_camera()->connection_counts();
+    auto readonly = take(devices.begin_camera_setup(resource, {}, 7));
+    const auto line = take(readonly->device_controls("Line1"));
+    check(line.mode && !line.mode->writable && line.source && !line.source->writable && !line.can_pulse &&
+        line.light_enabled && !line.light_enabled->writable, "A multicast listener exposed writable device controls.");
+    rejects(readonly->device_controls("Line1", CameraControlChange{Field::Inverted, true}), ErrorCode::InputUnavailable);
+    rejects(readonly->device_controls("", CameraControlChange{Field::LightEnabled, true}), ErrorCode::InputUnavailable);
+    rejects(readonly->pulse_output("Line1"), ErrorCode::InputUnavailable);
+    check(simulated_camera()->connection_counts().writes == before.writes &&
+        simulated_camera()->connection_counts().output_commands == before.output_commands,
+        "Monitor controls reached the physical write or output path.");
+    take(readonly->close());
+
+    config = take(camera_device_config("SIM-002"));
+    auto limited = take(devices.begin_camera_setup(resource, {}, 7));
+    const auto head = take(limited->device_controls("Line2"));
+    check(head.mode && head.mode->writable && !head.light_enabled && !head.light_mode && !head.delay_us &&
+        !head.duration_us && !head.advance_us && !head.source && !head.inverted && !head.can_pulse,
+        "The second camera inherited smart light or software output capabilities.");
+    rejects(limited->device_controls("", CameraControlChange{Field::LightEnabled, true}), ErrorCode::InputUnavailable);
+    rejects(limited->pulse_output("Line2"), ErrorCode::InputUnavailable);
+    take(limited->close());
+}
+
+void preview_disconnect()
+{
+    const auto sim = simulated_camera();
+    sim->set_periodic_hardware_pulses(false);
+    struct Restore {
+        ~Restore() {
+            simulated_camera()->set_periodic_hardware_pulses(true);
+            simulated_camera()->set_connected(true);
+        }
+    } restore;
+    auto resource = device();
+    std::stop_source document;
+    SolutionDevices devices(document.get_token());
+    auto setup = take(devices.begin_camera_setup(resource, {}, 11));
+    auto first = take(setup->preview(CameraMode::Continuous, 1s));
+    check(first.frame && !setup->acquiring(), "A preview changed manual acquisition state.");
+    const auto retained = first.frame->image.image.copy_pixels();
+    auto waiting = std::async(std::launch::async, [&] { return setup->preview(CameraMode::Hardware, 3s); });
+    check(sim->wait_until_armed(Clock::now() + 1s), "The second preview request did not wait for a pulse.");
+    sim->set_connected(false);
+    const auto interrupted = waiting.get();
+    const auto* failure = std::get_if<Diagnostic>(&interrupted);
+    check(failure && (failure->code == ErrorCode::SourceCancelled || failure->code == ErrorCode::ResourceNotFound) &&
+        !failure->software_trigger_timeout && first.frame->image.image.copy_pixels() == retained,
+        "A disconnected preview replayed a stale frame or lost ownership of the last valid pixels.");
+    take(setup->close());
+    sim->set_connected(true);
+    auto next = take(devices.begin_camera_setup(resource, {}, 11));
+    rejects(setup->preview(CameraMode::Continuous, 1s), ErrorCode::SourceCancelled);
+    auto second = take(next->preview(CameraMode::Continuous, 1s));
+    check(second.frame && second.frame->image.frame != first.frame->image.frame &&
+        first.frame->image.image.copy_pixels() == retained, "A new preview revived a retired generation.");
+    take(next->stop_preview());
+    check(!sim->acquiring(), "Closing the last independent preview retained an orphaned stream.");
+}
+
+void software_trigger_isolation()
+{
+    const auto sim = simulated_camera();
+    const auto resource = device();
+    SolutionDevices devices;
+    devices.activate({fresh<SolutionSessionId>(), take(RuntimeIdFactory::from_value<ConfigSnapshotId>(1))}, {&resource,1});
+    auto lease = take(devices.camera(resource));
+    const auto before = sim->connection_counts();
+    const auto disabled = rejects(lease->capture(coordinates, CameraMode::Software, 1s, {}, {}, [] { return false; }),
+        ErrorCode::SourceCancelled);
+    check(!disabled.software_trigger_timeout && sim->connection_counts().software_triggers == before.software_triggers,
+        "A disabled workflow still issued a command.");
+    const auto first = take(lease->capture(coordinates, CameraMode::Software, 1s));
+    sim->fail_next(1002);
+    auto failed = rejects(lease->capture(coordinates, CameraMode::Software, 630ms), ErrorCode::SourceTimedOut);
+    check(failed.software_trigger_timeout && failed.software_trigger_timeout->timeout == 630ms &&
+        failed.location.resource == resource.id && failed.external && failed.external->raw_code == 1002,
+        "Post-command timeout lost the request's duration or original status.");
+    const auto next = take(lease->capture(coordinates, CameraMode::Software, 1s));
+    const auto counts = sim->connection_counts();
+    check(first.device_frame_number && next.device_frame_number == *first.device_frame_number + 2 &&
+        counts.discarded_software_frames == before.discarded_software_frames + 1 && counts.opens == before.opens &&
+        counts.software_triggers == before.software_triggers + 3, "Late frame was reused, retriggered or caused a reconnect.");
+    sim->fail_next_software_command(1002);
+    auto rejected = rejects(lease->capture(coordinates, CameraMode::Software, 1s), ErrorCode::InvalidResource);
+    check(!rejected.software_trigger_timeout && rejected.external && rejected.external->operation == "TriggerSoftware",
+        "Command rejection was classified as a post-trigger frame timeout.");
+    sim->fail_next(1002);
+    sim->fail_next_restore(-312);
+    failed = rejects(lease->capture(coordinates, CameraMode::Software, 1s), ErrorCode::SourceTimedOut);
+    check(failed.software_trigger_timeout && failed.related.size() == 1 && failed.related[0].external &&
+        failed.related[0].external->raw_code == -312 && failed.related[0].location.resource == resource.id,
+        "Cleanup concealed the primary timeout or dropped the secondary diagnostic.");
+}
+
+void setup_handover()
+{
+    const auto sim = simulated_camera();
+    sim->set_periodic_hardware_pulses(false);
+    struct Restore { ~Restore() { simulated_camera()->set_periodic_hardware_pulses(true); } } restore;
+    auto resource = device();
+    auto& config = std::get<DeviceResource>(resource.location).configuration;
+    CameraBaseSettings base{{CameraControlMode::Fixed, 2300.0}, {CameraControlMode::Once, {}}};
+    CameraAcquisitionSettings acquisition{CameraMode::Continuous, 1s};
+    base.setup.load_user_set = true;
+    config = take(camera_device_config("SIM-001", 0, acquisition, CameraConnectionSettings{}, base));
+    const auto before = sim->connection_counts();
+    std::stop_source document;
+    SolutionDevices devices(document.get_token());
+    rejects(devices.begin_camera_setup(resource, {}, 2, {}, true), ErrorCode::InputUnavailable);
+    auto setup = take(devices.begin_camera_setup(resource, {}, 2));
+    auto waiting = std::async(std::launch::async, [&] { return setup->preview(CameraMode::Hardware, 3s); });
+    check(sim->wait_until_armed(Clock::now() + 1s), "Setup did not arm hardware preview.");
+    take(setup->stop_preview());
+    rejects(waiting.get(), ErrorCode::SourceCancelled);
+    check(take(setup->preview(CameraMode::Continuous, 1s)).frame.has_value(), "Preview failed after cancelling a wait.");
+    const auto once = sim->observation().gain_once_commands;
+    take(devices.commit_camera_setup(setup, 2));
+    check(!sim->acquiring(), "Confirming a setup left its preview stream running.");
+    setup = take(devices.begin_camera_setup(resource, {}, 2, {}, true));
+    take(setup->set_acquisition(true));
+    take(setup->preview(CameraMode::Continuous, 1s));
+    base.setup.load_user_set = false;
+    config = take(camera_device_config("SIM-001", 0, acquisition, CameraConnectionSettings{true, false, 1s}, base));
+    auto edit = take(devices.prepare_camera_setups({&setup, 1}, {&resource, 1}, 2));
+    edit->commit();
+    take(edit->cleanup());
+    check(sim->acquiring() && !setup->same_connection(), "Confirmation stopped independent acquisition.");
+    rejects(devices.camera(resource), ErrorCode::ResourceVersionMismatch);
+
+    auto session = fresh<SolutionSessionId>();
+    const auto revision = [&](unsigned n) {
+        return SnapshotIdentity{session, take(RuntimeIdFactory::from_value<ConfigSnapshotId>(n))};
+    };
+    const auto first = revision(1);
+    devices.activate(first, {&resource, 1});
+    auto a = take(devices.camera(resource, first));
+    auto b = take(devices.camera(resource, first));
+    take(a->capture(coordinates, CameraMode::Single, 1s));
+    take(b->capture(coordinates, CameraMode::Single, 1s));
+    take(a->finish());
+    const auto original = resource;
+    resource.name = "Renamed";
+    acquisition.timeout = 900ms;
+    config = take(camera_device_config("SIM-001", 0, acquisition, CameraConnectionSettings{true, true, 700ms}, base));
+    devices.activate(revision(2), {&resource, 1});
+    check(b->acquisition_settings()->timeout == 1s, "A timeout edit changed an admitted borrower.");
+    take(b->finish());
+    rejects(devices.camera(original, first), ErrorCode::ResourceVersionMismatch);
+    auto previous = take(devices.camera_stream(resource, revision(2)));
+    check(previous->acquisition_settings() == acquisition, "Timeout edit did not reach the next admission.");
+    auto pending = std::async(std::launch::async, [&] { return previous->capture(coordinates, CameraMode::Hardware, 3s); });
+    check(sim->wait_until_armed(Clock::now() + 1s), "Published camera did not arm.");
+    devices.release(session);
+    rejects(pending.get(), ErrorCode::SourceCancelled);
+    check(!previous->while_stream_current([] {}) && sim->connected() && sim->acquiring(),
+        "Release retained the old trigger route or lost the independent stream.");
+    rejects(devices.camera(resource, first), ErrorCode::ResourceVersionMismatch);
+    session = fresh<SolutionSessionId>();
+    devices.activate(revision(1), {&resource, 1});
+    rejects(devices.camera(resource, first), ErrorCode::ResourceVersionMismatch);
+    rejects(previous->capture(coordinates, CameraMode::Single, 1s), ErrorCode::SourceCancelled);
+    auto next = take(devices.camera_stream(resource, revision(1)));
+    take(previous->finish());
+    check(next->while_stream_current([] {}), "A retired stream invalidated its replacement.");
+    take(next->capture(coordinates, CameraMode::Single, 1s));
+    take(next->finish());
+    auto view = take(devices.begin_camera_setup(resource, {}, 2, {}, true));
+    check(view->acquiring() && take(view->current_settings()).exposure_us == 2300.0 &&
+        sim->connection_counts().opens == before.opens + 1 && sim->connection_counts().closes == before.closes &&
+        sim->observation().gain_once_commands == once, "Handover reopened the device or replayed settings.");
+    take(view->set_acquisition(false));
+    take(view->close());
+    take(devices.reconcile_camera_setups({}, 2, {}, false));
+    check(!sim->connected() && sim->connection_counts().closes == before.closes + 1,
+        "Undo of a published camera did not release exactly one physical handle.");
+    rejects(devices.camera(resource, revision(1)), ErrorCode::ResourceVersionMismatch);
+
+    SolutionDevices cli;
+    cli.activate(first, {&resource, 1});
+    wait_for_setup(cli, resource, DevicePhase::Connected);
+    cli.release(first.session);
+    check(!sim->connected(), "A standalone execution session retained a physical device.");
+}
+
+void setup_batch()
+{
+    const auto first = simulated_camera(), second = simulated_camera("SIM-002");
+    std::array resources{device(), device()};
+    std::get<DeviceResource>(resources[1].location).configuration = take(camera_device_config("SIM-002"));
+    SolutionDevices devices;
+    std::array pending{take(devices.begin_camera_setup(resources[0], {}, 3)),
+        take(devices.begin_camera_setup(resources[1], {}, 3))};
+    take(devices.reconcile_camera_setups({}, 3, {}, false));
+    auto wrong = resources;
+    std::get<DeviceResource>(wrong[1].location).configuration = take(camera_device_config("SIM-001"));
+    rejects(devices.prepare_camera_setups(pending, wrong, 3), ErrorCode::ResourceVersionMismatch);
+    check(pending[0]->same_connection() && pending[1]->same_connection(),
+        "One invalid target caused partial ownership transfer.");
+    {
+        auto cancelled = take(devices.prepare_camera_setups(pending, resources, 3));
+        rejects(pending[0]->close(), ErrorCode::InputUnavailable);
+        // Draft editing failed after preflight. Discard the transaction.
+    }
+    rejects(devices.camera_debug(resources[0]), ErrorCode::ResourceVersionMismatch);
+    check(pending[0]->same_connection() && pending[1]->same_connection(), "Discarding preflight lost pending cameras.");
+    auto batch = take(devices.prepare_camera_setups(pending, resources, 3));
+    batch->commit();
+    take(batch->cleanup());
+    check(first->connected() && second->connected() && !pending[0]->same_connection() && !pending[1]->same_connection(),
+        "Successful ownership transfer did not consume both sessions.");
+    take(devices.disconnect(resources[0]));
+    check(!first->connected() && second->connected(), "Disconnecting one camera interrupted a different endpoint.");
+    take(devices.reconcile_camera_setups({resources.data(), 1}, 3, {}, false));
+    check(!second->connected() && !first->connected(), "Removing a camera retained it or reconnected its neighbour.");
+}
+
+void setup_replacement()
+{
+    const auto original = simulated_camera(), replacement = simulated_camera("SIM-002");
+    auto a = device(), b = a;
+    std::get<DeviceResource>(b.location).configuration = take(camera_device_config("SIM-002"));
+    SolutionDevices devices;
+    const SnapshotIdentity revision{fresh<SolutionSessionId>(), take(RuntimeIdFactory::from_value<ConfigSnapshotId>(1))};
+    devices.activate(revision, {&a, 1});
+    wait_for_setup(devices, a, DevicePhase::Connected);
+    auto active = take(devices.camera(a, revision));
+    rejects(devices.begin_camera_setup(b, {}, 4), ErrorCode::InputUnavailable);
+    bool accepted = true;
+    rejects(devices.disconnect(a, &accepted, true), ErrorCode::InputUnavailable);
+    check(!accepted && original->connected(), "Camera management interrupted a production borrower.");
+    take(active->finish());
+    auto candidate = take(devices.begin_camera_setup(b, {}, 4));
+    check(candidate->temporary() && original->connected() && replacement->connected(), "Selecting B first disconnected A.");
+    active = take(devices.camera(a, revision));
+    rejects(devices.prepare_camera_setups({&candidate, 1}, {&b, 1}, 4), ErrorCode::InputUnavailable);
+    take(active->capture(coordinates, CameraMode::Single, 1s));
+    take(active->finish());
+    take(candidate->close());
+    check(original->connected() && !replacement->connected(), "Cancelling replacement affected the original.");
+    candidate = take(devices.begin_camera_setup(b, {}, 4));
+    auto batch = take(devices.prepare_camera_setups({&candidate, 1}, {&b, 1}, 4));
+    rejects(devices.camera(a, revision), ErrorCode::InputUnavailable);
+    original->fail_next_finish(1001);
+    batch->commit();
+    rejects(devices.camera(a, revision), ErrorCode::ResourceVersionMismatch);
+    rejects(devices.camera(b, revision), ErrorCode::ResourceVersionMismatch);
+    const auto failed = rejects(batch->cleanup(), ErrorCode::ResourceNotFound);
+    check(failed.location.resource == a.id && !original->connected() && replacement->connected(),
+        "A cleanup failure was hidden or damaged the new camera.");
+    take(open_camera(a));
+    const SnapshotIdentity next{revision.session, take(RuntimeIdFactory::from_value<ConfigSnapshotId>(2))};
+    devices.activate(next, {&b, 1});
+    take(take(devices.camera(b, next))->finish());
+    devices.close();
+    check(!replacement->connected(), "Closing a switched document retained its camera.");
+}
+
+const CameraFeature& feature(const CameraCapabilities& caps, std::string_view name)
+{
+    const auto it = std::ranges::find(caps.features, name, &CameraFeature::key);
+    if (it == caps.features.end()) { throw std::runtime_error("Missing live feature: " + std::string(name)); }
+    return *it;
+}
+
+void live_features()
+{
+    const auto sim = simulated_camera();
+    auto resource = device();
+    CameraBaseSettings base{{CameraControlMode::Fixed, 3000.0}, {CameraControlMode::Fixed, 2.0}};
+    base.setup.width = 8;
+    base.setup.height = 6;
+    base.setup.pixel_format = "Mono8";
+    base.setup.load_user_set = true;
+    const auto configure = [&] {
+        std::get<DeviceResource>(resource.location).configuration =
+            take(camera_device_config("SIM-001", 0, {}, CameraConnectionSettings{}, base));
+    };
+    configure();
+    SolutionDevices devices;
+    const auto before = sim->connection_counts();
+    auto setup = take(devices.begin_camera_setup(resource, {}, 3));
+    const auto initial = take(setup->refresh_features());
+    check(std::get<double>(feature(initial, "ExposureTime").current) == 3000.0 &&
+        feature(initial, "Width").integral && feature(initial, "Width").increment == 1 &&
+        !feature(initial, "BayerQuality").writable && !feature(initial, "ResultingFrameRate").writable &&
+        sim->connection_counts().loads == before.loads + 1 && sim->connection_counts().writes == before.writes,
+        "Opening and reading must apply the recipe after one load, without interactive writes.");
+    sim->fail_next_user_set(-701);
+    auto failed = rejects(setup->save_user_set(), ErrorCode::ExecutionBoundaryFailure);
+    check(failed.external && failed.external->operation == "UserSetSave" && failed.location.resource == resource.id &&
+        sim->connection_counts().saves == before.saves + 1, "A failed save lost its identity or was retried.");
+    take(setup->save_user_set());
+
+    const auto apply = [&](CameraFeatureSetting change) {
+        auto result = take(setup->write_feature(change));
+        take(merge_camera_feature(base, change, result));
+        return result;
+    };
+    std::stop_source stop;
+    stop.request_stop();
+    rejects(setup->write_feature({"ExposureTime", 4000.0}, stop.get_token()), ErrorCode::SourceCancelled);
+    rejects(setup->write_feature({"Width", 4.5}), ErrorCode::ConstraintViolation);
+    rejects(setup->write_feature({"ExposureTime", -2.0}), ErrorCode::ConstraintViolation);
+    rejects(setup->write_feature({"LineSelector", std::string("Line1")}), ErrorCode::ConstraintViolation);
+    check(sim->connection_counts().writes == before.writes, "Invalid or cancelled writes reached the driver.");
+    sim->fail_next_feature(-702);
+    failed = rejects(setup->write_feature({"ExposureTime", 4700.0}), ErrorCode::ExecutionBoundaryFailure);
+    check(failed.external && failed.external->operation == "ExposureTime" &&
+        std::get<double>(feature(take(setup->refresh_features()), "ExposureTime").current) == 3000 &&
+        sim->connection_counts().writes == before.writes + 1, "The driver rejection was hidden or retried.");
+    take(setup->set_acquisition(true));
+    rejects(setup->save_user_set(), ErrorCode::InputUnavailable);
+    rejects(setup->write_feature({"Width", 10.0}), ErrorCode::ConstraintViolation);
+    auto caps = apply({"ExposureAuto", std::string("Continuous")});
+    check(!feature(caps, "ExposureTime").writable && setup->acquiring(), "Auto exposure allowed manual writes or stopped acquisition.");
+    rejects(setup->write_feature({"ExposureTime", 4700.0}), ErrorCode::ConstraintViolation);
+    apply({"ExposureAuto", std::string("Off")});
+    take(setup->preview(CameraMode::Continuous, 1s));
+    apply({"ExposureTime", 3400.0});
+    rejects(setup->write_feature({"Width", 12.0}), ErrorCode::ConstraintViolation);
+    auto adjusted = take(setup->preview(CameraMode::Continuous, 1s));
+    check(adjusted.frame && adjusted.frame->image.image.width() == 8 && sim->observation().exposure_us == 3400. &&
+        setup->acquiring(), "A streaming edit ignored exposure, changed width or ended manual acquisition.");
+    rejects(setup->write_feature({"PixelFormat", std::string("RGB8Packed")}), ErrorCode::ConstraintViolation);
+    take(setup->stop_preview());
+    take(setup->set_acquisition(false));
+    apply({"GainAuto", std::string("Continuous")});
+    apply({"AutoGainLowerLimit", 0.0});
+    rejects(setup->write_feature({"AutoGainUpperLimit", -1.0}), ErrorCode::ConstraintViolation);
+    apply({"AutoGainUpperLimit", 10.0});
+    caps = apply({"GainAuto", std::string("Once")});
+    check(std::get<std::string>(feature(caps, "GainAuto").current) == "Off" &&
+        base.gain.mode == CameraControlMode::Fixed && base.gain.value == 1.0 &&
+        !feature(caps, "AutoGainLowerLimit").writable &&
+        std::ranges::none_of(base.setup.profile.settings, [](const auto& f) { return f.key.starts_with("AutoGain"); }),
+        "Once was persisted as a command or retained continuous-only settings.");
+    apply({"GammaEnable", true});
+    apply({"GammaSelector", std::string("sRGB")});
+    rejects(setup->write_feature({"Gamma", 1.3}), ErrorCode::ConstraintViolation);
+    apply({"GammaSelector", std::string("User")});
+    apply({"Gamma", 1.3});
+    apply({"Width", 10.0});
+    apply({"Height", 12.0});
+    apply({"PixelFormat", std::string("BayerBG8")});
+    const auto writes = sim->connection_counts().writes;
+    apply({"BayerQuality", std::string("Optimal")});
+    check(sim->connection_counts().writes == writes && base.setup.profile.bayer == BayerQuality::Optimal,
+        "A Bayer conversion preference was treated as a device write.");
+    apply({"DeviceUserID", std::string("检验 A")});
+    apply({"AcquisitionFrameRate", 125.0});
+    const auto shot = take(setup->preview(CameraMode::Continuous, 1s));
+    check(shot.frame && shot.frame->image.image.width() == 10 && shot.frame->image.image.height() == 12 &&
+        shot.frame->image.image.format().order == ChannelOrder::BGR, "Live geometry did not reach the next frame.");
+    const auto once = sim->observation().gain_once_commands;
+    const auto edited = sim->connection_counts();
+    rejects(devices.prepare_camera_setups({&setup, 1}, {&resource, 1}, 3), ErrorCode::ResourceVersionMismatch);
+    configure();
+    auto transaction = take(devices.prepare_camera_setups({&setup, 1}, {&resource, 1}, 3));
+    transaction->commit();
+    take(transaction->cleanup());
+    const auto session = fresh<SolutionSessionId>();
+    const auto revision = [&](unsigned n) { return SnapshotIdentity{session, take(RuntimeIdFactory::from_value<ConfigSnapshotId>(n))}; };
+    const auto publish = [&](unsigned n) { devices.activate(revision(n), {&resource, 1}); };
+    publish(1);
+    setup = take(devices.begin_camera_setup(resource, {}, 3, {}, true));
+    auto active = take(devices.camera(resource, revision(1)));
+    auto occupied = take(setup->refresh_features());
+    check(occupied.stream_use == CameraStreamUse::Production &&
+        std::ranges::none_of(occupied.features, &CameraFeature::writable) && !occupied.user_set_save,
+        "The live directory exposed writes while production owned the camera.");
+    rejects(setup->write_feature({"Gain", 3.0}), ErrorCode::InputUnavailable);
+    take(active->capture(coordinates, CameraMode::Single, 1s));
+    take(active->finish());
+    check(sim->connection_counts().applications == edited.applications && sim->connection_counts().loads == edited.loads &&
+        sim->connection_counts().saves == before.saves + 2 && sim->connection_counts().opens == edited.opens &&
+        sim->connection_counts().writes == edited.writes && sim->observation().gain_once_commands == once,
+        "Confirm, publish or borrow reopened the camera or replayed an operation.");
+    take(setup->write_feature({"ExposureTime", 5000.0}));
+    take(setup->close());
+    publish(2);
+    auto view = take(devices.camera_debug(resource));
+    check(take(view->current_settings()).exposure_us == 5000, "Abandoning edits rewrote the original exposure.");
+    const auto accepted = resource;
+    const auto previous_base = base;
+    auto untouched = take(devices.begin_camera_setup(resource, {}, 3, {}, true));
+    CameraFeatureSetting compact{"ExposureTime", 5200.0};
+    caps = take(view->write_feature(compact));
+    take(merge_camera_feature(base, compact, caps));
+    configure();
+    // The direct results panel can run before its queued draft reconciliation.
+    check(take(take(devices.camera_debug(resource))->current_settings()).exposure_us == 5200,
+        "A draft could not read the same published camera.");
+    rejects(devices.camera(resource, revision(2)), ErrorCode::ResourceVersionMismatch);
+    auto concurrent = take(devices.prepare_camera_setups({&untouched, 1}, {&resource, 1}, 3));
+    concurrent->commit();
+    publish(3);
+    take(concurrent->cleanup());
+    resource = accepted;
+    base = previous_base;
+    take(devices.reconcile_camera_setups({&resource, 1}, 3, {}, false));
+    publish(4);
+    check(take(view->current_settings()).exposure_us == 5200 && sim->connection_counts().applications == edited.applications,
+        "Results-panel publication or undo replayed hardware values.");
+    setup = take(devices.begin_camera_setup(resource, {}, 3, {}, true));
+    apply({"Gain", 4.0});
+    configure();
+    transaction = take(devices.prepare_camera_setups({&setup, 1}, {&resource, 1}, 3));
+    transaction->commit();
+    take(transaction->cleanup());
+    rejects(devices.camera(resource, revision(4)), ErrorCode::ResourceVersionMismatch);
+    publish(5);
+    check(take(view->current_settings()).exposure_us == 5200 && take(view->current_settings()).gain == 4.0 &&
+        sim->connection_counts().applications == edited.applications,
+        "Confirming a borrowed camera replayed an unrelated field or invalidated the live view.");
+    sim->set_connected(false);
+    wait_for_setup(devices, resource, DevicePhase::Reconnecting);
+    sim->set_connected(true);
+    wait_for_setup(devices, resource, DevicePhase::Connected);
+    rejects(view->write_feature({"Gain", 5.0}), ErrorCode::SourceCancelled);
+    view = take(devices.camera_debug(resource));
+    check(take(view->current_settings()).exposure_us == 3400 &&
+        std::get<std::string>(feature(take(view->refresh_features()), "DeviceUserID").current) == "检验 A" &&
+        sim->connection_counts().loads == edited.loads + 1,
+        "Reconnection did not load exactly once and restore only confirmed explicit values.");
+    base.setup.load_user_set = false;
+    configure();
+    publish(6);
+    take(devices.disconnect(resource));
+    take(devices.connect(resource));
+    auto again = take(devices.camera(resource, revision(6)));
+    take(again->capture(coordinates, CameraMode::Continuous, 1s));
+    take(again->finish());
+    check(sim->connection_counts().loads == edited.loads + 1 && sim->connection_counts().saves == before.saves + 2 &&
+        sim->observation().gain_once_commands == once && sim->connection_counts().applications == edited.applications + 2,
+        "Disabling load replayed a user-set operation or a one-shot command.");
+    base.setup.load_user_set = true;
+    configure();
+    publish(7);
+    take(devices.disconnect(resource));
+    sim->fail_next_user_set(-703);
+    rejects(devices.connect(resource), ErrorCode::ExecutionBoundaryFailure);
+    check(devices.status(resource).phase == DevicePhase::InitializationFailed &&
+        sim->connection_counts().loads == edited.loads + 2, "Load failure was retried or reported as ready.");
+    rejects(devices.camera(resource, revision(7)), ErrorCode::ExecutionBoundaryFailure);
+    devices.close();
+    SolutionDevices reopened;
+    reopened.activate(revision(7), {&resource, 1});
+    wait_for_setup(reopened, resource, DevicePhase::Connected);
+    check(sim->connection_counts().loads == edited.loads + 3 &&
+        take(take(reopened.camera_debug(resource))->current_settings()).gain == 4.0,
+        "Opening a new document did not restore explicit values after one user-set load.");
+}
+
 void base_and_preview()
 {
     auto sim=simulated_camera();
@@ -586,6 +1589,10 @@ void extended_shared_profile(){
     auto caps=debug->capabilities();
     auto readback=std::ranges::find(caps.features,"ResultingLineRate",&CameraFeature::key);
     check(readback!=caps.features.end() && !readback->writable && std::get<double>(readback->current)==2000,"Line scan capability or readback lost.");
+    auto updated = take(debug->write_feature({"AcquisitionLineRate", 2500.0}));
+    check(std::get<double>(feature(updated, "ResultingLineRate").current) == 2500,
+        "A line-rate write did not refresh the actual line rate.");
+    rejects(debug->write_feature({"ResultingLineRate", 700.0}), ErrorCode::ConstraintViolation);
     profile.favorites[0].name="常用";config=take(camera_device_config("SIM-002",0,CameraAcquisitionSettings{},CameraConnectionSettings{},base));
     devices.activate(rev(2),std::span<const ResourceDefinition>(&resource,1));
     check(debug->current() && sim->connection_counts().opens==before.opens+1,"Changing a favourite restarted a shared camera.");
@@ -599,7 +1606,9 @@ void extended_shared_profile(){
     devices.activate(rev(3),std::span<const ResourceDefinition>(&resource,1));take(devices.connect(resource));
     auto monitor=take(devices.camera_debug(resource));auto monitor_caps=monitor->capabilities();
     check(std::ranges::none_of(monitor_caps.features,&CameraFeature::writable),"Multicast monitor exposed writable properties.");
+    rejects(monitor->write_feature({"GammaEnable", true}), ErrorCode::ConstraintViolation);
     rejects(monitor->save_user_set(),ErrorCode::InputUnavailable);
+    rejects(monitor->set_trigger({CameraMode::Hardware, 1s}, "Line0", 0.), ErrorCode::InputUnavailable);
     auto lease=take(devices.camera(resource));rejects(lease->capture(coordinates,CameraMode::Software,100ms),ErrorCode::InputUnavailable);
     take(lease->finish());take(devices.disconnect(resource));
 }
@@ -610,6 +1619,24 @@ int main(int argc, char** argv)
     try {
         if (argc != 2) { throw std::runtime_error("Expected camera test group."); }
         if (std::string_view(argv[1]) == "lease") { camera_lease(); managed_camera(); camera_recovery_policy(); base_and_preview(); extended_shared_profile(); }
+        else if (std::string_view(argv[1]) == "setup") {
+            setup_ownership();
+            setup_reselection();
+            setup_explicit_disconnect();
+            setup_open_failures();
+            setup_recovery(true);
+            setup_recovery(false);
+            setup_stop_during_retry();
+            setup_handover();
+            setup_batch();
+            setup_replacement();
+            live_features();
+            trigger_controls_and_recovery();
+            preview_disconnect();
+            software_trigger_isolation();
+            setup_device_controls();
+            setup_device_control_permissions();
+        }
         else if (std::string_view(argv[1]) == "workflow") { workflow_capture(); }
         else { throw std::runtime_error("Unknown camera test group."); }
         return 0;

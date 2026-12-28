@@ -3,7 +3,7 @@
 #include "communication_workspace.hpp"
 #include "binary_editor.hpp"
 #include "background_result.hpp"
-#include "camera_editor.hpp"
+#include <visionpro/workflow/model.hpp>
 #include "control_scene.hpp"
 #include "prototype_icons.hpp"
 #include "run_controller.hpp"
@@ -157,14 +157,16 @@ std::optional<CommunicationSignalRule> edit_rule(QWidget* owner,const Solution& 
     form->addRow(tr("来源流程"),flow);
     auto* camera = new QComboBox(&dialog);
     camera->setObjectName("signalCamera");
-    for (const auto& r : draft.resources) { if (is_camera_device(r)) { camera->addItem(txt(r.name),key(r.id)); } }
+    for (const auto& r : draft.resources) {
+        if (is_camera_resource(r)) { camera->addItem(txt(camera_display_name(draft, r)), key(r.id)); }
+    }
     form->addRow(tr("来源相机"),camera);
     auto* duration = number_field(dialog,"signalDurationMs");
     duration->setText(beat ? "1000" : "0");
     form->addRow(beat ? tr("时间间隔(ms)") : tr("加载后延迟(ms)"),duration);
     auto* wire = number_field(dialog,"signalWireId");
     wire->setPlaceholderText(tr("填写对端识别的十进制编号，可为 0"));
-    wire->setToolTip(tr("沿用海康原报文时，流程填原流程显示编号减 9999，相机填原相机管理中的数字 ID。"));
+    wire->setToolTip(tr("沿用海康原报文时，流程填原流程显示编号减 9999。"));
     form->addRow(tr("报文数字 ID"),wire);
     auto* devices = new QComboBox(&dialog);
     devices->setObjectName("signalDevice");
@@ -228,7 +230,7 @@ std::optional<CommunicationSignalRule> edit_rule(QWidget* owner,const Solution& 
         if (auto* f = std::get_if<WorkflowStateSignal>(&prior->source)) {
             flow->setCurrentIndex(flow->findData(key(f->workflow))); wire->setText(QString::number(f->wire_id));
         } else if (auto* c = std::get_if<CameraStateSignal>(&prior->source)) {
-            camera->setCurrentIndex(camera->findData(key(c->camera))); wire->setText(QString::number(c->wire_id));
+            camera->setCurrentIndex(camera->findData(key(c->camera)));
         } else if (auto* l = std::get_if<SolutionLoadedSignal>(&prior->source)) { duration->setText(QString::number(l->delay_ms)); }
         else { duration->setText(QString::number(std::get<HeartbeatSignal>(prior->source).interval_ms)); }
         if (auto* out = std::get_if<TcpSignalPayload>(&prior->output)) {
@@ -256,7 +258,7 @@ std::optional<CommunicationSignalRule> edit_rule(QWidget* owner,const Solution& 
         form->setRowVisible(trigger, !beat);
         form->setRowVisible(flow,wf); form->setRowVisible(camera,cam);
         form->setRowVisible(duration,beat || event==Loaded);
-        form->setRowVisible(wire,tcp() && (wf||cam));
+        form->setRowVisible(wire,tcp() && wf);
         form->setRowVisible(encoding,tcp());
         form->setRowVisible(bytes,tcp()); form->setRowVisible(sep,tcp() && (wf||cam));
         const bool uses_terminator=tcp() && !beat && !cam;
@@ -356,15 +358,15 @@ std::optional<CommunicationSignalRule> edit_rule(QWidget* owner,const Solution& 
             }
             if (beat) { rule.source = HeartbeatSignal{ms}; } else { rule.source = SolutionLoadedSignal{ms}; }
         } else {
-            const auto number = wire->text().toUInt(&ok);
-            if (!ok && tcp()) { error->setText(tr("请填写对端识别的报文数字 ID（0～4294967295）。")); return; }
             if (event==Busy || event==Idle) {
+                const auto number = wire->text().toUInt(&ok);
+                if (!ok && tcp()) { error->setText(tr("请填写对端识别的报文数字 ID（0～4294967295）。")); return; }
                 auto f = IdFactory::parse<WorkflowId>(flow->currentData().toString().toStdString());
                 if (auto* id = std::get_if<WorkflowId>(&f)) { rule.source = WorkflowStateSignal{event==Busy ? WorkflowSignalState::Busy : WorkflowSignalState::Idle,*id,number}; }
                 else { error->setText(tr("请选择来源流程。")); return; }
             } else {
                 auto c = IdFactory::parse<ResourceId>(camera->currentData().toString().toStdString());
-                if (auto* id = std::get_if<ResourceId>(&c)) { rule.source = CameraStateSignal{event==Connected ? CameraSignalState::Connected : CameraSignalState::Disconnected,*id,number}; }
+                if (auto* id = std::get_if<ResourceId>(&c)) { rule.source = CameraStateSignal{event==Connected ? CameraSignalState::Connected : CameraSignalState::Disconnected,*id}; }
                 else { error->setText(tr("请选择来源相机。")); return; }
             }
         }
@@ -588,14 +590,17 @@ private:
                 wire_id = f->wire_id;
             }
             if (const auto* c = std::get_if<CameraStateSignal>(&rule.source)) {
-                source = resource_name(c->camera);
-                wire_id = c->wire_id;
+                const auto id = resolve_camera_id(draft, c->camera);
+                if (const auto* number = std::get_if<CameraId>(&id)) {
+                    wire_id = *number;
+                    source = txt(camera_display_name(*number, resource_name(c->camera).toStdString()));
+                } else { source = txt(std::get<Diagnostic>(id).message); }
             }
             QStringList contents;
             if (const auto* tcp = std::get_if<TcpSignalPayload>(&rule.output)) {
                 auto bytes = tcp->bytes;
                 if (wire_id) {
-                    source += tr(" · ID %1").arg(*wire_id);
+                    if (std::holds_alternative<WorkflowStateSignal>(rule.source)) source += tr(" · ID %1").arg(*wire_id);
                     const auto number = std::to_string(*wire_id);
                     bytes.insert(bytes.end(), tcp->separator.begin(), tcp->separator.end());
                     bytes.insert(bytes.end(), number.begin(), number.end());
@@ -1303,7 +1308,7 @@ private:
         } else {
             const auto& c = std::get<CameraStateSignal>(a.source);
             const auto& d = std::get<CameraStateSignal>(b.source);
-            if (c.camera != d.camera || c.wire_id != d.wire_id) return false;
+            if (c.camera != d.camera) return false;
         }
         if (const auto* tcp = std::get_if<TcpSignalPayload>(&a.output)) {
             const auto* other = std::get_if<TcpSignalPayload>(&b.output);
@@ -1497,7 +1502,7 @@ private:
             b.source_title->setObjectName("responseSourceTitle");
             b.source_title->setCheckable(true);
             b.source_title->setToolButtonStyle(Qt::ToolButtonTextOnly);
-            b.source_title->setToolTip(kind == Idle ? tr("选择来源流程与报文数字 ID") : tr("选择来源相机与报文数字 ID"));
+            b.source_title->setToolTip(kind == Idle ? tr("选择来源流程与报文数字 ID") : tr("选择来源相机"));
             preview->addWidget(b.source_title, 0, Qt::AlignLeft);
             auto* details = new QWidget;
             auto* head = new QHBoxLayout(details);
@@ -1505,7 +1510,7 @@ private:
             head->setSpacing(7);
             head->addWidget(new QLabel(kind == Idle ? tr("来源流程") : tr("来源相机")));
             b.source = choice("responseSource", kind == Idle ? tr("来源流程") : tr("来源相机"));
-            QString number = kind == Idle ? "1" : "2";
+            QString number = "1";
             QString source;
             if (kind == Idle) {
                 for (const auto& f : model_.draft().workflows) b.source->addItem(txt(f.name), key(f.id));
@@ -1515,23 +1520,25 @@ private:
                     number = QString::number(f.wire_id);
                 }
             } else {
-                for (const auto& r : model_.draft().resources) if (is_camera_device(r)) b.source->addItem(txt(r.name), key(r.id));
+                for (const auto& r : model_.draft().resources) if (is_camera_resource(r))
+                    b.source->addItem(txt(camera_display_name(model_.draft(), r)), key(r.id));
                 if (prior) {
                     const auto& c = std::get<CameraStateSignal>(prior->source);
                     source = key(c.camera);
-                    number = QString::number(c.wire_id);
                 }
             }
             if (prior) b.source->setCurrentIndex(b.source->findData(source));
             b.source->setPlaceholderText(kind == Idle ? tr("请选择流程") : tr("请选择相机"));
             b.source->setToolTip(b.source->accessibleName());
             head->addWidget(b.source, 1);
-            head->addWidget(new QLabel("ID"));
-            b.wire = text_edit("responseWireId", tr("报文数字 ID"), number, 10);
-            b.wire->setToolTip(tr("对端使用的报文数字 ID"));
-            b.wire->setValidator(new QRegularExpressionValidator(QRegularExpression("[0-9]{1,10}"), b.wire));
-            b.wire->setMaximumWidth(65);
-            head->addWidget(b.wire);
+            if (kind == Idle) {
+                head->addWidget(new QLabel("ID"));
+                b.wire = text_edit("responseWireId", tr("报文数字 ID"), number, 10);
+                b.wire->setToolTip(tr("对端使用的报文数字 ID"));
+                b.wire->setValidator(new QRegularExpressionValidator(QRegularExpression("[0-9]{1,10}"), b.wire));
+                b.wire->setMaximumWidth(65);
+                head->addWidget(b.wire);
+            }
             preview->addWidget(details);
             details->hide();
             connect(b.source_title, &QToolButton::toggled, details, &QWidget::setVisible);
@@ -1610,12 +1617,21 @@ private:
             b.tail->setVisible(b.eol->isChecked());
         }
         if (b.separator) b.fields->setRowVisible(b.separator, !plc);
+        QString number;
         if (b.source) {
+            if (b.wire) { number = b.wire->text(); }
+            else {
+                const auto source = IdFactory::parse<ResourceId>(b.source->currentData().toString().toStdString());
+                if (const auto* id = std::get_if<ResourceId>(&source)) {
+                    const auto resolved = resolve_camera_id(model_.draft(), *id);
+                    if (const auto* value = std::get_if<CameraId>(&resolved)) { number = QString::number(*value); }
+                }
+            }
             const auto label = b.kind == Idle ? tr("流程控制") : tr("相机响应配置");
-            b.source_title->setText(plc ? label : tr("%1 · ID %2").arg(label, b.wire->text()));
+            b.source_title->setText(number.isEmpty() || (plc && b.wire) ? label : tr("%1 · ID %2").arg(label, number));
             b.source_title->setAccessibleName(b.source_title->text());
             b.source->setEnabled(writable_ && on);
-            b.wire->setEnabled(writable_ && on && !plc);
+            if (b.wire) b.wire->setEnabled(writable_ && on && !plc);
         }
         b.status->setText(!available ? !to ? tr("请选择通信设备") :
             b.kind == Idle ? tr("请选择流程") : tr("请选择相机") : !on ? tr("未启用") :
@@ -1624,7 +1640,7 @@ private:
         for (int i = 0; i < b.count(); ++i) {
             const bool absent = !b.ids[i] && (b.ids[0] || b.ids[1]) && b.text[i]->text().isEmpty();
             auto payload = b.text[i]->text();
-            if (!plc && b.separator) payload += b.separator->text() + b.wire->text();
+            if (!plc && b.separator) payload += b.separator->text() + number;
             if (!plc && b.eol && b.eol->isChecked()) payload += b.tail->text();
             b.preview[i]->setText(absent || payload.isEmpty() ? tr("（空）") : payload);
             b.simulate[i]->setEnabled(on && available && !absent && !payload.isEmpty());
@@ -1652,11 +1668,11 @@ private:
                     b.enabled->isChecked(), to->device, SolutionLoadedSignal{}, TcpSignalPayload{}};
                 if (b.delay) r.source = SolutionLoadedSignal{static_cast<std::uint32_t>(std::llround(b.delay->value() * 1000.))};
                 else {
-                    bool ok{};
-                    const auto wire = b.wire->text().toUInt(&ok);
-                    if (!ok && !to->address) return tr("请填写对端识别的报文数字 ID（0～4294967295）。");
                     const auto source = b.source->currentData().toString().toStdString();
                     if (b.kind == Idle) {
+                        bool ok{};
+                        const auto wire = b.wire->text().toUInt(&ok);
+                        if (!ok && !to->address) return tr("请填写对端识别的报文数字 ID（0～4294967295）。");
                         const auto id = IdFactory::parse<WorkflowId>(source);
                         if (const auto* d = std::get_if<Diagnostic>(&id)) return txt(d->message);
                         r.source = WorkflowStateSignal{state == Idle ? WorkflowSignalState::Idle : WorkflowSignalState::Busy,
@@ -1665,7 +1681,7 @@ private:
                         const auto id = IdFactory::parse<ResourceId>(source);
                         if (const auto* d = std::get_if<Diagnostic>(&id)) return txt(d->message);
                         r.source = CameraStateSignal{state == Connected ? CameraSignalState::Connected : CameraSignalState::Disconnected,
-                            std::get<ResourceId>(id), wire};
+                            std::get<ResourceId>(id)};
                     }
                 }
                 const auto text = b.text[i]->text();

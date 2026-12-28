@@ -5,6 +5,7 @@
 #include <visionpro/core/runtime_id_factory.hpp>
 #include <visionpro/core/schema_id_factory.hpp>
 #include <visionpro/infrastructure/device_migration.hpp>
+#include <visionpro/infrastructure/camera_trigger_route.hpp>
 
 #ifdef VISIONPRO_WITH_OPENCV
 #include "visual_preview.hpp"
@@ -314,7 +315,7 @@ RunController::RunController(ToolRegistry registry, QObject* parent)
     connect(&solution_timer_, &QTimer::timeout, this, [this] {
         auto series = continuous_;
         if (!series || retiring_) { return; }
-        if (preparing_ || !active_.empty() || !triggers_.empty() || !camera_routes_.empty()) {
+        if (preparing_ || !active_.empty() || !triggers_.empty()) {
             stop_continuous_solution();
             emit operation_failed(issue(ErrorCode::InvalidState, "运行状态已改变，停止连续方案。"));
             return;
@@ -322,6 +323,11 @@ RunController::RunController(ToolRegistry registry, QObject* parent)
         if (current_solution_) {
             if (auto updated = current_solution_(series->document.edit_generation)) {
                 auto& [draft, document] = *updated;
+                if (auto projected = derive_camera_triggers(draft, registry_); auto* d = std::get_if<Diagnostic>(&projected)) {
+                    stop_continuous_solution();
+                    emit operation_failed(*d);
+                    return;
+                }
                 if (!compatible_series(series->draft, draft, registry_)) {
                     stop_continuous_solution();
                     emit operation_failed(issue(ErrorCode::InvalidState, "方案结构、触发或设备资源已改变，请重新确认后运行。"));
@@ -336,6 +342,9 @@ RunController::RunController(ToolRegistry registry, QObject* parent)
         }
         submit_solution_round(series);
     });
+    camera_refresh_.setInterval(100);
+    connect(&camera_refresh_, &QTimer::timeout, this, &RunController::reconcile_camera_reception);
+    connect(this, &RunController::snapshot_published, this, &RunController::update_reception_plan);
     refresh_.setInterval(50);
     connect(&refresh_, &QTimer::timeout, this, &RunController::refresh_progress);
     connect(&communication_refresh_, &QTimer::timeout, this, [this] {
@@ -365,7 +374,7 @@ bool RunController::workflow_active(WorkflowId workflow) const noexcept
 bool RunController::can_submit(const Workflow& flow) const noexcept
 {
     // Reserve publications one at a time. Accepted work continues independently.
-    return station_phase_ == StationPhase::Idle && !preparing_ && !retiring_ && !continuous_
+    return flow.enabled && station_phase_ == StationPhase::Idle && !preparing_ && !retiring_ && !continuous_
         && (flow.admission != WorkflowAdmission{} || !workflow_active(flow.id));
 }
 
@@ -412,12 +421,12 @@ bool RunController::ensure_session()
         // Normal closing drains the session explicitly. Direct destruction of
         // a window also releases the session away from the GUI thread.
         if (!install_lifetime_) { install_lifetime_.emplace(); }
-        devices_ = std::make_shared<SolutionDevices>(install_lifetime_->get_token());
+        if (!devices_) { devices_ = std::make_shared<SolutionDevices>(install_lifetime_->get_token()); }
         session_ = std::shared_ptr<WorkflowSession>(std::get<std::unique_ptr<WorkflowSession>>(std::move(created)).release(),
-            [devices = devices_](WorkflowSession* session) {
-                QThreadPool::globalInstance()->start([owner = std::unique_ptr<WorkflowSession>(session), devices] {
+            [devices = devices_, lifetime = install_lifetime_->get_token()](WorkflowSession* session) {
+                QThreadPool::globalInstance()->start([owner = std::unique_ptr<WorkflowSession>(session), devices, lifetime] {
                     (void)owner->close();
-                    devices->close();
+                    if (lifetime.stop_requested()) { devices->close(); }
                 });
             });
         archives_ = std::shared_ptr<ImageArchivePool>(new ImageArchivePool, [](ImageArchivePool* pool) {
@@ -435,9 +444,24 @@ std::shared_ptr<SolutionDevices> RunController::device_manager()
 void RunController::start(Solution draft, RunDocument document, RunArguments arguments, std::vector<RunImageInput> images)
 {
     if (station_phase_ != StationPhase::Idle || preparing_ || retiring_ || continuous_ || !ensure_session()) { return; }
+    if (auto derived = derive_camera_triggers(draft, registry_); auto* failure = std::get_if<Diagnostic>(&derived)) {
+        emit operation_failed(*failure);
+        return;
+    }
+    const auto target = std::visit([](const auto& t) { return t.workflow; }, arguments.target);
+    const auto* selected = find_workflow(draft, target);
+    if (!selected || !selected->enabled) {
+        emit operation_failed(issue(ErrorCode::InvalidRunRequest, "当前流程不存在或已禁用。"));
+        return;
+    }
+    if (selected->trigger && selected->trigger->camera &&
+        std::holds_alternative<CameraAcquisitionSettings>(camera_route_acquisition(draft, *selected))) {
+        emit trigger_notice(tr("该流程由外部信号触发，请确认相机已开始采集。"));
+        return;
+    }
     if (arguments.debug_state && arguments.debug_state != DebugStatePolicy::Active) {
         if (!camera_routes_compatible(draft)) {
-            emit operation_failed(issue(ErrorCode::InvalidState,"请先撤防，再调试会变更当前相机路由的草稿。"));
+            emit operation_failed(issue(ErrorCode::InvalidState,"相机绑定已改变，请先使新方案生效。"));
             return;
         }
         for (const auto& [id, source] : triggers_) {
@@ -447,7 +471,7 @@ void RunController::start(Solution draft, RunDocument document, RunArguments arg
                 const auto device = std::ranges::find(draft.resources, flow->trigger->camera->device, &ResourceDefinition::id);
                 if (device != draft.resources.end() && source.control->matches_camera(id, *flow->trigger, *device)) { continue; }
             }
-            auto failure = issue(ErrorCode::InvalidState, "Debugging this draft would replace an armed camera. Stop its trigger before applying that change.");
+            auto failure = issue(ErrorCode::InvalidState, "调试草稿会替换正在采集的相机，请先停止采集。");
             failure.location.solution = draft.id;
             failure.location.workflow = id;
             emit operation_failed(failure);
@@ -498,7 +522,11 @@ void RunController::start(Solution draft, RunDocument document, RunArguments arg
 void RunController::start_solution(Solution draft, RunDocument document, std::vector<SolutionEntryInputs> inputs, bool continuous)
 {
     if (!can_start() || !ensure_session()) { return; }
-    if (continuous && (!triggers_.empty() || !camera_routes_.empty())) {
+    if (auto derived = derive_camera_triggers(draft, registry_); auto* failure = std::get_if<Diagnostic>(&derived)) {
+        emit operation_failed(*failure);
+        return;
+    }
+    if (continuous && !triggers_.empty()) {
         emit operation_failed(issue(ErrorCode::InvalidState, "请先停止流程触发，再连续运行方案。"));
         return;
     }
@@ -838,9 +866,47 @@ void RunController::cancel_installed_document()
     if (install_lifetime_) { install_lifetime_->request_stop(); install_lifetime_.reset(); }
 }
 
-void RunController::reset_document()
+void RunController::reconcile_cameras(const Solution& draft, const std::filesystem::path& directory)
 {
-    cancel_installed_document();
+    refresh_camera_flows(draft);
+    std::vector<ResourceDefinition> catalog;
+    for (const auto& resource : draft.resources) {
+        if (is_camera_resource(resource)) { catalog.push_back(resource); }
+    }
+    if (std::ranges::equal(camera_catalog_, catalog, [](const auto& a, const auto& b) {
+        return a.id == b.id && a.location == b.location;
+    })) { return; }
+    camera_catalog_ = std::move(catalog);
+    camera_catalog_update_.request_stop();
+    camera_catalog_update_ = {};
+    const auto token = camera_catalog_update_.get_token();
+    // indexChanged also fires inside edit_draft. Let the window finish its
+    // connection handoff first, and collapse changes within the same event.
+    QTimer::singleShot(0, this, [this, token, directory] {
+        if (token.stop_requested() || !devices_ || retiring_) { return; }
+        const auto generation = document_generation();
+        on_worker(this, [owner = devices_, catalog = camera_catalog_, generation, directory, token] {
+            return owner->reconcile_camera_setups(catalog, generation, directory, false, token);
+        }, [this, token](Result<std::monostate> result) {
+            if (token.stop_requested()) { return; }
+            if (auto* failure = std::get_if<Diagnostic>(&result)) { emit operation_failed(*failure); }
+        });
+    });
+}
+
+void RunController::reset_document(bool same_document)
+{
+    camera_catalog_update_.request_stop();
+    camera_catalog_.clear();
+    pending_install_.reset();
+    if (!same_document) {
+        ++camera_document_generation_;
+        cancel_installed_document();
+        if (retiring_ && !session_ && devices_) {
+            QThreadPool::globalInstance()->start([owner = std::exchange(devices_, {})] { owner->close(); });
+        }
+    }
+    retain_devices_ = same_document && devices_ && install_lifetime_;
     station_phase_ = StationPhase::Idle;
     station_fault_.clear();
     reconnect_station_ = false;
@@ -852,6 +918,16 @@ void RunController::reset_document()
     solution_report_.reset();
     ++document_generation_;
     disarm_triggers();
+    ++reception_revision_;
+    camera_refresh_.stop();
+    camera_snapshot_.reset();
+    reception_.clear();
+    draft_camera_receivers_.clear();
+    flow_flags_.clear();
+    camera_opening_.clear();
+    stale_bindings_.clear();
+    reception_faults_.clear();
+    observing_cameras_ = false;
     camera_status_.clear();
     unsubscribe();
     dropped_ = 0;
@@ -861,6 +937,9 @@ void RunController::reset_document()
     displayed_workflows_.clear();
     displayed_debug_.clear();
     retiring_ = session_ || preparing_;
+    if (!retiring_ && !same_document && devices_) {
+        QThreadPool::globalInstance()->start([owner = std::exchange(devices_, {})] { owner->close(); });
+    }
     if (retiring_ && !preparing_) { close_session(); }
     emit changed();
 }
@@ -882,7 +961,9 @@ void RunController::close_session()
     }
     triggers_.clear(); // Timers are GUI-thread objects.
     auto failure = std::make_shared<std::optional<Diagnostic>>();
-    auto* worker = QThread::create([session = std::exchange(session_, {}), devices = std::exchange(devices_, {}),
+    const bool retain = std::exchange(retain_devices_, false);
+    auto* worker = QThread::create([session = std::exchange(session_, {}), retain,
+            devices = retain ? devices_ : std::exchange(devices_, {}),
             archives = std::exchange(archives_, {}), retired = std::move(retired),
             cameras = std::move(cameras), failure] {
         for (const auto& camera : cameras) {
@@ -897,7 +978,7 @@ void RunController::close_session()
             auto stopped = source->stop(TriggerStopMode::Drain, std::chrono::steady_clock::time_point::max());
             if (auto* diagnostic = std::get_if<Diagnostic>(&stopped)) { *failure = std::move(*diagnostic); }
         }
-        devices->close();
+        if (!retain) { devices->close(); }
         if (archives) {
             auto flushed = archives->flush();
             if (auto* error = std::get_if<Diagnostic>(&flushed)) { *failure = std::move(*error); }

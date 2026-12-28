@@ -87,6 +87,10 @@ public:
     [[nodiscard]] RunSubmission publish_and_submit(const ConfigSnapshot& base, const Solution& draft,
         const RunArguments& run, std::shared_ptr<InvocationResourceProvider> provider);
     [[nodiscard]] WorkflowSessionProgress inspect() const;
+    [[nodiscard]] const core::ToolRegistry& registry() const noexcept;
+    [[nodiscard]] core::Result<std::monostate> set_workflow_enabled(const ConfigSnapshot& capture,
+        core::WorkflowId workflow, bool enabled);
+    [[nodiscard]] bool workflow_enabled(core::WorkflowId workflow) const;
     // Return the provider for exactly this active capture. Hosts preparing a
     // replacement file view can retain the same solution-owned device service.
     [[nodiscard]] core::Result<std::shared_ptr<const InvocationResourceProvider>> resource_provider(

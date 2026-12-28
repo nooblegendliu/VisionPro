@@ -10,6 +10,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <variant>
 #include <vector>
 
@@ -118,7 +119,7 @@ struct CameraTriggerBinding {
 };
 struct CameraTriggerRoute {
     core::ResourceId camera;
-    // First eligible, explicitly armed workflow wins. Absence of an entire route preserves legacy behavior.
+    // Saved order is legacy metadata. Execution candidates follow the solution workflow order.
     std::vector<core::WorkflowId> workflows;
     bool operator==(const CameraTriggerRoute&) const = default;
 };
@@ -265,6 +266,35 @@ struct SendDefinition {
     std::optional<std::string> direct_separator{}; // Direct mode, with this literal between adjacent fields.
     std::uint32_t timeout_ms{1000};
 };
+// Editor-only configurations. These identities never denote device resources.
+enum class HkrTriggerSource { Software, Line0, Line1, Line2, Line3 };
+enum class HkrTriggerSelector { FrameBurstStart, LineStart };
+enum class MatroxGainMode { Off, Once, Continuous };
+struct HkrConfig {
+    std::optional<std::uint32_t> width{}, height{};
+    bool trigger_enabled{};
+    std::optional<HkrTriggerSource> source{};
+    std::optional<HkrTriggerSelector> selector{};
+    bool operator==(const HkrConfig&) const = default;
+};
+struct DalsaConfig {
+    std::optional<std::uint32_t> buffer_count{};
+    bool operator==(const DalsaConfig&) const = default;
+};
+struct MatroxConfig {
+    std::optional<double> frame_rate{}, exposure_us{}, gain{};
+    std::optional<MatroxGainMode> gain_mode{};
+    bool operator==(const MatroxConfig&) const = default;
+};
+struct FrameGrabberCamera {
+    core::FrameGrabberCameraId id;
+    core::CameraId camera_id;
+    std::string name;
+    std::uint32_t order; // Zero-based row among all cameras, independent of camera_id.
+    std::optional<core::ResourcePath> file{};
+    std::variant<HkrConfig, DalsaConfig, MatroxConfig> config{};
+    bool operator==(const FrameGrabberCamera&) const = default;
+};
 struct Solution {
     core::SolutionId id;
     std::string name;
@@ -284,7 +314,20 @@ struct Solution {
     std::vector<SendDefinition> send_definitions{};
     // Offline import decisions. A published solution and its manifest must have no pending entries.
     std::vector<core::ResourceId> pending_tcp_send_review{};
+    std::vector<FrameGrabberCamera> frame_grabber_cameras{};
 };
+[[nodiscard]] bool is_camera_resource(const core::ResourceDefinition& resource) noexcept;
+using CameraIdCatalog = std::map<core::ResourceId, core::CameraId>;
+// Compatibility for old, in-memory definitions without explicit numbers.
+[[nodiscard]] core::Result<CameraIdCatalog> camera_id_catalog(std::span<const core::ResourceDefinition> resources);
+[[nodiscard]] core::Result<CameraIdCatalog> camera_id_catalog(const Solution& solution);
+[[nodiscard]] core::Result<std::monostate> validate_frame_grabber_cameras(const Solution& solution);
+[[nodiscard]] core::Result<core::CameraId> resolve_camera_id(const Solution& solution, core::ResourceId id);
+[[nodiscard]] core::Result<core::CameraId> resolve_camera_id(std::span<const core::ResourceDefinition> resources, core::ResourceId id);
+[[nodiscard]] core::Result<core::CameraId> allocate_camera_id(const Solution& solution,
+    std::span<const core::CameraId> reserved = {});
+[[nodiscard]] std::string camera_display_name(core::CameraId id, std::string_view name);
+[[nodiscard]] std::string camera_display_name(const Solution& solution, const core::ResourceDefinition& resource);
 [[nodiscard]] core::Result<std::monostate> validate_camera_trigger_route_shape(const Solution& solution, const CameraTriggerRoute& route);
 
 [[nodiscard]] core::Result<std::monostate> validate_communication_event_shape(const Solution& solution,

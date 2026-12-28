@@ -1,10 +1,12 @@
 #include <visionpro/infrastructure/communication.hpp>
+#include <visionpro/infrastructure/camera.hpp>
 #include <visionpro/infrastructure/device_migration.hpp>
 #include <visionpro/infrastructure/solution_file.hpp>
 
 #include <visionpro/core/id_factory.hpp>
 #include <visionpro/workflow/copy.hpp>
 
+#include "camera_profile_codec.hpp"
 #include "managed_cleanup.hpp"
 #include "package_assets.hpp"
 #include "resource_files.hpp"
@@ -76,6 +78,35 @@ std::string utf8(const fs::path& path)
     return {value.begin(), value.end()};
 }
 
+// CTI producers are installed outside the package. Keep pointing at the source
+// location without requiring an installed driver or reading the producer file.
+Check rebase_producer(const ResourceDefinition& resource, DeviceResource& device, const detail::ResourcePaths& paths)
+{
+    auto decoded = camera_draft_base_settings(resource);
+    if (const auto* d = std::get_if<Diagnostic>(&decoded)) { return *d; }
+    auto& settings = std::get<std::optional<CameraBaseSettings>>(decoded);
+    if (!settings) { return std::monostate{}; }
+    auto& profile = settings->setup.profile;
+    auto& locator = profile.locator;
+    if (locator.method != CameraConnectionMethod::GenTL || detail::utf8_path(locator.cti_path).is_absolute()) {
+        return std::monostate{};
+    }
+    auto absolute = detail::absolute_path({PathBase::SolutionDirectory, locator.cti_path, {}}, paths, false);
+    if (const auto* d = std::get_if<Diagnostic>(&absolute)) { return *d; }
+    locator.cti_path = utf8(std::get<fs::path>(absolute).lexically_normal());
+    auto encoded = encode_camera_profile(profile);
+    if (const auto* d = std::get_if<Diagnostic>(&encoded)) { return *d; }
+    // Replace just the profile, preserving even inactive settings in the original schema.
+    auto fields = *device.configuration.fields();
+    for (auto& field : fields) {
+        if (field.id.text() == "profile") { field.value = std::get<ConfigValue>(std::move(encoded)); break; }
+    }
+    auto config = ConfigValue::record(device.configuration.type(), fields);
+    if (const auto* d = std::get_if<Diagnostic>(&config)) { return *d; }
+    device.configuration = std::get<ConfigValue>(std::move(config));
+    return std::monostate{};
+}
+
 bool is_within(const fs::path& path, const fs::path& directory)
 {
     return std::mismatch(directory.begin(), directory.end(), path.begin(), path.end()).first == directory.end();
@@ -83,6 +114,28 @@ bool is_within(const fs::path& path, const fs::path& directory)
 
 ResourcePath package_path(const fs::path& path)
 { return {PathBase::SolutionDirectory, utf8(path), {}}; }
+
+// Vendor configuration files remain references, including files that have
+// since been moved or removed. Never inspect them or stage them as assets.
+Check rebase_grabber_files(Solution& model, const detail::ResourcePaths& source, const fs::path& target)
+{
+    for (auto& camera : model.frame_grabber_cameras) {
+        if (!camera.file || camera.file->base != PathBase::SolutionDirectory) { continue; }
+        auto resolved = detail::absolute_path(*camera.file, source, false);
+        if (const auto* d = std::get_if<Diagnostic>(&resolved)) { return *d; }
+        const auto original = std::get<fs::path>(resolved).lexically_normal();
+        auto relative = original.lexically_relative(target);
+        // A UNC root name identifies the server only. Parent references cannot
+        // cross from one share to another, even on the same server.
+        if (!relative.empty() && original.root_name().native().starts_with(fs::path(R"(\\)").native())) {
+            const auto from = original.relative_path(), to = target.relative_path();
+            if (from.empty() || to.empty() || *from.begin() != *to.begin()) { relative.clear(); }
+        }
+        *camera.file = relative.empty() || relative.filename() != original.filename()
+            ? ResourcePath{PathBase::Absolute, utf8(original), {}} : package_path(relative);
+    }
+    return std::monostate{};
+}
 
 struct AssetFile {
     fs::path source;
@@ -132,6 +185,9 @@ public:
                 return std::monostate{};
             } else if constexpr (std::is_same_v<Location, OutputPathResource>) {
                 return add_directory(location.directory);
+            } else if constexpr (std::is_same_v<Location, DeviceResource>) {
+                if (has_source_ && is_camera_resource(resource)) { return rebase_producer(resource, location, paths_); }
+                return std::monostate{};
             } else {
                 return std::monostate{};
             }
@@ -311,6 +367,7 @@ core::Result<SolutionTransferResult> transfer_solution(const fs::path& destinati
         } else if (operation != SolutionTransfer::SaveAs) {
             return error(ErrorCode::InvalidModel, draft.id, "The solution transfer operation is invalid.");
         }
+        if (auto numbers = migrate_camera_ids(model); auto* d = std::get_if<Diagnostic>(&numbers)) { return *d; }
         detail::migrate_persisted_tools(model);
         auto assets = asset_directory();
         if (auto* failure = std::get_if<Diagnostic>(&assets)) { return std::move(*failure); }
@@ -318,6 +375,10 @@ core::Result<SolutionTransferResult> transfer_solution(const fs::path& destinati
                                : detail::resource_paths(target, roots, false);
         if (auto* failure = std::get_if<Diagnostic>(&resolved)) { return std::move(*failure); }
         const auto& paths = std::get<detail::ResourcePaths>(resolved);
+        if (source) {
+            auto rebased = rebase_grabber_files(model, paths, target);
+            if (const auto* d = std::get_if<Diagnostic>(&rebased)) { return *d; }
+        }
         const auto embed = detail::embedded_image_resources(model);
         PackageAssets transaction(model.id);
         TransferPlan plan(model.id, paths, source != nullptr,

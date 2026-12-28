@@ -45,6 +45,7 @@ struct RunRequest::Storage {
     std::optional<core::CorrelationId> correlation;
     std::optional<DebugStatePolicy> debug_state;
     std::vector<core::GlobalVariableEntry> globals;
+    std::uint64_t workflow_generation;
 };
 
 Result<RunRequest> RunRequest::create(const ConfigSnapshot& snapshot, RunTarget target,
@@ -80,7 +81,8 @@ Result<RunRequest> RunRequest::create(const ConfigSnapshot& snapshot, RunTarget 
             return contextualize(error(ErrorCode::InvalidRunRequest, "目标流程或提供的公开输入与通信事件规则不符。"));
         }
     }
-    if (!workflow || !workflow->enabled) {
+    const auto generation = snapshot.workflow_generation(workflow_id);
+    if (!workflow || !(generation & 1u)) {
         return contextualize(error(ErrorCode::InvalidRunRequest, "Request workflow is absent or disabled in this snapshot."));
     }
     if (auto checked = validate_workflow_admission(workflow->admission); auto* failure = std::get_if<Diagnostic>(&checked)) {
@@ -173,7 +175,7 @@ Result<RunRequest> RunRequest::create(const ConfigSnapshot& snapshot, RunTarget 
         const auto* failure = std::get_if<Diagnostic>(&checked)) { return contextualize(*failure); }
     return RunRequest{std::make_shared<const Storage>(Storage{
         snapshot, std::move(target), std::move(fixed), std::move(trigger), std::move(correlation), debug_state,
-        {globals.begin(), globals.end()}})};
+        {globals.begin(), globals.end()}, generation})};
 }
 
 Result<std::vector<RunRequest>> RunRequest::enabled_workflows(const ConfigSnapshot& snapshot,
@@ -182,7 +184,7 @@ Result<std::vector<RunRequest>> RunRequest::enabled_workflows(const ConfigSnapsh
     std::set<core::WorkflowId> supplied;
     for (const auto& group : inputs) {
         const auto* workflow = find_workflow(snapshot.solution(), group.workflow);
-        if (!workflow || !workflow->enabled || !supplied.insert(group.workflow).second) {
+        if (!workflow || !snapshot.workflow_enabled(group.workflow) || !supplied.insert(group.workflow).second) {
             auto diagnostic = error(ErrorCode::InvalidRunRequest, "Batch inputs must name a unique enabled workflow in this snapshot.");
             diagnostic.location.solution = snapshot.solution().id;
             diagnostic.location.workflow = group.workflow;
@@ -192,7 +194,7 @@ Result<std::vector<RunRequest>> RunRequest::enabled_workflows(const ConfigSnapsh
     std::vector<RunRequest> requests;
     const std::vector<RunInput> empty;
     for (const auto& flow : snapshot.solution().workflows) {
-        if (!flow.enabled) { continue; }
+        if (!snapshot.workflow_enabled(flow.id)) { continue; }
         const auto it = std::ranges::find(inputs, flow.id, &WorkflowRunInputs::workflow);
         auto request = create(snapshot, WorkflowTarget{flow.id}, it == inputs.end() ? empty : it->inputs, trigger, {}, {}, globals);
         if (auto* failure = std::get_if<Diagnostic>(&request)) { return *failure; }
@@ -202,6 +204,11 @@ Result<std::vector<RunRequest>> RunRequest::enabled_workflows(const ConfigSnapsh
 }
 
 const ConfigSnapshot& RunRequest::snapshot() const noexcept { return storage_->snapshot; }
+bool RunRequest::still_enabled() const noexcept
+{
+    const auto workflow = std::visit([](const auto& value) { return value.workflow; }, target());
+    return snapshot().workflow_generation(workflow) == storage_->workflow_generation;
+}
 const RunTarget& RunRequest::target() const noexcept { return storage_->target; }
 std::span<const FixedRunInput> RunRequest::inputs() const noexcept { return storage_->inputs; }
 const FixedRunInput* RunRequest::input(const core::InputId& id) const noexcept
@@ -246,7 +253,16 @@ Result<NodeResult> NodeResult::create(const NodeResultData& data)
         || (data.flow == core::InvocationFlow::CloseBranch && !data.selected_control_outputs.empty())) {
         return fail("Invalid terminal control decision for this call.");
     }
-    if (!success && (data.judgement != Judgement::NotEvaluated || !data.selected_control_outputs.empty())) {
+    const bool frame_timeout = data.status == ExecutionStatus::TimedOut && !data.diagnostics.empty() &&
+        data.diagnostics.front().software_trigger_timeout.has_value();
+    if (frame_timeout) {
+        const auto& where = data.diagnostics.front().location;
+        if (data.judgement != Judgement::NG || !where.tool || where.tool->text() != "visionpro.image.source" ||
+            where.node != data.identity.invocation.node || where.invocation != data.identity.invocation ||
+            where.workflow != data.identity.run.workflow || data.outputs.empty())
+            return fail("A software-trigger frame timeout requires the matching image source call and NG judgement.");
+    }
+    if (!success && ((!frame_timeout && data.judgement != Judgement::NotEvaluated) || !data.selected_control_outputs.empty())) {
         return fail("Unsuccessful calls cannot publish detection judgements or normal control selections.");
     }
     bool has_error = false;
@@ -261,6 +277,8 @@ Result<NodeResult> NodeResult::create(const NodeResultData& data)
     std::set<core::OutputId> outputs;
     for (const auto& slot : data.outputs) {
         if (!outputs.insert(slot.id).second) { return fail("Result output identities must be unique."); }
+        if (frame_timeout && !slot.module_completion && !std::holds_alternative<NotProduced>(slot.content))
+            return fail("A software-trigger timeout cannot publish any business output.");
         if (slot.module_completion && !std::holds_alternative<DataValue>(slot.content)) {
             return fail("A projected module status must contain its integer value.");
         }
@@ -295,6 +313,12 @@ Result<NodeResult> NodeResult::create(const NodeResultData& data)
     }
     // Copy editable containers/strings even for rvalue callers with retained aliases.
     return NodeResult{std::make_shared<const NodeResultData>(data)};
+}
+
+bool NodeResult::software_trigger_timed_out() const noexcept
+{
+    // create() reserves this combination for a verified frame timeout.
+    return data_->status == ExecutionStatus::TimedOut && data_->judgement == Judgement::NG;
 }
 
 const OutputSlot* NodeResult::output(const core::OutputId& id) const noexcept

@@ -58,6 +58,7 @@ if(TARGET Qt6::Test)
     target_include_directories(visionpro_device_runtime_tests SYSTEM PRIVATE "${PROJECT_SOURCE_DIR}/third_party/nlohmann_json/include")
     add_dependencies(visionpro_device_runtime_tests visionpro_cli)
     target_compile_definitions(visionpro_device_runtime_tests PRIVATE
+        "VISIONPRO_TEST_WITH_MVS=$<BOOL:${VISIONPRO_WITH_MVS}>"
         "VISIONPRO_TEST_CLI=\"$<TARGET_FILE:visionpro_cli>\""
         "VISIONPRO_CAMERA_DIRECTORY=\"${PROJECT_SOURCE_DIR}/samples/s6-camera\"")
     find_package(Python3 COMPONENTS Interpreter QUIET)

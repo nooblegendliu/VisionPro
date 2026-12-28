@@ -1,6 +1,7 @@
 #pragma once
 
 #include "solution_run_actions.hpp"
+#include "camera_binding_target.hpp"
 
 #include <visionpro/infrastructure/solution_file.hpp>
 #include <visionpro/workflow/run_handle.hpp>
@@ -46,6 +47,7 @@ class ImagePanel;
 class ImageSourceStrip;
 class ModuleHistoryPanel;
 class RunController;
+class CameraTuning;
 class RunPanel;
 class WorkspaceToolbox;
 class WorkspaceResults;
@@ -118,7 +120,8 @@ private:
     QWidget* overview_page_{};
     QWidget* flow_cards_{};
     void rebuild_flow_cards();
-    void show_solution_resources(ResourceView view = ResourceView::All, std::optional<core::ResourceId> selected = {});
+    void show_solution_resources(ResourceView view = ResourceView::All, std::optional<core::ResourceId> selected = {},
+        std::optional<CameraBindingTarget> origin = {});
     void map_source_variable(core::WorkflowId flow, core::NodeId node, core::OutputId port, QString field_name);
     void set_overview_visible(bool visible);
     void refresh_overview();
@@ -136,7 +139,7 @@ private:
     void show_selected_run_image();
     void show_shared_preview();
     void choose_run_limits();
-    void replace_canvas(workflow::Solution draft, bool writable = true);
+    void replace_canvas(workflow::Solution draft, bool writable = true, bool same_document = false);
     void refresh_canvas();
     void refresh_actions();
     void switch_canvas_view();
@@ -151,7 +154,8 @@ private:
     void begin_transfer(const std::filesystem::path& directory, infrastructure::SolutionTransfer operation,
         Continuation after);
     void accept_opened(infrastructure::SolutionDocument source, bool station_switch = false);
-    void accept_committed(CommittedDocument committed, bool replace, const Continuation& after);
+    void accept_committed(CommittedDocument committed, std::optional<infrastructure::SolutionTransfer> transfer,
+        const Continuation& after);
     void choose_resource_copy();
     void hash_resource_file(const QString& path, std::function<void(std::string)> apply);
     void choose_resource_root();
@@ -223,6 +227,7 @@ private:
     QToolButton* diagnostics_button_{};
     ModuleHistoryPanel* module_history_{};
     WorkspaceResults* results_{};
+    CameraTuning* camera_tuning_{}; // owned by the current scene
     std::unique_ptr<WorkspaceImageSelection> workspace_image_selection_;
     QDialog* properties_dialog_{};
     QPointer<ConditionDialog> condition_dialog_;

@@ -1,9 +1,13 @@
 #include "control_scene.hpp"
+#include <visionpro/infrastructure/camera_trigger_route.hpp>
 #include "editor_window.hpp"
 #include "endpoint_editor.hpp"
 #include "run_controller.hpp"
 #include "device_reference_editor.hpp"
 #include "run_panel.hpp"
+#include "runtime_layout.hpp"
+#include "module_history_panel.hpp"
+#include "image_source.hpp"
 #include "production_tool_catalog.hpp"
 #include "empty_solution.hpp"
 #include "formatting.hpp"
@@ -11,6 +15,8 @@
 #include <visionpro/core/id_factory.hpp>
 #include <visionpro/core/schema_id_factory.hpp>
 #include <visionpro/infrastructure/camera.hpp>
+#include <visionpro/infrastructure/file_resources.hpp>
+#include <visionpro/workflow/workflow_session.hpp>
 #include <visionpro/infrastructure/communication.hpp>
 #include <visionpro/infrastructure/plc_address.hpp>
 
@@ -163,6 +169,7 @@ ConfigValue offline_tcp_config(std::uint16_t port)
 class DeviceEditorTests final : public QObject {
     Q_OBJECT
 private slots:
+    void software_timeout_clears_current_result();
     void device_removal_requires_explicit_address_and_undo_restores_it();
     void creates_device_and_switches_communication_pages();
     void edits_registers_and_controller_channels_offline();
@@ -174,10 +181,71 @@ private slots:
     void browses_resource_definitions_and_edits_an_endpoint();
     void opens_communication_management_at_the_bound_device();
     void edits_plc_addresses_and_rebinds_by_id();
-    void edits_camera_trigger_order_offline();
+    void camera_order_follows_solution_and_legacy_references();
     void previews_and_applies_only_equivalent_camera_settings();
     void saves_and_discards_managed_device_intent();
 };
+
+void DeviceEditorTests::software_timeout_clears_current_result()
+{
+    using namespace infrastructure;
+    using namespace std::chrono_literals;
+    auto draft = take(make_empty_solution("软件触发超时"));
+    const auto camera = id<ResourceId>();
+    const auto device = simulated_camera();
+    draft.resources.push_back({camera, "采集相机", ResourceKind::Device,
+        DeviceResource{key<SchemaId>("visionpro.camera.simulated"), take(camera_device_config(
+            "SIM-001", 0, CameraAcquisitionSettings{CameraMode::Software, 321ms}))}, 1});
+    auto& flow = draft.workflows.front();
+    const auto source = tools::image_source_registration();
+    const auto type = std::ranges::find(source.descriptor.parameters, key<ParameterId>("source_type"), &ParameterDescriptor::id);
+    QVERIFY(type != source.descriptor.parameters.end());
+    const auto pixels = key<CoordinateSystemId>("visionpro.image.pixels");
+    flow.nodes.push_back({id<NodeId>(), "图像源", ToolConfiguration{source.descriptor.id, 1},
+        {{type->id, {take(ConfigValue::enumeration(type->type, key<EnumMemberId>("Camera"))) }},
+         {key<ParameterId>("frame_origin"), {take(ConfigValue::point2d({pixels, MeasurementUnit::Pixel, 0, 0}))}}},
+        {{key<SchemaId>("camera"), {camera, ResourceKind::Device, {}}}}});
+    flow.entries = {flow.nodes.front().id};
+    const auto provider = take(FileResourceProvider::create(draft, {}));
+    const auto session = take(WorkflowSession::create(take(app::make_production_tool_registry()), provider));
+    take(session->activate(draft));
+    const auto execute = [&] {
+        auto request = take(RunRequest::create(*session->inspect().active, WorkflowTarget{flow.id}, {},
+            {TriggerKind::Manual, key<SchemaId>("test.camera")}));
+        auto attempt = session->submit(request);
+        if (auto* failed = std::get_if<RunRejected>(&attempt)) throw std::runtime_error(failed->diagnostic.message);
+        auto run = std::get<RunHandle>(attempt);
+        take(run.wait(RunWaitTarget::Quiescence, std::chrono::steady_clock::now() + 5s));
+        return run;
+    };
+    const runtime::Channel image{runtime::Kind::Image, {}, flow.id, flow.entries.front(), key<OutputId>("image")};
+    const runtime::Channel judgement{runtime::Kind::Judgement, {}, flow.id, flow.entries.front(), {}};
+    std::vector<RunHandle> runs{execute()};
+    const auto previous = runtime::read_visual(image, runs.front()).image;
+    QVERIFY(!previous.isNull());
+    device->fail_next(1002);
+    runs.push_back(execute());
+    const auto& timeout = runs.back();
+    QVERIFY(runtime::read_visual(image, timeout).image.isNull());
+    QCOMPARE(runtime::read_visual(judgement, timeout).text, QStringLiteral("NG"));
+    RunPanel panel;
+    panel.update_runs(runs, 0);
+    panel.inspect_call(timeout, take(timeout.inspect()).nodes.front().invocation);
+    QVERIFY(panel.findChild<QLabel*>("runJudgement")->text().contains("NG"));
+    QVERIFY(panel.findChild<QLabel*>("runCallFinding")->text().contains(QStringLiteral("软触发")));
+    QVERIFY(!panel.findChild<QPushButton*>("showRunImage")->isEnabled());
+    ModuleHistoryPanel history;
+    history.set_selection(&flow, &flow.nodes.front());
+    history.update_runs(runs);
+    const auto* rows = history.findChild<QTreeWidget*>("moduleHistoryTable");
+    QCOMPARE(rows->topLevelItemCount(), 2);
+    QVERIFY(rows->topLevelItem(0)->text(2).contains(QStringLiteral("321 ms")));
+    QCOMPARE(rows->topLevelItem(0)->text(4), QStringLiteral("NG"));
+    const auto recovered = runtime::read_visual(image, execute()).image;
+    QVERIFY(!recovered.isNull() && recovered != previous);
+    QVERIFY(runtime::read_visual(image, timeout).image.isNull());
+    QCOMPARE(runtime::read_visual(image, runs.front()).image, previous);
+}
 
 void DeviceEditorTests::device_removal_requires_explicit_address_and_undo_restores_it()
 {
@@ -556,7 +624,7 @@ void DeviceEditorTests::configures_notifications_and_heartbeats_without_sending(
         {plc,"PLC",ResourceKind::Device,DeviceResource{key<SchemaId>("visionpro.modbus.tcp"),
             take(communication_config("127.0.0.1",1235,1,CommunicationSettings{false,false},std::vector<PlcAddressItem>{{address,"确认",PlcFunction::WriteSingle,17}}))}},
         {cam,"相机",ResourceKind::Device,DeviceResource{key<SchemaId>("visionpro.camera.simulated"),
-            take(camera_device_config("SIM-001", 0, {}, CameraConnectionSettings{false, false}))}}};
+            take(camera_device_config("SIM-001", 0, {}, CameraConnectionSettings{false, false}))},314}};
     QTemporaryDir scratch;
     const auto pkg = std::filesystem::path(scratch.path().toStdU16String());
     take(write_new_solution(pkg,draft));
@@ -597,7 +665,7 @@ void DeviceEditorTests::configures_notifications_and_heartbeats_without_sending(
             kind->setCurrentIndex(kind->findText(QStringLiteral("相机掉线")));
             auto* camera = editor.findChild<QComboBox*>("signalCamera");
             if (!camera->isVisible() || camera->currentData().toString()!=QString::fromStdString(cam.to_string())) { return false; }
-            editor.findChild<QLineEdit*>("signalWireId")->setText("314");
+            if (editor.findChild<QLineEdit*>("signalWireId")->isVisible() || camera->currentText() != QStringLiteral("314 相机")) return false;
             auto* bytes = editor.findChild<QPlainTextEdit*>("signalBytes");
             auto* encoding = editor.findChild<QComboBox*>("signalEncoding");
             if (!bytes || !encoding || encoding->currentIndex() != 0) { return false; }
@@ -755,7 +823,8 @@ void DeviceEditorTests::configures_notifications_and_heartbeats_without_sending(
             QVERIFY((std::get<WorkflowStateSignal>(paired[3].source) ==
                 WorkflowStateSignal{WorkflowSignalState::Idle,draft.workflows.front().id,0}));
             QVERIFY((std::get<CameraStateSignal>(paired[4].source) ==
-                CameraStateSignal{CameraSignalState::Connected,cam,314}));
+                CameraStateSignal{CameraSignalState::Connected,cam}));
+            QVERIFY(!camera->findChild<QLineEdit*>("responseWireId"));
             QCOMPARE(preview->findChild<QLabel*>("responseFirstPreview")->text(), QStringLiteral("connected,314"));
             QCOMPARE(preview->findChild<QLabel*>("responseSecondPreview")->text(), QStringLiteral("offline,314"));
             QVERIFY(communication_screenshot(*panel, "notifications.png"));
@@ -782,7 +851,7 @@ void DeviceEditorTests::configures_notifications_and_heartbeats_without_sending(
     const auto saved=take(load_solution(pkg,registry));
     const auto& rules=saved.solution().communication_signals;
     QVERIFY(rules==window.draft().communication_signals && rules.size()==3);
-    QVERIFY((std::get<CameraStateSignal>(rules[0].source)==CameraStateSignal{CameraSignalState::Disconnected,cam,314}));
+    QVERIFY((std::get<CameraStateSignal>(rules[0].source)==CameraStateSignal{CameraSignalState::Disconnected,cam}));
     QVERIFY((std::get<TcpSignalPayload>(rules[0].output)==TcpSignalPayload{{79,70,70},{35},{},{}}));
     QVERIFY((std::get<WorkflowStateSignal>(rules[1].source)==WorkflowStateSignal{WorkflowSignalState::Busy,draft.workflows.front().id,0}));
     QVERIFY((std::get<TcpSignalPayload>(rules[1].output)==TcpSignalPayload{{66},{},{13,10},{}}));
@@ -1278,14 +1347,18 @@ void DeviceEditorTests::browses_resource_definitions_and_edits_an_endpoint()
     tree->setCurrentItem(variable);
     QVERIFY(!edit->isEnabled());
     QVERIFY(!connect->isEnabled() && !disconnect->isEnabled());
-    auto* camera = find(QStringLiteral("Inspection camera"));
+    auto* camera = find(QStringLiteral("1 Inspection camera"));
     QVERIFY(camera && camera->text(1).contains(QStringLiteral("SIM-001")));
     tree->setCurrentItem(camera);
-    QVERIFY(edit->isEnabled());
+    QVERIFY(!edit->isEnabled());
     QVERIFY(!connect->isEnabled() && !disconnect->isEnabled());
+    for (auto* item : dialog->findChildren<QAction*>()) {
+        QVERIFY(!item->text().contains(QStringLiteral("相机")));
+    }
     auto* endpoint = find(QStringLiteral("Fixture PLC"));
     QVERIFY(endpoint && endpoint->text(1).contains(QStringLiteral("127.0.0.1:502")));
     tree->setCurrentItem(endpoint);
+    QVERIFY(edit->isEnabled());
     QVERIFY(!connect->isEnabled() && !disconnect->isEnabled());
     QVERIFY(undo.isClean());
     QTimer::singleShot(0, dialog, [] {
@@ -1468,7 +1541,7 @@ void DeviceEditorTests::edits_plc_addresses_and_rebinds_by_id()
     QVERIFY(controller->existing_device_manager()->output_status().sent == 0);
 }
 
-void DeviceEditorTests::edits_camera_trigger_order_offline()
+void DeviceEditorTests::camera_order_follows_solution_and_legacy_references()
 {
     using namespace infrastructure;
     const auto camera = id<ResourceId>('3');
@@ -1490,48 +1563,30 @@ void DeviceEditorTests::edits_camera_trigger_order_offline()
     action(window, "globalCameraManagement").trigger();
     auto* manager = window.findChild<QDialog*>("cameraManagementDialog");
     QVERIFY(manager);
-    auto* tree = manager->findChild<QTreeWidget*>("solutionResourceTree");
-    QVERIFY(tree);
-    QTRY_VERIFY(tree->header()->length() <= tree->viewport()->width());
-    for (int column : {2, 3}) {
-        QVERIFY(tree->columnWidth(column) >= tree->header()->fontMetrics().horizontalAdvance(tree->headerItem()->text(column)));
+    auto* list = manager->findChild<QListWidget*>("cameraDeviceList");
+    QVERIFY(list && list->count() == 1);
+    QCOMPARE(list->item(0)->data(Qt::UserRole).toString(), QString::fromStdString(camera.to_string()));
+    for (const auto* obsolete : {"manageCameraTriggerRoute", "armedCameraWorkflows", "disarmCameraWorkflow",
+            "locateArmedCameraWorkflow", "cameraTestShot", "cameraMulticastAddress", "cameraMulticastPort",
+            "cameraAccessRole", "cameraAdapter", "newTriggerCameraDevice"}) {
+        QVERIFY2(!window.findChild<QObject*>(QString::fromLatin1(obsolete)), obsolete);
     }
-    const auto rows = tree->findItems(QStringLiteral("模拟站相机"), Qt::MatchExactly | Qt::MatchRecursive, 0);
-    QCOMPARE(rows.size(), 1);
-    tree->setCurrentItem(rows.front());
-    auto* edit = manager->findChild<QPushButton*>("manageCameraTriggerRoute");
-    QVERIFY(edit && edit->isEnabled());
-    const auto saved = [&] { return window.draft().camera_trigger_routes == std::vector<CameraTriggerRoute>{{camera, {b, a}}}; };
-    const auto visit = [&](bool commit) {
-        bool valid{};
-        QTimer::singleShot(0, manager, [&] {
-            auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
-            if (!dialog) { return; }
-            auto* enable = dialog->findChild<QCheckBox*>("useCameraTriggerRoute");
-            auto* list = dialog->findChild<QListWidget*>("cameraTriggerCandidates");
-            auto* up = dialog->findChild<QPushButton*>("cameraTriggerRouteUp");
-            auto* buttons = dialog->findChild<QDialogButtonBox*>();
-            if (!enable || !list || !up || !buttons || list->count() != 2) { dialog->reject(); return; }
-            if (commit) {
-                valid = !enable->isChecked() && list->item(0)->checkState() == Qt::Unchecked && list->item(1)->checkState() == Qt::Unchecked;
-                enable->setChecked(true);
-                valid &= !buttons->button(QDialogButtonBox::Ok)->isEnabled();
-                list->item(0)->setCheckState(Qt::Checked); list->item(1)->setCheckState(Qt::Checked);
-                list->setCurrentRow(1); up->click();
-                valid &= list->item(0)->data(Qt::UserRole).toString().toStdString() == b.to_string() && buttons->button(QDialogButtonBox::Ok)->isEnabled();
-                if (valid) { buttons->button(QDialogButtonBox::Ok)->click(); } else { dialog->reject(); }
-            } else {
-                valid = enable->isChecked() && list->item(0)->data(Qt::UserRole).toString().toStdString() == b.to_string();
-                enable->setChecked(false); dialog->reject();
-            }
-        });
-        edit->click();
-        return valid;
-    };
-    QVERIFY(visit(true)); QVERIFY(saved());
-    QVERIFY(visit(false)); QVERIFY(saved());
-    scene(window).undoStack().undo(); QVERIFY(window.draft().camera_trigger_routes.empty());
-    scene(window).undoStack().redo(); QVERIFY(saved());
+    for (const auto* command : window.findChildren<QAction*>()) {
+        for (const auto& legacy : {QStringLiteral("试拍"), QStringLiteral("已布防"), QStringLiteral("撤防"),
+                QStringLiteral("硬触发顺序"), QStringLiteral("组播设置")}) {
+            QVERIFY2(!command->text().contains(legacy) && !command->toolTip().contains(legacy),
+                qPrintable(command->objectName()));
+        }
+    }
+    const auto registry = take(app::make_production_tool_registry());
+    for (const auto legacy : {false, true}) {
+        auto execution = window.draft();
+        if (legacy) execution.camera_trigger_routes = {{camera, {b, a}}};
+        take(derive_camera_triggers(execution, registry));
+        const std::vector<CameraTriggerRoute> expected{{camera, {a, b}}};
+        QVERIFY(execution.camera_trigger_routes == expected);
+        QVERIFY(window.draft().camera_trigger_routes.empty());
+    }
     const auto after = simulated_camera()->connection_counts();
     QVERIFY(after.opens == before.opens && after.closes == before.closes);
 }
@@ -1540,6 +1595,7 @@ void DeviceEditorTests::previews_and_applies_only_equivalent_camera_settings()
 {
     using namespace infrastructure;
     auto draft = editor_fixture();
+    const auto pixels = key<CoordinateSystemId>("visionpro.image.pixels");
     const auto first = id<ResourceId>('1'), second = id<ResourceId>('2');
     const auto camera = [](ResourceId id, const char* name, const char* serial) {
         return ResourceDefinition{id, name, ResourceKind::Device, DeviceResource{key<SchemaId>("visionpro.camera.simulated"),
@@ -1552,6 +1608,7 @@ void DeviceEditorTests::previews_and_applies_only_equivalent_camera_settings()
     const auto node = [&](char suffix, const char* name, ResourceId device, const char* mode, int ms) {
         return Node{id<NodeId>(suffix), name, ToolConfiguration{key<ToolTypeId>("visionpro.camera.acquire"), 1},
             {{key<ParameterId>("mode"), {take(ConfigValue::enumeration(modes, key<EnumMemberId>(mode)))}},
+             {key<ParameterId>("frame_origin"), {take(ConfigValue::point2d({pixels, MeasurementUnit::Pixel, 0, 0}))}},
              {key<ParameterId>("timeout_ms"), {ConfigValue::integer(ms)}}},
             {{key<SchemaId>("camera"), {device, ResourceKind::Device, {}}}}};
     };
@@ -1578,8 +1635,8 @@ void DeviceEditorTests::previews_and_applies_only_equivalent_camera_settings()
     };
     EditorWindow window(draft, take(app::make_production_tool_registry()));
     window.show();
-    action(window, "globalCameraManagement").trigger();
-    auto* manager = window.findChild<QDialog*>("cameraManagementDialog");
+    action(window, "solutionResources").trigger();
+    auto* manager = window.findChild<QDialog*>("solutionResourcesDialog");
     QVERIFY(manager);
     auto* review = manager->findChild<QPushButton*>("reviewDeviceMigration");
     QVERIFY(review);
@@ -1621,10 +1678,60 @@ void DeviceEditorTests::previews_and_applies_only_equivalent_camera_settings()
         return parameter && (parameter->text() == "mode" || parameter->text() == "timeout_ms");
     }));
     QVERIFY(settings(edited, 1) == settings(draft, 1) && unchanged(edited, 1) && unchanged(edited, 2));
+    // The other two legacy nodes intentionally conflict and cannot be
+    // activated. Carry only the successfully migrated pair into execution.
+    auto runnable = take(make_empty_solution("迁移后取图"));
+    runnable.resources.push_back(edited.resources.front());
+    runnable.resources.front().camera_id = 1;
+    auto& active = runnable.workflows.front();
+    active.nodes.push_back(migrated);
+    active.entries = {migrated.id};
     QCOMPARE(undo.count(), 1);
     undo.undo();
     QVERIFY(undo.isClean() && settings(window.draft(), 0) == settings(draft, 0) && unchanged(window.draft(), 0));
     QVERIFY(!window.findChild<RunController*>()->existing_device_manager());
+    manager->close();
+    window.close();
+
+    const auto device = simulated_camera();
+    const auto before = device->connection_counts();
+    EditorWindow station(runnable, take(app::make_production_tool_registry()));
+    station.show();
+    auto* controller = station.findChild<RunController*>();
+    QVERIFY(controller && scene(station).select_workflow(active.id));
+    action(station, "globalCameraManagement").trigger();
+    QPointer<QDialog> cameras = station.findChild<QDialog*>("cameraManagementDialog");
+    QVERIFY(cameras);
+    auto* selection = cameras->findChild<QComboBox*>("cameraSelection");
+    auto* live = cameras->findChild<QPushButton*>("cameraLivePreview");
+    QVERIFY(selection && live);
+    QTRY_VERIFY(selection->isEnabled() && selection->findText("SIM-001") > 0);
+    selection->setCurrentIndex(selection->findText("SIM-001"));
+    emit selection->activated(selection->currentIndex());
+    QTRY_VERIFY(live->isEnabled());
+    live->click();
+    auto* frame = cameras->findChild<QLabel*>("cameraPreviewImage");
+    QTRY_VERIFY(frame && !frame->pixmap().isNull());
+    QCOMPARE(device->connection_counts().software_triggers, before.software_triggers);
+    cameras->accept();
+    QTRY_VERIFY(!cameras);
+    QVERIFY(controller->runs().empty());
+    QTRY_VERIFY(controller->can_start() && action(station, "runWorkflow").isEnabled());
+    action(station, "runWorkflow").trigger();
+    QTRY_VERIFY_WITH_TIMEOUT(controller->can_start() && controller->runs().size() == 1, 8000);
+    const auto& run = controller->runs().back();
+    const auto progress = take(run.inspect());
+    QCOMPARE(progress.status, ExecutionStatus::Succeeded);
+    QVERIFY(progress.nodes.size() == 1 && progress.nodes.front().invocation);
+    const auto result = take(run.lookup(*progress.nodes.front().invocation));
+    QVERIFY(result);
+    const auto* slot = result->output(key<OutputId>("image"));
+    const auto* value = slot ? std::get_if<DataValue>(&slot->content) : nullptr;
+    QVERIFY(value && value->as_image() && value->as_image()->frame && value->as_image()->frame->source == first);
+    const auto after = device->connection_counts();
+    QCOMPARE(after.software_triggers, before.software_triggers + 1);
+    QCOMPARE(after.opens, before.opens + 1);
+    QCOMPARE(after.closes, before.closes);
 }
 
 void DeviceEditorTests::saves_and_discards_managed_device_intent()
@@ -1658,10 +1765,23 @@ void DeviceEditorTests::saves_and_discards_managed_device_intent()
     const auto camera_policy = [&](const Solution& model) { return take(camera_connection_settings(model.resources.front())).value(); };
     const auto plc = [&](const Solution& model) { return take(communication_endpoint(model.resources.back())); };
     QTRY_VERIFY(controller.existing_device_manager() && controller.existing_device_manager()->status(window.draft().resources.front()).phase==DevicePhase::Connected);
-    select(QStringLiteral("Line camera"));
-    QTRY_VERIFY(off->isEnabled());
-    off->click();
-    QTRY_VERIFY(!camera_policy(window.draft()).enabled && !off->isEnabled() && on->isEnabled());
+    select(QStringLiteral("1 Line camera"));
+    QVERIFY(tree->currentItem() && !on->isEnabled() && !off->isEnabled());
+    const auto open_manager = [&] {
+        action(window, "globalCameraManagement").trigger();
+        return QPointer<QDialog>(window.findChild<QDialog*>("cameraManagementDialog"));
+    };
+    auto cameras = open_manager();
+    QVERIFY(cameras);
+    auto* selection = cameras->findChild<QComboBox*>("cameraSelection");
+    auto* confirm = cameras->findChild<QPushButton*>("cameraManagementConfirm");
+    QTRY_VERIFY(selection && confirm && selection->isEnabled() && selection->currentText() == "SIM-001");
+    selection->setCurrentIndex(0);
+    emit selection->activated(0);
+    QTRY_VERIFY(confirm->isEnabled() && selection->isEnabled() && selection->currentIndex() == 0);
+    QVERIFY(camera_policy(window.draft()).enabled);
+    confirm->click();
+    QTRY_VERIFY(!cameras && !camera_policy(window.draft()).enabled);
     select(QStringLiteral("PLC"));
     QTRY_VERIFY(off->isEnabled());
     off->click();
@@ -1676,15 +1796,28 @@ void DeviceEditorTests::saves_and_discards_managed_device_intent()
     const auto endpoint = plc(saved.solution());
     QVERIFY(!endpoint.settings->enabled && !endpoint.settings->auto_reconnect && endpoint.port == 1584 && endpoint.unit == 12);
 
-    // An accepted enable command persists the operator's intent even when the device is unplugged.
+    // Direct connection only commits after success and confirmation.
     const auto simulator = simulated_camera();
     simulator->set_connected(false);
     const auto restore = qScopeGuard([&] { simulator->set_connected(true); });
-    select(QStringLiteral("Line camera"));
-    QTRY_VERIFY(on->isEnabled());
-    on->click();
+    cameras = open_manager();
+    QVERIFY(cameras);
+    selection = cameras->findChild<QComboBox*>("cameraSelection");
+    const auto* error = cameras->findChild<QLabel*>("cameraConnectionError");
+    const auto choose = [&] {
+        selection->setCurrentIndex(selection->findText("SIM-001"));
+        emit selection->activated(selection->currentIndex());
+    };
+    QTRY_VERIFY(selection && error && selection->isEnabled() && selection->findText("SIM-001") > 0);
+    choose();
+    QTRY_VERIFY(selection->isEnabled() && error->isVisible() && !error->text().isEmpty());
+    QVERIFY(!camera_policy(window.draft()).enabled && scene(window).undoStack().isClean());
+    simulator->set_connected(true);
+    choose();
+    QTRY_VERIFY(cameras->findChild<QCheckBox*>("cameraStartAcquisition")->isEnabled());
+    cameras->accept();
+    QTRY_VERIFY(!cameras && camera_policy(window.draft()).enabled);
     dialog->close();
-    QTRY_VERIFY(camera_policy(window.draft()).enabled);
     QVERIFY(!scene(window).undoStack().isClean());
     QVERIFY(!camera_policy(take(load_solution(package, registry)).solution()).enabled);
     window.open_document(package);
@@ -1693,13 +1826,11 @@ void DeviceEditorTests::saves_and_discards_managed_device_intent()
     QVERIFY(!camera_policy(window.draft()).enabled && !plc(window.draft()).settings->enabled);
     QVERIFY(scene(window).undoStack().isClean());
 
-    action(window, "solutionResources").trigger();
-    dialog = window.findChild<QDialog*>("solutionResourcesDialog");
-    tree = dialog->findChild<QTreeWidget*>("solutionResourceTree");
-    on = dialog->findChild<QPushButton*>("connectSolutionDevice");
-    select(QStringLiteral("Line camera"));
-    QTRY_VERIFY(on->isEnabled());
-    on->click();
+    cameras = open_manager();
+    QVERIFY(cameras);
+    selection = cameras->findChild<QComboBox*>("cameraSelection");
+    QTRY_VERIFY(selection && selection->isEnabled() && selection->findText("SIM-001") > 0);
+    choose();
     // The worker cannot deliver its result until the GUI thread returns to the event loop.
     QVERIFY(scene(window).edit_draft(QStringLiteral("更换模拟相机"), [&](Solution& next) -> Result<std::monostate> {
         std::get<DeviceResource>(next.resources.front().location).configuration =
@@ -1708,12 +1839,13 @@ void DeviceEditorTests::saves_and_discards_managed_device_intent()
     }));
     // The replacement has not been published. A delayed completion for the old
     // serial must neither enable it nor make the new serial an actionable target.
-    QTRY_VERIFY(tree->currentItem() && tree->currentItem()->text(2).contains(QStringLiteral("尚未发布")));
-    QVERIFY(!on->isEnabled());
+    QTRY_VERIFY(selection->isEnabled());
     QVERIFY(!camera_policy(window.draft()).enabled && take(camera_serial(window.draft().resources.front())) == "SIM-replacement");
     const auto commands = scene(window).undoStack().count();
-    on->click();
-    QVERIFY(!on->isEnabled());
+    cameras->accept();
+    QVERIFY(cameras && cameras->isVisible());
+    cameras->reject();
+    QTRY_VERIFY(!cameras && !simulator->connected());
     QCOMPARE(scene(window).undoStack().count(), commands);
     QVERIFY(!camera_policy(window.draft()).enabled);
 }

@@ -16,7 +16,7 @@ Json encode_communication_signal(const CommunicationSignalRule& rule)
             {"workflow", write_id(flow->workflow)}, {"wire_id", flow->wire_id}};
     } else if (const auto* camera = std::get_if<CameraStateSignal>(&rule.source)) {
         source = {{"kind", camera->state == CameraSignalState::Connected ? "camera_connected" : "camera_disconnected"},
-            {"camera", write_id(camera->camera)}, {"wire_id", camera->wire_id}};
+            {"camera", write_id(camera->camera)}};
     } else { source = {{"kind", "heartbeat"}, {"interval_ms", std::get<HeartbeatSignal>(rule.source).interval_ms}}; }
     if (const auto* tcp = std::get_if<TcpSignalPayload>(&rule.output)) {
         output = {{"kind", "tcp_raw"}, {"bytes", encode_hex(tcp->bytes)}};
@@ -49,7 +49,10 @@ CommunicationSignalRule decode_communication_signal(const Reader& input)
     } else if (name == "camera_connected" || name == "camera_disconnected") {
         s.object({"kind", "camera", "wire_id"});
         source = CameraStateSignal{name == "camera_connected" ? CameraSignalState::Connected : CameraSignalState::Disconnected,
-            read_id<ResourceId>(s.field("camera")), s.field("wire_id").u32()};
+            read_id<ResourceId>(s.field("camera"))};
+        // Legacy .vpcomm packages may carry the source solution's number.
+        // A remapped reference always uses the destination solution's number.
+        if (s.contains("wire_id")) { (void)s.field("wire_id").u32(); }
     } else if (name == "heartbeat") {
         s.object({"kind", "interval_ms"}); source = HeartbeatSignal{s.field("interval_ms").u32()};
     } else { kind.fail(ErrorCode::UnsupportedSolutionContent, "无法识别的状态通知或心跳条件。"); }

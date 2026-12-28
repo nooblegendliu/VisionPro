@@ -1,12 +1,14 @@
 #include <visionpro/core/communication_adapter.hpp>
 #include <visionpro/workflow/named_send.hpp>
 #include <visionpro/workflow/model.hpp>
+#include <visionpro/workflow/frame_grabber_limits.hpp>
 #include <visionpro/core/text.hpp>
 #include "model_shape.hpp"
 
 #include <visionpro/core/send_pattern.hpp>
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <map>
 #include <set>
 #include <tuple>
@@ -621,7 +623,7 @@ Check validate_camera_trigger_route_shape(const Solution& solution, const Camera
         (device->adapter.text() != "visionpro.camera.simulated" && device->adapter.text() != "visionpro.camera.mvs")) {
         return fail(core::ErrorCode::ResourceKindMismatch, "硬触发分派必须引用相机设备。");
     }
-    if (route.workflows.empty()) { return fail(core::ErrorCode::MissingRequiredValue, "已启用的硬触发顺序至少要选择一个流程。"); }
+    if (route.workflows.empty()) { return fail(core::ErrorCode::MissingRequiredValue, "相机硬触发配置缺少流程引用。"); }
     std::set<core::WorkflowId> seen;
     std::optional<core::CoordinateSystemId> coordinates;
     std::optional<std::uint32_t> legacy_timeout;
@@ -740,8 +742,182 @@ Check validate_module_display(const Workflow& flow, const Node& owner, const Nod
 }
 } // namespace
 
+bool is_camera_resource(const core::ResourceDefinition& resource) noexcept
+{
+    const auto* device = std::get_if<core::DeviceResource>(&resource.location);
+    return resource.kind == core::ResourceKind::Device && device &&
+        (device->adapter.text() == "visionpro.camera.mvs" || device->adapter.text() == "visionpro.camera.simulated");
+}
+
+namespace {
+core::Result<core::CameraId> next_camera_id(const std::set<core::CameraId>& used, core::CameraId first)
+{
+    while (used.contains(first)) {
+        if (first == std::numeric_limits<core::CameraId>::max()) {
+            return error(core::ErrorCode::IdentityExhausted, "相机 ID 已用完。");
+        }
+        ++first;
+    }
+    return first;
+}
+core::Result<CameraIdCatalog> camera_numbers(std::span<const core::ResourceDefinition> resources,
+    std::span<const FrameGrabberCamera> cards)
+{
+    CameraIdCatalog result;
+    std::set<core::CameraId> used;
+    for (const auto& r : resources) {
+        if (!r.camera_id) { continue; }
+        if (!is_camera_resource(r)) {
+            auto d = error(core::ErrorCode::ResourceKindMismatch, "非相机资源「" + r.name + "」不能配置相机 ID。");
+            d.location.resource = r.id;
+            return d;
+        }
+        if (!used.insert(*r.camera_id).second) {
+            const auto other = std::ranges::find(resources, r.camera_id, &core::ResourceDefinition::camera_id);
+            auto d = error(core::ErrorCode::DuplicateIdentity, "相机「" + other->name + "」与「" + r.name +
+                "」使用了同一相机 ID " + std::to_string(*r.camera_id) + "。");
+            d.location.resource = r.id;
+            return d;
+        }
+        result.emplace(r.id, *r.camera_id);
+    }
+    for (const auto& card : cards) {
+        if (!used.insert(card.camera_id).second)
+            return error(core::ErrorCode::DuplicateIdentity, "采集卡「" + card.name + "」的相机 ID " +
+                std::to_string(card.camera_id) + " 已被使用。");
+    }
+    // Reserve every explicit number before filling gaps in legacy resource order.
+    core::CameraId first = 1;
+    for (const auto& r : resources) {
+        if (r.camera_id || !is_camera_resource(r)) { continue; }
+        const auto next = next_camera_id(used, first);
+        if (const auto* d = std::get_if<core::Diagnostic>(&next)) { return *d; }
+        first = std::get<core::CameraId>(next);
+        used.insert(first);
+        result.emplace(r.id, first);
+    }
+    return result;
+}
+
+core::Result<core::CameraId> lookup_camera_id(const core::Result<CameraIdCatalog>& ids, core::ResourceId id)
+{
+    if (const auto* d = std::get_if<core::Diagnostic>(&ids)) { return *d; }
+    const auto& catalog = std::get<CameraIdCatalog>(ids);
+    if (const auto it = catalog.find(id); it != catalog.end()) { return it->second; }
+    auto d = error(core::ErrorCode::InvalidResource, "找不到相机 " + id.to_string() + "。");
+    d.location.resource = id;
+    return d;
+}
+} // namespace
+
+core::Result<CameraIdCatalog> camera_id_catalog(std::span<const core::ResourceDefinition> resources)
+{
+    return camera_numbers(resources, {});
+}
+
+core::Result<CameraIdCatalog> camera_id_catalog(const Solution& solution)
+{
+    return camera_numbers(solution.resources, solution.frame_grabber_cameras);
+}
+
+core::Result<core::CameraId> resolve_camera_id(std::span<const core::ResourceDefinition> resources, core::ResourceId id)
+{
+    return lookup_camera_id(camera_id_catalog(resources), id);
+}
+
+core::Result<core::CameraId> resolve_camera_id(const Solution& solution, core::ResourceId id)
+{
+    return lookup_camera_id(camera_id_catalog(solution), id);
+}
+
+core::Result<core::CameraId> allocate_camera_id(const Solution& solution, std::span<const core::CameraId> reserved)
+{
+    const auto ids = camera_id_catalog(solution);
+    if (const auto* d = std::get_if<core::Diagnostic>(&ids)) { return *d; }
+    std::set<core::CameraId> used(reserved.begin(), reserved.end());
+    for (const auto& card : solution.frame_grabber_cameras) used.insert(card.camera_id);
+    for (const auto& entry : std::get<CameraIdCatalog>(ids)) { used.insert(entry.second); }
+    return next_camera_id(used, 1);
+}
+
+std::string camera_display_name(core::CameraId id, std::string_view name)
+{
+    return std::to_string(id) + " " + std::string(name);
+}
+
+std::string camera_display_name(const Solution& solution, const core::ResourceDefinition& resource)
+{
+    const auto id = resolve_camera_id(solution, resource.id);
+    const auto* number = std::get_if<core::CameraId>(&id);
+    return number ? camera_display_name(*number, resource.name) : resource.name;
+}
+
+Check validate_frame_grabber_cameras(const Solution& solution)
+{
+    using namespace frame_grabber_limits;
+    using core::ErrorCode;
+    const auto numbers = camera_id_catalog(solution);
+    if (const auto* failure = std::get_if<core::Diagnostic>(&numbers)) return *failure;
+    const auto& cards = solution.frame_grabber_cameras;
+    if (cards.empty()) return std::monostate{};
+    const auto rows = std::get<CameraIdCatalog>(numbers).size() + cards.size();
+    std::set<core::FrameGrabberCameraId> ids;
+    std::set<std::string> names;
+    for (const auto& r : solution.resources) if (is_camera_resource(r)) names.insert(r.name);
+    std::optional<std::uint32_t> previous;
+    for (const auto& card : cards) {
+        const auto invalid = [&](std::string message, ErrorCode code = ErrorCode::ConstraintViolation) {
+            return error(code, "采集卡 " + std::to_string(card.camera_id) + "「" + card.name + "」" + message);
+        };
+        if (!ids.insert(card.id).second) return invalid("配置 ID 重复。", ErrorCode::DuplicateIdentity);
+        if (!valid_name(card.name) || card.name.find_first_not_of(" \t\r\n") == std::string::npos)
+            return invalid("名称无效。", ErrorCode::InvalidModel);
+        if (!names.insert(card.name).second) return invalid("名称已被使用。", ErrorCode::DuplicateIdentity);
+        if (card.order >= rows || (previous && *previous >= card.order)) return invalid("列表顺序无效。");
+        previous = card.order;
+        if (card.file) {
+            if (auto check = core::validate_resource_path(*card.file); failed(check))
+                return invalid("配置文件路径无效。", ErrorCode::InvalidPath);
+            const std::string_view suffix = std::holds_alternative<HkrConfig>(card.config) ? ".hcf" :
+                std::holds_alternative<DalsaConfig>(card.config) ? ".ccf" : ".dcf";
+            const auto& path = card.file->path;
+            const auto filename = std::string_view(path).substr(path.find_last_of("/\\") + 1);
+            const auto lower = [](char c) { return c >= 'A' && c <= 'Z' ? char(c + ('a' - 'A')) : c; };
+            if (filename.size() <= suffix.size() || !std::ranges::equal(
+                filename.substr(filename.size() - suffix.size()), suffix, {}, lower))
+                return invalid("配置文件需要 " + std::string(suffix) + " 后缀。", ErrorCode::InvalidPath);
+        }
+        if (const auto* hkr = std::get_if<HkrConfig>(&card.config)) {
+            if (hkr->width && (!*hkr->width || *hkr->width > max_dimension)) return invalid("图像宽度超出范围。");
+            if (hkr->height && (!*hkr->height || *hkr->height > max_dimension)) return invalid("图像高度超出范围。");
+            if (hkr->source && (*hkr->source < HkrTriggerSource::Software || *hkr->source > HkrTriggerSource::Line3))
+                return invalid("触发源无效。");
+            if (hkr->selector && (*hkr->selector < HkrTriggerSelector::FrameBurstStart ||
+                                  *hkr->selector > HkrTriggerSelector::LineStart)) return invalid("触发选择器无效。");
+        } else if (const auto* dalsa = std::get_if<DalsaConfig>(&card.config)) {
+            if (dalsa->buffer_count && (!*dalsa->buffer_count || *dalsa->buffer_count > max_buffers))
+                return invalid("缓存张数超出范围。");
+        } else {
+            const auto& matrox = std::get<MatroxConfig>(card.config);
+            const auto outside = [](std::optional<double> value, double low, double high) {
+                return value && (!std::isfinite(*value) || *value < low || *value > high);
+            };
+            if (outside(matrox.frame_rate, min_rate, max_rate)) return invalid("帧率超出范围。");
+            if (outside(matrox.exposure_us, min_exposure, max_exposure)) return invalid("曝光时间超出范围。");
+            if (outside(matrox.gain, min_gain, max_gain)) return invalid("增益超出范围。");
+            if (matrox.gain_mode && (*matrox.gain_mode < MatroxGainMode::Off ||
+                                     *matrox.gain_mode > MatroxGainMode::Continuous)) return invalid("增益模式无效。");
+        }
+    }
+    return std::monostate{};
+}
+
 Check validate_global_invariants(const Solution& solution)
 {
+    if (auto ids = validate_frame_grabber_cameras(solution); auto* d = std::get_if<core::Diagnostic>(&ids)) {
+        d->location.solution = solution.id;
+        return *d;
+    }
     if (auto r = validate_send_definitions(solution); failed(r)) return r;
     const auto contextualize = [&](Check checked) {
         if (auto* failure = std::get_if<core::Diagnostic>(&checked)) { failure->location.solution = solution.id; }

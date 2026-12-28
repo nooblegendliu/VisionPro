@@ -78,18 +78,19 @@ void verify_import()
     std::get<DeviceResource>(plc.location).configuration=take(communication_config("127.0.0.1",502,1,CommunicationSettings{false,false},
         std::vector<PlcAddressItem>{{address,"inspection block",PlcFunction::ReadHolding,22,{},1000,true,2}}));
     auto camera=ResourceDefinition{id<ResourceId>(),"camera",ResourceKind::Device,
-        DeviceResource{key<SchemaId>("visionpro.camera.simulated"),take(camera_device_config("SIM-001",0,{},CameraConnectionSettings{false,false}))}};
+        DeviceResource{key<SchemaId>("visionpro.camera.simulated"),take(camera_device_config("SIM-001",0,{},CameraConnectionSettings{false,false}))},19};
     const auto old_input=key<InputId>("packet"),new_input=key<InputId>("payload");
     auto old_flow=flow(old_input),new_flow=flow(new_input);
     Solution source{id<SolutionId>(),"line A",1,1,{old_flow},{device,plc,camera}};
     source.communication_events.push_back({id<CommunicationEventId>(),"read",true,device.id,TcpFrameEvent{},
         {{old_flow.id,old_input}},TcpEventReply{{'A','C','K'}}});
     source.communication_signals.push_back({id<CommunicationSignalId>(),"camera status",true,device.id,
-        CameraStateSignal{CameraSignalState::Connected,camera.id,19},TcpSignalPayload{{'C'}}});
+        CameraStateSignal{CameraSignalState::Connected,camera.id},TcpSignalPayload{{'C'},{','}}});
     source.communication_signals.push_back({id<CommunicationSignalId>(),"heartbeat",true,device.id,
         HeartbeatSignal{1000},TcpSignalPayload{{'H'}}});
     source.send_definitions.push_back({id<SendDefinitionId>(),"inspection result",device.id,"OK"});
     const auto encoded=take(export_communication_package(source));
+    check(encoded.find("\"wire_id\"")!=std::string::npos,"Version 2 package lost its derived legacy camera number.");
     const auto package=take(read_communication_package(encoded));
     check(package.devices.size()==2 && package.cameras.size()==1 && package.flows.size()==1 &&
         package.flows[0].inputs.size()==1 && package.notifications==source.communication_signals,"Incomplete export or exported unrelated resources.");
@@ -97,6 +98,7 @@ void verify_import()
     receiver.id=device.id; // Same stable ID, different peer.
     auto dest_camera=camera;
     dest_camera.id=id<ResourceId>();
+    dest_camera.camera_id=3;
     Solution host{id<SolutionId>(),"line B",1,1,{new_flow},{receiver,dest_camera}};
     auto conflict=preview_communication_import(host,package);
     check(!conflict.ready() && host.resources.size()==2 && host.communication_events.empty(),"Preview overwrote the host.");
@@ -121,6 +123,9 @@ void verify_import()
     check(skipped.draft.communication_signals.empty() && skipped.draft.communication_events.empty() &&
         skipped.draft.send_definitions.empty(),"Skipped device left active dependants.");
     auto merged=preview_communication_import(host,package,choices);
+    const auto number=std::ranges::find(merged.rows,"camera/"+camera.id.to_string(),&CommunicationImportRow::key);
+    check(number!=merged.rows.end() && number->detail.find("3 camera")!=std::string::npos &&
+        take(resolve_camera_id(merged.draft,dest_camera.id))==3,"Camera import did not preview the destination number.");
     check(merged.ready() && merged.changed() && merged.draft.communication_events[0].targets[0].input==new_input &&
         std::get<CameraStateSignal>(merged.draft.communication_signals[0].source).camera==dest_camera.id,"Explicit mappings did not take effect.");
     const auto repeated=preview_communication_import(merged.draft,package,choices);
@@ -164,10 +169,29 @@ void verify_import()
     auto snapshot=take(session->activate(document.solution(),files));
     auto listen=take(CommunicationAutomation::start(session,manager,snapshot));
     auto peer=production.accept_client();
+    // accept() can precede the publication of the connected output epoch.
+    // Use the imported heartbeat as a readiness barrier before raising a camera edge.
+    std::array<std::uint8_t,1> heartbeat{};
+    receive(peer,heartbeat);
+    check(heartbeat.front()=='H',"The imported heartbeat did not reach the new receiver.");
+    // A separately imported heartbeat shares this socket and can arrive before
+    // either reply while the test machine is busy. It cannot split a message.
+    const auto read_reply = [&] {
+        std::array<std::uint8_t,3> bytes{};
+        for (int i=0; i<4; ++i) {
+            receive(peer,std::span{bytes}.first(1));
+            if (bytes.front() == 'H') { continue; }
+            receive(peer,std::span{bytes}.subspan(1));
+            return bytes;
+        }
+        throw std::runtime_error("Only heartbeats arrived from the destination.");
+    };
+    take(manager->connect(*std::ranges::find(document.solution().resources,dest_camera.id,&ResourceDefinition::id)));
+    const auto notice=read_reply();
+    check(notice==std::array<std::uint8_t,3>{'C',',','3'},"Imported notification used the package's camera number.");
     const std::array<char,1> request{'X'};
     check(send(peer.value,request.data(),1,0)==1,"Failed to send test packet.");
-    std::array<std::uint8_t,3> response{};
-    receive(peer,response);
+    const auto response=read_reply();
     check(response==std::array<std::uint8_t,3>{'A','C','K'} && !original.has_client(),"Imported rule replied on wrong device or with wrong bytes.");
     listen.reset(); (void)session->close();
 }

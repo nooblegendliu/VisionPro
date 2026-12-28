@@ -29,7 +29,7 @@ VisionPro 分别定义直接采图路由和显式队列，现场按 [HW-002](../
 
 **尚无结论。** 没找到 VM 客户端保证掉线重连后自动恢复原流程等待触发状态的说明，也没找到保证它必定清除此状态的说明。
 
-VisionPro 当前显式重新布防的验收及无人值守候选条件见 [HW-003](../plans/device-management-follow-up.md#hw-003)。
+VisionPro 采用自动恢复仍有效接收的项目规则，实机通过条件见 [HW-003](../plans/device-management-follow-up.md#hw-003)。
 
 ## 4. 同一条 TCP 来信，两个节点和一个事件能否各拿到一份？
 

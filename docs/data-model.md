@@ -13,6 +13,8 @@
 | 运行身份 | 五类运行序号分别表示快照、流程运行、执行作用域、逻辑调用和尝试。一次重试继承逻辑调用键并推进尝试号。一次循环迭代取得自己的作用域。跨会话寻址必须连同会话身份。耗时和显示时间只用于观测。 |
 | 帧和工件 | `FrameId` 由来源资源和发布序号组成。同一业务工件或批次用业务域及键组成的 `CorrelationId` 关联。采集统计、原始设备序号及主机时间分别记录。 |
 
+**流程启用状态。** `Workflow.enabled` 是可保存配置。安装时以它初始化每个流程的运行期开关。会话在当前快照之外单独记录准入代次，每次开关变化使旧代次的待处理请求失效。新请求和相机帧都记录准备时的代次。开关变化不改变已安装的配置内容，也不带入草稿中其他未发布的编辑。准入代次随该次安装失效，不写入方案。[快照](../include/visionpro/workflow/snapshot.hpp) · [会话](../include/visionpro/workflow/workflow_session.hpp)
+
 配置快照与当次显式输入在运行期固定。运行结果应带会话、运行、节点、作用域、调用及实际尝试。运行的配置身份与磁盘文件的修订号有不同生命周期。[方案模型](../include/visionpro/workflow/model.hpp) · [稳定 ID](../include/visionpro/core/id.hpp) · [运行期 ID](../include/visionpro/core/runtime_id.hpp) · [复制与重映射](../source/workflow/copy.cpp)
 
 <a id="values"></a>
@@ -90,6 +92,32 @@
 <a id="resources"></a>
 ## 资源和文件
 
+**相机编号。** 全局相机用 `ResourceId` 表达内部引用，在资源定义上另存唯一的 `camera_id`（无符号 32 位）。[编号分配](../source/workflow/model.cpp)保留已有编号，新建从 1 起找未用正整数。列表、图像源和字节型连接或掉线响应都解析同一编号。换机、重排、改名及另存保持编号。独立复制重映射内部引用并保留编号。运行中的连接、句柄、帧和调试草稿均不落盘。
+
+**采集卡相机表单。** [方案清单](../source/infrastructure/solution_codec.cpp)的可选根字段 `frame_grabber_cameras` 使用独立版本 `version = 1`，有序数组 `items` 对应 [Solution.frame_grabber_cameras](../include/visionpro/workflow/model.hpp)。空列表省略，旧清单缺少此字段时按空列表读取。每项的 `id` 是独立的 `FrameGrabberCameraId`，`camera_id` 与全局相机共享唯一编号。旧全局相机补号时避开表单已用编号。`name` 保存名称，`order` 保存从零开始的混排位置，各项按位置严格递增。`file` 为可选的 `ResourcePath`，沿用方案目录、命名根和绝对路径三种基准。
+
+| `type` | 配置文件 | `config` 中的可编辑项 |
+| --- | --- | --- |
+| `hkr` | `.hcf` | 宽高、触发开关、触发源和触发选择器 |
+| `dalsa` | `.ccf` | 缓存张数 |
+| `matrox` | `.dcf` | 帧率、曝光时间（微秒）、增益和增益模式 |
+
+[本地编辑范围](../include/visionpro/workflow/frame_grabber_limits.hpp)沿用原型。HKR 宽高各 1～131072，Dalsa 缓存 1～10000 张，Matrox 帧率 0.1～100000、曝光时间 1～10000000 微秒、增益 0～100。这些边界仅用于表单和文件校验，不代表设备能力。
+
+可选项未填写时写入 `null`，保留显式零值。配置文件只保存引用，文件缺失时仍可重开表单。[另存](../source/infrastructure/solution_transfer.cpp)保留标识和文件指向，[独立复制](../source/workflow/copy.cpp)生成新的内部配置 ID，保留列表编号、顺序和参数。未知版本、未知卡类型或非法配置拒绝加载，未知成员触发原文件只读保护。表单不生成设备资源，不触发设备迁移。[执行快照](../source/workflow/snapshot.cpp)排除表单，图像源、通信和触发均无法引用这些条目。
+
+**相机触发关联。** 直接关联保留图像源的 `Camera / Acquire` 设置和相机资源引用。有效采集模式由设备统一设置提供，旧配置可保留可识别的本地模式和超时。硬触发的 `External` 入口、`CameraTriggerBinding`、帧号和图像输入、组内转发、`Delivered` 绑定与同机候选只在[执行副本](../source/infrastructure/camera_trigger_route.cpp)中派生。已有合法 `Delivered` 入口按原配置保留。运行中的订阅、待交付图像、超时计时和连接代次均不落盘。
+
+新建关联无需保存 `camera_trigger_routes`。历史清单保留原始字段，按资源和流程 ID 校验引用，重复、悬空或采集设置冲突会产生诊断。执行优先级由 `Solution.workflows` 中的相对顺序决定。旧列表与当前顺序或候选集合不同时，加载诊断标明相机。独立复制仍重映射旧引用。缺少旧列表本身不构成设备迁移冲突。[迁移](../source/infrastructure/camera_migration.cpp) · [复制](../source/workflow/copy.cpp)
+
+**实时相机参数。** 沿用既有 `CameraBaseSettings` 和 `CameraProfile`，不增加文件版本。宽高、像素格式、帧率、曝光、增益和插值使用专有字段，扩展设置以属性键和类型化值保存。单次自动调节成功后存实测固定值。收藏仅存有序分组和键，加载用户集记录布尔策略。属性目录、访问权限、动态读数及保存用户集的命令均不落盘。
+
+**相机类别和设备控制。** [CameraProfile](../include/visionpro/infrastructure/camera_profile.hpp) 使用 `category` 区分面阵、智能和线阵，缺省为面阵。非默认类别或已有设备控制设置时，[相机编码器](../source/infrastructure/camera_profile_codec.cpp)写入 `visionpro.camera.device` v8，内嵌 `visionpro.camera.profile` v2。其余设置仍使用原有版本。方案文件与 `device_format_version` 保持原版本。旧版 `settings` 中缺少线路归属的值原样保留，不能推定为当前选择的线路。
+
+`controls.lines` 按唯一的设备线路标识存储模式、输出源和反相设置。全局有效电平 `active_high` 与归属线路 `active_line` 同时设置或同时留空。单个全局光源保存使能、模式、延迟、持续时间和提前点亮时间，时间单位为微秒。切换类别保留已有设置，实际写入依赖设备能力和访问权限，无法确定单个光源时不下发。未设置、显式关闭和零值各自保留。临时线路选择、手动输出命令和瞬态状态均不随新设置保存。
+
+**兼容规则。** 无版本和 v2 读取时先保留全部旧字节型相机通知的编号，包括停用规则、0 和 4294967295。PLC 的占位值不占号，未声明的按资源顺序补齐。一机多号、多机同号、v3 缺号或未知版本均拒绝加载。v3 相机通知只存内部引用，不再保存可独立编辑的 `wire_id`。流程响应仍用原编号，PLC 仍按地址写类型化值。`.vpcomm` 维持 v2，导出保留旧读取器需要的派生值，导入按目标相机解析。另存有来源目录的方案时，将相对 CTI 路径转成指向原生产者的绝对路径。
+
 | 资源 | 读取及身份 |
 | --- | --- |
 | 托管资源 | 方案目录中的版本化文件，记录修订和 SHA-256。显式嵌入产生托管副本。 |
@@ -110,7 +138,7 @@
 | 版本边界 | 现行记录 |
 | --- | --- |
 | 方案清单 | `format_version` 支持 1 与 2。方案图使用 2，旧单流程格式保有其原有语义。 |
-| 方案设备 | 含设备的新写入清单使用 `device_format_version: 2`。缺少该标记的旧设备内容进入离线迁移草稿。 |
+| 方案设备 | 有全局相机的清单写入 `device_format_version: 3`，仅有非相机设备的清单仍写入 v2。缺少标记的旧设备内容进入离线迁移草稿。 |
 | 通信配置包 | 独立 `.vpcomm` 格式，写入版本 2。导入时核对设备、协议、地址与依赖，冲突需确认。 |
 | 流程和 Group 子图包 | `subgraph.json` 使用版本 1，包含公开 Schema、内部关系、随包资源摘要和宿主依赖。 |
 | 工具和领域类型 | 工具配置版本、端口 Enum/Record 的 Schema 版本分别由对应工具与类型维护。 |
@@ -125,5 +153,7 @@
 
 <a id="diagnostics"></a>
 ## 诊断与来源
+
+**软触发取帧超时。** 设备确认软件发令成功后，等待本轮新帧达到采集时限，首条 `SourceTimedOut` 诊断携带 `software_trigger_timeout`、相机身份与有效超时。图像源本次调用的 `NodeResult` 记录 `TimedOut` 和 `NG`，所有输出均无本轮有效值。校验同时要求图像源工具、流程、节点和调用身份匹配。普通超时、发令失败、断线和取消不能据此构造 NG。技术成功的检测 NG 仍能保留有效输出。[结果校验](../source/workflow/run.cpp) · [结果存储](../source/workflow/result_store.cpp)
 
 诊断记录稳定错误码、类别、严重度和结构化位置，必要时定位到方案、流程、工具、字段或索引、资源、控制边和调用。外部错误保留提供方、操作、原始状态域、错误码及映射状态。未映射错误不能猜测为成功。技术失败、业务 NG 和资源连接状态分开报告。效果未知时记录逻辑操作键，调度及其副作用见[执行契约](design/execution-model.md#effects)。[诊断类型](../include/visionpro/core/diagnostic.hpp)

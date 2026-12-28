@@ -24,11 +24,48 @@ const D& setting_type() {
         {key<FieldId>("name"),D::string()},{key<FieldId>("flag"),D::optional(D::boolean())},
         {key<FieldId>("number"),D::optional(D::real())},{key<FieldId>("choice"),D::optional(D::string())}}));return t;
 }
+const D& line_type() {
+    static const auto t=std::get<D>(D::record(key<SchemaId>("visionpro.camera.line"),1,{
+        {key<FieldId>("id"),D::string()}, {key<FieldId>("mode"),D::optional(D::integer())},
+        {key<FieldId>("source"),D::optional(D::integer())}, {key<FieldId>("inverted"),D::optional(D::boolean())}}));
+    return t;
+}
+const D& light_type() {
+    static const auto t=std::get<D>(D::record(key<SchemaId>("visionpro.camera.light"),1,{
+        {key<FieldId>("enabled"),D::optional(D::boolean())}, {key<FieldId>("mode"),D::optional(D::integer())},
+        {key<FieldId>("delay_us"),D::optional(D::real())}, {key<FieldId>("duration_us"),D::optional(D::real())},
+        {key<FieldId>("advance_us"),D::optional(D::real())}}));
+    return t;
+}
 bool clean(std::string_view s){return s.find('\0')==s.npos && is_valid_utf8(s);}
+bool valid_line_id(std::string_view id) {
+    return !id.empty() && clean(id) && id.front()!=' ' && id.back()!=' ' &&
+        std::ranges::none_of(id,[](unsigned char c){return c<32 || c==127;});
+}
+Result<std::monostate> validate_controls(const CameraDeviceControls& controls) {
+    if (controls.active_high.has_value()!=controls.active_line.has_value() ||
+        (controls.active_line && !valid_line_id(*controls.active_line)))
+        return invalid("相机有效电平必须同时指定所属线路。");
+    std::set<std::string> ids;
+    for (const auto& line:controls.lines) {
+        if (!valid_line_id(line.id) || !ids.insert(line.id).second)
+            return invalid("相机线路标识无效或重复。");
+        if (!line.mode && !line.source && !line.inverted)
+            return invalid("相机线路缺少配置项。");
+        if ((line.mode && static_cast<unsigned>(*line.mode)>1) ||
+            (line.source && static_cast<unsigned>(*line.source)>1))
+            return invalid("相机线路模式或输出源无效。");
+    }
+    const auto& light=controls.light;
+    if (light.mode && static_cast<unsigned>(*light.mode)>1) return invalid("相机光源模式无效。");
+    for (const auto value:{light.delay_us,light.duration_us,light.advance_us})
+        if (value && (!std::isfinite(*value) || *value<0)) return invalid("光源时间必须为非负有限数值。");
+    return std::monostate{};
+}
 Result<std::monostate> validate(const CameraProfile& p) {
     const auto& l=p.locator;
     if(static_cast<unsigned>(l.method)>2 || static_cast<unsigned>(l.role)>2 || static_cast<unsigned>(p.bayer)>3 ||
-       p.load_wait_ms>INT_MAX || p.buffer_capacity>INT_MAX) return invalid("相机配置选项或容量无效。");
+       static_cast<unsigned>(p.category)>2 || p.load_wait_ms>INT_MAX || p.buffer_capacity>INT_MAX) return invalid("相机配置选项或容量无效。");
     if(l.method==CameraConnectionMethod::Ip && (!camera_ip_number(l.local_ip) || !camera_ip_number(l.camera_ip)))
         return invalid("跨网段连接需要本机网卡和相机的 IPv4 地址。");
     if(l.method==CameraConnectionMethod::GenTL && (l.cti_path.empty() || l.interface_id.empty() || l.device_id.empty()))
@@ -45,12 +82,59 @@ Result<std::monostate> validate(const CameraProfile& p) {
     }
     for(const auto& s:p.settings) {
         if(s.key.empty()|| !clean(s.key)|| !settings.insert(s.key).second) return invalid("相机属性名称为空或重复。");
+        if(s.key=="LineTriggerSoftware") return invalid("手动输出命令不能作为相机属性保存。");
         if(auto v=std::get_if<double>(&s.value);v && !std::isfinite(*v))return invalid("相机属性数值无效。");
         if(auto v=std::get_if<std::string>(&s.value);v && !clean(*v))return invalid("相机属性选项无效。");
     }
-    return std::monostate{};
+    return validate_controls(p.controls);
 }
 V str(std::string_view s){return std::get<V>(V::string(s));}
+void encode_controls(std::vector<F>& fields,const CameraDeviceControls& controls) {
+    const auto option=[](const auto& v) {return v ? V::some(V::integer(static_cast<int>(*v))) : V::none(D::integer());};
+    const auto flag=[](std::optional<bool> v) {return v ? V::some(V::boolean(*v)) : V::none(D::boolean());};
+    const auto real=[](std::optional<double> v) {return v ? V::some(std::get<V>(V::real(*v))) : V::none(D::real());};
+    std::vector<V> lines;
+    for (const auto& line:controls.lines) {
+        lines.push_back(std::get<V>(V::record(line_type(),{
+            {key<FieldId>("id"),str(line.id)}, {key<FieldId>("mode"),option(line.mode)},
+            {key<FieldId>("source"),option(line.source)}, {key<FieldId>("inverted"),flag(line.inverted)}})));
+    }
+    fields.push_back({key<FieldId>("lines"),std::get<V>(V::list(line_type(),lines))});
+    fields.push_back({key<FieldId>("active_high"),flag(controls.active_high)});
+    fields.push_back({key<FieldId>("active_line"),controls.active_line ? V::some(str(*controls.active_line)) : V::none(D::string())});
+    const auto& light=controls.light;
+    fields.push_back({key<FieldId>("light"),std::get<V>(V::record(light_type(),{
+        {key<FieldId>("enabled"),flag(light.enabled)}, {key<FieldId>("mode"),option(light.mode)},
+        {key<FieldId>("delay_us"),real(light.delay_us)}, {key<FieldId>("duration_us"),real(light.duration_us)},
+        {key<FieldId>("advance_us"),real(light.advance_us)}}))});
+}
+Result<std::monostate> decode_controls(const V& profile,CameraDeviceControls& controls) {
+    const auto option=[]<class E>(const V& row,const char* name,std::optional<E>& result) {
+        if (const auto* value=row.field(key<FieldId>(name))->optional_value()) {
+            const auto number=*value->as_int64();
+            if (number<0 || number>1) return false;
+            result=static_cast<E>(number);
+        }
+        return true;
+    };
+    for (const auto& row:*profile.field(key<FieldId>("lines"))->elements()) {
+        CameraLineSettings line{*row.field(key<FieldId>("id"))->as_string()};
+        if (!option(row,"mode",line.mode) || !option(row,"source",line.source))
+            return invalid("相机线路模式或输出源无效。");
+        if (const auto* v=row.field(key<FieldId>("inverted"))->optional_value()) line.inverted=*v->as_bool();
+        controls.lines.push_back(std::move(line));
+    }
+    if (const auto* v=profile.field(key<FieldId>("active_high"))->optional_value()) controls.active_high=*v->as_bool();
+    if (const auto* v=profile.field(key<FieldId>("active_line"))->optional_value()) controls.active_line=*v->as_string();
+    const auto& row=*profile.field(key<FieldId>("light"));
+    auto& light=controls.light;
+    if (!option(row,"mode",light.mode)) return invalid("相机光源模式无效。");
+    if (const auto* v=row.field(key<FieldId>("enabled"))->optional_value()) light.enabled=*v->as_bool();
+    if (const auto* v=row.field(key<FieldId>("delay_us"))->optional_value()) light.delay_us=*v->as_float64();
+    if (const auto* v=row.field(key<FieldId>("duration_us"))->optional_value()) light.duration_us=*v->as_float64();
+    if (const auto* v=row.field(key<FieldId>("advance_us"))->optional_value()) light.advance_us=*v->as_float64();
+    return std::monostate{};
+}
 }
 std::optional<unsigned> camera_ip_number(std::string_view s) {
     unsigned result=0;
@@ -65,14 +149,24 @@ std::optional<unsigned> camera_ip_number(std::string_view s) {
     }
     return result;
 }
-const D& camera_profile_type() {
-    static const auto t=[] {
+const D& camera_profile_type(bool controls) {
+    static const auto legacy=[] {
         std::vector<FieldSchema> f;
         for(const char* k:{"method","role","port","bayer","capacity","wait"})f.push_back({key<FieldId>(k),D::integer()});
         for(const char* k:{"local_ip","camera_ip","cti","interface","device","multicast"})f.push_back({key<FieldId>(k),D::string()});
         f.push_back({key<FieldId>("groups"),D::list(group_type())});f.push_back({key<FieldId>("properties"),D::list(setting_type())});
         return std::get<D>(D::record(key<SchemaId>("visionpro.camera.profile"),1,f));
-    }();return t;
+    }();
+    if (!controls) return legacy;
+    static const auto current=[] {
+        auto f=legacy.fields();
+        f.insert(f.end(),{
+            {key<FieldId>("category"),D::integer()}, {key<FieldId>("lines"),D::list(line_type())},
+            {key<FieldId>("active_high"),D::optional(D::boolean())}, {key<FieldId>("active_line"),D::optional(D::string())},
+            {key<FieldId>("light"),light_type()}});
+        return std::get<D>(D::record(key<SchemaId>("visionpro.camera.profile"),2,f));
+    }();
+    return current;
 }
 Result<V> encode_camera_profile(const CameraProfile& p) {
     auto ok=validate(p);if(auto d=std::get_if<Diagnostic>(&ok))return *d;
@@ -91,16 +185,25 @@ Result<V> encode_camera_profile(const CameraProfile& p) {
     }
     for(const auto& s:p.settings){
         auto flag=V::none(D::boolean()),num=V::none(D::real()),choice=V::none(D::string());
-        if(auto v=std::get_if<bool>(&s.value))flag=V::some(V::boolean(*v));
-        else if(auto v=std::get_if<double>(&s.value))num=V::some(std::get<V>(V::real(*v)));
+        if(auto b=std::get_if<bool>(&s.value))flag=V::some(V::boolean(*b));
+        else if(auto d=std::get_if<double>(&s.value))num=V::some(std::get<V>(V::real(*d)));
         else choice=V::some(str(std::get<std::string>(s.value)));
         settings.push_back(std::get<V>(V::record(setting_type(),{{key<FieldId>("name"),str(s.key)},
             {key<FieldId>("flag"),flag},{key<FieldId>("number"),num},{key<FieldId>("choice"),choice}})));
     }
     f.push_back({key<FieldId>("groups"),std::get<V>(V::list(group_type(),groups))});
-    f.push_back({key<FieldId>("properties"),std::get<V>(V::list(setting_type(),settings))});return V::record(camera_profile_type(),f);
+    f.push_back({key<FieldId>("properties"),std::get<V>(V::list(setting_type(),settings))});
+    const bool controls=p.category!=CameraCategory::Area || p.controls!=CameraDeviceControls{};
+    if (controls) {
+        number("category",static_cast<unsigned>(p.category));
+        encode_controls(f,p.controls);
+    }
+    return V::record(camera_profile_type(controls),f);
 }
 Result<CameraProfile> decode_camera_profile(const V& v) {
+    const bool controls=v.type()==camera_profile_type(true);
+    if (!controls && v.type()!=camera_profile_type(false))
+        return invalid("不支持的相机参数记录版本或结构。");
     CameraProfile p;auto& l=p.locator;
     const auto field=[&](const char* k)->const V& {return *v.field(key<FieldId>(k));};
     const auto n=[&](const char* k){return *field(k).as_int64();};
@@ -120,6 +223,12 @@ Result<CameraProfile> decode_camera_profile(const V& v) {
         if(static_cast<int>(!!b)+static_cast<int>(!!d)+static_cast<int>(!!s)!=1)return invalid("相机属性只可有一个类型值。");
         CameraFeatureValue value=b ? CameraFeatureValue{*b->as_bool()} : d ? CameraFeatureValue{*d->as_float64()} : CameraFeatureValue{*s->as_string()};
         p.settings.push_back({*row.field(key<FieldId>("name"))->as_string(),std::move(value)});
+    }
+    if (controls) {
+        if (n("category")<0 || n("category")>2) return invalid("相机类型无效。");
+        p.category=static_cast<CameraCategory>(n("category"));
+        auto result=decode_controls(v,p.controls);
+        if (auto d=std::get_if<Diagnostic>(&result)) return *d;
     }
     auto ok=validate(p);if(auto d=std::get_if<Diagnostic>(&ok))return *d;return p;
 }

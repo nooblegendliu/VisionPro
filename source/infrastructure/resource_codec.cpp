@@ -1,5 +1,7 @@
 #include "resource_codec.hpp"
 #include "value_codec.hpp"
+#include <visionpro/infrastructure/camera.hpp>
+#include <visionpro/workflow/model.hpp>
 
 namespace visionpro::infrastructure::detail {
 using namespace core;
@@ -149,6 +151,19 @@ ResourceLocation decode_location(const Reader& reader)
     kind.fail(ErrorCode::UnsupportedSolutionContent, "Unknown resource location kind.");
 }
 
+void check_camera_controls(const ResourceDefinition& resource)
+{
+    // Generic records check field types but cannot enforce per-line identity or paired polarity.
+    if (!workflow::is_camera_resource(resource)) return;
+    const auto& type=std::get<DeviceResource>(resource.location).configuration.type();
+    if (!type.schema_id() || type.schema_id()->text()!="visionpro.camera.device" || type.schema_version()<8) return;
+    auto base=camera_draft_base_settings(resource);
+    if (auto* failure=std::get_if<Diagnostic>(&base)) {
+        failure->location.resource=resource.id;
+        throw CodecError{std::move(*failure)};
+    }
+}
+
 } // namespace
 
 Json encode_resource_reference(const ResourceReference& reference)
@@ -167,15 +182,21 @@ ResourceReference decode_resource_reference(const Reader& reader)
 
 Json encode_resource(const ResourceDefinition& definition)
 {
-    return {{"id", write_id(definition.id)}, {"name", definition.name}, {"kind", write_enum(definition.kind)},
+    check_camera_controls(definition);
+    Json result{{"id", write_id(definition.id)}, {"name", definition.name}, {"kind", write_enum(definition.kind)},
         {"location", std::visit([](const auto& value) { return encode_location(value); }, definition.location)}};
+    if (definition.camera_id) { result["camera_id"] = *definition.camera_id; }
+    return result;
 }
 
 ResourceDefinition decode_resource(const Reader& reader)
 {
-    reader.object({"id", "name", "kind", "location"});
-    return {read_id<ResourceId>(reader.field("id")), std::string(reader.field("name").text()),
+    reader.object({"id", "name", "kind", "location", "camera_id"});
+    ResourceDefinition resource{read_id<ResourceId>(reader.field("id")), std::string(reader.field("name").text()),
         read_enum<ResourceKind>(reader.field("kind")), decode_location(reader.field("location"))};
+    if (reader.contains("camera_id")) { resource.camera_id = reader.field("camera_id").u32(); }
+    check_camera_controls(resource);
+    return resource;
 }
 
 } // namespace visionpro::infrastructure::detail

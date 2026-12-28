@@ -17,7 +17,7 @@ public:
     CommunicationOutput();
     ~CommunicationOutput();
     void publish(workflow::SnapshotIdentity, const std::vector<workflow::CommunicationSignalRule>&, const Targets&,
-        std::stop_token lifetime = {});
+        std::stop_token lifetime = {}, std::span<const core::ResourceDefinition> resources = {});
     void solution_loaded(workflow::SnapshotIdentity);
     void workflow_state(core::SolutionSessionId, core::WorkflowId, bool busy);
     void camera_state(core::SolutionSessionId, core::ResourceId, bool connected);

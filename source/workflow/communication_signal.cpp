@@ -34,10 +34,12 @@ core::Result<std::monostate> validate_communication_signal_shape(const Solution&
         auto d = fail(ErrorCode::UnknownTarget, "流程不存在或选择的忙闲状态无效。");
         d.location.workflow = flow->workflow; return d;
     }
+    std::optional<CameraId> camera_id;
     if (camera) {
-        const auto* src = device(camera->camera);
-        if (!src || (src->adapter.text() != "visionpro.camera.simulated" && src->adapter.text() != "visionpro.camera.mvs") ||
-            (camera->state != CameraSignalState::Connected && camera->state != CameraSignalState::Disconnected)) {
+        const auto number = resolve_camera_id(solution, camera->camera);
+        if (const auto* d = std::get_if<Diagnostic>(&number)) { return fail(d->code, d->message); }
+        camera_id = std::get<CameraId>(number);
+        if (camera->state != CameraSignalState::Connected && camera->state != CameraSignalState::Disconnected) {
             auto d = fail(ErrorCode::InvalidResource, "相机不存在或连接状态无效，来源 " + camera->camera.to_string());
             return d;
         }
@@ -52,7 +54,7 @@ core::Result<std::monostate> validate_communication_signal_shape(const Solution&
             return fail(ErrorCode::SizeOverflow, "TCP 发送数据超过 64 KiB。");
         }
         const auto count = tcp->bytes.size() + tcp->separator.size() + tcp->terminator.size()
-            + (flow ? std::to_string(flow->wire_id).size() : camera ? std::to_string(camera->wire_id).size() : 0);
+            + (flow ? std::to_string(flow->wire_id).size() : camera_id ? std::to_string(*camera_id).size() : 0);
         if (count == 0 || count > limit || (tcp->alternate && (tcp->alternate->empty() || tcp->alternate->size() > limit))) {
             return fail(ErrorCode::ConstraintViolation, "每条完整 TCP 数据必须为 1～65536 字节，包括编号和附加字符。");
         }
@@ -69,9 +71,7 @@ core::Result<std::monostate> validate_communication_signal_shape(const Solution&
         }
         if (!tcp || !std::holds_alternative<TcpSignalPayload>(other.output)) { continue; }
         const auto* f = std::get_if<WorkflowStateSignal>(&other.source);
-        const auto* c = std::get_if<CameraStateSignal>(&other.source);
-        if ((flow && f && ((f->workflow == flow->workflow) != (f->wire_id == flow->wire_id))) ||
-            (camera && c && ((c->camera == camera->camera) != (c->wire_id == camera->wire_id)))) {
+        if (flow && f && ((f->workflow == flow->workflow) != (f->wire_id == flow->wire_id))) {
             return fail(ErrorCode::DuplicateIdentity, "同一 TCP 目的设备的同类状态报文中，每个来源应对应独立且一致的数字 ID。冲突规则 " + other.name);
         }
     }

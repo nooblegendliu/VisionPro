@@ -24,7 +24,6 @@ enum class CameraSignalState { Connected, Disconnected };
 struct CameraStateSignal {
     CameraSignalState state;
     core::ResourceId camera;
-    std::uint32_t wire_id;
     bool operator==(const CameraStateSignal&) const = default;
 };
 struct HeartbeatSignal {

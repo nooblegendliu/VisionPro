@@ -23,8 +23,7 @@ bool endpoint(const ResourceDefinition& resource)
 }
 bool camera(const ResourceDefinition& resource)
 {
-    const auto* device=std::get_if<DeviceResource>(&resource.location);
-    return device && device->adapter.text().starts_with("visionpro.camera.");
+    return is_camera_resource(resource);
 }
 template<class T, class Id>
 const T* lookup(const std::vector<T>& items, const Id& id)
@@ -190,10 +189,19 @@ Result<std::string> export_communication_package(const Solution& solution)
             if (!item || !camera(*item)) return problem("找不到通信通知引用的相机 "+id.to_string());
             cameras.push_back({{"id",write_id(id)},{"name",item->name}});
         }
+        const auto export_signal = [&](const CommunicationSignalRule& rule) {
+            auto result = encode_communication_signal(rule);
+            if (const auto* edge = std::get_if<CameraStateSignal>(&rule.source)) {
+                const auto id = resolve_camera_id(solution, edge->camera);
+                if (const auto* d = std::get_if<Diagnostic>(&id)) { throw CodecError{*d}; }
+                result["source"]["wire_id"] = std::get<CameraId>(id); // Compatibility with version 1/2 readers.
+            }
+            return result;
+        };
         return serialize_manifest(Json{{"format","visionpro.communication"},{"version",2},{"devices",std::move(devices)},
             {"flows",std::move(flows)},{"cameras",std::move(cameras)},
             {"events",write_array(solution.communication_events,encode_communication_event)},
-            {"signals",write_array(solution.communication_signals,encode_communication_signal)},
+            {"signals",write_array(solution.communication_signals,export_signal)},
             {"sends",write_array(solution.send_definitions,encode_send_definition)}});
     } catch (const CodecError& error) { return error.diagnostic; }
       catch (const Json::exception& error) { return problem(error.what()); }
@@ -424,7 +432,7 @@ CommunicationImportPreview preview_communication_import(const Solution& host,con
         const auto key="camera/"+ref.id.to_string();
         const auto* dest=lookup(host.resources,remapped(choices.cameras,ref.id));
         record(key,ref.name,choices.skipped.contains(key)?State::Skip:dest && camera(*dest)?State::Reuse:State::Unbound,
-            dest && camera(*dest)?"当前相机 "+dest->name:"需要关联当前方案中的相机");
+            dest && camera(*dest)?"当前相机 "+camera_display_name(host,*dest):"需要关联当前方案中的相机");
     }
     for(const auto& ref:p.flows) {
         const auto key="flow/"+ref.id.to_string();

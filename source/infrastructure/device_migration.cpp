@@ -1,5 +1,5 @@
 #include <visionpro/infrastructure/device_migration.hpp>
-#include <visionpro/infrastructure/camera_trigger_route.hpp>
+#include <visionpro/infrastructure/camera.hpp>
 #include <visionpro/infrastructure/communication.hpp>
 #include <visionpro/infrastructure/communication_package.hpp>
 #include <visionpro/core/communication_adapter.hpp>
@@ -9,6 +9,7 @@
 #include <visionpro/infrastructure/plc_address.hpp>
 #include <algorithm>
 #include <map>
+#include <set>
 
 namespace visionpro::infrastructure {
 using namespace core;
@@ -20,6 +21,70 @@ bool has_solution_devices(const Solution& solution)
         const auto* device=std::get_if<DeviceResource>(&resource.location);
         return device && (is_communication_adapter(device->adapter) || device->adapter.text().starts_with("visionpro.camera."));
     });
+}
+
+Result<std::monostate> migrate_camera_ids(Solution& draft, const LegacyCameraNumbers& legacy, bool require_explicit)
+{
+    const auto failure = [&](ResourceId id, ErrorCode code, std::string text) {
+        Diagnostic issue{code, Severity::Error, {}, std::move(text)};
+        issue.location.solution = draft.id;
+        issue.location.resource = id;
+        return issue;
+    };
+    const auto label = [&](ResourceId id) {
+        const auto it = std::ranges::find(draft.resources, id, &ResourceDefinition::id);
+        return (it == draft.resources.end() ? std::string{} : it->name + " ") + "[" + id.to_string() + "]";
+    };
+    // Collect all claims before assigning any number, including disabled byte rules on other targets.
+    std::map<ResourceId, std::set<CameraId>> claims;
+    for (const auto& r : draft.resources) {
+        if (!is_camera_resource(r)) { continue; }
+        if (r.camera_id) { claims[r.id].insert(*r.camera_id); }
+        else if (require_explicit) {
+            return failure(r.id, ErrorCode::InvalidSolutionManifest, "版本 3 相机 " + label(r.id) + " 缺少 camera_id。");
+        }
+    }
+    for (const auto& rule : draft.communication_signals) {
+        const auto* signal = std::get_if<CameraStateSignal>(&rule.source);
+        if (!signal || !std::holds_alternative<TcpSignalPayload>(rule.output)) { continue; }
+        if (const auto it = legacy.find(rule.id); it != legacy.end()) {
+            claims[signal->camera].insert(it->second);
+        }
+    }
+    const auto describe = [&](ResourceId id) {
+        auto text = "相机 " + label(id);
+        for (const auto number : claims.at(id)) { text += "，ID " + std::to_string(number); }
+        for (const auto& rule : draft.communication_signals) {
+            const auto* edge = std::get_if<CameraStateSignal>(&rule.source);
+            if (!edge || edge->camera != id || !std::holds_alternative<TcpSignalPayload>(rule.output)) { continue; }
+            text += "。规则「" + rule.name + "」[" + rule.id.to_string() + "]，目标 " + label(rule.device);
+            if (const auto it = legacy.find(rule.id); it != legacy.end()) {
+                text += "，旧报文 ID " + std::to_string(it->second);
+            }
+        }
+        return text;
+    };
+    std::map<CameraId, ResourceId> owners;
+    for (const auto& [id, values] : claims) {
+        if (values.size() != 1) {
+            return failure(id, ErrorCode::DuplicateIdentity, "同一相机存在多个编号。" + describe(id));
+        }
+        const auto [it, inserted] = owners.emplace(*values.begin(), id);
+        if (!inserted) {
+            return failure(id, ErrorCode::DuplicateIdentity, "多台相机使用相同编号。" + describe(it->second) + "。" + describe(id));
+        }
+    }
+    for (auto& r : draft.resources) {
+        if (auto it = claims.find(r.id); it != claims.end()) { r.camera_id = *it->second.begin(); }
+    }
+    const auto ids = camera_id_catalog(draft);
+    if (const auto* d = std::get_if<Diagnostic>(&ids)) { return *d; }
+    const auto& numbers = std::get<CameraIdCatalog>(ids);
+    for (auto& r : draft.resources) {
+        if (const auto it = numbers.find(r.id); it != numbers.end()) { r.camera_id = it->second; }
+    }
+    if (!draft.frame_grabber_cameras.empty()) return validate_frame_grabber_cameras(draft);
+    return std::monostate{};
 }
 
 void migrate_plc_read_order(ResourceDefinition& resource, DeviceMigrationReport& report)
@@ -89,19 +154,6 @@ void review_device_settings(const Solution& solution,DeviceMigrationReport& repo
             if(const auto* s=std::get_if<std::string>(&serial); s && !s->empty()) {
                 auto [it,added]=physical_cameras.emplace(std::pair{std::string(device->adapter.text()),*s},&resource);
                 if(!added) problem("与「"+it->second->name+"」指向同一相机序列号 "+*s+"。请将引用关联到同一设备定义。");
-            }
-            std::vector<WorkflowId> flows;
-            std::string names;
-            for(const auto& flow:solution.workflows)
-                if(flow.trigger && flow.trigger->camera && flow.trigger->camera->device==resource.id &&
-                   std::holds_alternative<CameraAcquisitionSettings>(camera_route_acquisition(solution,flow))) {
-                    flows.push_back(flow.id); names+=" "+flow.name;
-                }
-            if(flows.size()>1) {
-                const auto route=std::ranges::find(solution.camera_trigger_routes,resource.id,&CameraTriggerRoute::camera);
-                if(route==solution.camera_trigger_routes.end() || !std::ranges::all_of(flows,[&](auto id){
-                    return std::ranges::find(route->workflows,id)!=route->workflows.end();}))
-                    problem("请在相机管理确认共享硬触发流程的分派顺序："+names);
             }
         }
     }

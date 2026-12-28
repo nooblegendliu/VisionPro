@@ -54,7 +54,7 @@ QStringList rewrite(Solution& draft,ResourceId from,ResourceId to,const Mapping&
             }
         }
     }
-    for(auto& route:draft.camera_trigger_routes) replace(route.camera,QObject::tr("相机硬触发顺序"));
+    for(auto& route:draft.camera_trigger_routes) replace(route.camera,QObject::tr("旧方案相机触发引用"));
     for(auto& d:draft.send_definitions) if(replace(d.device,QObject::tr("发送定义 / ")+QString::fromStdString(d.name)) && d.address)address(*d.address);
     for(auto& r:draft.communication_events) if(replace(r.device,QObject::tr("接收事件和触发 / ")+QString::fromStdString(r.name))){
         if(auto* plc=std::get_if<PlcPollEvent>(&r.source))address(plc->address);
@@ -80,8 +80,27 @@ QStringList device_reference_names(const Solution& solution,ResourceId id)
 
 void edit_device_removal(QWidget* parent,ControlGraphModel& model,ControlScene& scene,ResourceId id)
 {
-    auto scratch=model.draft();const auto original=std::ranges::find(scratch.resources,id,&ResourceDefinition::id);
-    if(original==scratch.resources.end())return;
+    edit_device_removal(parent, model.draft(), id, [&](const DeviceRemovalEdit& edit) {
+        return scene.edit_draft(QObject::tr("改绑并删除设备"), [&](Solution& draft) -> Result<std::monostate> {
+            // Removing a global camera here also closes its gap in the mixed list.
+            const auto target = std::ranges::find(draft.resources, id, &ResourceDefinition::id);
+            if (!draft.frame_grabber_cameras.empty() && target != draft.resources.end() && is_camera_resource(*target)) {
+                auto row = std::size_t(std::count_if(draft.resources.begin(), target, is_camera_resource));
+                for (auto& card : draft.frame_grabber_cameras) {
+                    if (card.order <= row) ++row;
+                    else --card.order;
+                }
+            }
+            return edit(draft);
+        });
+    });
+}
+
+bool edit_device_removal(QWidget* parent, const Solution& solution, ResourceId id,
+    const std::function<bool(const DeviceRemovalEdit&)>& apply)
+{
+    auto scratch=solution;const auto original=std::ranges::find(scratch.resources,id,&ResourceDefinition::id);
+    if(original==scratch.resources.end())return false;
     std::set<PlcAddressId> required;
     const auto uses=rewrite(scratch,id,id,{},&required);
     const auto old_addresses=table(*original);
@@ -128,7 +147,10 @@ void edit_device_removal(QWidget* parent,ControlGraphModel& model,ControlScene& 
     std::vector<const ResourceDefinition*> candidates;
     for(const auto& r:scratch.resources){
         const auto* d=std::get_if<DeviceResource>(&r.location);
-        if(d && r.id!=id && d->adapter==adapter){targets->addItem(QString::fromStdString(r.name+" · "+r.id.to_string()));candidates.push_back(&r);}
+        if(d && r.id!=id && d->adapter==adapter){
+            targets->addItem(QString::fromStdString(is_camera_resource(r) ? camera_display_name(scratch, r) : r.name+" · "+r.id.to_string()));
+            candidates.push_back(&r);
+        }
     }
     targets->setCurrentIndex(-1);
     std::map<PlcAddressId,QComboBox*> rows;
@@ -177,8 +199,11 @@ void edit_device_removal(QWidget* parent,ControlGraphModel& model,ControlScene& 
         for(const auto& a:required) if(!ids.contains(a)) {
             error->setText(QObject::tr("仍有引用使用地址 %1，请为它选择目标地址。").arg(QString::fromStdString(a.to_string())));return;
         }
-        if(scene.edit_draft(QObject::tr("改绑并删除设备"),[&](Solution& draft)->Result<std::monostate>{
-            if(!uses.empty())rewrite(draft,id,candidates[targets->currentIndex()]->id,ids);
+        const auto replacement = uses.empty() ? id : candidates[targets->currentIndex()]->id;
+        if(apply([id, replacement, ids, uses](Solution& draft)->Result<std::monostate>{
+            if (device_reference_names(draft, id) != uses)
+                return Diagnostic{ErrorCode::ResourceVersionMismatch, Severity::Error, {}, "设备引用已变化，请重新检查。"};
+            if(!uses.empty())rewrite(draft,id,replacement,ids);
             std::erase_if(draft.resources,[&](const auto& r){return id==r.id;});
             auto check=validate_solution_graph(draft);if(std::holds_alternative<Diagnostic>(check))return check;
             for(auto& r:draft.communication_events){check=validate_communication_event(draft,r);if(std::holds_alternative<Diagnostic>(check))return check;}
@@ -186,6 +211,7 @@ void edit_device_removal(QWidget* parent,ControlGraphModel& model,ControlScene& 
             return validate_send_addresses(draft);
         }))dialog.accept();else error->setText(QObject::tr("改绑未完成，请检查设备、地址和受影响的引用。"));
     });
-    QObject::connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);dialog.exec();
+    QObject::connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);
+    return dialog.exec() == QDialog::Accepted;
 }
 }

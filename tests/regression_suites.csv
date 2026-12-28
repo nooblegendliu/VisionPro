@@ -3,7 +3,7 @@ camera,app,visionpro_camera_route_tests,base,default
 camera,app,visionpro_camera_stream_tests,base,default|migration|route-preflight
 camera,app,visionpro_cli_camera_tests,base,@cli
 camera,infrastructure,visionpro_camera_signal_lifecycle_tests,base,default
-camera,infrastructure,visionpro_camera_tests,base,lease|workflow
+camera,infrastructure,visionpro_camera_tests,base,lease|workflow|setup
 camera,infrastructure,visionpro_mvs_frame_tests,mvs,default
 communication,infrastructure,visionpro_communication_automation_tests,base,tcp|disable|rules|plc|transfer|controller-copy
 communication,infrastructure,visionpro_communication_debug_tests,base,default
@@ -32,7 +32,7 @@ core,core,visionpro_resource_state_tests,base,resources|shared_definitions|state
 core,core,visionpro_tool_execution_tests,base,default
 core,core,visionpro_tool_registry_tests,base,tool_registry|invocation_notifications
 core,core,visionpro_value_tests,base,values|schema|utf8
-hardware,infrastructure,visionpro_mvs_inventory_tests,mvs,default
+hardware,infrastructure,visionpro_mvs_inventory_tests,mvs,--offline|default
 model,workflow,visionpro_copy_tests,base,copy_subgraph|copy_solution|copy_boundaries
 model,workflow,visionpro_execution_plan_tests,base,execution_scope|planned_bindings|independent_plan
 model,workflow,visionpro_model_tests,base,model_graph|model_bindings|model_structure

@@ -329,6 +329,17 @@ public:
         return RunCancelDisposition::Requested;
     }
 
+    // The scheduler already holds events->mutex. Queue cleanup through the
+    // normal worker path without relocking it from RunWakeup::request().
+    void cancel_from_scheduler()
+    {
+        const std::lock_guard lock(mutex_);
+        if (!terminal(progress_.status) && !stopping_) {
+            cancel_requested_ = true;
+            wakeup_->schedule();
+        }
+    }
+
     Result<std::optional<NodeResult>> lookup(const InvocationKey& invocation) const override
     {
         const std::lock_guard lock(mutex_);
@@ -639,7 +650,8 @@ public:
             attempt.status = status;
             attempt.diagnostics = diagnostics;
         }
-        if (allow_retry && first_decision && (status == ExecutionStatus::Failed || status == ExecutionStatus::TimedOut)) {
+        if (allow_retry && first_decision && !result.software_trigger_timed_out() &&
+            (status == ExecutionStatus::Failed || status == ExecutionStatus::TimedOut)) {
             const auto& flow = *find_workflow(request().snapshot().solution(), identity().workflow);
             const auto& policy = find_node(flow, call.invocation.node)->execution_policy;
             const bool mapped = std::ranges::none_of(diagnostics, [](const Diagnostic& diagnostic) {
@@ -661,7 +673,8 @@ public:
             return CallDecision::Stop;
         }
         if (state) { state->settle(status == ExecutionStatus::Succeeded); }
-        if(activity_ && status==ExecutionStatus::Succeeded && result.data().judgement!=Judgement::NotEvaluated)
+        if (activity_ && (status == ExecutionStatus::Succeeded || result.software_trigger_timed_out()) &&
+            result.data().judgement != Judgement::NotEvaluated)
             activity_->node_judgement(result.data().identity.run,result.data().identity.invocation.node,result.data().judgement);
         for (auto& diagnostic : diagnostics) { progress_.diagnostics.push_back(std::move(diagnostic)); }
         eligible_[index].reset();
@@ -1263,9 +1276,13 @@ Result<InvocationOperation> launch_call(ActiveCall& call, std::shared_ptr<ToolIn
     call.state = std::get<std::shared_ptr<detail::InvocationStateLease>>(std::move(acquired));
     const auto& changes = work.plan.request().trigger().directories;
     const auto change = std::ranges::find(changes, configuration.node, &DirectoryChange::node);
-    if (call.state || configuration.tool.has_shared_targets() || configuration.tool.requires_correlation_join || change != changes.end()) {
+    const bool external = configuration.tool.execution.effects == ToolEffects::External;
+    if (external || call.state || configuration.tool.has_shared_targets() || configuration.tool.requires_correlation_join || change != changes.end()) {
         auto data = invocation.context.data();
         data.state = call.state;
+        if (external) {
+            data.still_enabled = [request = work.plan.request()] { return request.still_enabled(); };
+        }
         if (change != changes.end()) { data.changed_image_files = change->changed_files; }
         if (configuration.tool.has_shared_targets()) { data.shared_data = work.services->data; }
         if (configuration.tool.requires_correlation_join) { data.correlation_join = work.services->joins; }
@@ -1814,6 +1831,7 @@ struct WorkflowEngine::Impl {
         for (std::size_t i = 0; i < candidates.size(); ++i) {
             if (!armed[i]) { continue; }
             auto& candidate = *candidates[i];
+            if (!candidate.plan.request().still_enabled()) { continue; }
             // A physical frame must not queue behind either a running or a retiring instance.
             if (!slots.contains(candidate.workflow)) { return admit_locked(candidate, false); }
             if (!busy) {
@@ -1824,7 +1842,7 @@ struct WorkflowEngine::Impl {
             }
         }
         if (busy) { return *busy; }
-        return RunRejected{error(ErrorCode::SourceCancelled, "No camera route candidate remains armed.", candidates.front()->plan.request())};
+        return RunRejected{error(ErrorCode::SourceCancelled, "当前没有可接收此帧的已启用流程。", candidates.front()->plan.request())};
     }
 
     RunSubmission admit_locked(PreparedSubmission& prepared, bool await_publication)
@@ -2121,6 +2139,17 @@ private:
         entry.run->wakeup()->schedule();
     }
 public:
+    void set_workflow_enabled(const ConfigSnapshot& capture, WorkflowId workflow, bool enabled)
+    {
+        const std::lock_guard lock(events->mutex);
+        capture.change_admission(workflow, enabled);
+        if (enabled) { return; }
+        for (const auto& entry : admitted) {
+            if (entry.run->identity().workflow == workflow) { entry.run->cancel_from_scheduler(); }
+        }
+        events->changed.notify_all();
+    }
+
     void begin_published_run(const RunIdentity& id, bool activation_failed)
     {
         const std::lock_guard lock(events->mutex);
@@ -2167,6 +2196,9 @@ private:
     template<class Outcome>
     std::optional<Outcome> check_slot(const RunRequest& request, WorkflowId workflow, bool pinned) const
     {
+        if (!request.still_enabled() || (pinned && services && !services->snapshot.workflow_enabled(workflow))) {
+            return RunRejected{error(ErrorCode::SourceCancelled, "流程已禁用或请求所属的启用周期已结束。", request)};
+        }
         if (stopping) {
             return RunRejected{error(ErrorCode::InvalidRunRequest, "The workflow engine is draining accepted work.", request)};
         }
@@ -2316,6 +2348,9 @@ private:
 
 WorkflowEngine::WorkflowEngine(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 WorkflowEngine::~WorkflowEngine() = default;
+
+void WorkflowEngine::set_workflow_enabled(const ConfigSnapshot& capture, core::WorkflowId workflow, bool enabled)
+{ impl_->set_workflow_enabled(capture, workflow, enabled); }
 
 core::Result<std::monostate> WorkflowEngine::publish_shared(const ConfigSnapshot& snapshot)
 { return impl_->publish_shared(snapshot); }

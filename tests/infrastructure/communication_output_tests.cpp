@@ -1,6 +1,7 @@
 #include "communication_loopback.hpp"
 #include "../../source/infrastructure/communication_heartbeat.hpp"
 #include <visionpro/core/runtime_id_factory.hpp>
+#include <visionpro/infrastructure/camera.hpp>
 #include <visionpro/infrastructure/communication_output.hpp>
 #include <array>
 #include <future>
@@ -14,6 +15,11 @@ using namespace std::chrono_literals;
 using Bytes = std::vector<std::uint8_t>;
 using Clock = std::chrono::steady_clock;
 template<class T> T id() { return take(IdFactory::generate<T>()); }
+ResourceDefinition source_camera(ResourceId resource, CameraId number) {
+    return {resource, "camera", ResourceKind::Device,
+        DeviceResource{take(SchemaIdFactory::parse<SchemaId>("visionpro.camera.simulated")),
+            take(camera_device_config("SIM-001"))}, number};
+}
 SnapshotIdentity initial() { return {id<SolutionSessionId>(), take(RuntimeIdFactory::from_value<ConfigSnapshotId>(1))}; }
 bool readable(const Socket& s, std::chrono::milliseconds timeout) {
     fd_set set; FD_ZERO(&set); FD_SET(s.value, &set);
@@ -47,15 +53,16 @@ void tcp() {
     const auto lease = take(open_communication(dev));
     const auto identity = initial();
     const auto flow = id<WorkflowId>(); const auto camera = id<ResourceId>();
+    const std::array cameras{source_camera(camera, 0)};
     std::vector<CommunicationSignalRule> rules{
         {id<CommunicationSignalId>(), "loaded", true, dev.id, SolutionLoadedSignal{50}, TcpSignalPayload{{'L'},{},{'\r','\n'}}},
         {id<CommunicationSignalId>(), "busy", true, dev.id, WorkflowStateSignal{WorkflowSignalState::Busy,flow,370},
             TcpSignalPayload{{'B',0},{':'},{'\n'}}},
-        {id<CommunicationSignalId>(), "camera", true, dev.id, CameraStateSignal{CameraSignalState::Connected,camera,0},
+        {id<CommunicationSignalId>(), "camera", true, dev.id, CameraStateSignal{CameraSignalState::Connected,camera},
             TcpSignalPayload{{'C'},{'/'}}}};
     CommunicationOutput out;
     CommunicationOutput::Targets targets{{dev.id, lease}};
-    out.publish(identity, rules, targets);
+    out.publish(identity, rules, targets, {}, cameras);
     check(!server.has_client(60ms), "Publishing output rules connected an unactivated device.");
     lease->activate(); // SolutionDevices activates the destination after publishing its rules.
     out.solution_loaded(identity); out.solution_loaded(identity); // Initial connection may still be preparing.
@@ -68,7 +75,7 @@ void tcp() {
     const auto old_epoch = lease->output_epoch().id;
     lease->disconnect();
     out.workflow_state(identity.session, flow, true);
-    out.publish(identity, rules, targets); // A draft publication cannot reopen an operator-disabled device.
+    out.publish(identity, rules, targets, {}, cameras); // A draft publication cannot reopen an operator-disabled device.
     check(!server.has_client(60ms), "Publishing old rules opened a disabled device.");
     take(lease->connect());
     const auto after = server.accept_client();
@@ -77,20 +84,49 @@ void tcp() {
     check(std::get<Diagnostic>(stale).code == ErrorCode::ResourceVersionMismatch, "A stale output crossed connections.");
     rules.push_back({id<CommunicationSignalId>(), "heartbeat", true, dev.id, HeartbeatSignal{80},
         TcpSignalPayload{{0x81},{},{},Bytes{0x82}}});
-    out.publish(identity, rules, targets);
+    out.publish(identity, rules, targets, {}, cameras);
     expect(after, {0x81});
     const auto revision = SnapshotIdentity{identity.session, take(RuntimeIdFactory::from_value<ConfigSnapshotId>(2))};
     targets[dev.id] = lease->borrow("renamed");
     rules.back().name="renamed heartbeat";
-    out.publish(revision, rules, targets);
+    out.publish(revision, rules, targets, {}, cameras);
     expect(after, {0x82});
     lease->disconnect(); take(lease->connect());
     const auto third = server.accept_client();
     check(!readable(third, 35ms), "Heartbeat was replayed immediately on reconnect.");
     expect(third, {0x81});
-    out.cancel(identity.session); out.publish(revision, rules, targets);
+    out.cancel(identity.session); out.publish(revision, rules, targets, {}, cameras);
     out.workflow_state(identity.session, flow, true);
     check(!readable(third, 160ms), "Cancelled session restarted output.");
+}
+void camera_numbers() {
+    Listener first, second;
+    const auto a = first.resource("visionpro.tcp"), b = second.resource("visionpro.tcp");
+    const auto sender = take(open_communication(a)), receiver = take(open_communication(b));
+    const auto identity = initial();
+    const auto source = id<ResourceId>(), replacement = id<ResourceId>();
+    const std::array cameras{source_camera(source, 2), source_camera(replacement, 3)};
+    std::vector<CommunicationSignalRule> rules{
+        {id<CommunicationSignalId>(), "online", true, a.id, CameraStateSignal{CameraSignalState::Connected, source},
+            TcpSignalPayload{{'O','N'},{','}}},
+        {id<CommunicationSignalId>(), "offline", true, b.id, CameraStateSignal{CameraSignalState::Disconnected, source},
+            TcpSignalPayload{{'O','F','F'},{','}}}};
+    CommunicationOutput output;
+    const CommunicationOutput::Targets targets{{a.id,sender},{b.id,receiver}};
+    output.publish(identity, rules, targets, {}, cameras);
+    take(sender->connect()); take(receiver->connect());
+    const auto on = first.accept_client(), off = second.accept_client();
+    output.camera_state(identity.session, source, true);
+    output.camera_state(identity.session, source, false);
+    expect(on, {'O','N',',','2'}); expect(off, {'O','F','F',',','2'});
+    for (auto& rule : rules) { std::get<CameraStateSignal>(rule.source).camera = replacement; }
+    output.publish({identity.session, take(RuntimeIdFactory::from_value<ConfigSnapshotId>(2))}, rules, targets, {}, cameras);
+    for (const auto camera : {source, replacement}) {
+        output.camera_state(identity.session, camera, true);
+        output.camera_state(identity.session, camera, false);
+    }
+    expect(on, {'O','N',',','3'}); expect(off, {'O','F','F',',','3'});
+    until([&] { return output.status().sent == 4; });
 }
 void delayed() {
     Listener server;
@@ -141,7 +177,7 @@ void plc() {
     const auto identity = initial();
     const auto camera = id<ResourceId>();
     const CommunicationSignalRule rule{id<CommunicationSignalId>(),"camera",true,dev.id,
-        CameraStateSignal{CameraSignalState::Disconnected,camera,42},PlcSignalPayload{address.id,0x1234}};
+        CameraStateSignal{CameraSignalState::Disconnected,camera},PlcSignalPayload{address.id,0x1234}};
     const auto tcp_device=tcp_server.resource("visionpro.tcp");
     const auto tcp=take(open_communication(tcp_device));
     const auto workflow=id<WorkflowId>();
@@ -149,7 +185,7 @@ void plc() {
         WorkflowStateSignal{WorkflowSignalState::Busy,workflow,1},TcpSignalPayload{{'B'}}};
     CommunicationOutput out;
     CommunicationOutput::Targets targets{{dev.id,lease},{tcp_device.id,tcp}};
-    out.publish(identity, {rule,busy},targets);
+    out.publish(identity, {rule,busy},targets, {}, std::array{source_camera(camera, 42)});
     lease->activate();
     tcp->activate();
     const auto peer = l.accept_client(); until([&] { return lease->output_epoch().id >= 2; });
@@ -164,13 +200,24 @@ void plc() {
     auto first = req(17);
     check(send(peer.value, reinterpret_cast<const char*>(first.data()),12,0)==12,"PLC echo failed.");
     until([&] { return out.status().sent==1; });
+    // The same channel and rule are reused, but the resolved camera number changed.
+    // Hold the transport behind a foreground read so that a stale job cannot have been sent yet.
+    auto blocked = std::async(std::launch::async, [&] { return lease->read_register(76, 2s); });
+    std::array<std::uint8_t,12> foreground{};
+    receive(peer, foreground);
+    check(foreground[7]==3 && foreground[9]==76, "Could not hold the PLC transport.");
+    out.camera_state(identity.session, camera, false);
+    out.publish(identity, {rule,busy}, targets, {}, std::array{source_camera(camera, 43)});
+    const std::array<std::uint8_t,11> done{foreground[0],foreground[1],0,0,0,5,21,3,2,0,8};
+    check(send(peer.value,reinterpret_cast<const char*>(done.data()),11,0)==11 && take(blocked.get())==8 &&
+        !readable(peer,150ms), "A queued response survived a change of camera number.");
     auto occupied = std::async(std::launch::async,[&] { return lease->read_register(77,2s); });
     std::array<std::uint8_t,12> read{}; receive(peer,read);
     check(read[7]==3 && read[9]==77,"Foreground node did not reserve the same PLC connection.");
     out.camera_state(identity.session,camera,false); // Old FC06 is now waiting behind the node.
     auto changed = address; changed.address=32;
     targets[dev.id]=lease->borrow("same PLC",std::vector{changed});
-    out.publish(identity,{rule,busy},targets);
+    out.publish(identity,{rule,busy},targets, {}, std::array{source_camera(camera, 43)});
     const std::array<std::uint8_t,11> reply{read[0],read[1],0,0,0,5,21,3,2,0,9};
     check(send(peer.value,reinterpret_cast<const char*>(reply.data()),11,0)==11 && take(occupied.get())==9,
         "Republishing the write address disturbed the foreground read.");
@@ -195,9 +242,9 @@ void typed_notification() {
     const auto snapshot=initial();
     const auto camera=id<ResourceId>();
     CommunicationSignalRule rule{id<CommunicationSignalId>(),"类型通知",true,device.id,
-        CameraStateSignal{CameraSignalState::Connected,camera,1},PlcSignalPayload{address.id,0,{},"1.5"}};
+        CameraStateSignal{CameraSignalState::Connected,camera},PlcSignalPayload{address.id,0,{},"1.5"}};
     CommunicationOutput out;
-    out.publish(snapshot,{rule},{{device.id,lease}});
+    out.publish(snapshot,{rule},{{device.id,lease}}, {}, std::array{source_camera(camera, 1)});
     lease->activate();
     const auto peer=server.accept_client();until([&]{return lease->output_epoch().id>=2;});
     out.camera_state(snapshot.session,camera,true);
@@ -259,7 +306,7 @@ int main() {
         WSADATA d{}; check(WSAStartup(MAKEWORD(2,2),&d)==0,"Winsock initialization failed.");
         struct Finish { ~Finish() { WSACleanup(); } } finish;
         const std::pair<const char*,void(*)()> checks[]={{"clock",ticks},{"TCP",tcp},{"delay",delayed},{"connection",failed_first_connection},
-            {"FC06",plc},{"typed FC16",typed_notification},{"PLC heartbeat",plc_heartbeat}};
+            {"camera IDs",camera_numbers},{"FC06",plc},{"typed FC16",typed_notification},{"PLC heartbeat",plc_heartbeat}};
         for(const auto& [name,test]:checks)try{test();}catch(const std::exception& e){throw std::runtime_error(std::string(name)+": "+e.what());}
     } catch (const std::exception& e) { std::cerr<<e.what()<<'\n'; return 1; }
     return 0;

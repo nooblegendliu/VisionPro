@@ -2,6 +2,7 @@
 
 #include "module_display_settings.hpp"
 #include "binding_result_tree.hpp"
+#include "camera_binding_target.hpp"
 
 #include <visionpro/core/image.hpp>
 #include <visionpro/core/tool_execution.hpp>
@@ -32,8 +33,9 @@ class EditorInspector final : public QWidget {
 public:
     using HashFile = std::function<void(const QString&, std::function<void(std::string)>)>;
     using DeviceManager = std::function<void(std::optional<core::ResourceId>)>;
+    using CameraManager = std::function<void(CameraBindingTarget)>;
     EditorInspector(ControlGraphModel& model, ControlScene& scene, const core::ToolRegistry& registry,
-        QWidget* parent = nullptr, HashFile hash_file = {}, DeviceManager camera_manager = {},
+        QWidget* parent = nullptr, HashFile hash_file = {}, CameraManager camera_manager = {},
         DeviceManager communication_manager = {}, std::function<void()> resource_manager = {});
     void enable_module_preview(std::function<void()> layout_changed = {});
     ModulePreview* module_preview() const noexcept { return preview_enabled_ ? preview_ : nullptr; }
@@ -73,7 +75,7 @@ private:
     const core::ToolRegistry& registry_;
     HashFile hash_file_;
     SourcePreview condition_preview_;
-    DeviceManager camera_manager_;
+    CameraManager camera_manager_;
     DeviceManager communication_manager_;
     std::function<void()> resource_manager_;
     std::optional<core::NodeId> send_result_node_;

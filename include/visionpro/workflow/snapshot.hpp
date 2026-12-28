@@ -26,12 +26,18 @@ public:
         std::span<const core::ToolDescriptor> tools, SnapshotIdentity identity);
     [[nodiscard]] const SnapshotIdentity& identity() const noexcept;
     [[nodiscard]] const Solution& solution() const noexcept;
+    // Live admission is separate from the immutable configuration. Each off/on
+    // transition invalidates requests prepared before the change.
+    [[nodiscard]] bool workflow_enabled(core::WorkflowId workflow) const noexcept;
+    [[nodiscard]] std::uint64_t workflow_generation(core::WorkflowId workflow) const noexcept;
     [[nodiscard]] std::span<const core::ToolDescriptor> tools() const noexcept;
     [[nodiscard]] const core::ToolDescriptor* find_tool(const core::ToolTypeId& type) const noexcept;
     [[nodiscard]] const core::ToolDescriptor* find_tool(const Node& node) const noexcept;
     // Copies retain the exact captured revision, including its detached storage.
     [[nodiscard]] bool same_capture(const ConfigSnapshot& other) const noexcept { return storage_ == other.storage_; }
 private:
+    friend class WorkflowEngine;
+    void change_admission(core::WorkflowId workflow, bool enabled) const;
     struct Storage;
     explicit ConfigSnapshot(std::shared_ptr<const Storage> storage) : storage_(std::move(storage)) {}
     std::shared_ptr<const Storage> storage_;

@@ -20,6 +20,7 @@ struct IdentityRemap {
     std::map<core::SendDefinitionId, core::SendDefinitionId> send_definitions;
     std::map<core::CommunicationEventId, core::CommunicationEventId> communication_events;
     std::map<core::CommunicationSignalId, core::CommunicationSignalId> communication_signals;
+    std::map<core::FrameGrabberCameraId, core::FrameGrabberCameraId> frame_grabber_cameras;
 };
 struct ControlExportReference { core::WorkflowId workflow; ControlOutputMapping mapping; };
 using ExternalCopyReference = std::variant<OutputReference, ScopedInputReference,

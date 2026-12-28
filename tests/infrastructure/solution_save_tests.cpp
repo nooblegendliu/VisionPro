@@ -4,6 +4,7 @@
 
 #include <visionpro/core/id_factory.hpp>
 #include <visionpro/core/schema_id_factory.hpp>
+#include <visionpro/infrastructure/camera.hpp>
 #include <visionpro/infrastructure/subgraph_package.hpp>
 #include <visionpro/workflow/copy.hpp>
 #include <nlohmann/json.hpp>
@@ -17,6 +18,7 @@
 #include <future>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <mutex>
 #include <set>
 #include <stdexcept>
@@ -288,6 +290,43 @@ void current_output_is(const Fixture& fixture, std::int64_t byte)
     output_is(start(execution), byte);
 }
 
+void transfer_camera_producers()
+{
+    Fixture fixture;
+    const auto source = fixture.open();
+    auto draft = source.solution();
+    const auto relative = fs::path(u8"驱动") / "producer.cti";
+    const auto installed = utf8(fixture.scratch.path / "missing" / "other.cti");
+    const auto camera = [&](ResourceId resource, CameraId number, std::string producer) {
+        CameraBaseSettings settings;
+        settings.setup.profile.locator = {CameraConnectionMethod::GenTL, {}, {}, producer, "interface", "device"};
+        settings.setup.profile.favorites = {{"曝光", {"ExposureTime"}}};
+        settings.setup.width = 2048;
+        settings.setup.load_user_set = true;
+        const auto serial = "camera-" + std::to_string(number);
+        return ResourceDefinition{resource, serial, ResourceKind::Device, DeviceResource{key<SchemaId>("visionpro.camera.mvs"),
+            take(camera_device_config(serial, 0, CameraAcquisitionSettings{CameraMode::Software, 1350ms},
+                CameraConnectionSettings{false, true, 5s}, settings))}, number};
+    };
+    const auto first = camera(id<ResourceId>('c'), 2, utf8(relative));
+    const auto second = camera(id<ResourceId>('d'), 0, installed);
+    draft.resources.push_back(first);
+    draft.resources.push_back(second);
+    const auto target = fixture.scratch.path / u8"另存相机";
+    auto saved = take(transfer_solution(target, draft, SolutionTransfer::SaveAs, &source));
+    auto reopened = take(reload_saved_solution(target, saved.solution, fixture.tools));
+    const auto& resources = reopened.solution().resources;
+    const auto& moved = resources[resources.size() - 2];
+    const auto absolute = utf8((source.directory() / relative).lexically_normal());
+    check(moved.id == first.id && moved.camera_id == first.camera_id &&
+        moved.location == camera(first.id, 2, absolute).location &&
+        resources.back().location == second.location && resources.back().camera_id == 0,
+        "Save As must preserve camera IDs and settings, rebasing only the relative GenTL producer.");
+    check(!fs::exists(target / relative) && !fs::exists(source.directory() / relative) &&
+        take(camera_base_settings(draft.resources[draft.resources.size()-2]))->setup.profile.locator.cti_path == utf8(relative),
+        "Offline Save As must not require or copy the producer, or modify the source draft.");
+}
+
 void transfer_packages()
 {
     Fixture fixture;
@@ -518,6 +557,45 @@ public:
 private:
     HANDLE file_;
 };
+
+void frame_grabber_save_failure()
+{
+    Fixture fixture;
+    const auto original = fixture.open();
+    auto initial = original.solution();
+    initial.frame_grabber_cameras = {
+        {id<FrameGrabberCameraId>(), 11, "光学站", 0, ResourcePath{PathBase::SolutionDirectory, "参数/离线.dcf", {}},
+            MatroxConfig{30., 500., 0., MatroxGainMode::Off}},
+        {id<FrameGrabberCameraId>('2'), 4, "侧面", 1, {}, DalsaConfig{}}};
+    take(save_solution(original, initial));
+    const auto source = fixture.open();
+    const auto manifest = read(fixture.manifest);
+    auto edited = source.solution();
+    auto& cards = edited.frame_grabber_cameras;
+    std::get<MatroxConfig>(cards[0].config).gain = std::numeric_limits<double>::quiet_NaN();
+    rejected(save_solution(source, edited), ErrorCode::ConstraintViolation,
+        "A nonfinite gain must not silently become an unset field.");
+    check(read(fixture.manifest) == manifest, "Invalid camera form data replaced the previous manifest.");
+    std::get<MatroxConfig>(cards[0].config).gain = 5.5;
+    cards[0].name = "光学站 二号";
+    cards[0].file.reset();
+    std::get<DalsaConfig>(cards[1].config).buffer_count = 32;
+    bool reached_commit = false;
+    const auto failed = save_detail::save_solution(source, edited, {}, [&](SaveStage stage) -> std::optional<Diagnostic> {
+        if (stage != SaveStage::Commit) return {};
+        reached_commit = true;
+        return Diagnostic{ErrorCode::SolutionIoFailure, Severity::Error, {}, "Injected frame-grabber manifest failure."};
+    });
+    rejected(failed, ErrorCode::SolutionIoFailure, "The injected failure must prevent replacing camera form data.");
+    const auto restored = fixture.open();
+    check(reached_commit && restored.can_save() && restored.solution().revision == source.solution().revision &&
+        restored.solution().frame_grabber_cameras == initial.frame_grabber_cameras &&
+        read(fixture.manifest) == manifest && read(fixture.managed) == original_bytes,
+        "A failed save changed the form list, camera identity, settings, file reference or original payload.");
+    take(save_solution(restored, edited));
+    check(fixture.open().solution().frame_grabber_cameras == cards,
+        "The previous solution could not be reopened and saved after a failed commit.");
+}
 
 void failures(PayloadStorage storage)
 {
@@ -1227,7 +1305,7 @@ int main(int argc, char** argv)
 {
     try {
         const std::string_view group = argc == 2 ? argv[1] : "";
-        if (group == "failures") { failures(PayloadStorage::Managed); }
+        if (group == "failures") { failures(PayloadStorage::Managed); frame_grabber_save_failure(); }
         else if (group == "conflict") { conflict(PayloadStorage::Managed); }
         else if (group == "cleanup") { cleanup(); }
         else if (group == "external-failures") { failures(PayloadStorage::External); }
@@ -1236,6 +1314,7 @@ int main(int argc, char** argv)
         else if (group == "branch-subgraph") { named_branch_packages(); }
         else if (group == "transfer") {
             embedded_image_sequence_integrity();
+            transfer_camera_producers();
             transfer_packages();
             transfer_failures_and_explicit_copy();
         } else { throw std::runtime_error("Expected failures, conflict, cleanup, external-failures, external-conflict or transfer."); }

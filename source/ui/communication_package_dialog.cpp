@@ -2,7 +2,7 @@
 #include "communication_workspace.hpp"
 #include "background_result.hpp"
 #include "control_scene.hpp"
-#include "camera_editor.hpp"
+#include <visionpro/workflow/model.hpp>
 #include "endpoint_editor.hpp"
 #include <visionpro/infrastructure/communication_package.hpp>
 #include <visionpro/infrastructure/communication.hpp>
@@ -205,7 +205,7 @@ private:
                 };
             } else if(key.starts_with("camera/")) {
                 const auto src=std::ranges::find_if(package_.cameras,[&](const auto& d){return key=="camera/"+d.id.to_string();});
-                for(const auto& d:host_.resources) if(is_camera_device(d)) add_target(*combo,choices.cameras,src->id,d.id,d.name);
+                for(const auto& d:host_.resources) if(is_camera_resource(d)) add_target(*combo,choices.cameras,src->id,d.id,camera_display_name(host_,d));
                 set_target=[this,id=src->id](const QString& value){set_uuid(choices.cameras,id,value);};
             } else if(key.starts_with("flow/")) {
                 const auto src=std::ranges::find_if(package_.flows,[&](const auto& f){return key.starts_with("flow/"+f.id.to_string());});

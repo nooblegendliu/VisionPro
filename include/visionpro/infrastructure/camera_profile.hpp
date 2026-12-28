@@ -8,6 +8,30 @@ namespace visionpro::infrastructure {
 enum class CameraConnectionMethod { Enumerate, Ip, GenTL };
 enum class CameraAccessRole { Exclusive, MulticastControl, MulticastMonitor };
 enum class BayerQuality { Quick, Balance, Optimal, OptimalPlus };
+enum class CameraCategory { Area, Smart, Line };
+enum class CameraLineMode { Input, Strobe };
+enum class CameraOutputSource { Off, SoftwareTrigger };
+enum class CameraLightMode { Strobe, Constant };
+struct CameraLineSettings {
+    std::string id;
+    std::optional<CameraLineMode> mode{};
+    std::optional<CameraOutputSource> source{};
+    std::optional<bool> inverted{};
+    bool operator==(const CameraLineSettings&) const = default;
+};
+struct CameraLightSettings {
+    std::optional<bool> enabled{};
+    std::optional<CameraLightMode> mode{};
+    std::optional<double> delay_us{}, duration_us{}, advance_us{};
+    bool operator==(const CameraLightSettings&) const = default;
+};
+struct CameraDeviceControls {
+    std::vector<CameraLineSettings> lines;
+    std::optional<bool> active_high{};
+    std::optional<std::string> active_line{};
+    CameraLightSettings light{};
+    bool operator==(const CameraDeviceControls&) const = default;
+};
 struct CameraLocator {
     CameraConnectionMethod method{};
     std::string local_ip, camera_ip, cti_path, interface_id, device_id;
@@ -35,6 +59,8 @@ struct CameraFeature {
     std::vector<std::string> choices{};
     bool integral{};
     double increment{};
+    std::string category{};
+    bool readable{true};
     bool operator==(const CameraFeature&) const = default;
 };
 struct CameraProfile {
@@ -43,6 +69,8 @@ struct CameraProfile {
     unsigned buffer_capacity{}, load_wait_ms{};
     std::vector<CameraFavoriteGroup> favorites;
     std::vector<CameraFeatureSetting> settings;
+    CameraCategory category{CameraCategory::Area};
+    CameraDeviceControls controls{};
     bool operator==(const CameraProfile&) const = default;
 };
 }

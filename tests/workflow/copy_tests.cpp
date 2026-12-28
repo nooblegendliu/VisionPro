@@ -185,6 +185,10 @@ void copy_solution()
     auto& debug = original.layouts.front().nodes.front().debug;
     debug.parameters.push_back({key<ParameterId>("threshold"), "Inspection", "Threshold"});
     debug.outputs.push_back({output(), false});
+    original.frame_grabber_cameras = {
+        {id<FrameGrabberCameraId>(30), 9, "Line card", 0,
+            ResourcePath{PathBase::SolutionDirectory, "line scan.ccf", {}}, DalsaConfig{4}},
+        {id<FrameGrabberCameraId>(29), 2, "Unconfigured", 1}};
     const auto copy = take(clone_solution(original, ExternalReferencePolicy::Reject));
     check(copy.report.preserved_references.empty() && copy.report.omitted_control_links.empty(), "closed solution copies all ownership without external references");
     check(copy.solution.id != original.id && copy.identities.solutions.at(original.id) == copy.solution.id,
@@ -196,6 +200,14 @@ void copy_solution()
         && copy.identities.variables.size() == 1 && copy.identities.queues.size() == 1 && copy.identities.regions.size() == 1,
         "identity mapping covers all persistent ownership categories");
     check(std::holds_alternative<std::monostate>(validate_model_shape(copy.solution)), "copied solution retains a valid editable model shape");
+    auto cards = original.frame_grabber_cameras;
+    const auto& remap = copy.identities.frame_grabber_cameras;
+    for (auto& card : cards) {
+        card.id = remap.at(card.id);
+        check(!remap.contains(card.id), "A cloned frame grabber cannot reuse any source configuration identity.");
+    }
+    check(remap.size() == cards.size() && copy.solution.frame_grabber_cameras == cards,
+        "Configuration copy remaps only card identities and retains row order, public camera IDs, values and file references.");
     const auto& copied_flow = copy.solution.workflows.front();
     check(copied_flow.id == copy.identities.workflows.at(flow.id) && copied_flow.entries.front() == copy.identities.nodes.at(id<NodeId>(1)),
         "workflow and its explicit entry remap together");

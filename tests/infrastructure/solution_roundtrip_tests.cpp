@@ -488,7 +488,7 @@ void communication_signal_roundtrip(const ToolRegistry& registry, const PackageD
             take(communication_config("127.0.0.1", 1111, 1, CommunicationSettings{}, {}, {}, {}, TcpReceiveMode::ReadChunk))}},
          {plc, "PLC", ResourceKind::Device, DeviceResource{key<SchemaId>("visionpro.modbus.tcp"),
             take(communication_config("127.0.0.1", 2222, 1, CommunicationSettings{}, rows))}},
-         {camera, "模拟相机", ResourceKind::Device, DeviceResource{key<SchemaId>("visionpro.camera.simulated"), take(camera_device_config("SIM-0001"))}}}};
+         {camera, "模拟相机", ResourceKind::Device, DeviceResource{key<SchemaId>("visionpro.camera.simulated"), take(camera_device_config("SIM-0001"))},4294967295u}}};
     const auto directory = directories.package(u8"状态通知与心跳");
     take(write_new_solution(directory, draft));
     const auto base = take(load_solution(directory, registry));
@@ -499,8 +499,8 @@ void communication_signal_roundtrip(const ToolRegistry& registry, const PackageD
         {id('1'), "已加载", true, tcp, SolutionLoadedSignal{1250}, TcpSignalPayload{{}, {}, {'\r', '\n'}}},
         {id('2'), "忙", true, tcp, WorkflowStateSignal{WorkflowSignalState::Busy, flow, 0}, TcpSignalPayload{{0xff}, {'|'}, {'\r', '\n'}}},
         {id('3'), "闲", true, tcp, WorkflowStateSignal{WorkflowSignalState::Idle, flow, 0}, TcpSignalPayload{{'I'}, {':'}}},
-        {id('4'), "上线", false, tcp, CameraStateSignal{CameraSignalState::Connected, camera, 4294967295u}, TcpSignalPayload{{'+'}}},
-        {id('5'), "掉线", true, plc, CameraStateSignal{CameraSignalState::Disconnected, camera, 0}, PlcSignalPayload{write, 65535}},
+        {id('4'), "上线", false, tcp, CameraStateSignal{CameraSignalState::Connected, camera}, TcpSignalPayload{{'+'}}},
+        {id('5'), "掉线", true, plc, CameraStateSignal{CameraSignalState::Disconnected, camera}, PlcSignalPayload{write, 65535}},
         {id('6'), "TCP心跳", true, tcp, HeartbeatSignal{}, TcpSignalPayload{{0}, {}, {}, std::vector<std::uint8_t>{0, 0xff}}},
         {id('7'), "PLC心跳", false, plc, HeartbeatSignal{40}, PlcSignalPayload{write, 0, 65535}},
         {id('9'), "单值心跳", true, plc, HeartbeatSignal{1000}, PlcSignalPayload{separate, 17}}};
@@ -515,7 +515,7 @@ void communication_signal_roundtrip(const ToolRegistry& registry, const PackageD
         std::get<WorkflowStateSignal>(copied[1].source).workflow == cloned.identities.workflows.at(flow) &&
         std::get<WorkflowStateSignal>(copied[1].source).wire_id == 0 &&
         std::get<CameraStateSignal>(copied[3].source).camera == cloned.identities.resources.at(camera) &&
-        std::get<CameraStateSignal>(copied[3].source).wire_id == 4294967295u &&
+        take(resolve_camera_id(cloned.solution, cloned.identities.resources.at(camera))) == 4294967295u &&
         std::get<PlcSignalPayload>(copied[6].output).address == write &&
         std::holds_alternative<std::monostate>(validate_communication_signal(cloned.solution, copied[6])),
         "Copies must remap source, target and rule identities without changing the external numeric IDs or register selection.");
@@ -536,7 +536,7 @@ void communication_signal_roundtrip(const ToolRegistry& registry, const PackageD
     bad = draft.communication_signals[1];
     bad.source = WorkflowStateSignal{WorkflowSignalState::Busy, flow2, 0}; reject(bad, ErrorCode::DuplicateIdentity);
     bad.source = WorkflowStateSignal{WorkflowSignalState::Busy, flow, 123}; reject(bad, ErrorCode::DuplicateIdentity);
-    bad.source = CameraStateSignal{CameraSignalState::Connected, tcp, 1}; reject(bad, ErrorCode::InvalidResource);
+    bad.source = CameraStateSignal{CameraSignalState::Connected, tcp}; reject(bad, ErrorCode::InvalidResource);
     bad = draft.communication_signals[3];
     std::get<TcpSignalPayload>(bad.output).terminator = {'\n'}; reject(bad, ErrorCode::InvalidModel);
     bad = draft.communication_signals[0]; bad.output = TcpSignalPayload{{}, {}, {}}; reject(bad, ErrorCode::ConstraintViolation);
@@ -544,7 +544,14 @@ void communication_signal_roundtrip(const ToolRegistry& registry, const PackageD
     bad = draft.communication_signals[1]; bad.output = TcpSignalPayload{std::vector<std::uint8_t>(65535, 0)};
     check(std::holds_alternative<std::monostate>(validate_communication_signal(draft, bad)), "Payload plus ASCII ID at the byte limit should fit.");
     std::get<TcpSignalPayload>(bad.output).terminator = {'\n'}; reject(bad, ErrorCode::ConstraintViolation);
+    bad = draft.communication_signals[3];
+    bad.output = TcpSignalPayload{std::vector<std::uint8_t>(65526, 0)};
+    take(validate_communication_signal(draft, bad));
+    std::get<TcpSignalPayload>(bad.output).separator = {','}; reject(bad, ErrorCode::ConstraintViolation);
     const auto wire = nlohmann::json::parse(read_manifest(directory));
+    check(wire.at("device_format_version") == 3 && wire.at("resources")[2].at("camera_id") == 4294967295u &&
+        !wire.at("communication_signals")[3].at("source").contains("wire_id") &&
+        !wire.at("communication_signals")[4].at("source").contains("wire_id"), "Camera numbers must be persisted only on cameras.");
     auto unknown = wire;
     unknown["communication_signals"][0]["source"]["unknown_option"] = true;
     { std::ofstream(directory / "solution.json", std::ios::binary | std::ios::trunc) << unknown.dump(); }
@@ -556,6 +563,318 @@ void communication_signal_roundtrip(const ToolRegistry& registry, const PackageD
     { std::ofstream(directory / "solution.json", std::ios::binary | std::ios::trunc) << bad_number.dump(); }
     check(std::get<Diagnostic>(load_solution(directory, registry)).code == ErrorCode::ConstraintViolation,
         "Overrange heartbeat values must not truncate.");
+}
+
+void camera_id_migration(const ToolRegistry& registry, const PackageDirectories& directories)
+{
+    const auto tcp = uuid<ResourceId>('1'), other = uuid<ResourceId>('2'), plc = uuid<ResourceId>('3');
+    const auto a = uuid<ResourceId>('4'), b = uuid<ResourceId>('5'), c = uuid<ResourceId>('6');
+    const auto write = uuid<PlcAddressId>();
+    const auto camera = [&](ResourceId resource, std::string serial) {
+        return ResourceDefinition{resource, serial, ResourceKind::Device, DeviceResource{key<SchemaId>("visionpro.camera.simulated"),
+            take(camera_device_config(serial, 0, {}, CameraConnectionSettings{false, false}))}};
+    };
+    Solution draft{uuid<SolutionId>(), "camera numbers", 1, 1, {},
+        {{tcp, "A", ResourceKind::Device, DeviceResource{key<SchemaId>("visionpro.tcp"),
+            take(communication_config("127.0.0.1", 1111, 1, CommunicationSettings{}, {}, {}, {}, TcpReceiveMode::ReadChunk))}},
+         {other, "B", ResourceKind::Device, DeviceResource{key<SchemaId>("visionpro.tcp"),
+            take(communication_config("127.0.0.1", 1112, 1, CommunicationSettings{}, {}, {}, {}, TcpReceiveMode::ReadChunk))}},
+         {plc, "PLC", ResourceKind::Device, DeviceResource{key<SchemaId>("visionpro.modbus.tcp"),
+            take(communication_config("127.0.0.1", 2222, 1, CommunicationSettings{}, std::vector<PlcAddressItem>{{write, "lamp", PlcFunction::WriteSingle, 9}}))}},
+         camera(c, "SIM-003"), camera(a, "SIM-001"), camera(b, "SIM-002")}};
+    draft.communication_signals = {
+        {uuid<CommunicationSignalId>('1'), "ON", false, tcp, CameraStateSignal{CameraSignalState::Connected, a}, TcpSignalPayload{{'+'}}},
+        {uuid<CommunicationSignalId>('2'), "OFF", true, other, CameraStateSignal{CameraSignalState::Disconnected, a}, TcpSignalPayload{{'-'}}},
+        {uuid<CommunicationSignalId>('3'), "ZERO", true, tcp, CameraStateSignal{CameraSignalState::Connected, b}, TcpSignalPayload{{'Z'}}},
+        {uuid<CommunicationSignalId>('4'), "PLC", true, plc, CameraStateSignal{CameraSignalState::Disconnected, a}, PlcSignalPayload{write, 19}}};
+    const auto directory = directories.package(u8"相机编号兼容");
+    take(write_new_solution(directory, draft));
+    const auto current = nlohmann::json::parse(read_manifest(directory));
+    const auto write_manifest = [&](const auto& json) {
+        std::ofstream(directory / "solution.json", std::ios::binary | std::ios::trunc) << json.dump();
+    };
+    auto legacy = current;
+    legacy["device_format_version"] = 2;
+    for (auto& row : legacy["resources"]) row.erase("camera_id");
+    for (std::size_t i=0; i<4; ++i) legacy["communication_signals"][i]["source"]["wire_id"] = i<2 ? 4294967295u : 0u;
+    for (const bool unmarked : {false, true}) {
+        auto old = legacy;
+        if (unmarked) old.erase("device_format_version");
+        write_manifest(old);
+        auto loaded = take(load_solution(directory, registry));
+        const auto& model = loaded.solution();
+        check(read_manifest(directory) == old.dump() && take(resolve_camera_id(model,a)) == 4294967295u &&
+            take(resolve_camera_id(model,b)) == 0 && take(resolve_camera_id(model,c)) == 1,
+            "Legacy IDs, disabled rules and PLC placeholders must migrate without overwriting the manifest.");
+        check(take(allocate_camera_id(model, std::array<CameraId,2>{2,4})) == 3, "Reserved draft IDs were reused.");
+        take(save_solution(loaded, model));
+        auto reopened = take(load_solution(directory, registry));
+        check(take(resolve_camera_id(reopened.solution(),a)) == 4294967295u && take(resolve_camera_id(reopened.solution(),b)) == 0 &&
+            nlohmann::json::parse(read_manifest(directory))["device_format_version"] == 3, "Saved migration changed the wire number.");
+    }
+    auto reserve = legacy;
+    reserve["communication_signals"][0]["source"]["wire_id"] = 1;
+    reserve["communication_signals"][1]["source"]["wire_id"] = 1;
+    write_manifest(reserve);
+    auto after = take(load_solution(directory, registry)).solution();
+    check(take(resolve_camera_id(after,c)) == 2, "An earlier unnumbered camera stole a later reserved wire ID.");
+    after.resources.erase(after.resources.begin() + 3);
+    std::ranges::reverse(after.resources);
+    check(take(resolve_camera_id(after,a)) == 1 && take(resolve_camera_id(after,b)) == 0, "Reordering or deletion renumbered another camera.");
+    const auto reject = [&](auto json, ErrorCode code, std::string_view detail) {
+        write_manifest(json);
+        auto loaded = load_solution(directory, registry);
+        const auto* d = std::get_if<Diagnostic>(&loaded);
+        check(d && d->code == code && d->message.find(detail) != std::string::npos &&
+            read_manifest(directory) == json.dump(), "Bad camera identity must reject the load with precise diagnostics and preserve the file.");
+    };
+    auto conflict = legacy;
+    conflict["communication_signals"][1]["source"]["wire_id"] = 5;
+    reject(conflict, ErrorCode::DuplicateIdentity, "OFF");
+    conflict = legacy;
+    conflict["communication_signals"][2]["source"]["wire_id"] = 4294967295u;
+    reject(conflict, ErrorCode::DuplicateIdentity, "ZERO");
+    conflict.erase("device_format_version");
+    conflict["resources"][5]["location"] = conflict["resources"][4]["location"];
+    reject(conflict, ErrorCode::DuplicateIdentity, "ZERO");
+    conflict = current;
+    conflict["resources"][5]["camera_id"] = conflict["resources"][4]["camera_id"];
+    reject(conflict, ErrorCode::DuplicateIdentity, "SIM-002");
+    conflict = current;
+    conflict["device_format_version"] = 4;
+    reject(conflict, ErrorCode::UnsupportedSolutionFormat, "device_format_version");
+    conflict = current;
+    conflict["resources"][3].erase("camera_id");
+    reject(conflict, ErrorCode::InvalidSolutionManifest, "camera_id");
+    conflict = current;
+    conflict["communication_signals"][0]["source"]["wire_id"] = 99;
+    reject(conflict, ErrorCode::DuplicateIdentity, "99");
+    conflict = current;
+    conflict["resources"][0]["camera_id"] = 42;
+    reject(conflict, ErrorCode::ResourceKindMismatch, "A");
+}
+
+void camera_controls_roundtrip(const ToolRegistry& registry, const PackageDirectories& directories)
+{
+    const CameraConnectionSettings connection{false, false, std::chrono::milliseconds{500}};
+    const CameraAcquisitionSettings acquisition{CameraMode::Software, std::chrono::milliseconds{731}};
+    const auto config = [&](const CameraBaseSettings& base) {
+        return camera_device_config("SIM-001", 0, acquisition, connection, base);
+    };
+    CameraBaseSettings smart;
+    smart.setup.width = 640;
+    auto& profile = smart.setup.profile;
+    profile.category = CameraCategory::Smart;
+    profile.settings = {{"GammaEnable", false}};
+    profile.favorites = {{"校准", {"GammaEnable"}}};
+    auto& controls = profile.controls;
+    controls.lines = {{"Line2", CameraLineMode::Strobe, CameraOutputSource::SoftwareTrigger, false},
+                      {"Line0", CameraLineMode::Input}, {"OutputB", {}, CameraOutputSource::Off, true}};
+    controls.active_high = false;
+    controls.active_line = "Line0";
+    controls.light = {false, CameraLightMode::Strobe, 0.0, 42.5, 1.25};
+    CameraBaseSettings legacy;
+    legacy.setup.profile.settings = {{"LineMode", std::string{"Strobe"}}, {"ActiveHigh", false}};
+    const auto adapter = key<SchemaId>("visionpro.camera.simulated");
+    Solution draft{uuid<SolutionId>(), "设备控制", 1, 1, {}, {
+        {uuid<ResourceId>('1'), "智能相机", ResourceKind::Device, DeviceResource{adapter, take(config(smart))}},
+        {uuid<ResourceId>('2'), "历史相机", ResourceKind::Device, DeviceResource{adapter,
+            take(camera_device_config("SIM-002", 0, {}, connection, legacy))}}}};
+    const auto directory = directories.package(u8"设备控制");
+    take(write_new_solution(directory, draft));
+    auto loaded = take(load_solution(directory, registry));
+    take(save_solution(loaded, loaded.solution()));
+    const auto reopened = take(load_solution(directory, registry));
+    const auto& first = reopened.solution().resources.at(0);
+    const auto& second = reopened.solution().resources.at(1);
+    const auto& current = std::get<DeviceResource>(first.location).configuration;
+    const auto& previous = std::get<DeviceResource>(second.location).configuration;
+    const auto profile_id = key<FieldId>("profile");
+    check(current.type().schema_version() == 8 && current.field(profile_id)->type().schema_version() == 2 &&
+        take(camera_base_settings(first)) == smart && take(camera_connection_settings(first)) == connection &&
+        take(camera_acquisition_settings(first)) == acquisition,
+        "Camera controls must preserve per-line settings, explicit false/zero, global light and existing camera parameters.");
+    check(previous.type().schema_version() == 7 && previous.field(profile_id)->type().schema_version() == 1 &&
+        take(camera_base_settings(second)) == legacy && !previous.field(profile_id)->field(key<FieldId>("lines")),
+        "A legacy setting without a line must keep its original value and schema without inventing a selector.");
+    auto changed = first;
+    const auto roundtrip = [&](const CameraBaseSettings& base) {
+        std::get<DeviceResource>(changed.location).configuration = take(config(base));
+        return take(camera_base_settings(changed)) == base;
+    };
+    CameraBaseSettings line;
+    line.setup.profile.category = CameraCategory::Line;
+    check(roundtrip(line), "Changing the camera category alone must persist.");
+    line.setup.profile.controls.light = controls.light;
+    check(roundtrip(line), "Switching away from Smart must preserve stored light settings.");
+    CameraBaseSettings area;
+    area.setup.profile.controls.active_high = true;
+    area.setup.profile.controls.active_line = "InputA";
+    check(roundtrip(area), "A line-bound polarity does not require changing the line mode or output source.");
+
+    const auto reject = [&](auto mutate, const char* reason) {
+        auto invalid = smart;
+        mutate(invalid.setup.profile);
+        check(std::holds_alternative<Diagnostic>(config(invalid)), reason);
+    };
+    reject([](auto& p) { p.controls.lines[1].id = "Line2"; }, "Duplicate camera lines must be rejected.");
+    reject([](auto& p) { p.controls.lines[0].id = " "; }, "An empty selector is not a line identity.");
+    reject([](auto& p) { p.controls.active_high.reset(); }, "A line alone cannot define active polarity.");
+    reject([](auto& p) { p.controls.active_line.reset(); }, "Polarity without a target line must not be saved.");
+    reject([](auto& p) { p.controls.light.duration_us = -1.0; }, "Negative light duration must be rejected.");
+    reject([](auto& p) { p.controls.light.advance_us = std::numeric_limits<double>::infinity(); },
+        "Nonfinite light timing must fail before numeric encoding.");
+    reject([](auto& p) { p.settings.push_back({"LineTriggerSoftware", true}); }, "A pulse command cannot be persisted.");
+
+    const auto manifest = read_manifest(directory);
+    const auto replace = [](const ConfigValue& record, const FieldId& id, ConfigValue value) {
+        auto fields = *record.fields();
+        for (auto& field : fields) if (field.id == id) field.value = value;
+        return take(ConfigValue::record(record.type(), fields));
+    };
+    auto broken = reopened.solution();
+    const auto orphan = replace(*current.field(profile_id), key<FieldId>("active_line"), ConfigValue::none(DataType::string()));
+    std::get<DeviceResource>(broken.resources.front().location).configuration = replace(current, profile_id, orphan);
+    check(std::holds_alternative<Diagnostic>(save_solution(reopened, broken)) && read_manifest(directory) == manifest,
+        "A malformed typed record must not overwrite a valid solution.");
+    const auto payload = [](nlohmann::json& record, const char* name) -> nlohmann::json& {
+        for (auto& field : record.at("value")) if (field.at("id") == name) return field.at("value").at("value");
+        throw std::runtime_error("Camera fixture field missing.");
+    };
+    const auto corrupt = [&](auto mutate) {
+        auto wire = nlohmann::json::parse(manifest);
+        auto& device = wire["resources"][0]["location"]["configuration"];
+        for (auto& field : device.at("value")) if (field.at("id") == "profile") mutate(field.at("value"));
+        { std::ofstream(directory / "solution.json", std::ios::binary | std::ios::trunc) << wire.dump(); }
+        const auto result = load_solution(directory, registry);
+        const auto* error = std::get_if<Diagnostic>(&result);
+        check(error && error->code == ErrorCode::ConstraintViolation && error->location.resource == first.id,
+            "A malformed v8 camera record must fail to load with the affected resource identity.");
+    };
+    corrupt([&](auto& p) { payload(p, "active_line") = nullptr; });
+    corrupt([&](auto& p) { payload(payload(p, "lines").at(1), "id") = "Line2"; });
+    corrupt([&](auto& p) { payload(payload(p, "lines").at(0), "source").at("value") = "4294967297"; });
+    corrupt([&](auto& p) { payload(p, "category") = "-1"; });
+    auto future = nlohmann::json::parse(manifest);
+    future["resources"][0]["location"]["configuration"]["type"]["version"] = 9;
+    { std::ofstream(directory / "solution.json", std::ios::binary | std::ios::trunc) << future.dump(); }
+    const auto result = load_solution(directory, registry);
+    const auto* unsupported = std::get_if<Diagnostic>(&result);
+    check(unsupported && unsupported->code == ErrorCode::IncompatibleSchemaVersion &&
+        unsupported->location.resource == first.id, "Unrecognized camera device versions must not open as editable records.");
+}
+
+void frame_grabber_roundtrip(const ToolRegistry& registry, const PackageDirectories& directories)
+{
+    const auto directory = directories.package(u8"采集卡 混排");
+    const auto external = (directory / u8"外部 相机.dcf").generic_u8string();
+    const std::vector<FrameGrabberCamera> cards{
+        {uuid<FrameGrabberCameraId>('4'), 1, "HKR 线阵", 0, ResourcePath{PathBase::SolutionDirectory, "参数/行 相机.HCF", {}},
+            HkrConfig{4096, {}, true, HkrTriggerSource::Line3, HkrTriggerSelector::LineStart}},
+        {uuid<FrameGrabberCameraId>('2'), 8, "Dalsa", 1, ResourcePath{PathBase::NamedRoot, "未安装.ccf", key<SchemaId>("station")},
+            DalsaConfig{25}},
+        {uuid<FrameGrabberCameraId>('3'), 2, "Matrox", 2, ResourcePath{PathBase::Absolute, {external.begin(), external.end()}, {}},
+            MatroxConfig{12.75, 425.5, 0.0, MatroxGainMode::Off}},
+        {uuid<FrameGrabberCameraId>('1'), 9, "HKR 未配置", 3, {}, HkrConfig{}}};
+    for (const auto version : {1u, 2u}) {
+        const auto package = directories.package(version == 1 ? u8"独立表单旧格式 1" : u8"独立表单旧格式 2");
+        const Solution legacy{uuid<SolutionId>(), "无设备旧方案", version, 1, {}};
+        take(write_new_solution(package, legacy));
+        const auto source = take(load_solution(package, registry));
+        check(source.solution().frame_grabber_cameras.empty() &&
+            !nlohmann::json::parse(read_manifest(package)).contains("frame_grabber_cameras"),
+            "An old solution acquired a frame-grabber section.");
+        auto edited = source.solution();
+        edited.frame_grabber_cameras = cards;
+        take(save_solution(source, edited));
+        const auto saved = take(load_solution(package, registry));
+        const auto wire = nlohmann::json::parse(read_manifest(package));
+        const auto& section = wire.at("frame_grabber_cameras");
+        const auto& rows = section.at("items");
+        check(saved.can_save() && !saved.offline_device_draft() && saved.solution().format_version == version &&
+            saved.solution().frame_grabber_cameras == cards && saved.solution().resources.empty() &&
+            !has_solution_devices(saved.solution()) && !wire.contains("device_format_version") &&
+            section.at("version") == 1 && rows.size() == 4 && rows[0]["config"]["height"].is_null() &&
+            rows[2]["config"]["gain"] == 0.0 && rows[3]["file"].is_null(),
+            "Offline forms changed type, order, file reference, unset/zero fields or device migration state.");
+        auto cleared = saved.solution();
+        cleared.frame_grabber_cameras.clear();
+        take(save_solution(saved, cleared));
+        const auto clean = nlohmann::json::parse(read_manifest(package));
+        check(!clean.contains("frame_grabber_cameras") && !clean.contains("device_format_version") &&
+            take(load_solution(package, registry)).solution().frame_grabber_cameras.empty(),
+            "Removing every form must remove the section without introducing a device marker.");
+    }
+
+    const auto camera = uuid<ResourceId>('8');
+    Solution mixed{uuid<SolutionId>(), "混排设备", 2, 1, {}, {
+        {camera, "全局相机", ResourceKind::Device, DeviceResource{key<SchemaId>("visionpro.camera.simulated"),
+            take(camera_device_config("SIM-001", 0, {}, CameraConnectionSettings{false, false}))}, 77}}};
+    mixed.frame_grabber_cameras = cards;
+    ++mixed.frame_grabber_cameras[2].order;
+    ++mixed.frame_grabber_cameras[3].order;
+    take(write_new_solution(directory, mixed));
+    const auto current = nlohmann::json::parse(read_manifest(directory));
+    const auto initial = take(load_solution(directory, registry));
+    const auto& model = initial.solution();
+    check(model.frame_grabber_cameras == mixed.frame_grabber_cameras && model.resources.size() == 1 &&
+        take(camera_id_catalog(model)).size() == 1 && take(resolve_camera_id(model, camera)) == 77 &&
+        take(allocate_camera_id(model)) == 3 && current.at("device_format_version") == 3,
+        "Mixed forms must reserve camera numbers without creating runtime camera resources.");
+    auto reduced = model;
+    reduced.frame_grabber_cameras.erase(reduced.frame_grabber_cameras.begin());
+    for (auto& card : reduced.frame_grabber_cameras) --card.order;
+    take(save_solution(initial, reduced));
+    const auto removed = take(load_solution(directory, registry));
+    check(take(resolve_camera_id(removed.solution(), camera)) == 77 &&
+        removed.solution().frame_grabber_cameras == reduced.frame_grabber_cameras,
+        "Removing an interleaved card changed the global camera number or other form data.");
+
+    const auto write_manifest = [&](const nlohmann::json& wire) {
+        std::ofstream(directory / "solution.json", std::ios::binary | std::ios::trunc) << wire.dump();
+    };
+    auto old = current;
+    old["device_format_version"] = 2;
+    old["resources"][0].erase("camera_id");
+    write_manifest(old);
+    const auto migrated = take(load_solution(directory, registry));
+    check(take(resolve_camera_id(migrated.solution(), camera)) == 3 &&
+        migrated.solution().frame_grabber_cameras == model.frame_grabber_cameras,
+        "Legacy global camera numbering failed to reserve form IDs.");
+    take(save_solution(migrated, migrated.solution()));
+    const auto upgraded = nlohmann::json::parse(read_manifest(directory));
+    check(upgraded.at("device_format_version") == 3 && upgraded["resources"][0]["camera_id"] == 3,
+        "Saving a migrated global camera did not persist its non-conflicting number.");
+
+    const auto reject = [&](auto mutate, ErrorCode code) {
+        auto wire = current;
+        mutate(wire.at("frame_grabber_cameras"));
+        write_manifest(wire);
+        const auto result = load_solution(directory, registry);
+        const auto* failure = std::get_if<Diagnostic>(&result);
+        if (!failure || failure->code != code) throw std::runtime_error(failure ? failure->message : "Invalid form accepted.");
+        check(!failure->message.empty() && read_manifest(directory) == wire.dump(),
+            "Rejected camera forms require a diagnostic and an unchanged manifest.");
+    };
+    reject([](auto& s) { s["version"] = 2; }, ErrorCode::UnsupportedSolutionFormat);
+    reject([](auto& s) { s["items"][1]["type"] = "other"; }, ErrorCode::UnsupportedSolutionContent);
+    reject([](auto& s) { s["items"][1]["id"] = s["items"][0]["id"]; }, ErrorCode::DuplicateIdentity);
+    reject([](auto& s) { s["items"][1]["camera_id"] = 1; }, ErrorCode::DuplicateIdentity);
+    reject([](auto& s) { s["items"][1]["camera_id"] = 77; }, ErrorCode::DuplicateIdentity);
+    reject([](auto& s) { s["items"][1]["order"] = 0; }, ErrorCode::ConstraintViolation);
+    reject([](auto& s) { s["items"][1]["file"]["path"] = "wrong.dcf"; }, ErrorCode::InvalidPath);
+    reject([](auto& s) { s["items"][1]["file"]["path"] = "config/.ccf"; }, ErrorCode::InvalidPath);
+    reject([](auto& s) { s["items"][0]["config"]["selector"] = "unknown"; }, ErrorCode::UnsupportedSolutionContent);
+    reject([](auto& s) { s["items"][0]["config"]["width"] = 131073; }, ErrorCode::ConstraintViolation);
+    reject([](auto& s) { s["items"][1]["config"]["buffer_count"] = 0; }, ErrorCode::ConstraintViolation);
+    reject([](auto& s) { s["items"][2]["config"]["gain"] = -1.; }, ErrorCode::ConstraintViolation);
+    auto extension = current;
+    extension["frame_grabber_cameras"]["items"][0]["config"]["future_setting"] = true;
+    write_manifest(extension);
+    const auto protected_doc = take(load_solution(directory, registry));
+    check(!protected_doc.can_save() && protected_doc.solution().frame_grabber_cameras == model.frame_grabber_cameras &&
+        std::holds_alternative<Diagnostic>(save_solution(protected_doc, protected_doc.solution())) &&
+        read_manifest(directory) == extension.dump(), "An unknown form member was silently discarded on save.");
 }
 
 void camera_route_roundtrip(const ToolRegistry& registry, const PackageDirectories& directories)
@@ -590,24 +909,34 @@ void camera_route_roundtrip(const ToolRegistry& registry, const PackageDirectori
 
     const auto legacy = take(load_solution(directory, registry));
     check(legacy.offline_device_draft() && legacy.solution().camera_trigger_routes.empty()
-        && !legacy.solution().workflows[1].trigger->camera->settings_from_device,
-        "Existing multi-entry files must retain their acquisition settings until the route order is confirmed.");
-    const auto rejected = save_solution(legacy, legacy.solution());
+        && legacy.solution().workflows[1].trigger->camera->settings_from_device && read_manifest(directory)==legacy_manifest.dump(),
+        "Equivalent acquisition settings should migrate in memory without a saved candidate order.");
+    auto conflict = legacy.solution();
+    auto& mismatch = *conflict.workflows[1].trigger->camera;
+    mismatch.settings_from_device = false;
+    mismatch.mode = CameraMode::Hardware;
+    mismatch.timeout_ms = 251;
+    const auto rejected = save_solution(legacy, conflict);
     check(std::get_if<Diagnostic>(&rejected) && std::get<Diagnostic>(rejected).code == ErrorCode::InvalidResource
-        && read_manifest(directory) == legacy_manifest.dump(), "An ambiguous legacy file must be protected from overwrite.");
+        && read_manifest(directory) == legacy_manifest.dump(), "A real acquisition conflict must still protect the legacy file.");
 
-    auto confirmed = legacy.solution();
+    take(save_solution(legacy, legacy.solution()));
+    const auto automatic = take(load_solution(directory, registry));
+    auto execution = automatic.solution();
+    take(derive_camera_triggers(execution, registry));
+    check(!automatic.offline_device_draft() && automatic.solution().camera_trigger_routes.empty() &&
+        execution.camera_trigger_routes == std::vector<CameraTriggerRoute>{{camera,{a,b}}},
+        "A new save should derive the shared order without a persisted route.");
+    auto confirmed = automatic.solution();
     confirmed.camera_trigger_routes = {order};
-    DeviceMigrationReport report;
-    migrate_camera_devices(confirmed, report);
-    check(report.conflicts.empty() && confirmed.workflows[1].trigger->camera->settings_from_device,
-        "Confirming the order must allow equivalent acquisition settings to migrate to the device.");
     take(validate_camera_trigger_route(confirmed, order));
-    take(save_solution(legacy, confirmed));
+    take(save_solution(automatic, confirmed));
     const auto loaded = take(load_solution(directory, registry));
-    check(!loaded.offline_device_draft() && loaded.diagnostics().empty() && loaded.solution().camera_trigger_routes == draft.camera_trigger_routes &&
+    check(!loaded.offline_device_draft() && loaded.diagnostics().size()==1 &&
+        loaded.diagnostics().front().severity==Severity::Warning && loaded.diagnostics().front().location.resource==camera &&
+        loaded.solution().camera_trigger_routes == draft.camera_trigger_routes &&
         loaded.solution().workflows[0].trigger == draft.workflows[0].trigger && loaded.solution().workflows[1].trigger == draft.workflows[1].trigger,
-        "Explicit B-before-A order must preserve independent trigger schemas and input mappings.");
+        "Legacy B-before-A order must remain editable and report its changed execution priority.");
     const auto cloned = take(clone_solution(loaded.solution(), ExternalReferencePolicy::Reject));
     check(cloned.solution.camera_trigger_routes == std::vector<CameraTriggerRoute>{{cloned.identities.resources.at(camera),
         {cloned.identities.workflows.at(b), cloned.identities.workflows.at(a)}}}, "Copy lost the physical device, explicit priority or candidate remap.");
@@ -1006,9 +1335,12 @@ void roundtrip()
         "Both Int64 boundaries reopen exactly and configuration handling leaves the tool factory unused.");
     loop_roundtrip(original, registry, directories);
     trigger_roundtrip(registry, directories);
+    camera_controls_roundtrip(registry, directories);
+    frame_grabber_roundtrip(registry, directories);
     camera_route_roundtrip(registry, directories);
     communication_event_roundtrip(registry, directories);
     communication_signal_roundtrip(registry, directories);
+    camera_id_migration(registry, directories);
     solution_graph_roundtrip(original, registry, directories);
     auto timed = original;
     auto& timed_node = timed.workflows.front().nodes.at(1);

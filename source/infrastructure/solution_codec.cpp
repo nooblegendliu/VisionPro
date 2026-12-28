@@ -63,6 +63,15 @@ template<> struct EnumNames<workflow::TriggerMode> {
 template<> struct EnumNames<core::CameraMode> {
     static constexpr auto values = std::to_array<std::string_view>({"single", "continuous", "software", "hardware"});
 };
+template<> struct EnumNames<workflow::HkrTriggerSource> {
+    static constexpr auto values = std::to_array<std::string_view>({"software", "line0", "line1", "line2", "line3"});
+};
+template<> struct EnumNames<workflow::HkrTriggerSelector> {
+    static constexpr auto values = std::to_array<std::string_view>({"frame_burst_start", "line_start"});
+};
+template<> struct EnumNames<workflow::MatroxGainMode> {
+    static constexpr auto values = std::to_array<std::string_view>({"off", "once", "continuous"});
+};
 template<> struct EnumNames<workflow::LoopExportMode> {
     static constexpr auto values = std::to_array<std::string_view>({"first", "last", "collect", "sum"});
 };
@@ -85,6 +94,58 @@ using namespace core;
 using namespace workflow;
 
 constexpr std::string_view solution_format = "visionpro.solution";
+constexpr std::uint32_t frame_grabber_version = 1;
+
+Json encode_frame_grabber_camera(const FrameGrabberCamera& camera)
+{
+    Json item{{"id", write_id(camera.id)}, {"camera_id", camera.camera_id}, {"name", camera.name},
+        {"order", camera.order}, {"file", write_optional(camera.file, encode_path)}};
+    const auto number = [](auto value) { return value; };
+    if (const auto* hkr = std::get_if<HkrConfig>(&camera.config)) {
+        item["type"] = "hkr";
+        item["config"] = {{"width", write_optional(hkr->width, number)}, {"height", write_optional(hkr->height, number)},
+            {"trigger_enabled", hkr->trigger_enabled}, {"source", write_optional(hkr->source, write_enum<HkrTriggerSource>)},
+            {"selector", write_optional(hkr->selector, write_enum<HkrTriggerSelector>)}};
+    } else if (const auto* dalsa = std::get_if<DalsaConfig>(&camera.config)) {
+        item["type"] = "dalsa";
+        item["config"] = {{"buffer_count", write_optional(dalsa->buffer_count, number)}};
+    } else {
+        const auto& matrox = std::get<MatroxConfig>(camera.config);
+        item["type"] = "matrox";
+        item["config"] = {{"frame_rate", write_optional(matrox.frame_rate, number)},
+            {"exposure_us", write_optional(matrox.exposure_us, number)}, {"gain", write_optional(matrox.gain, number)},
+            {"gain_mode", write_optional(matrox.gain_mode, write_enum<MatroxGainMode>)}};
+    }
+    return item;
+}
+
+FrameGrabberCamera decode_frame_grabber_camera(const Reader& item)
+{
+    item.object({"id", "camera_id", "name", "order", "file", "type", "config"});
+    FrameGrabberCamera camera{read_id<FrameGrabberCameraId>(item.field("id")), item.field("camera_id").u32(),
+        std::string(item.field("name").text()), item.field("order").u32(), read_optional<ResourcePath>(item.field("file"), decode_path)};
+    const auto type = item.field("type");
+    const auto config = item.field("config");
+    if (type.text() == "hkr") {
+        config.object({"width", "height", "trigger_enabled", "source", "selector"});
+        camera.config = HkrConfig{read_optional<std::uint32_t>(config.field("width"), &Reader::u32),
+            read_optional<std::uint32_t>(config.field("height"), &Reader::u32), config.field("trigger_enabled").boolean(),
+            read_optional<HkrTriggerSource>(config.field("source"), read_enum<HkrTriggerSource>),
+            read_optional<HkrTriggerSelector>(config.field("selector"), read_enum<HkrTriggerSelector>)};
+    } else if (type.text() == "dalsa") {
+        config.object({"buffer_count"});
+        camera.config = DalsaConfig{read_optional<std::uint32_t>(config.field("buffer_count"), &Reader::u32)};
+    } else if (type.text() == "matrox") {
+        config.object({"frame_rate", "exposure_us", "gain", "gain_mode"});
+        camera.config = MatroxConfig{read_optional<double>(config.field("frame_rate"), &Reader::number),
+            read_optional<double>(config.field("exposure_us"), &Reader::number),
+            read_optional<double>(config.field("gain"), &Reader::number),
+            read_optional<MatroxGainMode>(config.field("gain_mode"), read_enum<MatroxGainMode>)};
+    } else {
+        type.fail(ErrorCode::UnsupportedSolutionContent, "未知采集卡相机类型。");
+    }
+    return camera;
+}
 
 Json encode_binding_source(const BindingSource& source);
 IndexSource decode_index_source(const Reader& reader);
@@ -1169,14 +1230,28 @@ SendDefinition decode_send_definition(const Reader& r)
 
 Json encode_solution(const workflow::Solution& solution)
 {
+    const auto ids = camera_id_catalog(solution);
+    if (const auto* failure = std::get_if<Diagnostic>(&ids)) { throw CodecError{*failure}; }
+    const auto& numbers = std::get<CameraIdCatalog>(ids);
+    const auto resource = [&](const ResourceDefinition& r) {
+        auto json = encode_resource(r);
+        if (const auto it = numbers.find(r.id); it != numbers.end()) { json["camera_id"] = it->second; }
+        return json;
+    };
     Json result{{"format", solution_format}, {"format_version", solution.format_version},
         {"id", write_id(solution.id)}, {"name", solution.name}, {"revision", std::to_string(solution.revision)},
-        {"workflows", write_array(solution.workflows, encode_workflow)}, {"resources", write_array(solution.resources, encode_resource)},
+        {"workflows", write_array(solution.workflows, encode_workflow)}, {"resources", write_array(solution.resources, resource)},
         {"variables", write_array(solution.variables, encode_variable)}, {"queues", write_array(solution.queues, encode_queue)},
         {"coordinates", write_array(solution.coordinates, encode_coordinate)}, {"layouts", write_array(solution.layouts, encode_layout)}};
+    if (!solution.frame_grabber_cameras.empty()) {
+        auto valid = validate_frame_grabber_cameras(solution);
+        if (auto* issue = std::get_if<Diagnostic>(&valid)) { throw CodecError{std::move(*issue)}; }
+        result["frame_grabber_cameras"] = {{"version", frame_grabber_version},
+            {"items", write_array(solution.frame_grabber_cameras, encode_frame_grabber_camera)}};
+    }
     if (has_solution_devices(solution)) {
         if(auto valid=validate_device_design(solution); auto* issue=std::get_if<Diagnostic>(&valid)) throw CodecError{*issue};
-        result["device_format_version"]=2;
+        result["device_format_version"] = numbers.empty() ? 2 : 3;
     }
     if (solution.graph) { result["graph"] = encode_graph(*solution.graph); }
     if (!solution.camera_trigger_routes.empty()) {
@@ -1209,10 +1284,12 @@ Json encode_solution(const workflow::Solution& solution)
     return result;
 }
 
-workflow::Solution decode_solution(const Reader& reader, LegacyToolNodes* legacy_conditions)
+workflow::Solution decode_solution(const Reader& reader, LegacyToolNodes* legacy_conditions,
+    LegacyCameraNumbers* deferred_camera_numbers)
 {
-    reader.object({"format", "format_version", "device_format_version", "id", "name", "revision", "workflows", "resources", "variables", "queues", "coordinates", "layouts", "graph", "image_archive", "communication_events", "communication_signals", "camera_trigger_routes", "send_definitions"});
-    if(reader.contains("device_format_version") && reader.field("device_format_version").u32()!=2)
+    reader.object({"format", "format_version", "device_format_version", "id", "name", "revision", "workflows", "resources", "variables", "queues", "coordinates", "layouts", "graph", "image_archive", "communication_events", "communication_signals", "camera_trigger_routes", "send_definitions", "frame_grabber_cameras"});
+    const auto devices = reader.contains("device_format_version") ? reader.field("device_format_version").u32() : 0u;
+    if(reader.contains("device_format_version") && devices != 2 && devices != 3)
         reader.field("device_format_version").fail(ErrorCode::UnsupportedSolutionFormat,"未知设备配置版本。");
     const auto format = reader.field("format");
     if (format.text() != solution_format) {
@@ -1232,6 +1309,15 @@ workflow::Solution decode_solution(const Reader& reader, LegacyToolNodes* legacy
         read_array<core::DataQueueDefinition>(reader.field("queues"), decode_queue),
         read_array<core::CoordinateFrameDefinition>(reader.field("coordinates"), decode_coordinate),
         read_array<workflow::WorkflowLayout>(reader.field("layouts"), decode_layout)};
+    if (reader.contains("frame_grabber_cameras")) {
+        const auto cameras = reader.field("frame_grabber_cameras");
+        cameras.object({"version", "items"});
+        const auto schema = cameras.field("version");
+        if (schema.u32() != frame_grabber_version) {
+            schema.fail(ErrorCode::UnsupportedSolutionFormat, "未知采集卡配置版本。");
+        }
+        solution.frame_grabber_cameras = read_array<FrameGrabberCamera>(cameras.field("items"), decode_frame_grabber_camera);
+    }
     if (reader.contains("graph")) {
         const auto graph = reader.field("graph");
         if (number != solution_graph_format_version) {
@@ -1254,9 +1340,20 @@ workflow::Solution decode_solution(const Reader& reader, LegacyToolNodes* legacy
             return CameraTriggerRoute{read_id<ResourceId>(row.field("camera")), read_array<WorkflowId>(row.field("workflows"), read_id<WorkflowId>)};
         });
     }
+    LegacyCameraNumbers legacy;
     if (reader.contains("communication_signals")) {
-        solution.communication_signals = read_array<CommunicationSignalRule>(reader.field("communication_signals"), decode_communication_signal);
+        solution.communication_signals = read_array<CommunicationSignalRule>(reader.field("communication_signals"), [&](const Reader& row) {
+            auto rule = decode_communication_signal(row);
+            const auto source = row.field("source");
+            if (std::holds_alternative<CameraStateSignal>(rule.source) && source.contains("wire_id")) {
+                legacy.emplace(rule.id, source.field("wire_id").u32());
+            }
+            return rule;
+        });
     }
+    // Full document loads reconcile aliases and migrate old devices before resolving IDs.
+    if (deferred_camera_numbers) { *deferred_camera_numbers = std::move(legacy); }
+    else { (void)reader.checked(migrate_camera_ids(solution, legacy, devices == 3)); }
     return solution;
 }
 

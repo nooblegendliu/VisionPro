@@ -131,7 +131,7 @@ struct TriggerControl::Impl {
             return RunRejected{failure(ErrorCode::ResultIdentityMismatch, workflow, "The trigger's solution session is no longer active.")};
         }
         const auto* flow = find_workflow(current.active->solution(), workflow);
-        if (!flow || !flow->enabled || (pinned ? current.active->identity() != *pinned : flow->trigger != entry)) {
+        if (!flow || !current.active->workflow_enabled(workflow) || (pinned ? current.active->identity() != *pinned : flow->trigger != entry)) {
             return RunRejected{failure(ErrorCode::InvalidRunRequest, workflow, "The workflow's configured trigger entry has changed.")};
         }
         if ((entry.camera.has_value() || sdk_input.has_value()) != (image != nullptr)) {
@@ -143,7 +143,7 @@ struct TriggerControl::Impl {
             const auto& catalog = current.active->solution().resources;
             const auto resource = std::ranges::find(catalog, entry.camera->device, &ResourceDefinition::id);
             if (resource == catalog.end() || !same_device(*resource)) {
-                return RunRejected{failure(ErrorCode::ResourceVersionMismatch, workflow, "The armed camera configuration changed. Reopen its stream.")};
+                return RunRejected{failure(ErrorCode::ResourceVersionMismatch, workflow, "生效的相机配置已变更。")};
             }
         }
         if (image) {
@@ -216,7 +216,7 @@ struct TriggerControl::Impl {
         const auto current = owner->inspect();
         if (entry.camera && current.active && std::ranges::any_of(current.active->solution().camera_trigger_routes,
                 [&](const CameraTriggerRoute& r) { return std::ranges::find(r.workflows, workflow) != r.workflows.end(); })) {
-            return RunRejected{failure(ErrorCode::ResourceVersionMismatch, workflow, "This workflow now belongs to a camera route. Arm the route instead.")};
+            return RunRejected{failure(ErrorCode::ResourceVersionMismatch, workflow, "该相机已由多个流程共享，单独接收已停止。")};
         }
         auto request = make_request(owner, current, trigger, frame, correlation, image, supplied);
         if (auto* bad = std::get_if<RunRejected>(&request)) { return *bad; }
@@ -291,7 +291,7 @@ Result<std::shared_ptr<TriggerControl>> TriggerControl::start(std::shared_ptr<Wo
         return failure(ErrorCode::InvalidState, workflow, "Starting a trigger requires an active solution.");
     }
     const auto* flow = find_workflow(current.active->solution(), workflow);
-    if (!flow || !flow->enabled || !flow->trigger) {
+    if (!flow || !flow->trigger || (!flow->trigger->camera && !current.active->workflow_enabled(workflow))) {
         return failure(ErrorCode::InvalidRunRequest, workflow, "Starting requires an enabled workflow with a trigger entry.");
     }
     auto validated = validate_workflow_trigger(*flow);
@@ -310,7 +310,7 @@ Result<std::shared_ptr<TriggerControl>> TriggerControl::start(std::shared_ptr<Wo
         const auto& catalog = current.active->solution().resources;
         const auto resource = std::ranges::find(catalog, binding->device, &ResourceDefinition::id);
         if (resource == catalog.end() || !std::holds_alternative<DeviceResource>(resource->location)) {
-            return failure(ErrorCode::InvalidResource, workflow, "Cannot arm a missing or non-device camera resource.");
+            return failure(ErrorCode::InvalidResource, workflow, "相机资源不存在或类型不正确。");
         }
         impl->camera_device = std::get<DeviceResource>(resource->location);
     }
@@ -333,7 +333,7 @@ Result<std::shared_ptr<TriggerControl>> TriggerControl::start_image_entry(std::s
         return failure(ErrorCode::ResultIdentityMismatch, workflow, "Image source belongs to an inactive configuration.");
     }
     const auto* flow = find_workflow(current.active->solution(), workflow);
-    if (!flow || !flow->enabled) { return failure(ErrorCode::InvalidRunRequest, workflow, "Image source workflow is absent or disabled."); }
+    if (!flow || !current.active->workflow_enabled(workflow)) { return failure(ErrorCode::InvalidRunRequest, workflow, "Image source workflow is absent or disabled."); }
     if (image_input) {
         const auto input = std::ranges::find(flow->interface.inputs, *image_input, &InputDescriptor::id);
         if (input == flow->interface.inputs.end() || input->type != DataType::image()) {
@@ -407,9 +407,24 @@ TriggerReceipt TriggerControl::external(std::int64_t frame, std::optional<Correl
 TriggerReceipt TriggerControl::camera_frame(std::int64_t number, const ImageFrame& image, CorrelationId correlation,const WorkflowSession::AdmissionGate* gate)
 { return impl_->dispatch(TriggerKind::External,number,std::move(correlation),&image,{},{},gate); }
 
+std::optional<CameraFrameAdmission> TriggerControl::camera_admission(std::span<const WorkflowId> candidates) const
+{
+    const auto owner = impl_->session.lock();
+    if (!owner) { return {}; }
+    const auto current = owner->inspect();
+    if (current.status != WorkflowSessionStatus::Active || !current.active ||
+        current.active->identity().session != impl_->session_id) { return {}; }
+    CameraFrameAdmission result{current.active->identity(), {}};
+    result.generations.reserve(std::max<std::size_t>(1, candidates.size()));
+    if (candidates.empty()) { result.generations.push_back(current.active->workflow_generation(impl_->workflow)); }
+    for (const auto id : candidates) { result.generations.push_back(current.active->workflow_generation(id)); }
+    return result;
+}
+
 Result<TriggerReceipt> TriggerControl::dispatch_camera_frame(const CameraTriggerRoute& route,
     const std::vector<std::shared_ptr<TriggerControl>>& controls, std::int64_t number, const ImageFrame& image,
-    CorrelationId correlation, std::stop_token stream_stop, const WorkflowSession::AdmissionGate* source_gate)
+    CorrelationId correlation, std::stop_token stream_stop, const WorkflowSession::AdmissionGate* source_gate,
+    const CameraFrameAdmission* captured)
 try
 {
     const auto issue = [&](ErrorCode code, std::string message) {
@@ -417,7 +432,7 @@ try
         d.location.resource = route.camera;
         return d;
     };
-    if (controls.empty() || stream_stop.stop_requested()) { return issue(ErrorCode::SourceCancelled, "Camera route is disarmed."); }
+    if (controls.empty() || stream_stop.stop_requested()) { return issue(ErrorCode::SourceCancelled, "相机接收已停止。"); }
     if (std::ranges::any_of(controls, [](const auto& c) { return !c; }) || !image.frame || number < 0 ||
         image.frame->source != route.camera || image.frame->sequence != static_cast<std::uint64_t>(number)) {
         return issue(ErrorCode::ResultIdentityMismatch, "Camera route requires the image and number from one capture.");
@@ -427,7 +442,11 @@ try
     const auto current = owner->inspect();
     if (!current.active || current.status != WorkflowSessionStatus::Active ||
         std::ranges::find(current.active->solution().camera_trigger_routes, route) == current.active->solution().camera_trigger_routes.end()) {
-        return issue(ErrorCode::ResourceVersionMismatch, "The active camera route has changed. Arm the configured route again.");
+        return issue(ErrorCode::ResourceVersionMismatch, "生效的相机绑定已变更。");
+    }
+    if (captured && (captured->snapshot != current.active->identity() ||
+        captured->generations.size() != route.workflows.size())) {
+        return issue(ErrorCode::SourceCancelled, "相机帧所属的方案已变更。");
     }
     struct Pending {
         std::vector<Impl*> entries;
@@ -442,7 +461,8 @@ try
     std::vector<RunRequest> requests;
     requests.reserve(controls.size());
     std::size_t found{};
-    for (const auto flow : route.workflows) {
+    for (std::size_t index = 0; index < route.workflows.size(); ++index) {
+        const auto flow = route.workflows[index];
         const auto it = std::ranges::find_if(controls, [&](const auto& c) { return c->impl_->workflow == flow; });
         if (it == controls.end()) { continue; }
         ++found;
@@ -451,20 +471,28 @@ try
             e.entry.camera->coordinate_frame != image.image.coordinate_frame()) {
             return issue(ErrorCode::ResultIdentityMismatch, "Camera subscription does not match this route and image.");
         }
+        const auto generation = current.active->workflow_generation(flow);
+        if (captured && captured->generations[index] != generation) { continue; }
         {
             const std::lock_guard lock(e.mutex);
             const auto* configured = find_workflow(current.active->solution(), flow);
             if (!configured) { return issue(ErrorCode::ResourceVersionMismatch, "A camera route workflow is no longer present."); }
-            if (!e.accepting || !configured->enabled) { continue; }
+            if (!e.accepting || !(generation & 1u)) { continue; }
             pending.entries.push_back(&e);
             ++e.preparing;
         }
         auto request = e.make_request(owner, current, {TriggerKind::External, e.entry.source}, number, correlation, &image, {});
+        if (generation != current.active->workflow_generation(flow)) {
+            const std::lock_guard lock(e.mutex);
+            pending.entries.pop_back();
+            if (--e.preparing == 0) { e.idle.notify_all(); }
+            continue;
+        }
         if (auto* bad = std::get_if<RunRejected>(&request)) { return bad->diagnostic; }
         requests.push_back(std::get<RunRequest>(std::move(request)));
     }
     if (found != controls.size()) { return issue(ErrorCode::ResultIdentityMismatch, "Duplicate or foreign camera subscription."); }
-    if (requests.empty()) { return issue(ErrorCode::SourceCancelled, "No enabled camera route candidate remains armed."); }
+    if (requests.empty()) { return issue(ErrorCode::SourceCancelled, "没有可接收当前帧的已启用流程。"); }
     // A publication may reorder the same controls while an older source gate
     // is pending. Lock by identity, but retain route order for selection.
     auto lock_order = pending.entries;

@@ -285,11 +285,26 @@ SourceFrame capture(const Settings& settings, std::stop_token stop, ToolCompleti
     CameraCaptureControls controls;
     if (settings.flag("control_exposure")) { controls.exposure_us = *settings.bound("exposure_us").as_float64(); }
     if (settings.flag("control_gain")) { controls.gain = *settings.bound("gain").as_float64(); }
-    auto acquired = lease->capture(settings.origin("frame_origin"), acquisition->mode, acquisition->timeout, stop, controls);
+    if (settings.call.still_enabled && !settings.call.still_enabled()) {
+        fail(ErrorCode::SourceCancelled, "流程已禁用，本次取图已取消。");
+    }
+    auto acquired = lease->capture(settings.origin("frame_origin"), acquisition->mode, acquisition->timeout, stop,
+        controls, settings.call.still_enabled);
     auto finished = lease->finish();
     if (auto* bad = std::get_if<Diagnostic>(&acquired)) {
+        // Only the driver knows whether the command was accepted. The lease
+        // can override the node mode and deadline, so check the actual request.
+        if (bad->software_trigger_timeout &&
+            (acquisition->mode != CameraMode::Software || bad->code != ErrorCode::SourceTimedOut ||
+             bad->location.resource != lease->reference().id ||
+             bad->software_trigger_timeout->timeout != acquisition->timeout)) {
+            bad->software_trigger_timeout.reset();
+        }
+        bad->location.resource = lease->reference().id;
+        result.diagnostics = std::move(bad->related);
+        bad->related.clear();
         if (auto* close_bad = std::get_if<Diagnostic>(&finished)) { result.diagnostics.push_back(*close_bad); }
-        throw *bad;
+        throw std::move(*bad);
     }
     take(std::move(finished));
     auto frame = std::get<CameraFrame>(std::move(acquired));
@@ -378,6 +393,21 @@ void execute(const InvocationContextData& call, ToolCompletion& result, std::sto
         return;
     }
     const auto& raw = source->pixels;
+    const bool split = type == "Camera" && raw.acquisition && !raw.acquisition->strobe_channels.empty();
+    if (split) {
+        // Delivered frames can bypass the local camera lease. Validate all
+        // planes before publishing anything, even when only Mono8 is wanted.
+        const auto& planes = raw.acquisition->strobe_channels;
+        for (std::size_t i = 0; i < planes.size(); ++i) {
+            const auto& part = planes[i];
+            if (raw.image.height() % planes.size() || part.height() != raw.image.height() / planes.size() ||
+                part.width() != raw.image.width() || part.format() != raw.image.format() ||
+                part.shares_storage_with(raw.image) || std::ranges::any_of(std::span(planes).first(i),
+                    [&](const auto& other) { return part.shares_storage_with(other); })) {
+                fail(ErrorCode::InvalidImage, "分时频闪子图不完整，或与原图尺寸、格式、缓冲区不匹配。");
+            }
+        }
+    }
     auto main = raw;
     if (settings.flag("stitch")) {
         const bool clear = settings.flag("clear_on_trigger") && *settings.bound("clear_value").as_int64() != 0;
@@ -389,7 +419,6 @@ void execute(const InvocationContextData& call, ToolCompletion& result, std::sto
         if (main.acquisition) { main.acquisition->strobe_channels.clear(); }
         state.previous = DataValue::some(take(DataValue::image(raw)));
     }
-    const bool split = type == "Camera" && raw.acquisition && !raw.acquisition->strobe_channels.empty();
     if (split && settings.flag("output_mono8")) {
         main.image = take(image_source::convert(main.image, ChannelOrder::Mono));
         main.acquisition->strobe_channels.clear();
@@ -455,6 +484,12 @@ private:
                 result.outputs.clear();
                 result.flow = InvocationFlow::Continue;
                 result.diagnostics.insert(result.diagnostics.begin(), issue);
+                for (auto& diagnostic : result.diagnostics) {
+                    diagnostic.location.invocation = result.identity.invocation;
+                    diagnostic.location.node = result.identity.invocation.node;
+                    diagnostic.location.workflow = context->data().configuration.data().workflow;
+                    diagnostic.location.tool = context->data().configuration.data().tool.id;
+                }
             } catch (...) {
                 result.status = ToolCompletionStatus::Failed;
                 result.outputs.clear();

@@ -41,7 +41,15 @@ def cases(devices, mode):
 
         camera = with_devices(sample("s6-camera"), devices)
         assert camera["resources"][0]["location"]["adapter"] == "visionpro.camera.simulated"
-        entry = camera["workflows"][1]
+        direct, entry = camera["workflows"]
+        # An automatically projected hardware source must be rejected by the
+        # offline graph check, before TCP peers can observe any connection.
+        graph = {"entries": [direct["id"]], "links": [], "bindings": []}
+        yield "direct_camera_graph", dict(camera, format_version=2, graph=graph), ["run-solution"], "InvalidRunRequest"
+
+        # Keep this fixture single-candidate until we explicitly append the backup.
+        camera["workflows"] = [entry]
+        camera["layouts"] = [layout for layout in camera["layouts"] if layout["workflow"] == entry["id"]]
         trigger = ["trigger", "--workflow", entry["id"]]
         # Reserve an immediate slot for every pulse. The sample's single slot
         # can legitimately queue later frames while the first is still running.
@@ -121,12 +129,13 @@ def check(cli, manifest, listeners, enabled, mode, rounds):
             notices += sum(p.count(b"L") for p in packets)
             if diagnostic:
                 error = json.loads(err)
-                stage = "load" if name == "missing_device" else args[0]
+                stage = {"missing_device": "load", "direct_camera_graph": "solution"}.get(name, args[0])
                 assert code == 1 and not out and error["stage"] == stage, (name, code, out, err)
                 issue = error["diagnostics"][0]
                 assert issue["code"] == diagnostic, (name, issue)
                 if diagnostic == "InvalidRunRequest":
-                    assert issue["location"]["workflow"] == args[2], issue
+                    target = draft["graph"]["entries"][0] if name == "direct_camera_graph" else args[2]
+                    assert issue["location"]["workflow"] == target, issue
                 if name in ("disabled_route", "disabled_device"):
                     assert issue["location"]["resource"] == draft["resources"][0]["id"], issue
                 if name == "missing_device":

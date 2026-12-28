@@ -1,6 +1,7 @@
 #include <visionpro/infrastructure/device_migration.hpp>
 #include <visionpro/infrastructure/communication.hpp>
 #include <visionpro/infrastructure/camera.hpp>
+#include <visionpro/infrastructure/camera_trigger_route.hpp>
 #include "windows_path.hpp"
 #include <visionpro/infrastructure/solution_file.hpp>
 #include <visionpro/infrastructure/solution_devices.hpp>
@@ -43,6 +44,13 @@ bool reconcile_identical_devices(detail::Json& manifest, const Solution& model, 
 {
     std::map<ResourceId, ResourceId> aliases;
     std::set<ResourceId> seen;
+    // Two logical cameras can describe the same physical endpoint in an old
+    // file. Never collapse their wire-number claims before conflict detection.
+    std::set<ResourceId> numbered_cameras;
+    for (const auto& rule : model.communication_signals) {
+        const auto* edge = std::get_if<CameraStateSignal>(&rule.source);
+        if (edge && std::holds_alternative<TcpSignalPayload>(rule.output)) { numbered_cameras.insert(edge->camera); }
+    }
     // An ambiguous identity must reach validation without any rows being removed.
     for (const auto& resource : model.resources) {
         if (!seen.insert(resource.id).second) { return false; }
@@ -52,7 +60,9 @@ bool reconcile_identical_devices(detail::Json& manifest, const Solution& model, 
         if(!device || (!is_communication_adapter(device->adapter) && !(legacy && device->adapter.text().starts_with("visionpro.camera."))) ||
            device->adapter.text()=="visionpro.controller.simulated") continue;
         const auto match=std::find_if(model.resources.begin(),it,[&](const ResourceDefinition& other){
-            return other.id!=it->id && other.kind==it->kind && other.location==it->location;
+            return other.id!=it->id && other.kind==it->kind && other.location==it->location &&
+                !it->camera_id && !other.camera_id &&
+                !numbered_cameras.contains(it->id) && !numbered_cameras.contains(other.id);
         });
         if(match==it) continue;
         if (!legacy) {
@@ -276,7 +286,8 @@ core::Result<SolutionDocument> load_solution(const fs::path& directory, const To
         auto json = detail::parse_manifest(text);
         std::vector<Diagnostic> diagnostics;
         detail::LegacyToolNodes legacy_conditions;
-        auto solution = detail::decode_solution(detail::Reader{json, diagnostics}, &legacy_conditions);
+        LegacyCameraNumbers legacy_camera_numbers;
+        auto solution = detail::decode_solution(detail::Reader{json, diagnostics}, &legacy_conditions, &legacy_camera_numbers);
         const bool complete = std::ranges::all_of(diagnostics,[](const auto& item){return item.severity==Severity::Info;});
         const bool devices = has_solution_devices(solution);
         const bool offline_devices = devices && !json.contains("device_format_version");
@@ -285,7 +296,7 @@ core::Result<SolutionDocument> load_solution(const fs::path& directory, const To
             if (reconcile_identical_devices(json, solution, offline_devices, notes)) {
                 diagnostics.clear();
                 legacy_conditions.clear();
-                solution = detail::decode_solution(detail::Reader{json, diagnostics}, &legacy_conditions);
+                solution = detail::decode_solution(detail::Reader{json, diagnostics}, &legacy_conditions, &legacy_camera_numbers);
             }
             diagnostics.insert(diagnostics.end(), notes.begin(), notes.end());
         }
@@ -311,6 +322,8 @@ core::Result<SolutionDocument> load_solution(const fs::path& directory, const To
             for(const auto& item:report.conflicts) diagnostics.push_back({ErrorCode::InvalidResource,Severity::Error,{},item.source+"："+item.detail});
             diagnostics.push_back({ErrorCode::InvalidResource,Severity::Info,{},"设备配置已作为离线迁移草稿打开。确认后保存新版方案。"});
         }
+        auto numbered = migrate_camera_ids(solution, legacy_camera_numbers, json.value("device_format_version", 0u) == 3);
+        if (auto* failure = std::get_if<Diagnostic>(&numbered)) { return std::move(*failure); }
         detail::migrate_persisted_tools(solution, &registry);
         std::vector<Diagnostic> branch_notices;
         const auto legacy_branches = detail::migrate_integer_branches(solution, branch_notices);
@@ -319,6 +332,11 @@ core::Result<SolutionDocument> load_solution(const fs::path& directory, const To
         const auto& edit = std::get<std::vector<Diagnostic>>(diagnosed);
         diagnostics.insert(diagnostics.end(), edit.begin(), edit.end());
         diagnose_tool_support(solution, registry, diagnostics);
+        if (!solution.camera_trigger_routes.empty()) {
+            auto execution = solution;
+            auto checked = derive_camera_triggers(execution, registry, &diagnostics);
+            if (auto* d = std::get_if<Diagnostic>(&checked)) { diagnostics.push_back(std::move(*d)); }
+        }
         auto resolved = FileResourceProvider::create(solution, base, roots, {}, {}, true);
         if (auto* failure = std::get_if<Diagnostic>(&resolved)) { return std::move(*failure); }
         auto provider = std::get<std::shared_ptr<FileResourceProvider>>(std::move(resolved));
@@ -443,11 +461,14 @@ core::Result<LoadedSolutionExecution> open_solution_execution(const SolutionDocu
     if (!document.can_save()) { return unknown_content(document); }
     if(auto valid=validate_device_design(document.solution()); auto* issue=std::get_if<Diagnostic>(&valid)) return *issue;
     if(document.offline_device_draft()) return error(ErrorCode::InvalidResource,"请先保存已确认的设备迁移草稿。",document.solution().id);
+    auto execution = document.solution();
+    auto projected = derive_camera_triggers(execution, registry);
+    if (auto* d = std::get_if<Diagnostic>(&projected)) { return *d; }
     auto created = WorkflowEngine::create(registry, document.execution_resources(), options);
     if (auto* failure = std::get_if<Diagnostic>(&created)) { return std::move(*failure); }
     auto engine = std::get<std::unique_ptr<WorkflowEngine>>(std::move(created));
     const auto version = std::get<ConfigSnapshotId>(RuntimeIdFactory::from_value<ConfigSnapshotId>(1));
-    auto snapshot = ConfigSnapshot::capture(document.solution(), registry.descriptors(), {engine->session(), version});
+    auto snapshot = ConfigSnapshot::capture(execution, registry.descriptors(), {engine->session(), version});
     if (auto* failure = std::get_if<Diagnostic>(&snapshot)) { return std::move(*failure); }
     return LoadedSolutionExecution{std::get<ConfigSnapshot>(std::move(snapshot)), std::move(engine)};
 }
@@ -475,9 +496,12 @@ workflow::RunSubmission publish_solution_run(WorkflowSession& session, const Con
             }
         }
         if (!devices) { devices = std::make_shared<SolutionDevices>(); }
-        auto prepared = FileResourceProvider::create(draft, source.directory(), source.resource_roots(), std::move(archives), std::move(devices));
+        auto execution = draft;
+        auto projected = derive_camera_triggers(execution, session.registry());
+        if (auto* d = std::get_if<Diagnostic>(&projected)) { return RunRejected{*d}; }
+        auto prepared = FileResourceProvider::create(execution, source.directory(), source.resource_roots(), std::move(archives), std::move(devices));
         if (auto* failure = std::get_if<Diagnostic>(&prepared)) { return RunRejected{std::move(*failure)}; }
-        return session.publish_and_submit(base, draft, run, std::get<std::shared_ptr<FileResourceProvider>>(std::move(prepared)));
+        return session.publish_and_submit(base, execution, run, std::get<std::shared_ptr<FileResourceProvider>>(std::move(prepared)));
     } catch (...) {
         return RunRejected{error(ErrorCode::ExecutionBoundaryFailure, "Could not publish the file-backed draft run.", draft.id)};
     }
@@ -494,7 +518,10 @@ core::Result<workflow::ConfigSnapshot> activate_solution(WorkflowSession& sessio
     if (failed != resources.end()) { return *failed; }
     if (!devices) { devices = std::make_shared<SolutionDevices>(); }
     if (lifetime.stop_requested()) { return error(ErrorCode::SourceCancelled, "方案安装已取消。", document.solution().id); }
-    auto snapshot = session.activate(document.solution(), document.resources_->with_devices(devices, lifetime));
+    auto execution = document.solution();
+    auto projected = derive_camera_triggers(execution, session.registry());
+    if (auto* d = std::get_if<Diagnostic>(&projected)) { return *d; }
+    auto snapshot = session.activate(execution, document.resources_->with_devices(devices, lifetime));
     if (const auto* installed = std::get_if<ConfigSnapshot>(&snapshot); installed && !lifetime.stop_requested()) {
         devices->solution_loaded(installed->identity());
     }

@@ -11,6 +11,7 @@ using namespace core;
 
 struct Participant {
     std::size_t waiting{};
+    std::uint64_t generation{};
     bool activated{};
     std::vector<std::size_t> outgoing;
     std::vector<const WorkflowPortBinding*> bindings;
@@ -40,6 +41,13 @@ public:
 
     Result<std::monostate> prepare_entries(std::span<const WorkflowRunInputs> inputs)
     {
+        for (auto& [id, participant] : participants) {
+            participant.generation = snapshot.workflow_generation(id);
+            const auto* flow = find_workflow(snapshot.solution(), id);
+            if ((participant.generation & 1u) && flow->trigger && flow->trigger->camera) {
+                return error(ErrorCode::InvalidRunRequest, id, "整案包含等待相机帧的流程，不能作为普通请求执行。");
+            }
+        }
         std::map<WorkflowId, const std::vector<RunInput>*> supplied;
         for (const auto& input : inputs) {
             if (!participants.contains(input.workflow) || !participants.at(input.workflow).activated
@@ -49,7 +57,7 @@ public:
         }
         const std::vector<RunInput> empty;
         for (auto entry : snapshot.solution().graph->entries) {
-            if (!find_workflow(snapshot.solution(), entry)->enabled) {
+            if (!(participants.at(entry).generation & 1u)) {
                 if (supplied.contains(entry)) { return error(ErrorCode::InvalidRunRequest, entry, "Inputs target a disabled solution entry."); }
                 continue;
             }
@@ -79,7 +87,7 @@ public:
                 if (report.status != ExecutionStatus::Succeeded || !item.activated) {
                     report.skipped.push_back(id);
                     settle(item, close_reason(report.status));
-                } else if (!find_workflow(snapshot.solution(), id)->enabled) {
+                } else if (!(item.generation & 1u) || item.generation != snapshot.workflow_generation(id)) {
                     report.skipped.push_back(id);
                     settle(item, ControlCloseReason::Disabled);
                 } else {

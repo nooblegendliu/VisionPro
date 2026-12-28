@@ -402,6 +402,8 @@ Result<SolutionCopy> clone_solution(const Solution& solution, ExternalReferenceP
     std::set<SolutionId> solution_ids{solution.id};
     std::set<CommunicationEventId> event_ids;
     std::set<CommunicationSignalId> signal_ids;
+    std::set<FrameGrabberCameraId> grabber_ids;
+    for (const auto& camera : solution.frame_grabber_cameras) { grabber_ids.insert(camera.id); }
     for (const auto& rule : solution.communication_signals) { signal_ids.insert(rule.id); }
     for (const auto& rule : solution.communication_events) { event_ids.insert(rule.id); }
     std::set<WorkflowId> workflow_ids;
@@ -438,6 +440,7 @@ Result<SolutionCopy> clone_solution(const Solution& solution, ExternalReferenceP
     copier.allocate(send_ids, copier.identities.send_definitions, send_ids);
     copier.allocate(event_ids, copier.identities.communication_events, event_ids);
     copier.allocate(signal_ids, copier.identities.communication_signals, signal_ids);
+    copier.allocate(grabber_ids, copier.identities.frame_grabber_cameras, grabber_ids);
     for (const auto& workflow : solution.workflows) {
         if (destination_workflow) { copier.identities.workflows.emplace(workflow.id, *destination_workflow); }
         else { copier.assign(workflow.id, copier.identities.workflows, workflow_ids); }
@@ -508,7 +511,13 @@ Result<SolutionCopy> clone_solution(const Solution& solution, ExternalReferenceP
         for (auto& mapping : workflow.outputs) { mapping.source = copier.output(mapping.source); }
         for (auto& mapping : workflow.control_exports) { mapping = copier.control_export(mapping, original_workflow); }
     }
+    for (auto& camera : result.frame_grabber_cameras) {
+        camera.id = copier.identities.frame_grabber_cameras.at(camera.id);
+    }
+    const auto numbers = camera_id_catalog(solution);
+    if (const auto* d = std::get_if<Diagnostic>(&numbers)) { return *d; }
     for (auto& resource : result.resources) {
+        if (is_camera_resource(resource)) { resource.camera_id = std::get<CameraIdCatalog>(numbers).at(resource.id); }
         resource.id = copier.identities.resources.at(resource.id);
         if (auto* device = std::get_if<DeviceResource>(&resource.location)) { device->configuration = copier.value(device->configuration); }
     }

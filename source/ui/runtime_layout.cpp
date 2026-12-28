@@ -256,6 +256,16 @@ Visual read_visual(const Channel& source, const RunHandle& run)
         if (!call || candidate.invocation) { call = &candidate; }
     }
     if (!call) { return {QObject::tr("本轮未执行")}; }
+    if (call->status == ExecutionStatus::TimedOut && call->invocation) {
+        const auto lookup = run.lookup(*call->invocation);
+        const auto* record = std::get_if<std::optional<NodeResult>>(&lookup);
+        if (record && *record && (*record)->software_trigger_timed_out()) {
+            const auto reason = run_diagnostic_hint((*record)->data().diagnostics.front());
+            const auto text = source.kind == Kind::Judgement && !source.port ? QStringLiteral("NG")
+                : source.kind == Kind::Execution ? execution_status_text(call->status) : QStringLiteral("—");
+            return {text, {}, reason, call->invocation};
+        }
+    }
     if (source.kind == Kind::Execution) { return {execution_status_text(call->status), {}, {}, call->invocation}; }
     if (progress->status != ExecutionStatus::Succeeded || call->status != ExecutionStatus::Succeeded) {
         return {QObject::tr("—"), {}, call->status != ExecutionStatus::Succeeded ? node_execution_text(*call)

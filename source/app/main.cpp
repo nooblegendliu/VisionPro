@@ -9,6 +9,7 @@
 #include <visionpro/core/text.hpp>
 #include <visionpro/core/schema_id_factory.hpp>
 #include <visionpro/infrastructure/solution_file.hpp>
+#include <visionpro/infrastructure/camera_trigger_route.hpp>
 #include <visionpro/infrastructure/image_archive.hpp>
 #include <visionpro/infrastructure/communication_automation.hpp>
 #include <visionpro/infrastructure/mvs_camera.hpp>
@@ -442,7 +443,10 @@ int run_solution(const Arguments& args, const SolutionDocument& document, const 
         const auto owner = IdFactory::generate<SolutionSessionId>();
         if (const auto* failure = std::get_if<Diagnostic>(&owner)) { return report_failure("session", *failure); }
         const auto version = std::get<ConfigSnapshotId>(RuntimeIdFactory::from_value<ConfigSnapshotId>(1));
-        if (auto failure = workflow::detail::preflight_solution_inputs(solution, registry.descriptors(),
+        auto execution = solution;
+        auto projected = derive_camera_triggers(execution, registry);
+        if (const auto* failure = std::get_if<Diagnostic>(&projected)) { return report_failure("load", *failure); }
+        if (auto failure = workflow::detail::preflight_solution_inputs(execution, registry.descriptors(),
                 {std::get<SolutionSessionId>(owner), version}, inputs, trigger)) {
             if (failure->capture_failed) { return report_failure("load", failure->diagnostic); }
             // Keep graph and other load errors ahead of run-request diagnostics.

@@ -319,13 +319,13 @@ public:
                             if (channel.flow) {
                                 const auto id = *channel.flow;
                                 const auto* flow = find_workflow(draft, id);
+                                const bool receiver = repeat && controller_.uses_camera_reception(id);
+                                button->setVisible(!receiver);
                                 const bool armed = controller_.can_stop_trigger(id);
-                                const auto order = RunController::camera_route_order(draft, id);
-                                button->setText(!repeat ? tr("运行本流程") : armed ? tr("撤防本流程")
-                                    : order.isEmpty() ? tr("启动触发") : tr("布防相机路由"));
+                                button->setText(!repeat ? tr("运行本流程") : armed ? tr("停止接收") : tr("启动触发"));
                                 enabled = repeat && armed ? true : flow && flow->enabled && (repeat
                                     ? controller_.can_arm_trigger(*flow) : controller_.can_submit(*flow));
-                                const auto hint = repeat && !enabled && !armed ? tr("请检查流程启用状态、触发源和当前任务") : order;
+                                const auto hint = repeat && !enabled && !armed ? tr("请检查流程启用状态、触发源和当前任务") : QString{};
                                 button->setToolTip(channel.label + (hint.isEmpty() ? QString{} : u'\n' + hint));
                             } else {
                                 const bool series = controller_.solution_continuous();
@@ -333,7 +333,7 @@ public:
                                 enabled = (series && repeat) || (draft.graph && controller_.can_start());
                                 button->setToolTip(draft.graph ? channel.label : tr("请先在编辑界面设置方案入口与映射"));
                             }
-                            // An incomplete layout may still stop an existing series or disarm a route.
+                            // An incomplete layout may still stop an existing series or ordinary trigger.
                             const bool stopping = repeat && (channel.flow ? controller_.can_stop_trigger(*channel.flow)
                                                                           : controller_.solution_continuous());
                             if (repeat && was_stopping != stopping) {
@@ -485,7 +485,7 @@ private:
         }
         for (const auto& flow : context_.editor.draft().workflows) {
             if (controller_.can_stop_trigger(flow.id)) {
-                task += tr(" · %1 已布防").arg(QString::fromStdString(flow.name));
+                task += tr(" · %1 触发已启动").arg(QString::fromStdString(flow.name));
             }
         }
         if (report) {

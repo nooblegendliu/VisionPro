@@ -4,13 +4,10 @@
 #include "device_reference_editor.hpp"
 #include <visionpro/core/communication_adapter.hpp>
 #include <QInputDialog>
-#include "camera_debug_panel.hpp"
+#include "camera_management_dialog.hpp"
 #include "communication_debug.hpp"
 #include "communication_workspace.hpp"
 #include "device_migration_dialog.hpp"
-#include "camera_editor.hpp"
-#include "camera_profile_editor.hpp"
-#include "camera_trigger_route_editor.hpp"
 #include "control_scene.hpp"
 #include "data_type_text.hpp"
 #include "editor_inspector.hpp"
@@ -113,13 +110,18 @@ QString device_state(const infrastructure::DeviceStatus& state)
 }
 
 namespace {
+bool editable_endpoint(const ResourceDefinition& resource)
+{
+    return matches_endpoint(resource, "visionpro.tcp") || matches_endpoint(resource, "visionpro.modbus.tcp");
+}
+
 std::optional<bool> configured_enabled(const ResourceDefinition& resource)
 {
-    if (is_camera_device(resource)) {
+    if (is_camera_resource(resource)) {
         const auto settings = infrastructure::camera_connection_settings(resource);
         const auto* policy = std::get_if<std::optional<infrastructure::CameraConnectionSettings>>(&settings);
         if (policy && *policy) { return (**policy).enabled; }
-    } else if (matches_endpoint(resource, "visionpro.tcp") || matches_endpoint(resource, "visionpro.modbus.tcp")) {
+    } else if (editable_endpoint(resource)) {
         const auto parsed = infrastructure::communication_endpoint(resource);
         const auto* endpoint = std::get_if<infrastructure::CommunicationEndpoint>(&parsed);
         if (endpoint && endpoint->settings) { return endpoint->settings->enabled; }
@@ -166,12 +168,12 @@ bool record_enable_setting(ControlScene& scene, const Solution& current, const R
 
 QString resource_definition(const ResourceDefinition& resource)
 {
-    if (is_camera_device(resource)) {
+    if (is_camera_resource(resource)) {
         const auto serial = infrastructure::camera_serial(resource);
         if (const auto* issue = std::get_if<Diagnostic>(&serial)) { return text(issue->message); }
         return QObject::tr("序列号 %1").arg(text(std::get<std::string>(serial)));
     }
-    if (matches_endpoint(resource, "visionpro.tcp") || matches_endpoint(resource, "visionpro.modbus.tcp")) {
+    if (editable_endpoint(resource)) {
         return endpoint_address(resource);
     }
     if (const auto* file = std::get_if<ManagedResource>(&resource.location)) { return text(file->path.path); }
@@ -213,13 +215,12 @@ public:
 class ResourceDialog final : public QDialog {
 public:
     ResourceDialog(QWidget* parent, ControlGraphModel& model, ControlScene& scene, EditorInspector& inspector,
-        RunController& controller, const ToolRegistry& registry, bool editable, ResourceView view, std::filesystem::path directory, std::function<void()> start_events)
-        : QDialog(parent), model_(model), scene_(scene), inspector_(inspector), controller_(controller), registry_(registry), editable_(editable), view_(view), directory_(std::move(directory))
+        RunController& controller, const ToolRegistry& registry, bool editable, ResourceView view, std::function<void()> start_events)
+        : QDialog(parent), model_(model), scene_(scene), inspector_(inspector), controller_(controller), registry_(registry), editable_(editable)
     {
         setObjectName(dialog_name(view));
         setPalette(configuration_palette());
-        setWindowTitle((view == ResourceView::Cameras ? tr("全局相机管理 · %1") :
-            view == ResourceView::Communication ? tr("通信管理 · %1") : tr("方案资源 · %1")).arg(text(model_.draft().name)));
+        setWindowTitle(tr("方案资源 · %1").arg(text(model_.draft().name)));
         setWindowModality(Qt::WindowModal);
         setAttribute(Qt::WA_DeleteOnClose);
         auto* layout = new QVBoxLayout(this);
@@ -256,176 +257,122 @@ public:
         tree_->setColumnWidth(0, 175);
         tree_->setColumnWidth(1, 220);
         tree_->setColumnWidth(2, 175);
-        if (view == ResourceView::All) { layout->addWidget(tree_, 1); }
-        else {
+        if (!communication_) {
+            layout->addWidget(tree_, 1);
+        } else {
             auto* split = new QSplitter(Qt::Horizontal, this);
-            tree_->setColumnHidden(1, true);
-            tree_->setColumnWidth(0, 120); tree_->setColumnWidth(2, 95);
             details_ = new QTextEdit;
             details_->setReadOnly(true);
             details_->setAccessibleName(tr("所选设备完整参数"));
-            if (communication_) {
-                split->setHandleWidth(1);
-                auto* left = new QWidget(split);
-                left->setMinimumWidth(175);
-                left->setMaximumWidth(235);
-                auto* list = new QVBoxLayout(left);
-                list->setContentsMargins(10, 11, 10, 11);
-                list->setSpacing(4);
-                const auto heading = [&](const QString& title) {
-                    auto* line = new QHBoxLayout;
-                    line->setContentsMargins(4, 0, 4, 0);
-                    auto* label = new QLabel(title);
-                    label->setProperty("commHeading", true);
-                    label->setFixedHeight(32);
-                    line->addWidget(label, 1);
-                    list->addLayout(line);
-                    return line;
-                };
-                list_header = heading(tr("设备列表"));
-                list->addWidget(tree_, 1);
-                auto* divider = new QFrame;
-                divider->setFixedHeight(1);
-                divider->setStyleSheet("background:#d4d8dd");
-                list->addWidget(divider);
-                auto* controller_header = heading(tr("控制器列表"));
-                auto* add_controller = add_button(tr("添加控制器"), "addCommunicationController");
-                controller_header->addWidget(add_controller);
-                connect(add_controller, &QToolButton::clicked, this, [this] {
-                    save_device(create_controller_endpoint(this, model_.draft()));
-                });
-                // The two lists share the resource model and a single current device.
-                controllers_ = new QTreeView(left);
-                controllers_->setObjectName("controllerResourceTree");
-                controllers_->setModel(tree_->model());
-                controllers_->setSelectionModel(tree_->selectionModel());
-                list->addWidget(controllers_);
-                controllers_->setContextMenuPolicy(Qt::CustomContextMenu);
-                connect(controllers_, &QTreeView::customContextMenuRequested, this, [this](const QPoint& pos) {
-                    controllers_->setCurrentIndex(controllers_->indexAt(pos));
-                    device_menu(controllers_->viewport()->mapToGlobal(pos));
-                });
-                for (auto* device_list : {static_cast<QTreeView*>(tree_), controllers_}) {
-                    device_list->setRootIsDecorated(false);
-                    device_list->setItemsExpandable(false);
-                    device_list->setIndentation(0);
-                    device_list->setHeaderHidden(true);
-                    device_list->setAlternatingRowColors(false);
-                    device_list->setSelectionBehavior(QAbstractItemView::SelectRows);
-                    device_list->setItemDelegate(new DeviceListDelegate(device_list));
-                    device_list->setColumnHidden(1, false);
-                    device_list->setColumnHidden(2, true);
-                    device_list->setColumnHidden(3, true);
-                    device_list->header()->setStretchLastSection(false);
-                    device_list->header()->setSectionResizeMode(0, QHeaderView::Stretch);
-                    device_list->header()->setSectionResizeMode(1, QHeaderView::Fixed);
-                    device_list->setColumnWidth(1, 74);
-                }
-                auto* right = new QWidget(split);
-                auto* content = new QVBoxLayout(right);
-                content->setContentsMargins(16, 11, 16, 12);
-                empty_device_ = new QWidget(right);
-                auto* empty = new QVBoxLayout(empty_device_);
-                empty->addStretch();
-                add_first_device_ = new QPushButton(prototype_icon("Plus", Qt::white), tr("添加设备"));
-                add_first_device_->setProperty("commPrimary", true);
-                add_first_device_->setEnabled(editable_);
-                empty->addWidget(add_first_device_, 0, Qt::AlignCenter);
-                empty->addStretch();
-                content->addWidget(empty_device_, 1);
-                connect(add_first_device_, &QPushButton::clicked, this, [this] { add_device(); });
-                device_panel_ = new QWidget(right);
-                content->addWidget(device_panel_, 1);
-                device_layout_ = new QVBoxLayout(device_panel_);
-                device_layout_->setContentsMargins(0, 0, 0, 0);
-                device_layout_->setSpacing(8);
-                device_actions = new QHBoxLayout;
-                auto* title = parameter_title_ = new QLabel(tr("通信参数"));
-                title->setProperty("commHeading", true);
-                title->setFixedHeight(32);
-                parameter_hint_ = new QLabel;
-                parameter_hint_->setProperty("commMuted", true);
-                device_actions->addWidget(title);
-                device_actions->addStretch();
-                device_actions->addWidget(parameter_hint_);
-                device_layout_->addLayout(device_actions);
-                auto* selection = new QHBoxLayout;
-                plc_address_ = new QComboBox;
-                plc_address_->setObjectName("plcSelectedAddress");
-                plc_address_->setMaximumWidth(150);
-                plc_address_->setAccessibleName(tr("查看 PLC 地址"));
-                plc_master_ = new QPushButton(tr("定位主地址"));
-                selection->addWidget(plc_address_);
-                selection->addWidget(plc_master_);
-                selection->addStretch();
-                device_layout_->addLayout(selection);
-                details_->setMinimumHeight(128);
-                device_layout_->addWidget(details_, 1);
-                connect(plc_address_, &QComboBox::currentIndexChanged, this, [this] {
-                    if (registers_) registers_->select_address(plc_address_->currentData().toString());
-                    update_edit();
-                });
-                connect(plc_master_, &QPushButton::clicked, this, [this] {
-                    plc_address_->setCurrentIndex(plc_address_->findData(plc_master_->property("address")));
-                });
-                connect(tree_, &QTreeWidget::itemDoubleClicked, this, [this] {
-                    if (edit_->isEnabled()) edit_current();
-                });
-                split->setChildrenCollapsible(false);
-                split->setSizes({235, 801});
-                split->setStretchFactor(1, 1);
-            } else {
-                split->addWidget(tree_);
-                tree_->setAlternatingRowColors(false);
-                tree_->setSelectionBehavior(QAbstractItemView::SelectRows);
-                tree_->setStyleSheet(QStringLiteral(R"(
-                    QTreeWidget#solutionResourceTree {
-                        background:#e4e5e8; color:#363c44; border:none;
-                        selection-background-color:#f1f2f4; selection-color:#20262d;
-                    }
-                    #solutionResourceTree QHeaderView::section {
-                        padding:7px 4px; border:none; border-bottom:1px solid #d1d2d4;
-                        background:#e4e5e8; color:#15191f; font-weight:600;
-                    }
-                    #solutionResourceTree::item { min-height:29px; padding:4px 1px; }
-                    #solutionResourceTree::item:hover { background:#eceef0; }
-                    #solutionResourceTree::item:selected { background:#f1f2f4; color:#20262d; }
-                )"));
-                // Keep the status and reference headings visible even with the native CJK font.
-                auto* header = tree_->header();
-                header->setStretchLastSection(false);
-                header->setSectionResizeMode(0, QHeaderView::Stretch);
-                const auto heading_width = [this, header](int column) {
-                    return header->fontMetrics().horizontalAdvance(tree_->headerItem()->text(column)) + 18;
-                };
-                tree_->setColumnWidth(2, heading_width(2));
-                tree_->setColumnWidth(3, heading_width(3));
-                tree_->setMinimumWidth(114 + tree_->columnWidth(2) + tree_->columnWidth(3));
-                split->setHandleWidth(1);
-                auto* tabs = make_workspace_tab_widget(split);
-                tabs->setStyleSheet(QStringLiteral(R"(
-                    QTabWidget::pane { border:1px solid #d4d8dd; background:#f1f2f4; }
-                    QTabBar::tab { color:#525862; background:#f1f2f4; border-bottom:2px solid transparent;
-                                   padding:7px 15px; font-weight:600; }
-                    QTabBar::tab:hover { background:#fff5e9; }
-                    QTabBar::tab:selected { color:#282c32; background:#f8ebdc; border-bottom-color:#ea750b; }
-                )"));
-                details_->setStyleSheet("QTextEdit { padding:10px; border:none; background:#f9fafb; color:#363c44; }");
-                tabs->addTab(details_, tr("设备详情"));
-                camera_debug_ = new CameraDebugPanel(tabs);
-                tabs->addTab(camera_debug_, tr("试拍与画面"));
-                camera_split_ = split;
-                empty_camera_ = new QWidget(this);
-                auto* empty = new QVBoxLayout(empty_camera_);
-                empty->addStretch();
-                empty->addWidget(new QLabel(tr("此方案尚未添加相机"), empty_camera_), 0, Qt::AlignCenter);
-                add_first_camera_ = new QPushButton(tr("添加相机…"), empty_camera_);
-                add_first_camera_->setEnabled(editable_);
-                empty->addWidget(add_first_camera_, 0, Qt::AlignCenter);
-                empty->addStretch();
-                layout->addWidget(empty_camera_, 1);
-                split->setSizes({250, 790});
+            split->setHandleWidth(1);
+            auto* left = new QWidget(split);
+            left->setMinimumWidth(175);
+            left->setMaximumWidth(235);
+            auto* list = new QVBoxLayout(left);
+            list->setContentsMargins(10, 11, 10, 11);
+            list->setSpacing(4);
+            const auto heading = [&](const QString& title) {
+                auto* line = new QHBoxLayout;
+                line->setContentsMargins(4, 0, 4, 0);
+                auto* label = new QLabel(title);
+                label->setProperty("commHeading", true);
+                label->setFixedHeight(32);
+                line->addWidget(label, 1);
+                list->addLayout(line);
+                return line;
+            };
+            list_header = heading(tr("设备列表"));
+            list->addWidget(tree_, 1);
+            auto* divider = new QFrame;
+            divider->setFixedHeight(1);
+            divider->setStyleSheet("background:#d4d8dd");
+            list->addWidget(divider);
+            auto* controller_header = heading(tr("控制器列表"));
+            auto* add_controller = add_button(tr("添加控制器"), "addCommunicationController");
+            controller_header->addWidget(add_controller);
+            connect(add_controller, &QToolButton::clicked, this, [this] {
+                save_device(create_controller_endpoint(this, model_.draft()));
+            });
+            // The two lists share the resource model and a single current device.
+            controllers_ = new QTreeView(left);
+            controllers_->setObjectName("controllerResourceTree");
+            controllers_->setModel(tree_->model());
+            controllers_->setSelectionModel(tree_->selectionModel());
+            list->addWidget(controllers_);
+            controllers_->setContextMenuPolicy(Qt::CustomContextMenu);
+            connect(controllers_, &QTreeView::customContextMenuRequested, this, [this](const QPoint& pos) {
+                controllers_->setCurrentIndex(controllers_->indexAt(pos));
+                device_menu(controllers_->viewport()->mapToGlobal(pos));
+            });
+            for (auto* device_list : {static_cast<QTreeView*>(tree_), controllers_}) {
+                device_list->setRootIsDecorated(false);
+                device_list->setItemsExpandable(false);
+                device_list->setIndentation(0);
+                device_list->setHeaderHidden(true);
+                device_list->setAlternatingRowColors(false);
+                device_list->setSelectionBehavior(QAbstractItemView::SelectRows);
+                device_list->setItemDelegate(new DeviceListDelegate(device_list));
+                device_list->setColumnHidden(1, false);
+                device_list->setColumnHidden(2, true);
+                device_list->setColumnHidden(3, true);
+                device_list->header()->setStretchLastSection(false);
+                device_list->header()->setSectionResizeMode(0, QHeaderView::Stretch);
+                device_list->header()->setSectionResizeMode(1, QHeaderView::Fixed);
+                device_list->setColumnWidth(1, 74);
             }
+            auto* right = new QWidget(split);
+            auto* content = new QVBoxLayout(right);
+            content->setContentsMargins(16, 11, 16, 12);
+            empty_device_ = new QWidget(right);
+            auto* empty = new QVBoxLayout(empty_device_);
+            empty->addStretch();
+            add_first_device_ = new QPushButton(prototype_icon("Plus", Qt::white), tr("添加设备"));
+            add_first_device_->setProperty("commPrimary", true);
+            add_first_device_->setEnabled(editable_);
+            empty->addWidget(add_first_device_, 0, Qt::AlignCenter);
+            empty->addStretch();
+            content->addWidget(empty_device_, 1);
+            connect(add_first_device_, &QPushButton::clicked, this, [this] { add_device(); });
+            device_panel_ = new QWidget(right);
+            content->addWidget(device_panel_, 1);
+            device_layout_ = new QVBoxLayout(device_panel_);
+            device_layout_->setContentsMargins(0, 0, 0, 0);
+            device_layout_->setSpacing(8);
+            device_actions = new QHBoxLayout;
+            auto* title = parameter_title_ = new QLabel(tr("通信参数"));
+            title->setProperty("commHeading", true);
+            title->setFixedHeight(32);
+            parameter_hint_ = new QLabel;
+            parameter_hint_->setProperty("commMuted", true);
+            device_actions->addWidget(title);
+            device_actions->addStretch();
+            device_actions->addWidget(parameter_hint_);
+            device_layout_->addLayout(device_actions);
+            auto* selection = new QHBoxLayout;
+            plc_address_ = new QComboBox;
+            plc_address_->setObjectName("plcSelectedAddress");
+            plc_address_->setMaximumWidth(150);
+            plc_address_->setAccessibleName(tr("查看 PLC 地址"));
+            plc_master_ = new QPushButton(tr("定位主地址"));
+            selection->addWidget(plc_address_);
+            selection->addWidget(plc_master_);
+            selection->addStretch();
+            device_layout_->addLayout(selection);
+            details_->setMinimumHeight(128);
+            device_layout_->addWidget(details_, 1);
+            connect(plc_address_, &QComboBox::currentIndexChanged, this, [this] {
+                if (registers_) registers_->select_address(plc_address_->currentData().toString());
+                update_edit();
+            });
+            connect(plc_master_, &QPushButton::clicked, this, [this] {
+                plc_address_->setCurrentIndex(plc_address_->findData(plc_master_->property("address")));
+            });
+            connect(tree_, &QTreeWidget::itemDoubleClicked, this, [this] {
+                if (edit_->isEnabled()) edit_current();
+            });
+            split->setChildrenCollapsible(false);
+            split->setSizes({235, 801});
+            split->setStretchFactor(1, 1);
             layout->addWidget(split, 1);
             auto* timer = new QTimer(this);
             timer->setInterval(500);
@@ -462,68 +409,8 @@ public:
             register_space_->hide();
         }
         else layout->addWidget(feedback_);
-        if (view == ResourceView::Cameras) {
-            camera_controls_ = new QWidget(this);
-            auto* camera_layout = new QVBoxLayout(camera_controls_);
-            camera_layout->setContentsMargins(0, 0, 0, 0);
-            layout->addWidget(camera_controls_);
-            auto* owners=new QHBoxLayout;
-            camera_owners_=new QComboBox(this);camera_owners_->setObjectName("armedCameraWorkflows");
-            camera_owners_->setPlaceholderText(tr("无已布防流程"));
-            owners->addWidget(new QLabel(tr("本机已布防"),this));owners->addWidget(camera_owners_,1);
-            locate_owner_=new QPushButton(tr("定位流程"),this);
-            disarm_owner_=new QPushButton(tr("撤防此流程"),this);disarm_owner_->setObjectName("disarmCameraWorkflow");
-            owners->addWidget(locate_owner_);owners->addWidget(disarm_owner_);camera_layout->addLayout(owners);
-            const auto selected_owner=[this]() -> std::optional<WorkflowId> {
-                const auto* r=current_device();if(!r)return {};
-                const auto key=camera_owners_->currentData().toString();
-                for(const auto& [id,name]:controller_.armed_camera_flows(r->id))if(text(id.to_string())==key)return id;
-                return {};
-            };
-            connect(locate_owner_,&QPushButton::clicked,this,[this,selected_owner]{
-                if(auto id=selected_owner();id && scene_.select_workflow(*id))close();
-            });
-            connect(disarm_owner_,&QPushButton::clicked,this,[this,selected_owner]{
-                if(auto id=selected_owner())controller_.stop_trigger(*id,TriggerStopMode::Drain);
-                update_edit();
-            });
-            camera_route_ = new QPushButton(tr("硬触发流程顺序…"), this);
-            camera_route_->setObjectName("manageCameraTriggerRoute");
-            auto* actions = new QHBoxLayout;
-            camera_properties_=new QPushButton(tr("自定义参数与收藏…"),this);
-            actions->addWidget(camera_properties_);
-            connect(camera_properties_,&QPushButton::clicked,this,[this]{
-                auto* r=current_device();if(!r || !is_camera_device(*r))return;
-                auto copy=*r;
-                auto manager=controller_.existing_device_manager();
-                if(editable_) save_device(edit_camera_device(this,&copy,&model_.draft(),manager,directory_,true));
-                else {
-                    auto base=infrastructure::camera_draft_base_settings(copy);
-                    if(auto* setup=std::get_if<std::optional<infrastructure::CameraBaseSettings>>(&base)){
-                        auto saved=setup->value_or(infrastructure::CameraBaseSettings{});
-                        edit_camera_properties(this,[&]{return manager ? manager->camera_capabilities(copy):std::nullopt;},
-                            saved.gain.mode,saved.setup.profile,false);
-                    }
-                }
-            });
-            actions->addWidget(camera_route_); actions->addStretch(); camera_layout->addLayout(actions);
-            connect(camera_route_, &QPushButton::clicked, this, [this] {
-                if (const auto* r = current_device(); r && is_camera_device(*r)) {
-                    edit_camera_trigger_route(this, model_, scene_, r->id, editable_); rebuild();
-                }
-            });
-        }
         auto* buttons = new QDialogButtonBox(QDialogButtonBox::Close, this);
         buttons->button(QDialogButtonBox::Close)->setText(tr("关闭"));
-        if (view == ResourceView::Cameras) {
-            buttons->setStyleSheet(QStringLiteral(R"(
-                QDialogButtonBox { background:#e6e7e9; border-top:1px solid #d1d2d4; padding:6px; }
-                QPushButton { color:#2b3035; background:#f5f6f7; border:1px solid #bdbfc3;
-                              border-radius:3px; min-height:26px; min-width:72px; padding:0 6px; }
-                QPushButton:hover, QPushButton:focus { background:#fff5e9; border-color:#ea750b; }
-                QPushButton:disabled { color:#666e78; background:#ebedf0; border-color:#d4d8dd; }
-            )"));
-        }
         if (communication_) {
             comm_debug_ = new QPushButton(tr("手动发送"), this);
             comm_debug_->setObjectName("openCommunicationDebug");
@@ -535,42 +422,32 @@ public:
         }
         auto* refresh = buttons->addButton(tr("刷新"), QDialogButtonBox::ActionRole);
         refresh->setObjectName(QStringLiteral("refreshResources"));
-        auto* create = communication_ ? nullptr : buttons->addButton(tr("添加设备"), QDialogButtonBox::ActionRole);
-        if (view == ResourceView::Cameras) {
-            add_camera_ = create;
-            create->setText(tr("添加相机…"));
-            create->setObjectName(QStringLiteral("addManagedCamera"));
-            connect(create, &QPushButton::clicked, this, [this] { save_device(edit_camera_device(this,nullptr,&model_.draft(),nullptr,directory_)); });
-            connect(add_first_camera_, &QPushButton::clicked, create, &QPushButton::click);
+        auto* menu = new QMenu(this);
+        const auto add_endpoint=[&](QMenu* parent,QString title,std::string_view adapter){
+            parent->addAction(title, this, [this, adapter] { add_device(adapter); });
+        };
+        add_endpoint(menu,tr("TCP 连接…"),"visionpro.tcp");
+        add_endpoint(menu,tr("TCP 服务端…"),"visionpro.tcp.server");
+        add_endpoint(menu,tr("UDP…"),"visionpro.udp");
+        add_endpoint(menu,tr("串口…"),"visionpro.serial");
+        add_endpoint(menu,tr("模拟 IO／光源控制器…"),"visionpro.controller.simulated");
+        add_endpoint(menu,tr("Modbus 串口…"),"visionpro.modbus.serial");
+        auto* protocols=menu->addMenu(tr("其他 PLC 协议"));
+        for(const auto& protocol:core::plc_vendor_adapters) add_endpoint(protocols,QString::fromUtf8(protocol.label),protocol.id);
+        add_endpoint(menu,tr("Modbus TCP 连接…"),"visionpro.modbus.tcp");
+        if (!communication_) {
+            auto* create = buttons->addButton(tr("添加资源"), QDialogButtonBox::ActionRole);
+            create->setEnabled(editable_);
+            menu->addAction(tr("数据队列…"), this, [this] { add_queue(); });
+            create->setMenu(menu);
         } else {
-            auto* menu = new QMenu(this);
-            if (view == ResourceView::All) { menu->addAction(tr("相机…"), this, [this] { save_device(edit_camera_device(this,nullptr,&model_.draft(),nullptr,directory_)); }); }
-            const auto add_endpoint=[&](QMenu* parent,QString title,std::string_view adapter){
-                parent->addAction(title, this, [this, adapter] { add_device(adapter); });
-            };
-            add_endpoint(menu,tr("TCP 连接…"),"visionpro.tcp");
-            add_endpoint(menu,tr("TCP 服务端…"),"visionpro.tcp.server");
-            add_endpoint(menu,tr("UDP…"),"visionpro.udp");
-            add_endpoint(menu,tr("串口…"),"visionpro.serial");
-            add_endpoint(menu,tr("模拟 IO／光源控制器…"),"visionpro.controller.simulated");
-            add_endpoint(menu,tr("Modbus 串口…"),"visionpro.modbus.serial");
-            auto* protocols=menu->addMenu(tr("其他 PLC 协议"));
-            for(const auto& protocol:core::plc_vendor_adapters) add_endpoint(protocols,QString::fromUtf8(protocol.label),protocol.id);
-            add_endpoint(menu,tr("Modbus TCP 连接…"),"visionpro.modbus.tcp");
-            if (view == ResourceView::All) {
-                create->setText(tr("添加资源"));
-                menu->addAction(tr("数据队列…"), this, [this] { add_queue(); });
-                create->setMenu(menu);
-            } else {
-                auto* add = add_button(tr("添加设备"), "addCommunicationDevice");
-                add->setContextMenuPolicy(Qt::CustomContextMenu);
-                connect(add, &QToolButton::customContextMenuRequested, menu,
-                    [menu, add](const QPoint& pos) { menu->exec(add->mapToGlobal(pos)); });
-                list_header->addWidget(add);
-                connect(add, &QToolButton::clicked, this, [this] { add_device(); });
-            }
+            auto* add = add_button(tr("添加设备"), "addCommunicationDevice");
+            add->setContextMenuPolicy(Qt::CustomContextMenu);
+            connect(add, &QToolButton::customContextMenuRequested, menu,
+                [menu, add](const QPoint& pos) { menu->exec(add->mapToGlobal(pos)); });
+            list_header->addWidget(add);
+            connect(add, &QToolButton::clicked, this, [this] { add_device(); });
         }
-        if (create) create->setEnabled(editable_);
         const auto device_action = [&](const QString& name) {
             if (!device_actions) { return buttons->addButton(name, QDialogButtonBox::ActionRole); }
             auto* button = new QPushButton(name, this);
@@ -593,8 +470,7 @@ public:
         auto* migrate = buttons->addButton(tr("检查旧配置…"), QDialogButtonBox::ActionRole);
         migrate->setObjectName("reviewDeviceMigration");
         connect(migrate, &QPushButton::clicked, this, [this] {
-            review_device_migration(this, model_, scene_, view_ == ResourceView::Cameras ? MigrationScope::Camera :
-                view_ == ResourceView::Communication ? MigrationScope::Plc : MigrationScope::All, editable_);
+            review_device_migration(this, model_, scene_, communication_ ? MigrationScope::Plc : MigrationScope::All, editable_);
             rebuild();
         });
         if (communication_) {
@@ -613,7 +489,7 @@ public:
                 qBound(366, size.height() - 58, 720));
             setSizeGripEnabled(true);
         }
-        else resize(view_==ResourceView::All ? 880 : 1050, view_==ResourceView::All ? 490 : 640);
+        else resize(880, 490);
     }
     void reject() override
     {
@@ -747,12 +623,9 @@ private:
         if(!device)return;
         lines << tr("适配器  %1").arg(QString::fromUtf8(device->adapter.text()));
         static const std::map<std::string_view,QString> names{
-            {"serial",tr("序列号")},{"strobe_channels",tr("频闪通道数")},{"mode",tr("采集模式")},
-            {"timeout_ms",tr("取帧超时 (ms)")},{"enabled",tr("启用")},{"auto_reconnect",tr("自动重连")},
-            {"reconnect_timeout_ms",tr("重连时限 (ms)")},{"use_device_acquisition",tr("方案统一采集参数")},
-            {"managed",tr("方案管理连接")},{"host",tr("IPv4 地址")},{"port",tr("端口")},{"unit",tr("单元号")},{"poll_interval_ms",tr("轮询间隔 (ms)")},
-            {"receive_delimiter",tr("接收结束符")},{"exposure_mode",tr("曝光模式")},{"gain_mode",tr("增益模式")},
-            {"exposure_us",tr("曝光 (µs)")},{"gain",tr("增益")},{"trigger_line",tr("硬触发输入线")}};
+            {"enabled",tr("启用")},{"auto_reconnect",tr("自动重连")},
+            {"reconnect_timeout_ms",tr("重连时限 (ms)")},{"managed",tr("方案管理连接")},
+            {"host",tr("IPv4 地址")},{"port",tr("端口")},{"unit",tr("单元号")},{"poll_interval_ms",tr("轮询间隔 (ms)")}};
         const bool wrapped=device->configuration.type().schema_id() && device->configuration.type().schema_id()->text()=="visionpro.communication.transport";
         if(const auto* fields=device->configuration.fields(); fields && !wrapped) for(const auto& f:*fields){
             if(f.id.text()=="addresses" || f.id.text()=="receive_delimiter" || f.id.text()=="read_chunk")continue;
@@ -762,12 +635,6 @@ private:
             auto display=value ? shared_value_text(*value) : shared_value_text(f.value);
             if(f.value.type().kind()==TypeKind::Optional && !value)display=tr("未指定");
             if(auto* on=f.value.as_bool())display=*on?tr("是"):tr("否");
-            if(f.id.text()=="exposure_mode" || f.id.text()=="gain_mode"){
-                if(display=="Current")display=tr("沿用设备设置");
-                else if(display=="Fixed")display=tr("固定值");
-                else if(display=="Once")display=tr("一次自动");
-                else if(display=="Continuous")display=tr("连续自动");
-            }
             lines << (it==names.end()?QString::fromUtf8(f.id.text()):it->second)+QStringLiteral("  ")+display;
         }
         if(matches_endpoint(r, "visionpro.controller.simulated")) {
@@ -845,7 +712,6 @@ private:
             if (auto* flow = std::get_if<WorkflowStateSignal>(&rule.source)) { references[flow->workflow] << label; }
             if (auto* camera = std::get_if<CameraStateSignal>(&rule.source)) { references[camera->camera] << label; }
         }
-        for(const auto& route:draft.camera_trigger_routes) references[route.camera]<<tr("硬触发流程顺序");
         for (const auto& flow : draft.workflows) {
             const auto flow_name = text(flow.name);
             if (flow.trigger && flow.trigger->camera) {
@@ -905,22 +771,20 @@ private:
         auto* queues = group(tr("数据队列"));
         auto* triggers = group(tr("流程触发"));
         auto* files = group(tr("其他方案资源"));
-        if (view_ != ResourceView::All) {
-            for (auto* item : {variables, queues, triggers, files}) { item->setHidden(true); }
-            cameras->setHidden(view_ != ResourceView::Cameras);
-            endpoints->setHidden(view_ != ResourceView::Communication);
-            controllers->setHidden(view_ != ResourceView::Communication);
+        if (communication_) {
+            for (auto* item : {cameras, variables, queues, triggers, files}) { item->setHidden(true); }
         }
         std::vector<ResourceDefinition> device_rows;
         for (const auto& resource : draft.resources) {
-            const bool endpoint = matches_endpoint(resource, "visionpro.tcp") || matches_endpoint(resource, "visionpro.modbus.tcp");
-            auto* section = is_camera_device(resource) ? cameras : matches_endpoint(resource,"visionpro.controller.simulated") ? controllers : endpoint ? endpoints : files;
+            const bool endpoint = editable_endpoint(resource);
+            auto* section = is_camera_resource(resource) ? cameras : matches_endpoint(resource,"visionpro.controller.simulated") ? controllers : endpoint ? endpoints : files;
             if (section->isHidden()) { continue; }
             auto description = resource_definition(resource);
             if (const auto enabled = configured_enabled(resource)) {
                 description += *enabled ? tr(" · 配置已启用") : tr(" · 配置已停用");
             }
-            auto* row = append(section, resource.id, text(resource.name), description);
+            auto* row = append(section, resource.id,
+                text(section == cameras ? camera_display_name(draft, resource) : resource.name), description);
             if (section == cameras || section == endpoints || section == controllers) {
                 row->setText(2, tr("未连接"));
                 device_rows.push_back(resource);
@@ -940,13 +804,6 @@ private:
             for (const auto& device : device_rows_) {
                 auto* row = rows_.at(device.id);
                 device_controls(row->parent() == controllers ? controllers_ : tree_, row, device);
-            }
-        }
-        if (empty_camera_) {
-            const bool empty = device_rows_.empty();
-            empty_camera_->setVisible(empty);
-            for (auto* w : std::initializer_list<QWidget*>{camera_split_, camera_controls_, add_camera_, edit_, connect_, disconnect_}) {
-                w->setVisible(!empty);
             }
         }
         for (const auto& variable : draft.variables) {
@@ -972,7 +829,7 @@ private:
             if (!section->childCount()) { section->setText(1, tr("尚无定义")); }
         }
         if (old && rows_.contains(*old)) { tree_->setCurrentItem(rows_.at(*old)); }
-        else if (view_ != ResourceView::All && !device_rows_.empty()) { tree_->setCurrentItem(rows_.at(device_rows_.front().id)); }
+        else if (communication_ && !device_rows_.empty()) { tree_->setCurrentItem(rows_.at(device_rows_.front().id)); }
         refresh_devices();
         update_edit();
         if (communication_) return;
@@ -981,7 +838,7 @@ private:
         const auto& live = std::get<std::optional<SessionSharedPreview>>(preview);
         if (!live) { session_->setText(tr("草稿定义 · 尚无活动运行快照")); return; }
         session_->setText(tr("草稿定义 · 会话快照 %1（刷新时）").arg(live->snapshot.identity().snapshot.value()));
-        if (view_ != ResourceView::All || (draft.variables.empty() && draft.queues.empty())) { return; }
+        if (draft.variables.empty() && draft.queues.empty()) { return; }
         on_worker(this, [live = *live]() -> Result<Values> {
             Values values;
             auto globals = live.data->read_all();
@@ -1255,22 +1112,10 @@ private:
             plc_address_->hide();plc_master_->hide();
         }
         show_poll_results(device);
-        const bool supported = (row && std::holds_alternative<WorkflowId>(row->id)) || (device &&
-            (is_camera_device(*device) || matches_endpoint(*device, "visionpro.tcp") || matches_endpoint(*device, "visionpro.modbus.tcp")));
+        // Global cameras are managed exclusively through CameraManagementDialog.
+        const bool supported = (row && std::holds_alternative<WorkflowId>(row->id)) ||
+            (device && editable_endpoint(*device));
         edit_->setEnabled(editable_ && supported);
-        if (camera_route_) {
-            const bool camera=device && is_camera_device(*device);
-            camera_route_->setEnabled(camera);camera_properties_->setEnabled(camera);
-            const auto owners=camera ? controller_.armed_camera_flows(device->id) : decltype(shown_owners_){};
-            if(owners!=shown_owners_){
-                const auto previous=camera_owners_->currentData();
-                camera_owners_->clear();
-                for(const auto& [id,name]:owners)camera_owners_->addItem(name,text(id.to_string()));
-                if(!owners.empty())camera_owners_->setCurrentIndex(std::max(0,camera_owners_->findData(previous)));
-                shown_owners_=owners;
-            }
-            locate_owner_->setEnabled(camera_owners_->count()>0);disarm_owner_->setEnabled(camera_owners_->count()>0);
-        }
         using infrastructure::DevicePhase;
         const auto state = device ? device_views_.find(device->id) : device_views_.end();
         const auto phase = state == device_views_.end() ? DevicePhase::Unpublished : state->second.status.phase;
@@ -1279,8 +1124,6 @@ private:
         disconnect_->setEnabled(usable && phase != DevicePhase::Disabled && (phase != DevicePhase::Offline || configured_enabled(*device).value_or(true)));
         const bool published = matches_active_definition(device);
         if (comm_debug_) update_debug(device, published, phase == DevicePhase::Connected);
-        if (camera_debug_) camera_debug_->set_device(controller_.existing_device_manager(),
-            published && phase==DevicePhase::Connected && device ? std::optional{*device} : std::nullopt,editable_);
         if (registers_) {
             QStringList info;
             append_device_details(info, *device);
@@ -1292,26 +1135,6 @@ private:
                     ? (*configured_enabled(*device) ? tr("启用") : tr("停用")) : tr("待确认启用和重连设置"))
                       << tr("连接状态  %1").arg(row->text(2));
                 if (!published) lines << tr("此草稿与当前运行设备不同或尚未生效。");
-                if (is_camera_device(*device)) {
-                    auto manager=controller_.existing_device_manager();
-                    const auto caps=manager && published ? manager->camera_capabilities(*device):std::nullopt;
-                    if(caps) lines << (caps->stream_use==infrastructure::CameraStreamUse::Idle ? tr("采集状态  已停止采集") : tr("采集状态  正在采集"));
-                    auto base=infrastructure::camera_draft_base_settings(*device);
-                    if(auto saved=std::get_if<std::optional<infrastructure::CameraBaseSettings>>(&base);saved && *saved){
-                        lines<<camera_favorite_details((*saved)->setup.profile,caps);
-                    }else lines<<tr("自定义参数  尚未收藏");
-                    for(const auto& [id,name]:controller_.armed_camera_flows(device->id)){
-                        lines<<tr("占用流程  %1 仍在使用").arg(name);
-                        auto timing=controller_.camera_status(id);if(!timing.isEmpty())lines<<timing;
-                    }
-                    for (const auto& route : model_.draft().camera_trigger_routes) {
-                        if (route.camera == device->id) {
-                            QStringList ordered;
-                            for (auto id : route.workflows) if (auto* f=find_workflow(model_.draft(),id)) ordered << text(f->name);
-                            lines << tr("硬触发顺序  %1").arg(ordered.join(QStringLiteral(" → ")));
-                        }
-                    }
-                }
                 append_device_details(lines, *device);
                 lines << tr("引用位置  %1").arg(row->text(3));
             }
@@ -1327,6 +1150,9 @@ private:
             else { capability_->setText(tr("连接或断开会更新草稿中的启用设置，影响所有引用该设备的节点。保存方案后，下次打开时沿用此设置。")); }
         }
         else if (!editable_) { capability_->setText(tr("方案为只读。")); }
+        else if (const auto* flow = std::get_if<WorkflowId>(&row->id); flow && controller_.uses_camera_reception(*flow)) {
+            capability_->setText(tr("硬触发按流程顺序自动接收。通过流程启用开关控制参与。"));
+        }
         else if (supported) { capability_->setText(tr("可编辑此流程的触发设置。启动和停止位于该流程的工具栏。")); }
         else { capability_->setText(tr("只读查看定义、会话值和引用。")); }
         if (communication_ && row) {
@@ -1348,7 +1174,7 @@ private:
     void device_command(bool connecting)
     {
         const auto* device = current_device();
-        if (!device || device_busy_) { return; }
+        if (!device || !editable_endpoint(*device) || device_busy_) { return; }
         const auto operation = connecting ? tr("连接") : tr("断开");
         if(connecting) {
             const auto valid=infrastructure::validate_device_design(model_.draft());
@@ -1393,11 +1219,9 @@ private:
         if (const auto* flow = std::get_if<WorkflowId>(&row->id)) {
             inspector_.edit_workflow_trigger(this, *flow);
             rebuild();
-        } else if (const auto* selected = current_device()) {
+        } else if (const auto* selected = current_device(); selected && editable_endpoint(*selected)) {
             const auto copy = *selected;
-            auto manager = controller_.existing_device_manager();
-            save_device(is_camera_device(copy) ? edit_camera_device(this, &copy, &model_.draft(), manager,directory_)
-                : edit_endpoint(this, std::get<DeviceResource>(copy.location).adapter.text(), &copy, &model_.draft()));
+            save_device(edit_endpoint(this, std::get<DeviceResource>(copy.location).adapter.text(), &copy, &model_.draft()));
         }
     }
     void add_queue()
@@ -1471,8 +1295,6 @@ private:
     RunController& controller_;
     const ToolRegistry& registry_;
     bool editable_;
-    ResourceView view_;
-    std::filesystem::path directory_;
     QLabel* session_{};
     QLabel* capability_{};
     QLabel* feedback_{};
@@ -1498,16 +1320,9 @@ private:
     std::optional<ResourceDefinition> debug_definition_;
     std::size_t debug_generation_{};
     bool debug_pending_{}, debug_attached_{};
-    CameraDebugPanel* camera_debug_{};
-    QWidget *camera_split_{}, *camera_controls_{}, *empty_camera_{};
-    QPushButton *add_first_camera_{}, *add_camera_{};
     QPushButton* comm_debug_{};
     bool reading_{};
     QPushButton* edit_{};
-    QPushButton* camera_route_{};
-    QComboBox* camera_owners_{};
-    std::vector<std::pair<WorkflowId,QString>> shown_owners_;
-    QPushButton *locate_owner_{},*disarm_owner_{},*camera_properties_{};
     QPushButton* connect_{};
     QPushButton* disconnect_{};
     bool device_busy_{};
@@ -1516,9 +1331,26 @@ private:
 };
 } // namespace
 
-void EditorWindow::show_solution_resources(ResourceView view, std::optional<ResourceId> selected)
+void EditorWindow::show_solution_resources(ResourceView view, std::optional<ResourceId> selected,
+    std::optional<CameraBindingTarget> origin)
 {
     const auto name = dialog_name(view);
+    if (view == ResourceView::Cameras) {
+        if (busy_ || close_confirmed_) { return; }
+        for (auto* dialog : findChildren<CameraManagementDialog*>(name)) {
+            if (!dialog->isVisible()) { continue; }
+            dialog->focus_resource(selected, std::move(origin));
+            if (dialog->isMinimized()) { dialog->showNormal(); }
+            dialog->raise();
+            dialog->activateWindow();
+            return;
+        }
+        auto* dialog = new CameraManagementDialog(this, *model_, *scene_, *run_controller_, *camera_tuning_, writable(),
+            directory_.value_or(std::filesystem::path{}), run_controller_->document_generation());
+        dialog->focus_resource(selected, std::move(origin));
+        dialog->show();
+        return;
+    }
     for (auto* item : findChildren<QDialog*>(name)) {
         if (auto* dialog = dynamic_cast<ResourceDialog*>(item); dialog && dialog->isVisible()) {
             dialog->focus_resource(selected);
@@ -1527,7 +1359,7 @@ void EditorWindow::show_solution_resources(ResourceView view, std::optional<Reso
             return;
         }
     }
-    auto* dialog = new ResourceDialog(this, *model_, *scene_, *inspector_, *run_controller_, registry_, writable(), view, directory_.value_or(std::filesystem::path{}), [this] {
+    auto* dialog = new ResourceDialog(this, *model_, *scene_, *inspector_, *run_controller_, registry_, writable(), view, [this] {
         run_controller_->start_communication_events(draft(), {source_, directory_, roots_, workspace_image_selection_->edit_generation});
     });
     dialog->focus_resource(selected);

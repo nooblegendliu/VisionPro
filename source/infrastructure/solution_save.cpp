@@ -4,6 +4,7 @@
 
 #include "managed_cleanup.hpp"
 #include "solution_codec.hpp"
+#include <visionpro/infrastructure/device_migration.hpp>
 #include "solution_image_source.hpp"
 #include "solution_images.hpp"
 #include "solution_storage.hpp"
@@ -79,6 +80,7 @@ Result<SavePreparation> prepare_save(const SolutionDocument& source, const Solut
     SavePreparation prepared{edited, source.directory() / (".visionpro-manifest-" + transaction + ".tmp"),
         source.directory() / "resources", {}, {}};
     auto& next = prepared.solution;
+    if (auto ids = migrate_camera_ids(next); auto* d = std::get_if<Diagnostic>(&ids)) { return *d; }
     detail::migrate_persisted_tools(next);
     next.revision = previous.revision + 1;
     prepared.files.reserve(writes.size());
