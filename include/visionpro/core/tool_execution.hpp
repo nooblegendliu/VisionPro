@@ -1,5 +1,6 @@
 #pragma once
 
+#include <visionpro/core/local_image.hpp>
 #include <visionpro/core/timing.hpp>
 #include <visionpro/core/tool_descriptor.hpp>
 
@@ -135,6 +136,8 @@ struct InvocationContextData {
     std::vector<ResolvedDisplayItem> display_items{};
     // Side-effecting calls can recheck admission just before issuing a device command.
     std::function<bool()> still_enabled{};
+    std::optional<LocalImagePick> local_image{};
+    std::optional<LocalImageVersion> directory_version{};
 };
 class InvocationContext final {
 public:
@@ -161,6 +164,7 @@ struct ToolCompletion {
     std::vector<ControlOutputId> selected_control_outputs{};
     std::vector<TimingMeasurement> timings{};
     InvocationFlow flow{InvocationFlow::Continue};
+    std::optional<std::size_t> local_image_index{};
 };
 [[nodiscard]] Result<std::monostate> validate_tool_completion(const InvocationContext& context,
     const ToolCompletion& result);

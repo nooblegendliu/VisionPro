@@ -1,5 +1,6 @@
 """Verify tray results and fault isolation using real CLI processes and loopback TCP."""
 
+import hashlib
 import json
 from pathlib import Path
 import shutil
@@ -33,7 +34,17 @@ def check_station(model, cases):
     assert sequence["sort"] == "explicit_order" and sequence["missing"] == "fail" and sequence["initial_index"] == "0"
     paths = sequence["selection"]["files"]
     assert all(p["base"] == "solution_directory" for p in paths)
-    assert [p["path"] for p in paths] == [c["image"] for c in cases] == [f"images/{p}.png" for p in parts]
+    original = [f"images/{p}.png" for p in parts]
+    assert origin["embed_images"] and [c["image"] for c in cases] == original
+    if "embedded_sha256" in sequence:
+        assert [item["value"] for item in origin["import_paths"]] == original
+        assert len(sequence["embedded_sha256"]) == len(paths) == len(parts)
+        for i, item in enumerate(paths):
+            path = Path(item["path"])
+            assert not path.is_absolute() and ".." not in path.parts and path.name == Path(original[i]).name
+            assert path.parent.name == str(i + 1) and path.parts[0].startswith("images-")
+    else:
+        assert [p["path"] for p in paths] == original
     binary = parameters(threshold)
     assert binary["method"] == "Hard" and (int(binary["low_threshold"]), int(binary["high_threshold"])) == (0, 50)
     settings = parameters(blob)
@@ -67,7 +78,7 @@ def check_measurements(root, flow, run, case):
     count, area = case["count"], case["area"]
     message = f"SN={part},RESULT={verdict},COUNT={count},AREA={area:.3f}\r\n"
     source, _, blob, formatted = [outputs(run, node) for node in flow["nodes"][:4]]
-    assert source["file_name"] == part and Path(source["file_path"]) == root / case["image"], part
+    assert source["file_name"] == part and Path(source["file_path"]) == root / case["stored_image"], part
     assert (int(source["image_width"]), int(source["image_height"])) == (640, 480), part
     assert int(source["pixel_format"]) == 0x01080001, part  # Mono8
     assert int(blob["candidate_count"]) == count + 1, part  # One isolated noise pixel per tray.
@@ -198,10 +209,12 @@ def exercise_failure(cli, template, cases, error, reference):
     flow, = model["workflows"]
     sequence, port = check_station(model, cases)
     first, second = cases[:2]
-    image = root / second["image"]
+    image = root / second["stored_image"]
     blocker = root / "results" / second["product"]
     if error == "InvalidImage":
         image.write_bytes(b"corrupt image")
+        # Exercise the decoder, independently of the package integrity check.
+        sequence["embedded_sha256"][1] = hashlib.sha256(image.read_bytes()).hexdigest()
     elif error == "ResourceNotFound":
         image.unlink()
     elif error == "SolutionIoFailure":
@@ -316,6 +329,10 @@ def exercise(cli, sample, root):
         assert not collect(server) and not list((root / "results").rglob("*.png"))
         model = json.loads(manifest.read_bytes())
         sequence, port = check_station(model, cases)
+        for case, item, digest in zip(cases, sequence["selection"]["files"], sequence["embedded_sha256"], strict=True):
+            case["stored_image"] = item["path"]
+            data = (root / case["stored_image"]).read_bytes()
+            assert data == (root / case["image"]).read_bytes() and hashlib.sha256(data).hexdigest() == digest
         assert int(port["value"]) == server.getsockname()[1]
         flow, = model["workflows"]
         replay_root = shutil.copytree(root, root.with_name("replay"))

@@ -325,6 +325,9 @@ core::Result<SolutionDocument> load_solution(const fs::path& directory, const To
         auto numbered = migrate_camera_ids(solution, legacy_camera_numbers, json.value("device_format_version", 0u) == 3);
         if (auto* failure = std::get_if<Diagnostic>(&numbered)) { return std::move(*failure); }
         detail::migrate_persisted_tools(solution, &registry);
+        // Only explicitly packaged manual images are executable after opening.
+        // Resolve file leases after projecting path-only records out of the catalog.
+        solution = detail::persisted_image_sources(std::move(solution));
         std::vector<Diagnostic> branch_notices;
         const auto legacy_branches = detail::migrate_integer_branches(solution, branch_notices);
         auto diagnosed = diagnose_solution(solution, registry.descriptors());
@@ -380,9 +383,11 @@ core::Result<std::monostate> write_new_solution(const fs::path& directory, const
         }
         auto checked = validate_model_shape(solution);
         if (auto* failure = std::get_if<Diagnostic>(&checked)) { return std::move(*failure); }
-        const auto embed = detail::embedded_image_resources(solution);
-        if (embed.empty()) { return publish_manifest(directory, detail::serialize_manifest(detail::encode_solution(solution))); }
         auto model = solution;
+        detail::prepare_image_imports(model);
+        model = detail::persisted_image_sources(std::move(model));
+        const auto embed = detail::embedded_image_resources(model);
+        if (embed.empty()) { return publish_manifest(directory, detail::serialize_manifest(detail::encode_solution(model))); }
         auto paths = detail::resource_paths(directory, {}, false);
         if (auto* failure = std::get_if<Diagnostic>(&paths)) { return std::move(*failure); }
         detail::PackageAssets assets(solution.id);
@@ -432,7 +437,7 @@ core::Result<SolutionDocument> reload_saved_solution(const fs::path& directory,
     const Solution& saved, const ToolRegistry& registry, std::span<const NamedResourceRoot> roots)
 {
     try {
-        const auto expected = detail::serialize_manifest(detail::encode_solution(saved));
+        const auto expected = detail::serialize_manifest(detail::encode_solution(detail::persisted_image_sources(saved)));
         auto loaded = load_solution(directory, registry, roots);
         if (auto* failure = std::get_if<Diagnostic>(&loaded)) { return std::move(*failure); }
         if (!std::get<SolutionDocument>(loaded).matches_manifest(expected)) {

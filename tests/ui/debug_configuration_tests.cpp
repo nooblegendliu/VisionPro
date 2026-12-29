@@ -544,7 +544,7 @@ private slots:
         auto* lower=child<QTabBar>(w,"workspaceResultTabs");
         QCOMPARE(lower->count(),2);
         QCOMPARE(lower->tabText(0),QStringLiteral("历史结果"));
-        QTRY_VERIFY(child<QToolButton>(w,"clearSourceImages")->isVisible());
+        QTRY_VERIFY(child<QPushButton>(w,"clearSourceImages")->isVisible());
         QCoreApplication::processEvents();
         inspect_center(*panel);
         capture(*child<QSplitter>(w,"resultsSplitter"),"source");

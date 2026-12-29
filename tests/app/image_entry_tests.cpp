@@ -4,6 +4,7 @@
 #include <visionpro/core/id_factory.hpp>
 #include <visionpro/core/schema_id_factory.hpp>
 #include <visionpro/infrastructure/camera.hpp>
+#include <visionpro/infrastructure/camera_trigger_route.hpp>
 #include <visionpro/infrastructure/file_resources.hpp>
 #include <visionpro/infrastructure/image_directory_trigger.hpp>
 #include <visionpro/infrastructure/solution_file.hpp>
@@ -117,8 +118,8 @@ void migrate_default_image_source_name(const ToolRegistry& registry)
         "Loading a default source name must preserve node identity and configuration version.");
     check(find_node(migrated, custom.id)->name == custom.name && find_node(migrated, other_id)->name == "图像元",
         "Custom source names and unrelated nodes must survive a display-name upgrade.");
-    check(loaded.solution().resources.front().id == sequence && loaded.solution().resources.front().name == "图像源序列 · " + id.to_string(),
-        "The generated sequence label must retain the resource identity.");
+    check(loaded.solution().resources.empty() && named->resources.empty() && find_node(migrated, custom.id)->resources.empty(),
+        "With embedding off the list must stay inactive even when the original path is readable.");
 }
 
 void switch_source_with_bound_consumer(const ToolRegistry& registry)
@@ -200,6 +201,86 @@ void switch_source_with_bound_consumer(const ToolRegistry& registry)
             check(frame.image.shares_storage_with(external.image), "SDK must deliver the frame supplied for this run.");
         }
     }
+}
+
+void implicit_sdk_input(const ToolRegistry& registry)
+{
+    auto draft = fixture();
+    auto& flow = draft.workflows.front();
+    auto& source = flow.nodes.front();
+    const auto* tool = registry.find_descriptor(std::get<ToolConfiguration>(source.configuration).type);
+    const auto kind = std::ranges::find(tool->parameters, key<ParameterId>("source_type"), &ParameterDescriptor::id);
+    source.bindings.push_back(set("source_type", take(ConfigValue::enumeration(kind->type, key<EnumMemberId>("SDK")))));
+    auto installed = draft;
+    take(derive_camera_triggers(installed, registry));
+    take(derive_camera_triggers(installed, registry));
+    const auto& inputs = installed.workflows.front().interface.inputs;
+    check(inputs.size() == 1 && inputs.front().required && inputs.front().type == DataType::image()
+        && flow.interface.inputs.empty(), "SDK injection is idempotent and never edits the draft");
+    std::shared_ptr<WorkflowSession> session = take(WorkflowSession::create(registry));
+    const auto active = take(session->activate(installed));
+    auto sdk = take(TriggerControl::start_sdk(session, active.identity(), flow.id, inputs.front().id, key<SchemaId>("sdk.host")));
+    const std::array bytes{std::byte{77}};
+    const auto frame = take(ImageHandle::copy({1,1,1,{PixelDepth::UInt8,ChannelOrder::Mono}},bytes,draft.coordinates.front().id));
+    check(output(finish(sdk->sdk_frame(1, {frame, {}, {}}).submission), "image").as_image()->image.copy_pixels().front()
+        == bytes[0], "Only the SDK supplied pixels reach the source");
+    take(sdk->stop(TriggerStopMode::Drain, Clock::now() + 5s));
+    auto nested = draft;
+    auto& work = nested.workflows.front();
+    const auto parent = fresh<NodeId>();
+    work.nodes.push_back({parent, "Group", GroupConfiguration{{key<SchemaId>("test.sdk.group"),1}, {source.id}}});
+    work.containment.push_back({parent,source.id});
+    work.entries = {parent};
+    take(derive_camera_triggers(nested, registry));
+    const auto& projected = nested.workflows.front();
+    check(projected.interface.inputs.size() == 1 &&
+        std::get<GroupConfiguration>(projected.nodes.back().configuration).interface.inputs.size() == 1,
+        "SDK nested input forwarded through the Group");
+    take(take(WorkflowSession::create(registry))->activate(nested));
+    source.bindings.clear();
+    take(derive_camera_triggers(draft, registry));
+    check(draft.workflows.front().interface.inputs.empty(), "Switching away cannot leave a derived SDK requirement");
+}
+
+void stored_images(const ToolRegistry& registry)
+{
+    Scratch scratch;
+    scratch.add("first.png");
+    const auto path = (scratch.path / "first.png").generic_u8string();
+    const auto file = ResourcePath{PathBase::Absolute, {path.begin(), path.end()}, {}};
+    auto model = fixture();
+    auto& node = model.workflows.front().nodes.front();
+    const auto id = fresh<ResourceId>();
+    model.resources.push_back({id, "Input", ResourceKind::DirectorySequence,
+        ImageSequenceResource{std::vector<ResourcePath>{file}, SequenceSort::ExplicitOrder, SequenceAdvance::PerInvocation,
+            SequenceRepeat::Loop, SequenceMissing::Fail, SequenceTrigger::Manual, 0}});
+    node.resources = {{key<SchemaId>("sequence"), {id,ResourceKind::DirectorySequence,{}}}};
+    node.bindings = {set("frame_origin", take(ConfigValue::point2d({model.coordinates.front().id, MeasurementUnit::Pixel,0,0})))};
+    const auto folder = scratch.path / "path-only";
+    const auto saved = take(transfer_solution(folder, model, SolutionTransfer::SaveAs));
+    check(saved.solution.resources.size() == 1 && fs::exists(scratch.path / "first.png"), "Saving preserves the live list");
+    const auto reopened = take(reload_saved_solution(folder, saved.solution, registry));
+    const auto& inactive = reopened.solution().workflows.front().nodes.front();
+    const auto hint = std::ranges::find(inactive.bindings, BindingTarget{key<ParameterId>("import_paths")}, &Binding::target);
+    check(reopened.solution().resources.empty() && inactive.resources.empty() && hint != inactive.bindings.end()
+        && *std::get<ConfigValue>(hint->sources.front()).elements()->front().as_string() == file.path,
+        "A path hint is not an executable input");
+    auto& list = std::get<std::vector<ResourcePath>>(std::get<ImageSequenceResource>(model.resources.front().location).selection);
+    node.bindings.push_back(set("embed_images", ConfigValue::boolean(true)));
+    list.resize(121, file);
+    check(std::holds_alternative<Diagnostic>(write_new_solution(scratch.path / "over", model)), "Reject 121, never truncate");
+    list.pop_back();
+    const auto packed = scratch.path / "stored";
+    take(write_new_solution(packed, model));
+    fs::rename(scratch.path / "first.png", scratch.path / "moved.png");
+    const auto loaded = take(load_solution(packed, registry));
+    check(std::get<ImageSequenceResource>(loaded.solution().resources.front().location).embedded_sha256.size() == 120,
+        "Restore all 120 occurrences without original files");
+    auto live = loaded.solution();
+    live.workflows.front().nodes.front().bindings.at(1) = set("embed_images", ConfigValue::boolean(false));
+    const auto off = take(save_solution(loaded, live));
+    check(!off.solution.resources.empty() && take(load_solution(packed, registry)).solution().resources.empty(),
+        "Turning embedding off takes effect at next open, not during save");
 }
 
 void sdk_delivery(const ToolRegistry& registry)
@@ -333,6 +414,33 @@ void directory_events(const ToolRegistry& registry)
     const auto deletion = finish(take(watch->poll()).value().submission);
     const auto* image = deletion.output(key<OutputId>("image"));
     check(image && !std::holds_alternative<DataValue>(image->content), "A deletion event must not republish the old file or fall back to A.");
+    std::ofstream(scratch.path / "0.png", std::ios::binary).close();
+    scratch.add("E.png");
+    scratch.add("D.png");
+    check(!take(watch->poll()), "Every new file must first stabilize");
+    const auto first = finish(take(watch->poll()).value().submission);
+    check(*output(first,"file_name").as_string() == "D.png", "An empty file cannot hold up ready members");
+    scratch.add("F.png");
+    const auto second = finish(take(watch->poll()).value().submission);
+    check(*output(second,"file_name").as_string() == "E.png", "The remaining ready member is delivered before a new batch");
+    const auto third = finish(take(watch->poll()).value().submission);
+    check(*output(third,"file_name").as_string() == "F.png", "New files remain independently eligible");
+    scratch.add("0.png");
+    check(!take(watch->poll()), "The completed write must stabilize");
+    const auto fourth = finish(take(watch->poll()).value().submission);
+    check(*output(fourth,"file_name").as_string() == "0.png" && *output(fourth,"sn").as_int64() == 5
+        && !take(watch->poll()), "The completed write is consumed once and deletion did not consume an SN");
+    scratch.add("G.png");
+    scratch.add("H.png");
+    check(!take(watch->poll()), "A pending batch cannot run on its first scan");
+    const auto head = finish(take(watch->poll()).value().submission);
+    check(*output(head, "file_name").as_string() == "G.png", "The ready batch is sorted");
+    scratch.add("H.png");
+    fs::last_write_time(scratch.path / "H.png", fs::file_time_type::clock::now() + 3s);
+    check(!take(watch->poll()), "A changed pending version cannot be dispatched without stabilizing");
+    const auto updated = finish(take(watch->poll()).value().submission);
+    check(*output(updated, "file_name").as_string() == "H.png" && *output(updated, "sn").as_int64() == 7
+        && !take(watch->poll()), "Only the new version of the pending member may be delivered");
     take(watch->control()->stop(TriggerStopMode::Drain, Clock::now() + 5s));
     scratch.add("C.png");
     check(!take(watch->poll()) && !take(watch->poll()), "Changes after stop cannot trigger a new run.");
@@ -346,6 +454,8 @@ int main()
         migrate_default_image_source_name(registry);
         switch_source_with_bound_consumer(registry);
         sdk_delivery(registry);
+        implicit_sdk_input(registry);
+        stored_images(registry);
         continuous_sequence(registry);
         directory_events(registry);
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

@@ -1,6 +1,7 @@
 #include <visionpro/infrastructure/camera.hpp>
 #include "camera_profile_codec.hpp"
 #include <visionpro/infrastructure/mvs_camera.hpp>
+#include <visionpro/workflow/camera_strobe.hpp>
 
 #include <visionpro/core/schema_id_factory.hpp>
 #include <visionpro/core/text.hpp>
@@ -589,9 +590,18 @@ bool supports_strobe(const CameraCapabilities& caps, unsigned count)
     return !count || std::ranges::find(caps.strobe_counts, count) != caps.strobe_counts.end();
 }
 
+const CameraControlCapability simulated_exposure{10.0,1000000.0,"µs",true,true};
+const CameraControlCapability simulated_gain{-12.0,48.0,"dB",true,true};
+
+bool outside_range(const std::optional<double>& value, const CameraControlCapability& limits)
+{
+    return value && (!std::isfinite(*value) || (limits.minimum && *value < *limits.minimum) ||
+        (limits.maximum && *value > *limits.maximum));
+}
+
 CameraCapabilities simulated_capabilities(const CameraBaseSettings& base,bool line_scan)
 {
-    CameraCapabilities caps{{10.0,1000000.0,"µs",true,true},{-12.0,48.0,"dB",true,true},{"Line0","Line1","Line2"},true,
+    CameraCapabilities caps{simulated_exposure,simulated_gain,{"Line0","Line1","Line2"},true,
         CameraAxis{1,4096,1},CameraAxis{1,4096,1},{"Mono8","RGB8Packed","BGR8Packed","BayerRG8","BayerBG8","BayerGR8","BayerGB8"},{1,1000,"Hz"},{0,1000000,"µs"},true,true};
     caps.role=base.setup.profile.locator.role;
     for (unsigned count : {1u, 2u, 3u}) {
@@ -860,10 +870,7 @@ Result<std::monostate> SimulatedCamera::apply_base(const CameraBaseSettings& bas
         if(auto v=std::get_if<std::string>(&setting.value);v && !feature->choices.empty() && std::ranges::find(feature->choices,*v)==feature->choices.end())
             return error(ErrorCode::ConstraintViolation,"设备不支持该选项："+setting.key);
     }
-    const auto outside = [](const CameraControlSetting& val, const CameraControlCapability& cap) {
-        return val.value && (*val.value < *cap.minimum || *val.value > *cap.maximum);
-    };
-    if (outside(base.exposure, caps.exposure) || outside(base.gain, caps.gain) ||
+    if (outside_range(base.exposure.value, caps.exposure) || outside_range(base.gain.value, caps.gain) ||
         (base.trigger_line && std::ranges::find(caps.trigger_lines,*base.trigger_line) == caps.trigger_lines.end())) {
         return error(ErrorCode::ConstraintViolation, "模拟相机不支持指定的值或触发线。");
     }
@@ -909,6 +916,8 @@ Result<CameraFrame> SimulatedCamera::capture(const CameraCaptureRequest& request
     }
     if(state_->base.setup.profile.locator.role==CameraAccessRole::MulticastMonitor &&
        (request.mode==CameraMode::Software||request.controls.exposure_us||request.controls.gain))return error(ErrorCode::InputUnavailable,"监听角色不能触发或写参数。");
+    if (outside_range(request.controls.exposure_us, simulated_exposure) || outside_range(request.controls.gain, simulated_gain))
+        return error(ErrorCode::ConstraintViolation, "本轮曝光或增益超出设备支持的范围。");
     state_->acquiring=true;
     state_->trigger_mode = request.mode;
     if (request.mode == CameraMode::Software) {
@@ -1126,11 +1135,7 @@ Result<unsigned> camera_strobe_channels(const ResourceDefinition& resource)
 {
     const auto serial = camera_serial(resource);
     if (const auto* failure = std::get_if<Diagnostic>(&serial)) { return *failure; }
-    const auto& config = std::get<DeviceResource>(resource.location).configuration;
-    const auto* channels = config.field(key<FieldId>("strobe_channels"));
-    const auto count = channels ? *channels->as_int64() : 0;
-    if (count < 0 || count > 3) { return error(ErrorCode::ConstraintViolation, "Camera strobe channel count is outside 0–3."); }
-    return static_cast<unsigned>(count);
+    return workflow::configured_strobe_channels(std::get<DeviceResource>(resource.location));
 }
 
 Result<std::optional<CameraAcquisitionSettings>> camera_acquisition_settings(const ResourceDefinition& resource)

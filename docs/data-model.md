@@ -92,6 +92,8 @@
 <a id="resources"></a>
 ## 资源和文件
 
+**本地图像。** `embed_images` 关闭时，清单只保留 `import_paths` 字符串列表作路径提示，重开不恢复源资源或勾选。开启时，按导入顺序保存原件、文件名和摘要，单节点最多 120 张。手工清单与订阅目录分别存储。共享资源有其他消费者时，对存图节点单独分配副本。保存成功后，磁盘投影与当前仍可编辑的清单分开管理。指定项请求携带节点、资源或目录、配置位置及文件版本，随调用传递，不写入方案。[实现](../source/infrastructure/solution_images.cpp)
+
 **相机编号。** 全局相机用 `ResourceId` 表达内部引用，在资源定义上另存唯一的 `camera_id`（无符号 32 位）。[编号分配](../source/workflow/model.cpp)保留已有编号，新建从 1 起找未用正整数。列表、图像源和字节型连接或掉线响应都解析同一编号。换机、重排、改名及另存保持编号。独立复制重映射内部引用并保留编号。运行中的连接、句柄、帧和调试草稿均不落盘。
 
 **采集卡相机表单。** [方案清单](../source/infrastructure/solution_codec.cpp)的可选根字段 `frame_grabber_cameras` 使用独立版本 `version = 1`，有序数组 `items` 对应 [Solution.frame_grabber_cameras](../include/visionpro/workflow/model.hpp)。空列表省略，旧清单缺少此字段时按空列表读取。每项的 `id` 是独立的 `FrameGrabberCameraId`，`camera_id` 与全局相机共享唯一编号。旧全局相机补号时避开表单已用编号。`name` 保存名称，`order` 保存从零开始的混排位置，各项按位置严格递增。`file` 为可选的 `ResourcePath`，沿用方案目录、命名根和绝对路径三种基准。

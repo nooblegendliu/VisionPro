@@ -33,8 +33,9 @@ QString camera_summary(const QString& state, const CameraTriggerStream& stream, 
 }
 
 Result<TriggerSource> arm(std::shared_ptr<WorkflowSession> session, const Solution& draft,
-    const RunDocument& document, WorkflowId id)
+    const RunDocument& document, WorkflowId id, std::vector<LocalImagePick> picks)
 {
+    if (auto bad = check_fixed_images(picks)) { return *bad; }
     if (!supports_solution_format(draft.format_version) || (document.source && !document.source->can_save())) {
         return Diagnostic{ErrorCode::UnsupportedSolutionContent, Severity::Error, {}, "This solution cannot be armed for triggers."};
     }
@@ -59,7 +60,8 @@ Result<TriggerSource> arm(std::shared_ptr<WorkflowSession> session, const Soluti
     if (!flow->trigger && source.directory) { source.control = source.directory->control(); }
     else {
         auto control = flow->trigger ? TriggerControl::start(session, id)
-            : TriggerControl::start_local(session, std::get<ConfigSnapshot>(published).identity(), id, local_interval_ms);
+            : TriggerControl::start_local(session, std::get<ConfigSnapshot>(published).identity(), id, local_interval_ms,
+                  TriggerControl::Clock::now(), std::move(picks));
         if (auto* failure = std::get_if<Diagnostic>(&control)) { return *failure; }
         source.control = std::get<std::shared_ptr<TriggerControl>>(std::move(control));
     }
@@ -74,6 +76,7 @@ Result<TriggerSource> arm(std::shared_ptr<WorkflowSession> session, const Soluti
 
 RunController::~RunController()
 {
+    cancel_image_picks();
     cancel_installed_document();
     if (solution_stop_) { solution_stop_->request_stop(); }
     disarm_triggers();
@@ -106,7 +109,7 @@ void RunController::disarm_triggers()
 
 bool RunController::can_arm_trigger(const Workflow& flow) const
 {
-    return station_phase_ == StationPhase::Idle && !preparing_ && !retiring_ && !continuous_
+    return station_phase_ == StationPhase::Idle && !picking_ && !preparing_ && !retiring_ && !continuous_
         && flow.enabled && (flow.trigger || local_source(flow)) && !triggers_.contains(flow.id)
         && !uses_camera_reception(flow.id) && (!flow.trigger || !flow.trigger->camera ||
             (flow.trigger->camera->mode != CameraMode::Hardware && !camera_routes_.contains(flow.trigger->camera->device)));
@@ -177,10 +180,16 @@ void RunController::arm_trigger(Solution draft, RunDocument document, WorkflowId
         return;
     }
     flow = find_workflow(draft, id);
+    if (flow && flow->trigger && ImageDirectoryTrigger::configured(*flow)) {
+        emit operation_failed(Diagnostic{ErrorCode::InvalidRunRequest, Severity::Error, {}, "订阅目录与现有流程触发源冲突。"});
+        return;
+    }
     if (!flow || (flow->trigger && flow->trigger->camera &&
         std::holds_alternative<CameraAcquisitionSettings>(camera_route_acquisition(draft, *flow)))) return;
     document.archives = archives_;
     document.devices = devices_;
+    std::vector<LocalImagePick> picks;
+    if (!flow->trigger && !ImageDirectoryTrigger::configured(*flow) && !fixed_images(draft, id, {}, picks)) { return; }
     const auto configuration = flow->trigger;
     if (configuration && configuration->camera) camera_status_[id] = tr("正在连接相机…");
     else { camera_status_.erase(id); }
@@ -188,8 +197,8 @@ void RunController::arm_trigger(Solution draft, RunDocument document, WorkflowId
     emit changed();
     const auto edit_generation = document.edit_generation;
     const auto workflow_name=QString::fromStdString(flow->name);
-    on_worker(this, [session = session_, draft = std::move(draft), document = std::move(document), id] {
-        return arm(session, draft, document, id);
+    on_worker(this, [session = session_, draft = std::move(draft), document = std::move(document), id, picks = std::move(picks)]() mutable {
+        return arm(session, draft, document, id, std::move(picks));
     }, [this, configuration, workflow_name, id, edit_generation](Result<TriggerSource> result) {
         preparing_ = false;
         if (const auto* failure = std::get_if<Diagnostic>(&result)) {
@@ -248,16 +257,21 @@ void RunController::poll_directory(WorkflowId id)
     on_worker(this, [stream] { return stream->poll(); },
         [this, id, stream, generation = document_generation_](Result<std::optional<TriggerReceipt>> result) {
             if (generation != document_generation_) { return; }
-            auto current = triggers_.find(id);
-            if (const auto* event = std::get_if<std::optional<TriggerReceipt>>(&result); event && *event) {
+            // A busy workflow has not admitted this version. The directory owns the retry.
+            if (const auto* event = std::get_if<std::optional<TriggerReceipt>>(&result);
+                event && *event && !std::holds_alternative<RunBusy>((*event)->submission)) {
                 record_submission((*event)->submission, RunOrigin::Trigger, tr("订阅目录变更").toStdString());
                 emit changed();
             }
+            auto current = triggers_.find(id);
             if (current == triggers_.end() || current->second.directory != stream || current->second.stopping) { return; }
-            if (const auto* error = std::get_if<Diagnostic>(&result)) {
-                stop_trigger(id, TriggerStopMode::Drain);
-                emit operation_failed(*error);
-            } else { current->second.directory_timer->start(); }
+            const auto* error = std::get_if<Diagnostic>(&result);
+            const auto message = error ? QString::fromStdString(error->message) : QString{};
+            const bool changed_fault = current->second.directory_fault != message;
+            current->second.directory_fault = message;
+            if (stream->control()->accepting()) { current->second.directory_timer->start(); }
+            else { stop_trigger(id, TriggerStopMode::Drain); }
+            if (error && changed_fault) { emit operation_failed(*error); }
         });
 }
 

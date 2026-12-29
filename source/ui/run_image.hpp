@@ -66,6 +66,7 @@ struct WorkspaceImageSelection {
     int rendered_index{-2};
     bool waiting_for_result{};
     bool rendered_live_style{};
+    std::uint64_t rendered_generation{};
     std::optional<core::WorkflowId> workflow;
     std::optional<core::NodeId> node;
     std::uint64_t edit_generation{};
@@ -76,7 +77,8 @@ struct WorkspaceImageSelection {
 };
 
 [[nodiscard]] std::vector<WorkspaceImageSource> workspace_image_sources(
-    const workflow::RunHandle& run, const workflow::NodeResult& selected, bool include_preceding = false);
+    const workflow::RunHandle& run, const workflow::NodeResult& selected, bool include_preceding = false,
+    const workflow::Solution* display_layout = nullptr);
 [[nodiscard]] core::Result<QImage> workspace_layer(const workflow::RunHandle& run,
     const WorkspaceImageSource& base, const WorkspaceImageSource& layer);
 [[nodiscard]] core::Result<core::ImageHandle> aligned_workspace_pixels(const workflow::RunHandle& run,

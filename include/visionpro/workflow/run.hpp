@@ -1,5 +1,6 @@
 #pragma once
 
+#include <visionpro/core/local_image.hpp>
 #include <visionpro/core/state.hpp>
 #include <visionpro/core/timing.hpp>
 #include <visionpro/core/tool_output.hpp>
@@ -26,12 +27,14 @@ enum class TriggerKind { Manual, Continuous, External, Debug, Sdk, ImageDirector
 struct DirectoryChange {
     core::NodeId node;
     std::vector<std::string> changed_files;
+    std::optional<core::LocalImageVersion> version{};
 };
 struct RunTrigger {
     TriggerKind kind;
     core::SchemaId source;
     std::vector<DirectoryChange> directories{};
     std::optional<core::CommunicationEventId> communication_event{};
+    std::vector<core::LocalImagePick> local_images{};
 };
 enum class DebugStatePolicy { Isolated, Active, IsolatedSession };
 struct RunInput { core::InputId id; core::DataValue value; };
@@ -123,6 +126,7 @@ struct NodeResultData {
     std::vector<core::TimingMeasurement> timings{};
     core::InvocationFlow flow{core::InvocationFlow::Continue};
     std::chrono::system_clock::time_point recorded_at{std::chrono::system_clock::now()};
+    std::optional<std::size_t> local_image_index{};
 };
 
 // A detached terminal-call record. The result store checks declared output

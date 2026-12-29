@@ -60,6 +60,8 @@
 
 `visionpro_module_config_tests automatic_region_respects_value_constraints` 在画布添加只接受指定矩形的临时分割节点，检查待配置状态、合法区域、显式默认值和已有绑定。`visionpro_tool_registry_tests tool_registry` 检查常开图像 ROI 的参数类型与绑定策略。`visionpro_threshold_tests` 中的 `image_roi_by_descriptor` 检查按模式特化后的绑定编辑、方案校验、快照与执行配置，并以实际掩膜像素验证保存重开后的屏蔽效果。
 
+图像源按[六阶段验收表](../docs/design/image-source-acceptance.md)复核。无窗口运行 `visionpro_image_source_tests`、`visionpro_image_entry_tests` 以及 `visionpro_camera_route_tests`、`visionpro_camera_stream_tests`。桌面运行 `visionpro_module_config_tests image_source_window`、`visionpro_node_ui_tests` 和 `visionpro_device_runtime_tests`。使用 Qt 离屏截图时，把 `QT_QPA_FONTDIR` 和 `VISIONPRO_CAPTURE_FONT` 指向系统字体目录和中文字体文件，`VISIONPRO_SOURCE_CAPTURE_DIR` 指向已有输出目录，`VISIONPRO_CAPTURE_IMAGES` 指向至少 4 张 PNG 的目录，`VISIONPRO_IMAGE_SOURCE_WORKBENCH_SCREENSHOT` 指向结果区 PNG。使用 `QT_SCALE_FACTOR=1.5` 另存高缩放图。采集与触发真机验证单独记录。
+
 第 10 章专项用 `-Group ui` 运行。启用 OpenCV 和 Qt Test 后，`visionpro_debug_configuration_tests` 检查独立窗口、分组切换、连续筛选、数值调节、参数撤销与保存、结果页折叠、双画面和十字线。将 `VISIONPRO_CAPTURE_DIR` 指向已存在的目录，可留存图像源、当前结果、历史结果、模块结果、帮助、双画面及弹窗的实际控件截图。离屏环境缺少中文字体时，可将 `VISIONPRO_CAPTURE_FONT` 设为已安装的中文字体文件路径。
 
 其中 `continuous_blob_history_groups_each_call` 从主窗口连续执行五张图，检查每次执行只占一行、每轮统计和各目标明细，以及无方向、零目标、输出截断和回看后恢复跟随。截图包括常规宽度的 `continuous-compact.png`、展开完整列的 `continuous-table.png`、`continuous-history.png` 和 `continuous-workbench.png`。`visionpro_runtime_view_tests` 覆盖入口、只读预览与真实试运行、连续任务交接、旧布局修复，以及同轮执行成功而检测 NG 的情况。Windows 下的 `visionpro_switch_settings_tests` 用本机 TCP 回环验证目标校验、切换及接续，使用临时方案和独立设置。
@@ -204,7 +206,7 @@ Remove-Item Env:VISIONPRO_SERIES_ROUNDS
 
 `-MigrationRounds` 只控制旧 PLC 回环的重复次数，默认 1。`-StressRounds` 只用于 `stress`，CLI 预检在一次 Python 调用内重复。程序数按目标去重，调用数逐项累计，整套 CTest 或 Qt 测试各算一次调用。缺少构建能力或需显式选择的程序标为 `[SKIP]`，不计入通过数。清单不符、构建失败、漏跑或测试失败都会报错。
 
-`visionpro_historical_compatibility_tests` 在临时目录复制 [历史夹具](fixtures/historical-samples)。S4 校验读图与阈值升级、图像资源及退役节点诊断。S6 计算、通信、并发方案校验类型、标识、绑定、连线及循环配置。通信夹具只走离线读写，零连接检查由 `device_migration_loopback.py` 单独执行。
+`visionpro_historical_compatibility_tests` 在临时目录复制 [历史夹具](fixtures/historical-samples)。S4 校验旧读图节点统一为仅保留路径、原件不变，以及阈值升级与退役节点诊断。S6 计算、通信、并发方案校验类型、标识、绑定、连线及循环配置。通信夹具只走离线读写，零连接检查由 `device_migration_loopback.py` 单独执行。
 
 独立引擎关闭的回归分两层。`runtime` 的 `atomic_admission` 检查拒绝、激活失败重试、并发关闭和释放异常，`communication` 的 `workflow_signal_lifecycle` 在外部继续持有资源对象时检查断开、快照复用及重开。桌面 `ui` 组中的 `visionpro_node_ui_tests` 可用 `debugs_named_tcp_send`、`debugs_named_plc_send`、`debugs_constant_named_send_and_rejects_invalid_edits`、`debugs_shared_send` 单独复测调试输入。
 

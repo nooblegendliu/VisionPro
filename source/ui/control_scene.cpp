@@ -102,7 +102,8 @@ public:
     PortIndex checkPortHit(NodeId id, PortType type, QPointF point) const override
     {
         // QtNodes' default 16 px radius would make both ports active at the centre of a 31 px node.
-        const int count = type == PortType::Out ? out_count(id) : type == PortType::In ? 1 : 0;
+        const int count = type == PortType::Out ? out_count(id) :
+            type == PortType::In ? _graphModel.nodeData<int>(id, NodeRole::InPortCount) : 0;
         for (int i = 0; i < count; ++i) {
             const auto delta = point - portPosition(id, type, PortIndex(i));
             if (QPointF::dotProduct(delta, delta) <= port_hit_radius * port_hit_radius) return PortIndex(i);
@@ -166,16 +167,27 @@ public:
             || type == QStringLiteral("visionpro.logic.branch");
         auto status_color = condition ? std::optional{badge.judgement} : std::nullopt;
         if (branch && badge.completion) { status_color = *badge.completion ? Judgement::OK : Judgement::NG; }
-        paint_body(*painter, node, body, type == QStringLiteral("visionpro.image.source"), branch, status_color);
-        auto icon = icons_.find(type);
+        const bool origin = type == QStringLiteral("visionpro.image.source");
+        const bool enabled = !origin || find_node(*find_workflow(model.draft(), *model.workflow_id()), *model.domain_node(id))->enabled;
+        if (origin) {
+            status_color = !enabled ? Judgement::NotEvaluated
+                : badge.status == ExecutionStatus::Succeeded ? Judgement::OK
+                : badge.status == ExecutionStatus::Failed || badge.status == ExecutionStatus::TimedOut
+                    ? Judgement::NG : Judgement::NotEvaluated;
+        }
+        const bool idle = origin && status_color == Judgement::NotEvaluated;
+        paint_body(*painter, node, body, origin, branch, status_color);
+        const auto icon_key = !enabled ? type + ".disabled" : idle ? type + ".idle" : type;
+        auto icon = icons_.find(icon_key);
         if (icon == icons_.end()) {
             const auto entry = toolbox_entry(type.toStdString(), {});
-            icon = icons_.insert(type, prototype_icon(entry.glyph, Qt::white));
+            icon = icons_.insert(icon_key, prototype_icon(entry.glyph,
+                !enabled ? QColor(0x898d91) : idle ? QColor(0xe0741b) : QColor(Qt::white)));
         }
         icon->paint(painter, QRect((tile_width - icon_side) / 2, (title_height - icon_side) / 2, icon_side, icon_side));
         auto caption = geometry.captionRect(id);
         constexpr int flags = Qt::AlignLeft | Qt::AlignVCenter | Qt::TextSingleLine;
-        painter->setPen(colors.nodeText);
+        painter->setPen(enabled ? colors.nodeText : QColor(0x898d91));
         painter->setFont(geometry.ordinal_font);
         const int prefix = painter->fontMetrics().horizontalAdvance(ordinal) + 2;
         const QFontMetrics title_metrics(geometry.title_font, painter->device());
@@ -204,7 +216,7 @@ public:
             painter->setBrush(colors.nodePortFilled);
             painter->drawEllipse(geometry.portPosition(id, type, index), 4, 4);
         };
-        if (reveal) draw_port(PortType::In, 0);
+        if (reveal && model.nodeData(id, NodeRole::InPortCount).toInt() > 0) draw_port(PortType::In, 0);
         const auto ports = model.ports(id);
         for (PortIndex port = 0; port < ports.size(); ++port) {
             if (reveal) draw_port(PortType::Out, port);
@@ -259,7 +271,7 @@ private:
         if (condition) {
             const auto color = *condition == Judgement::NG ? 0xd62f28
                 : *condition == Judgement::OK ? 0x0bb945 : 0x626e7c;
-            painter.fillRect(tile_rect, QColor(color));
+            if (!origin || *condition != Judgement::NotEvaluated) { painter.fillRect(tile_rect, QColor(color)); }
         } else {
             QLinearGradient tile(0, 0, tile_width, 0);
             tile.setColorAt(0, QColor(0x0eb647));
@@ -368,13 +380,14 @@ WorkflowLayout& layout_for(Solution& draft, const core::WorkflowId& id)
     return draft.layouts.emplace_back(WorkflowLayout{id, {}});
 }
 
-EditResult append_node(Solution& draft, const ControlGraphModel& model, Node node, QPointF position)
+EditResult append_node(Solution& draft, const ControlGraphModel& model, Node node, QPointF position,
+    bool align_source = false)
 {
     const auto selected = model.workflow_id();
     auto* flow = selected ? editable_workflow(draft, *selected) : nullptr;
     if (!flow) { return edit_error(core::ErrorCode::UnknownTarget, "Select a workflow before adding nodes."); }
     const auto scope = model.scope();
-    const bool first_in_scope = model.allNodeIds().empty();
+    const bool add_entry = model.allNodeIds().empty() || is_image_source(&node);
     const auto id = node.id;
     if (scope) {
         const auto parent = std::ranges::find(flow->nodes, *scope, &Node::id);
@@ -382,9 +395,41 @@ EditResult append_node(Solution& draft, const ControlGraphModel& model, Node nod
             return edit_error(core::ErrorCode::InvalidContainment, "The selected Group is absent from the workflow.");
         }
         flow->containment.push_back({*scope, id});
-        if (first_in_scope) { std::get<GroupConfiguration>(parent->configuration).entries.push_back(id); }
-    } else if (first_in_scope) {
+        if (add_entry) { std::get<GroupConfiguration>(parent->configuration).entries.push_back(id); }
+    } else if (add_entry) {
         flow->entries.push_back(id);
+    }
+    if (align_source && model.layout_orientation() == Qt::Vertical) {
+        // Only a newly dropped node and its nearest neighbour may form an
+        // unambiguous source -> successor pair. Never splice existing wires.
+        const bool source = is_image_source(&node);
+        std::optional<core::NodeId> nearest;
+        qreal distance = std::numeric_limits<qreal>::max();
+        bool ambiguous = false;
+        for (const auto candidate : model.allNodeIds()) {
+            const auto point = model.nodeData(candidate, NodeRole::Position).toPointF();
+            const auto gap = source ? point.y() - position.y() : position.y() - point.y();
+            if (gap <= title_height || std::abs(point.x() - position.x()) > 7 || gap > distance) { continue; }
+            ambiguous = distance == gap;
+            distance = gap;
+            nearest = model.domain_node(candidate);
+        }
+        if (!ambiguous && nearest && source != is_image_source(find_node(*flow, *nearest))) {
+            const auto from = source ? id : *nearest;
+            const auto to = source ? *nearest : id;
+            const bool occupied = std::ranges::any_of(flow->control_links, [&](const auto& edge) {
+                return edge.source == from || edge.target == to;
+            });
+            if (!occupied) {
+                auto wire = core::IdFactory::generate<core::ControlLinkId>();
+                if (const auto* failure = std::get_if<core::Diagnostic>(&wire)) { return *failure; }
+                flow->control_links.push_back({std::get<core::ControlLinkId>(wire), from, {}, to});
+                if (scope) {
+                    const auto parent = std::ranges::find(flow->nodes, *scope, &Node::id);
+                    std::erase(std::get<GroupConfiguration>(parent->configuration).entries, to);
+                } else { std::erase(flow->entries, to); }
+            }
+        }
     }
     flow->nodes.push_back(std::move(node));
     layout_for(draft, flow->id).nodes.push_back({id, position.x(), position.y()});
@@ -771,7 +816,7 @@ bool ControlScene::add_tool(core::ToolTypeId type, QPointF position, bool find_s
         const auto initialized = ModuleEditorRegistry::initialize(draft, node, *tool);
         if (const auto* failure = std::get_if<core::Diagnostic>(&initialized)) { return *failure; }
         if (find_space) { position = available_position(node, position); }
-        return append_node(draft, model_, std::move(node), position);
+        return append_node(draft, model_, std::move(node), position, !find_space);
     });
     if (changed) { reveal_node(*added); }
     return changed;
@@ -898,6 +943,18 @@ bool ControlScene::paste_nodes()
         flow.control_links.insert(flow.control_links.end(), std::make_move_iterator(fragment.control_links.begin()),
             std::make_move_iterator(fragment.control_links.end()));
         flow.containment.insert(flow.containment.end(), fragment.containment.begin(), fragment.containment.end());
+        for (std::size_t i = first_copy; i < flow.nodes.size(); ++i) {
+            const auto& copy = flow.nodes[i];
+            if (!is_image_source(&copy)) { continue; }
+            const auto parent = std::ranges::find(flow.containment, copy.id, &Containment::child);
+            auto* entries = &flow.entries;
+            if (parent != flow.containment.end()) {
+                const auto group = std::ranges::find(flow.nodes, parent->parent, &Node::id);
+                if (group == flow.nodes.end()) { return edit_error(core::ErrorCode::InvalidContainment, "找不到图像源所属组。"); }
+                entries = &std::get<GroupConfiguration>(group->configuration).entries;
+            }
+            if (std::ranges::find(*entries, copy.id) == entries->end()) { entries->push_back(copy.id); }
+        }
         omitted = fragment.report.omitted_control_links.size();
         // Copying a branch alone also omits its parent's public mappings, even
         // when there are no outgoing control lines in the source scope.

@@ -4,6 +4,7 @@
 #include "windows_path.hpp"
 
 #include <algorithm>
+#include <deque>
 #include <fstream>
 #include <map>
 #include <mutex>
@@ -58,9 +59,22 @@ Result<std::string> folder(const Node& node, const WorkflowSession& session)
     return bad;
 }
 
-using FileStamp = std::pair<std::uintmax_t, fs::file_time_type>;
-using Listing = std::map<fs::path, FileStamp>;
+struct Listing {
+    fs::path root;
+    std::map<fs::path, std::optional<LocalImageVersion>> members;
+    bool contains(const fs::path& file, const std::optional<LocalImageVersion>& version) const {
+        const auto it = members.find(file);
+        return it != members.end() && it->second == version;
+    }
+};
 using Directories = std::map<NodeId, Listing>;
+using Member = std::pair<NodeId, fs::path>;
+struct Ready {
+    Member member;
+    LocalImageVersion version;
+};
+constexpr std::size_t max_pending = 256;
+constexpr auto write_budget = std::chrono::seconds(5);
 }
 
 struct ImageDirectoryTrigger::Impl {
@@ -71,6 +85,9 @@ struct ImageDirectoryTrigger::Impl {
     Directories baseline, pending;
     std::int64_t batch{};
     std::mutex mutex;
+    std::deque<Ready> ready{};
+    std::map<Member, std::chrono::steady_clock::time_point> waiting{};
+    bool overflow_reported{};
 
     Result<Directories> scan() const {
         Directories scanned;
@@ -79,16 +96,12 @@ struct ImageDirectoryTrigger::Impl {
             auto path = folder(node, *session);
             if (const auto* bad = std::get_if<Diagnostic>(&path)) { return *bad; }
             const auto& text = std::get<std::string>(path);
-            auto paths = image_directory_files(fs::path(std::u8string(text.begin(), text.end())));
-            if (const auto* bad = std::get_if<Diagnostic>(&paths)) { return *bad; }
             auto& entries = scanned[node.id];
+            entries.root = fs::path(std::u8string(text.begin(), text.end())).lexically_normal();
+            auto paths = image_directory_files(entries.root);
+            if (const auto* bad = std::get_if<Diagnostic>(&paths)) { return *bad; }
             for (const auto& file : std::get<std::vector<fs::path>>(paths)) {
-                std::error_code ec;
-                const auto access = detail::windows_access_path(file);
-                const auto size = fs::file_size(access, ec);
-                if (ec) { continue; }
-                const auto stamp = fs::last_write_time(access, ec);
-                if (!ec) { entries.emplace(file, FileStamp{size, stamp}); }
+                entries.members.emplace(file, local_image_version(file));
             }
         }
         return scanned;
@@ -105,6 +118,7 @@ Result<std::shared_ptr<ImageDirectoryTrigger>> ImageDirectoryTrigger::open(std::
     const auto snapshot = session ? session->inspect().active : std::nullopt;
     const auto* flow = snapshot ? find_workflow(snapshot->solution(), workflow) : nullptr;
     if (!flow || !configured(*flow)) { return issue(ErrorCode::InvalidRunRequest, "No directory trigger is configured in this workflow."); }
+    if (flow->trigger) { return issue(ErrorCode::InvalidRunRequest, "订阅目录与现有流程触发源冲突。"); }
     auto armed = TriggerControl::start_local(session, snapshot->identity(), workflow);
     if (const auto* bad = std::get_if<Diagnostic>(&armed)) { return *bad; }
     auto impl = std::unique_ptr<Impl>(new Impl{session, *snapshot, workflow, std::get<std::shared_ptr<TriggerControl>>(armed), {}, {}, 0, {}});
@@ -127,27 +141,85 @@ Result<std::optional<TriggerReceipt>> ImageDirectoryTrigger::poll()
     auto scanned = impl_->scan();
     if (const auto* bad = std::get_if<Diagnostic>(&scanned)) { return *bad; }
     auto& observed = std::get<Directories>(scanned);
-    if (observed != impl_->pending) {
-        impl_->pending = std::move(observed);
-        return std::optional<TriggerReceipt>{};
+    auto& baseline = impl_->baseline;
+    auto& ready = impl_->ready;
+    auto& waiting = impl_->waiting;
+    // A disappearing file is a deletion, an inaccessible directory is not.
+    // A new directory starts at its own baseline; old queued events cannot follow it.
+    std::erase_if(ready, [&](const Ready& event) {
+        const auto& [node, file] = event.member;
+        return !observed.at(node).contains(file, event.version);
+    });
+    std::erase_if(waiting, [&](const auto& item) {
+        return !observed.at(item.first.first).members.contains(item.first.second);
+    });
+    std::vector<Member> deleted;
+    std::optional<Diagnostic> warning;
+    bool overflow = false;
+    const auto now = std::chrono::steady_clock::now();
+    for (const auto& definition : find_workflow(impl_->snapshot.solution(), impl_->workflow)->nodes) {
+        const auto node = definition.id;
+        if (!observed.contains(node)) { continue; }
+        const auto& listing = observed.at(node);
+        const auto& last = impl_->pending.at(node);
+        auto& confirmed = baseline.at(node);
+        if (listing.root != confirmed.root) { confirmed = listing; continue; }
+        for (const auto& [file, version] : confirmed.members) {
+            if (!listing.members.contains(file) && !last.members.contains(file)) { deleted.emplace_back(node, file); }
+        }
+        for (const auto& [file, version] : listing.members) {
+            if (confirmed.contains(file, version)) { continue; }
+            const Member member{node, file};
+            if (std::ranges::find(ready, member, &Ready::member) != ready.end()) { continue; }
+            if (ready.size() >= max_pending) { overflow = true; break; }
+            if (!last.contains(file, version) || !version || !version->size
+                || !std::ifstream(detail::windows_access_path(file), std::ios::binary)) {
+                auto& start = waiting.try_emplace(member, now).first->second;
+                if (start <= now - write_budget && !warning) {
+                    start = std::chrono::steady_clock::time_point::max();
+                    const auto name = file.generic_u8string();
+                    warning = issue(ErrorCode::InputUnavailable, "图片尚未写完或无法读取：" + std::string(name.begin(), name.end()));
+                }
+                continue;
+            }
+            waiting.erase(member);
+            ready.push_back({member, *version});
+        }
     }
-    if (observed == impl_->baseline) { return std::optional<TriggerReceipt>{}; }
+    impl_->pending = std::move(observed);
+    if (!overflow) { impl_->overflow_reported = false; }
+    else if (!impl_->overflow_reported) {
+        impl_->overflow_reported = true;
+        return issue(ErrorCode::InputUnavailable, "目录变化积压，正在按序处理，空出位置后会继续扫描。");
+    }
+    if (warning) { return *warning; }
+    if (ready.empty() && deleted.empty()) { return std::optional<TriggerReceipt>{}; }
     std::vector<DirectoryChange> changes;
-    for (const auto& [node, files] : observed) {
-        const auto& previous = impl_->baseline.at(node);
+    for (const auto& [node, listing] : baseline) {
         DirectoryChange change{node, {}};
-        for (const auto& [file, stamp] : files) {
-            const auto old = previous.find(file);
-            if (old != previous.end() && old->second == stamp) { continue; }
-            std::ifstream readable(detail::windows_access_path(file), std::ios::binary);
-            if (!readable || !stamp.first) { return std::optional<TriggerReceipt>{}; }
-            const auto path = file.generic_u8string();
-            change.changed_files.emplace_back(path.begin(), path.end());
+        if (!ready.empty() && ready.front().member.first == node) {
+            const auto& file = ready.front().member.second;
+            if (local_image_version(file) != ready.front().version) {
+                ready.pop_front();
+                return std::optional<TriggerReceipt>{};
+            }
+            const auto name = file.generic_u8string();
+            change.changed_files.emplace_back(name.begin(), name.end());
+            change.version = ready.front().version;
         }
         changes.push_back(std::move(change));
     }
     auto receipt = impl_->source->directory_changed(++impl_->batch, std::move(changes));
-    if (!std::holds_alternative<RunBusy>(receipt.submission)) { impl_->baseline = std::move(observed); }
+    if (std::holds_alternative<RunHandle>(receipt.submission)) {
+        for (const auto& [node, file] : deleted) { baseline.at(node).members.erase(file); }
+        if (!ready.empty()) {
+            const auto& [node, file] = ready.front().member;
+            baseline.at(node).members[file] = ready.front().version;
+            ready.pop_front();
+        }
+    } else if (std::holds_alternative<RunRejected>(receipt.submission)) {
+        impl_->source->disarm();
+    }
     return std::optional{std::move(receipt)};
 }
 } // namespace visionpro::infrastructure

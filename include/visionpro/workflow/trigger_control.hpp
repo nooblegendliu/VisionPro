@@ -24,12 +24,6 @@ struct TriggerReceipt {
     std::optional<CameraEventInfo> camera{};
 };
 
-// Remember which workflows could receive a frame at capture, before batching.
-struct CameraFrameAdmission {
-    SnapshotIdentity snapshot;
-    std::vector<std::uint64_t> generations;
-};
-
 // One subscription to the configured entry of one active solution session.
 // Hosts capture this object in callbacks. A new start creates a distinct subscription.
 class TriggerControl final {
@@ -46,7 +40,8 @@ public:
     // Zero interval selects directory change events, a positive interval selects periodic ticks.
     [[nodiscard]] static core::Result<std::shared_ptr<TriggerControl>> start_local(
         std::shared_ptr<WorkflowSession> session, const SnapshotIdentity& target, core::WorkflowId workflow,
-        std::uint32_t interval_ms = 0, Clock::time_point now = Clock::now());
+        std::uint32_t interval_ms = 0, Clock::time_point now = Clock::now(),
+        std::vector<core::LocalImagePick> fixed_images = {});
     [[nodiscard]] TriggerReceipt sdk_frame(std::int64_t delivery, const core::ImageFrame& image,
         std::optional<core::CorrelationId> correlation = {}, std::span<const RunInput> inputs = {});
     // Borrows pixels only until this call returns. Padding and row stride are validated before admission.

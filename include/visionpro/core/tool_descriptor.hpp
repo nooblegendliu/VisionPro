@@ -241,6 +241,8 @@ struct ToolDescriptor {
     // Opt in to a one-to-one mapping of named success outlets to direct successors.
     Result<std::monostate> (*validate_control_targets)(std::span<const FixedToolParameter>,
         std::span<const ControlTarget>){};
+    // An enabled source cannot be silently omitted from a workflow or Group run.
+    bool requires_entry_reachability{};
     [[nodiscard]] bool has_shared_targets() const noexcept
     { return shared_target.has_value() || !shared_target_specs.empty(); }
     [[nodiscard]] const SharedTargetRequirement& shared_requirement(std::size_t index) const

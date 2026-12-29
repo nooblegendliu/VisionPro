@@ -311,6 +311,9 @@ void EditorWindow::show_shared_preview()
 void EditorWindow::create_run_dock()
 {
     run_controller_ = new RunController(registry_, this);
+    image_source_strip_->image_removed = [this](NodeTarget target, int row, std::optional<ResourceId> replacement) {
+        run_controller_->image_removed(target, row, replacement);
+    };
     module_history_->set_run_controller(run_controller_);
     workspace_image_selection_ = std::make_unique<WorkspaceImageSelection>();
     connect(run_controller_, &RunController::snapshot_published, this, [this](const SnapshotIdentity& id, std::uint64_t generation) {
@@ -442,7 +445,7 @@ void EditorWindow::refresh_workspace_selection()
             displayed = OutputReference{*flow, source.result.invocation.node, *source.output, {}};
         }
     }
-    image_source_strip_->set_preview_locked(!module_history_->following_latest());
+    image_source_strip_->set_preview_locked(!module_history_->following_latest() || !run_controller_->local_images_available());
     image_source_strip_->set_selection(model_.get(), scene_.get(),
         flow && node ? std::optional{NodeTarget{*flow, *node}} : std::nullopt,
         directory_, roots_, writable() && !busy_, displayed);
@@ -482,7 +485,9 @@ void EditorWindow::refresh_workspace_results()
 
 void EditorWindow::refresh_workspace_statistics()
 {
-    if (image_source_strip_ && module_history_) { image_source_strip_->set_preview_locked(!module_history_->following_latest()); }
+    if (image_source_strip_ && module_history_) {
+        image_source_strip_->set_preview_locked(!module_history_->following_latest() || !run_controller_->local_images_available());
+    }
     if (scene_) {
         scene_->display_run(module_history_->selected_run(), module_history_->selected_scope(), module_history_->selected_invocation());
     }
@@ -593,9 +598,10 @@ void EditorWindow::present_workspace_image()
         const bool live_style = module_history_->following_latest();
         const auto* selected_flow = find_workflow(run->request().snapshot().solution(), run->identity().workflow);
         const auto* consumer_node = selected_flow ? find_node(*selected_flow, selected->data().identity.invocation.node) : nullptr;
-        if (display.waiting_for_result || display.consumer != selected->data().identity || display.rendered_live_style != live_style) {
+        if (display.waiting_for_result || display.consumer != selected->data().identity || display.rendered_live_style != live_style
+            || (live_style && display.edit_generation != display.rendered_generation && is_image_source(consumer_node))) {
             const auto& consumer = selected->data().identity;
-            auto sources = workspace_image_sources(*run, *selected, true);
+            auto sources = workspace_image_sources(*run, *selected, true, live_style ? &draft() : nullptr);
             if (sources.empty()) {
                 no_result(QStringLiteral("该调用没有可显示的图像"));
                 return;
@@ -633,6 +639,7 @@ void EditorWindow::present_workspace_image()
             }
             display.consumer = consumer;
             display.rendered_live_style = live_style;
+            display.rendered_generation = display.edit_generation;
             display.waiting_for_result = false;
             display.sources = std::move(sources);
             QStringList labels;
@@ -674,7 +681,17 @@ void EditorWindow::present_workspace_image()
             }
         }
         if (local && !local->local_path.isEmpty()) {
-            image_source_strip_->follow_result_file({run->identity().workflow, local->result.invocation.node}, local->local_path);
+            auto stored = run->lookup(local->result.invocation);
+            const auto* record = std::get_if<std::optional<NodeResult>>(&stored);
+            const auto* flow = find_workflow(layout, run->identity().workflow);
+            const auto* producer = flow ? find_node(*flow, local->result.invocation.node) : nullptr;
+            const auto* file = record && *record ? (*record)->output(source_key<OutputId>("file_name")) : nullptr;
+            const auto* name = file ? std::get_if<DataValue>(&file->content) : nullptr;
+            if (producer && source_flag(*producer, "show_name", true) && name && name->as_string()) {
+                images_->set_image_name(QString::fromUtf8(*name->as_string()));
+            }
+            image_source_strip_->follow_result_file({run->identity().workflow, local->result.invocation.node}, local->local_path,
+                record && *record ? (*record)->data().local_image_index : std::nullopt);
         }
         if (is_condition_detection(consumer_node) || is_formatting(consumer_node)) {
             const bool staged = condition_dialog_ && live_style &&
@@ -852,7 +869,7 @@ void EditorWindow::start_run(std::optional<DebugStatePolicy> debug, std::optiona
     std::optional<ToolDescriptor> selected_descriptor;
     std::vector<FixedToolInput> constants;
     std::vector<InputDescriptor> send_inputs;
-    bool sdk_sample = false, delivered_frame = false, formatting = false;
+    bool delivered_frame = false, formatting = false;
     bool group_target = false;
     if (independent) {
         const auto selected = configured ? std::vector<NodeId>{configured->node} : scene_->selected_nodes();
@@ -900,7 +917,7 @@ void EditorWindow::start_run(std::optional<DebugStatePolicy> debug, std::optiona
             }
             if (is_image_source(node)) {
                 const auto source = source_enum(*node, "source_type", "Local");
-                sdk_sample = source == "SDK";
+                if (source == "SDK") { report_error(tr("SDK 图像源需要宿主提交本次图像。")); return; }
                 delivered_frame = source == "Camera" && source_enum(*node, "camera_input", "Acquire") == "Delivered";
                 if (isolated) { debug = DebugStatePolicy::IsolatedSession; }
             }
@@ -924,7 +941,7 @@ void EditorWindow::start_run(std::optional<DebugStatePolicy> debug, std::optiona
         target = NodeTarget{flow->id, node->id};
     }
     auto entered = delivered_frame && !inputs.empty() ? choose_delivered_frame(this, run_controller_->runs(), *flow, inputs.front().id)
-        : choose_run_inputs(this, draft(), inputs, isolated, formats, group_target, sdk_sample, formatting);
+        : choose_run_inputs(this, draft(), inputs, isolated, formats, group_target, formatting);
     if (!entered) { return; }
     for (const auto& input : constants) { entered->values.push_back({input.id, input.value}); }
     if (run_error_) {

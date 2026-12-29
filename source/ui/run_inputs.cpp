@@ -38,7 +38,6 @@ struct InputControls {
     QWidget* value{};
     QComboBox* frame{};
     QComboBox* decode{};
-    QComboBox* image_source{};
     QComboBox* presence{};
     std::vector<CoordinateSystemId> frames;
     QString unavailable;
@@ -75,9 +74,9 @@ QString default_label(const ConfigValue& value)
 }
 
 void image_controls(InputControls& field, QWidget* owner, QVBoxLayout& layout, const workflow::Solution& solution,
-    std::span<const PixelFormat> formats, bool sdk_sample)
+    std::span<const PixelFormat> formats)
 {
-    if (!image_decoder_available && !sdk_sample) {
+    if (!image_decoder_available) {
         field.unavailable = QObject::tr("从文件读取图像需要启用 OpenCV。");
         return;
     }
@@ -102,13 +101,6 @@ void image_controls(InputControls& field, QWidget* owner, QVBoxLayout& layout, c
     }
 
     const auto id = text(field.descriptor.id.text());
-    if (sdk_sample) {
-        field.image_source = new QComboBox(owner);
-        field.image_source->setObjectName(QStringLiteral("sdkDebugImageSource"));
-        if (image_decoder_available) { field.image_source->addItem(QObject::tr("从文件注入图像"), false); }
-        field.image_source->addItem(QObject::tr("注入示例帧（2 × 2，Mono8）"), true);
-        layout.addWidget(field.image_source);
-    }
     auto* file = new QLineEdit(owner);
     file->setObjectName(QStringLiteral("runInputFile.") + id);
     file->setPlaceholderText(QObject::tr("图像文件的绝对路径"));
@@ -139,16 +131,6 @@ void image_controls(InputControls& field, QWidget* owner, QVBoxLayout& layout, c
     if (mono) { field.decode->addItem(QObject::tr("转为 8 位灰度"), true); }
     options->addRow(QObject::tr("解码方式"), field.decode);
     layout.addLayout(options);
-    if (field.image_source) {
-        const auto toggle = [source = field.image_source, file, browse, decode = field.decode] {
-            const bool from_file = !source->currentData().toBool();
-            file->setEnabled(from_file);
-            browse->setEnabled(from_file);
-            decode->setEnabled(from_file);
-        };
-        QObject::connect(field.image_source, &QComboBox::currentIndexChanged, owner, toggle);
-        toggle();
-    }
 }
 
 TypeKind editor_kind(const DataType& type)
@@ -161,7 +143,7 @@ TypeKind editor_kind(const DataType& type)
 }
 
 InputControls add_input(QWidget* parent, QFormLayout& form, const workflow::Solution& solution,
-    const InputDescriptor& input, std::span<const PixelFormat> formats, bool sdk_sample, bool formatting)
+    const InputDescriptor& input, std::span<const PixelFormat> formats, bool formatting)
 {
     InputControls field{.descriptor = input};
     auto* row = new QWidget(parent);
@@ -189,7 +171,7 @@ InputControls add_input(QWidget* parent, QFormLayout& form, const workflow::Solu
     const auto kind = editor_kind(type);
     const auto name = QStringLiteral("runInputValue.") + text(input.id.text());
     if (kind == TypeKind::Image) {
-        image_controls(field, entry, *editors, solution, formats, sdk_sample);
+        image_controls(field, entry, *editors, solution, formats);
     } else if (kind == TypeKind::Bool) {
         auto* choice = new QComboBox(entry);
         choice->setPlaceholderText(QObject::tr("请选择"));
@@ -361,15 +343,6 @@ QString collect_input(const InputControls& field, EnteredRunInputs& result)
     } else if (input.type.kind() == TypeKind::Image) {
         const auto index = field.frame->currentIndex();
         if (index < 0 || field.decode->currentIndex() < 0) { return QObject::tr("请选择像素坐标系和解码方式。"); }
-        if (field.image_source && field.image_source->currentData().toBool()) {
-            constexpr std::array bytes{std::byte{0}, std::byte{85}, std::byte{170}, std::byte{255}};
-            auto pixels = ImageHandle::copy({2, 2, 2, {PixelDepth::UInt8, ChannelOrder::Mono}}, bytes, field.frames.at(index));
-            if (const auto* bad = std::get_if<Diagnostic>(&pixels)) { return text(bad->message); }
-            auto value = DataValue::image({std::get<ImageHandle>(std::move(pixels)), {}, {}});
-            if (const auto* bad = std::get_if<Diagnostic>(&value)) { return text(bad->message); }
-            result.values.push_back({input.id, std::get<DataValue>(std::move(value))});
-            return {};
-        }
         const std::filesystem::path file{static_cast<QLineEdit*>(field.value)->text().toStdU16String()};
         if (!file.is_absolute()) { return QObject::tr("请选择图像文件或输入其绝对路径。"); }
         result.images.push_back({input.id, file, field.frames[static_cast<std::size_t>(index)],
@@ -384,13 +357,13 @@ QString collect_input(const InputControls& field, EnteredRunInputs& result)
 } // namespace
 
 std::optional<EnteredRunInputs> choose_run_inputs(QWidget* parent, const workflow::Solution& solution,
-    std::span<const core::InputDescriptor> inputs, bool isolated, std::span<const core::PixelFormat> image_formats, bool group, bool sdk_sample,
+    std::span<const core::InputDescriptor> inputs, bool isolated, std::span<const core::PixelFormat> image_formats, bool group,
     bool formatting)
 {
     if (inputs.empty()) { return EnteredRunInputs{}; }
     QDialog dialog(parent);
     dialog.setObjectName(QStringLiteral("runInputsDialog"));
-    dialog.setWindowTitle(sdk_sample ? QObject::tr("SDK 图像输入") : group ? QObject::tr("工具组输入")
+    dialog.setWindowTitle(group ? QObject::tr("工具组输入")
         : isolated ? QObject::tr("本次模块调试输入") : QObject::tr("流程输入"));
     auto* layout = new QVBoxLayout(&dialog);
     auto* scroll = new QScrollArea(&dialog);
@@ -404,7 +377,7 @@ std::optional<EnteredRunInputs> choose_run_inputs(QWidget* parent, const workflo
 
     std::vector<InputControls> fields;
     fields.reserve(inputs.size());
-    for (const auto& input : inputs) { fields.push_back(add_input(contents, *form, solution, input, image_formats, sdk_sample, formatting)); }
+    for (const auto& input : inputs) { fields.push_back(add_input(contents, *form, solution, input, image_formats, formatting)); }
     auto* error = new QLabel(&dialog);
     error->setObjectName(QStringLiteral("runInputError"));
     error->setTextFormat(Qt::PlainText);

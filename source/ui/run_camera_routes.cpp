@@ -185,6 +185,7 @@ void RunController::reconcile_camera_reception()
         if (retiring_ || preparing_ || revision != reception_revision_ || !session_) return;
         auto* states = std::get_if<StatusMap>(&result);
         if (!states) { emit operation_failed(std::get<Diagnostic>(result)); return; }
+        bool status_changed = false;
         for (const auto& [id, state] : *states) {
             if (!state.acquisition_enabled) reception_faults_.erase(id);
             const auto& members = reception_.at(id);
@@ -194,6 +195,13 @@ void RunController::reconcile_camera_reception()
             const auto live = camera_routes_.find(id);
             if (live != camera_routes_.end()) {
                 if (!ready || live->second->connection != state.camera_generation) stop_route(live->second);
+                else if (!live->second->closing && members.size() > 1) {
+                    // New all-busy pulses are counted by the collector even
+                    // while the reader is waiting to dispatch an older batch.
+                    const auto previous = camera_status_[members.front()];
+                    show_route_status(*live->second);
+                    status_changed |= previous != camera_status_[members.front()];
+                }
                 continue;
             }
             if (!ready || camera_opening_.contains(id)) continue;
@@ -201,6 +209,7 @@ void RunController::reconcile_camera_reception()
             if (failed == reception_faults_.end() || failed->second != state.camera_generation)
                 start_reception(id, state.camera_generation);
         }
+        if (status_changed) emit changed();
     });
 }
 
@@ -328,12 +337,16 @@ void RunController::stop_route(std::shared_ptr<ArmedCameraRoute> route, QString 
     route->closing = true;
     route->stream->request_stop();
     if (!fault.isEmpty()) reception_faults_[route->camera] = route->connection;
-    show_route_status(*route, fault.isEmpty() ? tr("已停止接收") : std::move(fault));
+    const auto ended = fault.isEmpty() ? tr("已停止接收") : std::move(fault);
+    show_route_status(*route, ended);
     on_worker(this, [stream = route->stream] { return stream->close(); },
-        [this, route, generation = document_generation_](Result<std::monostate> result) {
+        [this, route, ended, generation = document_generation_](Result<std::monostate> result) {
         if (generation != document_generation_ || retiring_) return;
         auto it = camera_routes_.find(route->camera);
         if (it == camera_routes_.end() || it->second != route) return;
+        // Closing accounts for any in-flight frame and undispatched batches.
+        if (reception_.contains(route->camera) && reception_.at(route->camera) == route->members)
+            show_route_status(*route, ended);
         camera_routes_.erase(it);
         if (auto* error = std::get_if<Diagnostic>(&result)) emit operation_failed(*error);
         reconcile_camera_reception();

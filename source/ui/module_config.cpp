@@ -217,7 +217,6 @@ const EditorRegistration* registration(const ToolDescriptor& tool)
 {
     static const EditorRegistration catalog[] = {
         {"visionpro.image.source", 1, [](auto& spec, const auto&, const auto&) {
-            spec.image_preview = true;
             spec.pages.front().sections = {{Part::ImageSource}};
         }, [](Solution& draft, Node& node, const auto&) { return ensure_source_frame(draft, node, false); }},
         {"visionpro.image.threshold", threshold_config_version, [](auto& s, const auto& t, const auto& n) {
@@ -293,7 +292,9 @@ ModuleEditorSpec ModuleEditorRegistry::describe(const ToolDescriptor& active, co
             spec.add(Page::Help, QObject::tr("帮助")).sections = {{Part::OutputHelp}};
         }
     }
-    if (!is_condition_detection(&node) && !is_integer_branch(&node)) { spec.pages.front().sections.push_back({Part::NodeProperties}); }
+    if (!is_image_source(&node) && !is_condition_detection(&node) && !is_integer_branch(&node)) {
+        spec.pages.front().sections.push_back({Part::NodeProperties});
+    }
     return spec;
 }
 

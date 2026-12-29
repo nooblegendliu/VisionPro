@@ -1283,7 +1283,15 @@ Result<InvocationOperation> launch_call(ActiveCall& call, std::shared_ptr<ToolIn
         if (external) {
             data.still_enabled = [request = work.plan.request()] { return request.still_enabled(); };
         }
-        if (change != changes.end()) { data.changed_image_files = change->changed_files; }
+        if (change != changes.end()) {
+            data.changed_image_files = change->changed_files;
+            data.directory_version = change->version;
+        }
+        const auto& picks = work.plan.request().trigger().local_images;
+        const auto pick = std::ranges::find_if(picks, [&](const core::LocalImagePick& item) {
+            return item.workflow == configuration.workflow && item.node == configuration.node;
+        });
+        if (pick != picks.end()) { data.local_image = *pick; }
         if (configuration.tool.has_shared_targets()) { data.shared_data = work.services->data; }
         if (configuration.tool.requires_correlation_join) { data.correlation_join = work.services->joins; }
         auto fixed = InvocationContext::create(data);
@@ -1819,6 +1827,21 @@ struct WorkflowEngine::Impl {
                 });
             } catch (...) { activation_failed = true; }
             begin_published_run(run->identity(), activation_failed);
+        }
+        return result;
+    }
+
+    CameraFrameAdmission camera_admission(const ConfigSnapshot& capture, std::span<const WorkflowId> candidates) const
+    {
+        CameraFrameAdmission result{capture.identity(), {}, {}};
+        result.generations.reserve(candidates.size());
+        result.idle.reserve(candidates.size());
+        // Match admit_first_idle, including queued work and physical cleanup.
+        const std::lock_guard lock(events->mutex);
+        for (const auto id : candidates) {
+            const auto generation = capture.workflow_generation(id);
+            result.generations.push_back(generation);
+            result.idle.push_back((generation & 1u) && !slots.contains(id));
         }
         return result;
     }
@@ -2408,6 +2431,10 @@ RunSubmission WorkflowEngine::admit(std::shared_ptr<PreparedSubmission> prepared
 }
 WorkflowEngine::Preparation WorkflowEngine::prepare_camera(const RunRequest& request, std::shared_ptr<InvocationResourceProvider> provider)
 { return impl_->prepare(request, std::move(provider), {}, true); }
+CameraFrameAdmission WorkflowEngine::camera_admission(const ConfigSnapshot& capture,
+    std::span<const core::WorkflowId> candidates) const
+{ return impl_->camera_admission(capture, candidates); }
+
 RunSubmission WorkflowEngine::admit_first_idle(const std::vector<std::shared_ptr<PreparedSubmission>>& candidates,
     std::span<const std::uint8_t> armed)
 { return impl_->admit_first_idle(candidates, armed); }

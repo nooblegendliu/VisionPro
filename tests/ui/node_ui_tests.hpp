@@ -38,6 +38,7 @@ private slots:
     void toolbox_shortcuts_avoid_existing_cards();
     void toolbox_uses_declared_visual_ports();
     void new_document_creates_empty_workflow();
+    void source_entries_and_output_only();
     void browses_and_extracts_image_package();
     void configures_binarization_methods_and_default_roi();
     void edits_integer_branch_routes();
@@ -77,6 +78,7 @@ private slots:
     void image_output_keeps_exact_history_and_result_fields();
     void binarization_shield_vertices_display_and_export_coordinates();
     void image_source_workbench();
+    void source_dynamic_result_fields();
     void image_source_sequence_edits();
     void image_source_embedded_edits();
     void image_source_latest_preview();

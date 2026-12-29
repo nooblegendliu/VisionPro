@@ -51,6 +51,13 @@
               "accepted_absence": []
             },
             {
+              "target": {"kind": "parameter", "id": "embed_images"},
+              "sources": [{"kind": "constant", "value": {"type": {"kind": "bool"}, "value": true}}],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
               "target": {"kind": "parameter", "id": "auto_next"},
               "sources": [{"kind": "constant", "value": {"type": {"kind": "bool"}, "value": false}}],
               "cardinality": "single_source",

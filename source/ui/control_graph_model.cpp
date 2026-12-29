@@ -151,6 +151,26 @@ std::vector<ControlPort> control_ports(const workflow::Node& node, const core::T
     return ports;
 }
 
+void ControlGraphModel::accept_saved_revision(const Solution& saved, bool current_edit)
+{
+    draft_.revision = saved.revision;
+    if (!current_edit) { return; }
+    draft_.resources = saved.resources;
+    // Packaging may split shared resources and record original paths. Update
+    // only the corresponding source nodes without rebuilding the canvas.
+    for (auto& flow : draft_.workflows) {
+        const auto* committed = find_workflow(saved, flow.id);
+        if (!committed) { continue; }
+        for (auto& node : flow.nodes) {
+            if (!is_image_source(&node)) { continue; }
+            if (const auto* source = find_node(*committed, node.id)) {
+                node.resources = source->resources;
+                node.bindings = source->bindings;
+            }
+        }
+    }
+}
+
 ControlGraphModel::ControlGraphModel(Solution draft, std::optional<core::WorkflowId> workflow_id,
     const core::ToolRegistry& registry)
     : draft_(std::move(draft)), registry_(registry), workflow_id_(workflow_id)
@@ -414,7 +434,8 @@ bool ControlGraphModel::connectionPossible(ConnectionId connection) const
 {
     const auto [source, outlet, target, inlet] = connection;
     if (!visible(source) || !visible(target) || inlet != 0 || outlet >= nodes_.at(source).outlets.size()
-        || source == target || connection_conflicts(connection)) {
+        || source == target || is_image_source(&active_workflow()->nodes[nodes_.at(target).source_index])
+        || connection_conflicts(connection)) {
         return false;
     }
 
@@ -488,7 +509,8 @@ QVariant ControlGraphModel::nodeData(NodeId node, NodeRole role) const
         return name;
     }
     case NodeRole::CaptionVisible: return true;
-    case NodeRole::InPortCount: return PortCount{1};
+    case NodeRole::InPortCount:
+        return is_image_source(&active_workflow()->nodes[nodes_.at(node).source_index]) ? PortCount{0} : PortCount{1};
     case NodeRole::OutPortCount: return static_cast<PortCount>(nodes_.at(node).outlets.size());
     case NodeRole::Position: return position(node);
     case NodeRole::Size: return nodes_.at(node).size;
@@ -509,7 +531,8 @@ bool ControlGraphModel::setNodeData(NodeId node, NodeRole role, QVariant value)
 
 QVariant ControlGraphModel::portData(NodeId node, PortType type, PortIndex index, PortRole role) const
 {
-    if (!nodeExists(node) || type == PortType::None || (type == PortType::In && index != 0)
+    if (!nodeExists(node) || type == PortType::None || (type == PortType::In && (index != 0 ||
+            is_image_source(&active_workflow()->nodes[nodes_.at(node).source_index])))
         || (type == PortType::Out && index >= nodes_.at(node).outlets.size())) {
         return {};
     }
@@ -531,6 +554,21 @@ core::Result<bool> ControlGraphModel::edit_draft(QUndoStack& history, const QStr
     auto next = draft_;
     auto edited = edit(next);
     if (auto* failure = std::get_if<core::Diagnostic>(&edited)) { return std::move(*failure); }
+    // A pasted fragment or a non-pointer command must obey the same rule as a drag.
+    for (const auto& flow : next.workflows) {
+        const auto* previous = find_workflow(draft_, flow.id);
+        for (const auto& edge : flow.control_links) {
+            if (!is_image_source(find_node(flow, edge.target))) { continue; }
+            if (previous && std::ranges::any_of(previous->control_links, [&](const auto& existing) {
+                return existing.id == edge.id && existing.source == edge.source && existing.target == edge.target
+                    && existing.output == edge.output;
+            })) { continue; }
+            core::DiagnosticLocation where;
+            where.workflow = flow.id; where.node = edge.target; where.control_link = edge.id;
+            return core::Diagnostic{core::ErrorCode::InvalidModel, core::Severity::Error, where,
+                "图像源仅提供执行输出端口。请通过参数订阅或公开输入传入数据。"};
+        }
+    }
     // The explicit first solution graph edits the graph and its required manifest
     // version together. CanvasEdit swaps both back on undo.
     const bool graph_upgrade = draft_.format_version == 1 && !draft_.graph && next.graph

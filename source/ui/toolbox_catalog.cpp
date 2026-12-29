@@ -58,7 +58,7 @@ struct Tool {
 };
 
 constexpr Tool tools[] = {
-    {"visionpro.image.source", Category::Acquisition, "图像源", "Camera"},
+    {"visionpro.image.source", Category::Acquisition, "图像源", "ImageSource"},
     {"visionpro.image.output", Category::Acquisition, "输出图像", "FolderOutput"},
     {"visionpro.locate.blob_analysis", Category::Location, "Blob分析", "ScanSearch"},
     {"visionpro.image.threshold", Category::ImageProcessing, "图像二值化", "Sun"},

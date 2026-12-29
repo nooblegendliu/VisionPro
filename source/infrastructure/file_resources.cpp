@@ -308,6 +308,20 @@ Result<std::vector<fs::path>> detail::sequence_files(const fs::path& directory, 
     return files;
 }
 
+std::optional<LocalImageVersion> local_image_version(const fs::path& file)
+{
+    // ChangeTime also changes when an in-place replacement preserves size and LastWriteTime.
+    detail::NativeFile handle(CreateFileW(detail::windows_access_path(file).c_str(), FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    FILE_BASIC_INFO basic{};
+    FILE_STANDARD_INFO standard{};
+    if (!handle.valid() || !GetFileInformationByHandleEx(handle.get(), FileBasicInfo, &basic, sizeof(basic))
+        || !GetFileInformationByHandleEx(handle.get(), FileStandardInfo, &standard, sizeof(standard))
+        || standard.Directory || standard.EndOfFile.QuadPart < 0) { return {}; }
+    return LocalImageVersion{static_cast<std::uint64_t>(standard.EndOfFile.QuadPart),
+        basic.LastWriteTime.QuadPart, basic.ChangeTime.QuadPart};
+}
+
 Result<std::vector<fs::path>> image_directory_files(const fs::path& directory)
 {
     if (!directory.is_absolute()) { return error(ErrorCode::InvalidPath, "Subscribed image directory must be an absolute path."); }

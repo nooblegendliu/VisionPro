@@ -64,6 +64,7 @@ public:
     [[nodiscard]] core::Result<std::monostate> present_image(const core::ImageHandle& image,
         const RunImageSource& source, const workflow::NodeResult* roi_result);
     void set_provenance(const QString& text);
+    void set_image_name(const QString& name);
     void set_overlay_notice(const QString& text);
     using ThumbnailProvider = std::function<core::Result<QImage>(int)>;
     void set_sources(const QStringList& labels, int selected, ThumbnailProvider thumbnail = {});
@@ -108,6 +109,7 @@ private:
     ImageView* view_;
     QLabel* image_info_;
     QLabel* provenance_;
+    QLabel* image_name_{};
     QString overlay_notice_;
     QLabel* pixel_info_;
     QComboBox* sources_;

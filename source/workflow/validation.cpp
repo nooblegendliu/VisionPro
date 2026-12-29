@@ -132,6 +132,7 @@ private:
     Check initialize();
     Check workflow(const Workflow& flow);
     Check selected_workflow(const detail::Parents& ownership);
+    Check check_source_entries(Scope root = {}) const;
     Check selected_bodies(const detail::Parents& ownership, std::size_t first_scope);
     Check select_scope(Scope owner, const detail::Parents& ownership, const Graph& candidates,
         std::set<NodeId>& all_selected);
@@ -606,6 +607,7 @@ Check Validator::workflow(const Workflow& flow)
             }
         }
     }
+    if (auto checked = check_source_entries(); failed(checked)) { return checked; }
     for (const auto& value : flow.nodes) {
         if (auto checked = contextualize(node(value), location(value.id)); failed(checked)) { return checked; }
     }
@@ -654,6 +656,36 @@ Check Validator::selected_workflow(const detail::Parents& ownership)
     return exports(flow.interface, flow.outputs, flow.control_exports, {});
 }
 
+Check Validator::check_source_entries(Scope root) const
+{
+    if (!flow_->enabled && !root) { return std::monostate{}; }
+    for (const auto& value : flow_->nodes) {
+        const auto* config = std::get_if<ToolConfiguration>(&value.configuration);
+        if (!value.enabled || !config) { continue; }
+        const auto type = tools_by_id_.find(config->type);
+        if (type == tools_by_id_.end() || !type->second->requires_entry_reachability) { continue; }
+        auto current = value.id;
+        bool active = true;
+        bool connected = true;
+        while (true) {
+            const auto owner = parent(current);
+            const auto scope = scopes_.find(owner);
+            if (scope == scopes_.end() || !contains(index_.scopes[scope->second].reachable, current)) {
+                connected = false;
+            }
+            if (owner == root) { break; }
+            if (!owner || !find_node(*flow_, *owner)->enabled) { active = false; break; }
+            current = *owner;
+        }
+        if (active && !connected) {
+            return error(ErrorCode::IncompleteExecutionScope,
+                "启用的图像源「" + value.name + "」无法从入口到达。请检查本作用域及外层 Group 的执行入口，或禁用该节点。",
+                location(value.id));
+        }
+    }
+    return std::monostate{};
+}
+
 Check Validator::selected_bodies(const detail::Parents& ownership, std::size_t first_scope)
 {
     const auto& flow = *flow_;
@@ -665,6 +697,7 @@ Check Validator::selected_bodies(const detail::Parents& ownership, std::size_t f
             return checked;
         }
     }
+    if (auto checked = check_source_entries(index_.scopes[first_scope].group); failed(checked)) { return checked; }
     combined_ = control_;
     for (const auto& value : flow.nodes) {
         if (!all_selected.contains(value.id)) { continue; }
@@ -1073,7 +1106,11 @@ Check Validator::node(const Node& value)
     if (tool) {
         for (const auto& requirement : tool->resources) {
             if (requirement.required && std::ranges::find(value.resources, requirement.slot, &NodeResourceBinding::slot) == value.resources.end()) {
-                return error(ErrorCode::MissingRequiredValue, "Required resource slot has no binding.");
+                if (tool->requires_entry_reachability && requirement.kind == ResourceKind::Image) {
+                    return error(ErrorCode::MissingRequiredValue,
+                        "图像源「" + value.name + "」缺少有效图像，请重新导入本地图像。", location(value.id));
+                }
+                return error(ErrorCode::MissingRequiredValue, "Required resource slot has no binding.", location(value.id));
             }
         }
         if (const auto& inputs = tool->region_inputs; !injected && inputs && inputs->mask_resource) {

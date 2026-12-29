@@ -1380,7 +1380,7 @@ ConfigValue variable_initial_value(const DataType& type)
 }
 } // namespace
 
-void EditorWindow::map_source_variable(WorkflowId flow_id, NodeId source_id, OutputId port, QString field_name)
+void EditorWindow::map_source_variable(WorkflowId flow_id, NodeId source_id, OutputId port, QString field_name, bool unlink_only)
 {
     if (!writable() || busy_) { return; }
     const auto* flow = find_workflow(draft(), flow_id);
@@ -1405,7 +1405,8 @@ void EditorWindow::map_source_variable(WorkflowId flow_id, NodeId source_id, Out
     const auto* group = containment == flow->containment.end() ? nullptr : find_node(*flow, containment->parent);
     QDialog dialog(this);
     dialog.setObjectName(QStringLiteral("resultVariableDialog"));
-    dialog.setWindowTitle(tr("结果变量映射"));
+    const bool image_source = is_image_source(source);
+    dialog.setWindowTitle(image_source ? tr("选择变量") : tr("结果变量映射"));
     auto* form = new QFormLayout(&dialog);
     auto* result_label = new QLabel(tr("%1 · %2").arg(field_name, type_text(field->type)), &dialog);
     result_label->setObjectName(QStringLiteral("resultVariableField"));
@@ -1426,6 +1427,10 @@ void EditorWindow::map_source_variable(WorkflowId flow_id, NodeId source_id, Out
     form->addRow(tr("变量名称"), name);
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
     form->addRow(buttons);
+    if (image_source) {
+        buttons->button(QDialogButtonBox::Ok)->setText(tr("确定"));
+        buttons->button(QDialogButtonBox::Cancel)->setText(tr("取消"));
+    }
     connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
     connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     const auto create = QStringLiteral("new");
@@ -1439,6 +1444,11 @@ void EditorWindow::map_source_variable(WorkflowId flow_id, NodeId source_id, Out
         const QSignalBlocker guard(target);
         target->clear();
         target->addItem(tr("不绑定"), QString{});
+        if (unlink_only) {
+            scope->setEnabled(false);
+            update_name();
+            return;
+        }
         const auto chosen_scope = selected_scope();
         const auto& candidates = chosen_scope == VariableScope::Global ? globals : locals;
         for (const auto& variable : candidates) {
@@ -1449,9 +1459,10 @@ void EditorWindow::map_source_variable(WorkflowId flow_id, NodeId source_id, Out
                 const auto id = text(variable.id.to_string());
                 target->addItem(tr("%1 · %2").arg(text(variable.name), type_text(variable.type)), id);
                 target->setItemData(target->count()-1, id, Qt::ToolTipRole);
+                target->setItemData(target->count()-1, text(variable.name), Qt::UserRole + 1);
             }
         }
-        target->addItem(tr("新建变量…"), create);
+        if (!image_source) { target->addItem(tr("新建变量…"), create); }
         if (existing != mappings.end() && existing->scope == chosen_scope) {
             target->setCurrentIndex(std::max(0, target->findData(text(existing->variable.to_string()))));
         }
@@ -1461,6 +1472,88 @@ void EditorWindow::map_source_variable(WorkflowId flow_id, NodeId source_id, Out
     connect(target, &QComboBox::currentIndexChanged, &dialog, update_name);
     connect(name, &QLineEdit::textChanged, &dialog, update_name);
     populate();
+    if (image_source && !unlink_only) {
+        // Use the same filtered target model and edit transaction as other modules.
+        form->setRowVisible(target, false);
+        const auto pos = form->rowCount() - 2;
+        auto* search = new QLineEdit(&dialog);
+        search->setObjectName("resultVariableSearch");
+        search->setPlaceholderText(tr("搜索变量名称"));
+        search->setClearButtonEnabled(true);
+        form->insertRow(pos, search);
+        auto* table = new QTreeWidget(&dialog);
+        table->setObjectName("resultVariableList");
+        table->setHeaderLabels({tr("序号"), tr("名称"), tr("注释"), tr("当前值")});
+        table->setRootIsDecorated(false);
+        table->setStyleSheet("QTreeWidget::item { height: 26px; }");
+        table->setSelectionMode(QAbstractItemView::SingleSelection);
+        table->header()->setSectionResizeMode(QHeaderView::Stretch);
+        table->header()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+        form->insertRow(pos + 1, table);
+        auto* page = new QSpinBox(&dialog);
+        page->setObjectName("resultVariablePage");
+        page->setPrefix(tr("第 "));
+        auto* total = new QLabel(&dialog);
+        auto* pager = new QHBoxLayout;
+        pager->addWidget(total);
+        pager->addStretch();
+        pager->addWidget(page);
+        form->insertRow(pos + 2, pager);
+        dialog.resize(525, 474);
+        const auto values = std::make_shared<std::map<QString, QString>>();
+        const auto render = [=](bool locate) {
+            constexpr int per_page = 10;
+            const QSignalBlocker paging(page), listing(table);
+            const auto filter = search->text().trimmed();
+            QList<int> indices;
+            for (int i = 1; i < target->count(); ++i) {
+                if (target->itemData(i, Qt::UserRole + 1).toString().contains(filter, Qt::CaseInsensitive)) {
+                    indices.append(i);
+                }
+            }
+            const int count = static_cast<int>(indices.size());
+            total->setText(tr("共 %1 条").arg(count));
+            page->setRange(1, std::max(1, (count + per_page - 1) / per_page));
+            page->setSuffix(tr(" / %1 页").arg(page->maximum()));
+            if (locate) { page->setValue(1 + static_cast<int>(indices.indexOf(target->currentIndex())) / per_page); }
+            table->clear();
+            const auto add = [&](int i, const QString& number, const QString& label, const QString& value) {
+                auto* item = new QTreeWidgetItem(table, {number, label, QString{}, value});
+                item->setData(0, Qt::UserRole, i);
+                item->setToolTip(1, label);
+                item->setToolTip(3, value);
+                if (target->currentIndex() == i) { table->setCurrentItem(item); }
+            };
+            add(0, {}, target->itemText(0), {});
+            for (int n = (page->value()-1) * per_page; n < std::min(count, page->value()*per_page); ++n) {
+                const int i = indices[n];
+                const auto current = values->find(target->itemData(i).toString());
+                const bool known = scope->currentData().toInt() == static_cast<int>(VariableScope::Global) && current != values->end();
+                add(i, QString::number(n+1), target->itemData(i, Qt::UserRole + 1).toString(),
+                    known ? current->second : QStringLiteral("—"));
+            }
+        };
+        connect(table, &QTreeWidget::currentItemChanged, &dialog, [target](QTreeWidgetItem* item) {
+            if (item) { target->setCurrentIndex(item->data(0, Qt::UserRole).toInt()); }
+        });
+        connect(scope, &QComboBox::currentIndexChanged, &dialog, [render] { render(true); });
+        connect(search, &QLineEdit::textChanged, &dialog, [render] { render(true); });
+        connect(page, &QSpinBox::valueChanged, &dialog, [render] { render(false); });
+        render(true);
+        auto preview = run_controller_->shared_preview();
+        if (const auto* live = std::get_if<std::optional<SessionSharedPreview>>(&preview);
+            live && *live && (*live)->snapshot.solution().id == draft().id) {
+            on_worker(&dialog, [data = (*live)->data] { return data->read_all(); },
+                [render, values](Result<std::vector<GlobalVariableEntry>> result) {
+                    if (const auto* entries = std::get_if<std::vector<GlobalVariableEntry>>(&result)) {
+                        for (const auto& entry : *entries) {
+                            values->emplace(text(entry.variable.to_string()), shared_value_text(entry.current_value));
+                        }
+                        render(false);
+                    }
+                });
+        }
+    }
     if (dialog.exec() != QDialog::Accepted) { return; }
     const auto choice = target->currentData().toString();
     const auto variable_scope = selected_scope();

@@ -13,6 +13,14 @@ namespace detail { class SolutionWake; }
 
 class InvocationResourceProvider;
 
+// A camera frame retains the enable generation of each route member. Only
+// the arrival check uses the idle bits. Dispatch rechecks the scheduler.
+struct CameraFrameAdmission {
+    SnapshotIdentity snapshot;
+    std::vector<std::uint64_t> generations;
+    std::vector<std::uint8_t> idle;
+};
+
 struct WorkflowEngineOptions {
     // Count of quiescent runs indexed by the session. Zero keeps only active
     // runs in the index. RunHandles and records own their data independently.
@@ -61,6 +69,8 @@ private:
         std::shared_ptr<InvocationResourceProvider> provider, std::shared_ptr<SolutionCapture> pinned = {});
     [[nodiscard]] RunSubmission admit(std::shared_ptr<PreparedSubmission> prepared, bool await_publication = false);
     [[nodiscard]] Preparation prepare_camera(const RunRequest& request, std::shared_ptr<InvocationResourceProvider> provider);
+    [[nodiscard]] CameraFrameAdmission camera_admission(const ConfigSnapshot& capture,
+        std::span<const core::WorkflowId> candidates) const;
     [[nodiscard]] RunSubmission admit_first_idle(const std::vector<std::shared_ptr<PreparedSubmission>>& prepared,
         std::span<const std::uint8_t> armed);
     static void report_gate_failure(const PreparedSubmission& prepared, const char* message) noexcept;

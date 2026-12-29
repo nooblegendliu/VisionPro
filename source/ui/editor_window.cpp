@@ -267,7 +267,10 @@ EditorWindow::EditorWindow(Solution draft, ToolRegistry registry, QWidget* paren
             start_run(inspector_->active_debug() ? DebugStatePolicy::Active : DebugStatePolicy::Isolated, target);
         }
     });
-    connect(properties_dialog_, &QDialog::finished, this, [this] { inspector_->pin({}); });
+    connect(properties_dialog_, &QDialog::finished, this, [this] {
+        configure_source_window(*properties_dialog_, false);
+        inspector_->pin({});
+    });
     create_actions();
     create_log_bar();
     replace_canvas(std::move(draft));
@@ -943,6 +946,7 @@ void EditorWindow::create_docks()
     connect(image_source_strip_, &ImageSourceStrip::notice, this, &EditorWindow::show_status);
     connect(image_source_strip_, &ImageSourceStrip::preview_requested, this, &EditorWindow::open_source_preview);
     connect(image_source_strip_, &ImageSourceStrip::preview_invalidated, this, [this] {
+        if (run_controller_) { run_controller_->cancel_image_picks(); }
         if (workspace_image_selection_->mode == WorkspaceImageSelection::Mode::SourcePreview) {
             images_->clear_frame();
         }
@@ -1100,6 +1104,7 @@ void EditorWindow::replace_canvas(Solution replacement, bool editable, bool same
     if (branch_dialog_) { branch_dialog_->done(QDialog::Rejected); }
     if (formatting_dialog_) { formatting_dialog_->done(QDialog::Rejected); }
     properties_dialog_->hide();
+    configure_source_window(*properties_dialog_, false);
     // Reset the selection and retire pending thumbnails before replacing its model.
     image_source_strip_->set_selection(nullptr, nullptr, {}, {}, {}, false);
     if (scene_) {
@@ -1118,6 +1123,7 @@ void EditorWindow::replace_canvas(Solution replacement, bool editable, bool same
         confirm_replacement([this, example] { open_document(example); });
     });
     inspector_ = inspector.release();
+    inspector_->observe_cameras(run_controller_);
     inspector_->enable_module_preview([this] {
         if (!properties_dialog_->isVisible()) { return; }
         refresh_properties_layout();
@@ -1169,7 +1175,8 @@ void EditorWindow::replace_canvas(Solution replacement, bool editable, bool same
         auto* menu = new QMenu(view_);
         menu->setAttribute(Qt::WA_DeleteOnClose);
         menu->addAction(tr("属性…"), this, [this] { show_properties(); });
-        menu->addAction(debug_node_);
+        const auto* flow = model_->workflow_id() ? find_workflow(draft(), *model_->workflow_id()) : nullptr;
+        if (!flow || !is_image_source(find_node(*flow, *id))) { menu->addAction(debug_node_); }
         menu->popup(view_->viewport()->mapToGlobal(view_->mapFromScene(point)));
     });
     connect(model_.get(), &QtNodes::AbstractGraphModel::modelReset, this, [this] {
@@ -1194,9 +1201,12 @@ void EditorWindow::replace_canvas(Solution replacement, bool editable, bool same
     });
     connect(&scene_->undoStack(), &QUndoStack::indexChanged, this, [this] {
         ++workspace_image_selection_->edit_generation;
+        image_source_strip_->cancel_preview();
+        run_controller_->cancel_image_picks();
         run_controller_->reconcile_cameras(draft(), directory_.value_or(std::filesystem::path{}));
         run_controller_->prune_display(draft());
         refresh_workspace_statistics();
+        present_workspace_image();
         queue_diagnostics();
         refresh_actions();
     });
@@ -1372,6 +1382,8 @@ void EditorWindow::show_properties()
     if (condition_dialog_ && (!target || condition_dialog_->target() != *target) && !condition_dialog_->close()) { return; }
     const auto* workflow = flow ? find_workflow(draft(), *flow) : nullptr;
     const auto* selected_node = target && workflow ? find_node(*workflow, target->node) : nullptr;
+    const bool source = is_image_source(selected_node);
+    if (!source) { configure_source_window(*properties_dialog_, false); }
     if (target && (is_formatting(selected_node) || is_condition_detection(selected_node) || is_condition_branch(selected_node) || is_integer_branch(selected_node))) {
         properties_dialog_->hide();
         inspector_->pin({});
@@ -1379,6 +1391,14 @@ void EditorWindow::show_properties()
         return;
     }
     inspector_->pin(target);
+    if (source) {
+        configured_status_->hide();
+        configured_debug_->setEnabled(false);
+        configured_debug_->hide();
+        refresh_properties_layout();
+        configure_source_window(*properties_dialog_, true, QStringLiteral("%1 %2")
+            .arg(selected_node - workflow->nodes.data() + 1).arg(QString::fromStdString(selected_node->name)));
+    }
     auto* done = properties_dialog_->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Close);
     done->setText(tr("关闭"));
     refresh_properties_layout();
@@ -1396,6 +1416,12 @@ void EditorWindow::refresh_properties_status()
     const auto flow_id = target ? std::optional{target->workflow} : model_->workflow_id();
     const auto* flow = flow_id ? find_workflow(draft(), *flow_id) : nullptr;
     const auto* node = flow && target ? find_node(*flow, target->node) : nullptr;
+    if (properties_dialog_->property("sourceLayout").toBool()) {
+        if (!is_image_source(node)) { properties_dialog_->close(); return; }
+        configure_source_window(*properties_dialog_, true, QStringLiteral("%1 %2")
+            .arg(node - flow->nodes.data() + 1).arg(QString::fromStdString(node->name)));
+        return;
+    }
     const auto flow_name = flow ? QString::fromStdString(flow->name) : tr("流程");
     QString title = tr("流程属性 · %1").arg(flow_name);
     if (target) {
@@ -1795,7 +1821,8 @@ void EditorWindow::save_workspace_layout()
     settings.setValue("showResults", show_history_->isChecked());
     settings.setValue("pinned", tools_->docked());
     settings.setValue("drawerWidth", tools_->docked() ? workspace_splitter_->sizes().front() : tools_->drawer_width());
-    settings.setValue("propertiesSize", properties_dialog_->size());
+    settings.setValue("propertiesSize", properties_dialog_->property("sourceLayout").toBool()
+        ? properties_dialog_->property("standardSize").toSize() : properties_dialog_->size());
     settings.endGroup();
 }
 

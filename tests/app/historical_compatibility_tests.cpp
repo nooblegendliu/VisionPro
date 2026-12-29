@@ -11,6 +11,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -58,13 +59,11 @@ void check_images(const SolutionDocument& document)
     const auto inputs = Json::parse(read(document.directory() / "inputs.json"));
     const auto& model = document.solution();
     check(inputs.at("solution").at("id") == model.id.to_string() && inputs.at("resources").size() == 2
-        && model.resources.size() == 2, "S4 image metadata does not match the saved solution.");
+        && model.resources.empty(), "S4 must reopen with path hints and no active file resources.");
     for (const auto& image : inputs.at("resources")) {
-        const auto id = take(IdFactory::parse<ResourceId>(image.at("id").get<std::string>()));
-        const auto lease = take(FileResourceProvider::read_resource(model, {id, ResourceKind::Image, {}}, document.directory()));
         const auto file = document.directory() / utf8_path(image.at("path").get<std::string>());
-        check(fs::equivalent(lease->path(), file) && lease->bytes().size() == image.at("encoded_size_bytes").get<std::size_t>(),
-            "S4 lost a package-relative image or its encoded data.");
+        check(fs::file_size(file) == image.at("encoded_size_bytes").get<std::size_t>(),
+            "Detaching an imported image must preserve the original file.");
     }
 }
 
@@ -121,6 +120,24 @@ void check_draft(const SolutionDocument& document, const Json& original, const T
 void check_saved(Json original, Json saved)
 {
     original["revision"] = std::to_string(std::stoull(original.at("revision").get<std::string>()) + 1);
+    // Only the three S4 reader nodes lose their active images. Verify their
+    // exact path hints before comparing all unrelated fields byte-for-byte as JSON.
+    std::map<std::string, std::string> paths;
+    for (auto& flow : original.at("workflows")) {
+        for (auto& node : flow.at("nodes")) {
+            if (node.at("configuration").value("type", "") != "visionpro.image.read_file") { continue; }
+            const auto& id = node.at("resources").at(0).at("resource").at("id");
+            const auto& resources = original.at("resources");
+            const auto it = std::find_if(resources.begin(), resources.end(), [&](const auto& r) { return r.at("id") == id; });
+            check(it != resources.end(), "S4 reader references an unknown file.");
+            paths[node.at("id").get<std::string>()] = it->at("location").at("path").at("path").get<std::string>();
+            node.at("resources").clear();
+        }
+    }
+    if (!paths.empty()) {
+        check(paths.size() == 3 && original.at("resources").size() == 2, "Unexpected S4 image inventory.");
+        original.at("resources").clear();
+    }
     for (auto& flow : saved.at("workflows")) {
         for (auto& node : flow.at("nodes")) {
             auto& config = node.at("configuration");
@@ -135,6 +152,14 @@ void check_saved(Json original, Json saved)
                 bindings.erase(found);
             };
             if (config.value("type", "") == "visionpro.image.source") {
+                const auto hint = std::find_if(bindings.begin(), bindings.end(), [](const auto& binding) {
+                    return binding.at("target").at("id") == "import_paths";
+                });
+                check(hint != bindings.end(), "S4 failed to retain an original import path.");
+                const auto& items = hint->at("sources").at(0).at("value").at("value");
+                check(items.size() == 1 && items.at(0).at("value") == paths.at(node.at("id").get<std::string>()),
+                    "The path hint must equal the reader's original file, including Chinese characters.");
+                remove_constant("import_paths", items);
                 remove_constant("source_type", "Local");
                 remove_constant("auto_next", false);
                 remove_constant("stop_at_end", false);

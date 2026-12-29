@@ -15,9 +15,14 @@
 #include <QTimer>
 
 #include <map>
+#include <deque>
+#include <tuple>
 #include <set>
 
 namespace visionpro::ui {
+
+// Worker-side validation before a provider opens the whole list.
+std::optional<core::Diagnostic> check_fixed_images(std::span<const core::LocalImagePick> picks);
 
 bool supports_explicit_reset(const workflow::Node&,const core::ToolRegistry&);
 struct RunDocument {
@@ -53,6 +58,12 @@ public:
     void start(workflow::Solution draft, RunDocument document, workflow::RunArguments arguments,
         std::vector<RunImageInput> images);
     void cancel(const workflow::RunHandle& run);
+    using PickReceiver = std::function<bool(const core::Result<workflow::RunHandle>&)>;
+    void debug_local_image(workflow::Solution draft, RunDocument document, core::LocalImagePick pick,
+        std::optional<workflow::SnapshotIdentity> current, PickReceiver receive);
+    void cancel_image_picks();
+    void image_removed(workflow::NodeTarget target, int row, std::optional<core::ResourceId> replacement);
+    bool local_images_available() const;
     void start_solution(workflow::Solution draft, RunDocument document, std::vector<SolutionEntryInputs> inputs,
         bool continuous = false);
     using CurrentSolution = std::function<std::optional<std::pair<workflow::Solution, RunDocument>>(std::uint64_t generation)>;
@@ -118,7 +129,7 @@ public:
     void set_observing(bool visible);
     void set_limits(std::size_t history, std::size_t notifications);
 
-    bool can_start() const noexcept { return station_phase_ == StationPhase::Idle && !preparing_ && !retiring_ && !continuous_ && active_.empty(); }
+    bool can_start() const noexcept { return station_phase_ == StationPhase::Idle && !preparing_ && !retiring_ && !continuous_ && active_.empty() && !picking_; }
     bool can_submit(const workflow::Workflow& flow) const noexcept;
     bool can_cancel(const workflow::RunHandle& run) const noexcept;
     bool has_session_work() const noexcept { return session_ || devices_ || preparing_ || retiring_; }
@@ -138,6 +149,26 @@ signals:
     void run_finished(const visionpro::workflow::RunHandle& run, visionpro::workflow::ExecutionStatus status);
 
 private:
+    struct LocalImageJob {
+        workflow::Solution draft;
+        RunDocument document;
+        core::LocalImagePick pick;
+        std::optional<workflow::SnapshotIdentity> current;
+        PickReceiver receive;
+    };
+    struct ManualSelection {
+        core::LocalImagePick pick;
+        bool valid{};
+    };
+    using SelectionKey = std::tuple<core::WorkflowId, core::NodeId, bool>;
+    std::map<SelectionKey, ManualSelection> selections_;
+    std::set<std::pair<core::WorkflowId, core::NodeId>> unavailable_sources_;
+    std::deque<LocalImageJob> image_jobs_;
+    std::shared_ptr<workflow::WorkflowSession> image_session_;
+    std::optional<std::stop_source> picking_;
+    void dispatch_image_pick();
+    bool fixed_images(const workflow::Solution& solution, std::optional<core::WorkflowId> workflow,
+        std::optional<core::NodeId> node, std::vector<core::LocalImagePick>& picks);
     struct SolutionSeries;
     void submit_solution_round(const std::shared_ptr<SolutionSeries>& series);
     void schedule_solution_round();
@@ -201,6 +232,7 @@ private:
         std::shared_ptr<infrastructure::CameraTriggerStream> camera;
         std::shared_ptr<infrastructure::ImageDirectoryTrigger> directory;
         std::unique_ptr<QChronoTimer> directory_timer;
+        QString directory_fault;
         std::unique_ptr<QChronoTimer> timer;
         QString camera_fault;
         QString camera_last_frame;

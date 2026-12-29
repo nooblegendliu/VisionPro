@@ -379,11 +379,37 @@ core::Result<SolutionTransferResult> transfer_solution(const fs::path& destinati
             auto rebased = rebase_grabber_files(model, paths, target);
             if (const auto* d = std::get_if<Diagnostic>(&rebased)) { return *d; }
         }
+        detail::prepare_image_imports(model);
         const auto embed = detail::embedded_image_resources(model);
+        const auto retained = detail::persisted_image_sources(model);
         PackageAssets transaction(model.id);
         TransferPlan plan(model.id, paths, source != nullptr,
             std::get<fs::path>(std::move(assets)));
         for (auto& resource : model.resources) {
+            if (std::ranges::find(retained.resources, resource.id, &ResourceDefinition::id) == retained.resources.end()) {
+                // Keep the live editor list but don't transfer files that are only path hints.
+                if (source) {
+                    const auto rebase = [&](ResourcePath& path) {
+                        if (path.base != PathBase::SolutionDirectory) { return; }
+                        auto absolute = detail::absolute_path(path, paths, false);
+                        if (const auto* value = std::get_if<fs::path>(&absolute)) {
+                            path = {PathBase::Absolute, utf8(*value), {}};
+                        }
+                    };
+                    if (const auto* managed = std::get_if<ManagedResource>(&resource.location)) {
+                        resource.location = ExternalFileResource{managed->path, ResourceReadPolicy::SnapshotLocked,
+                            managed->sha256, managed->revision};
+                    }
+                    if (auto* file = std::get_if<ExternalFileResource>(&resource.location)) { rebase(file->path); }
+                    if (auto* sequence = std::get_if<ImageSequenceResource>(&resource.location)) {
+                        if (auto* files = std::get_if<std::vector<ResourcePath>>(&sequence->selection)) {
+                            for (auto& path : *files) { rebase(path); }
+                            sequence->embedded_sha256.clear();
+                        } else { rebase(std::get<DirectorySelection>(sequence->selection).directory); }
+                    }
+                }
+                continue;
+            }
             auto added = embed.contains(resource.id)
                 ? detail::stage_image_resource(resource, paths, target, transaction, true)
                 : plan.add(resource);

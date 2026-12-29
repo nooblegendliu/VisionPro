@@ -83,6 +83,13 @@
               "accepted_absence": []
             },
             {
+              "target": {"kind": "parameter", "id": "embed_images"},
+              "sources": [{"kind": "constant", "value": {"type": {"kind": "bool"}, "value": true}}],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
               "target": {"kind": "parameter", "id": "auto_next"},
               "sources": [{"kind": "constant", "value": {"type": {"kind": "bool"}, "value": false}}],
               "cardinality": "single_source",
@@ -842,6 +849,13 @@
                   "value": {"type": {"kind": "point2d"}, "value": {"coordinate_frame": "blob.image", "unit": "pixel", "x": 0, "y": 0}}
                 }
               ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {"kind": "parameter", "id": "embed_images"},
+              "sources": [{"kind": "constant", "value": {"type": {"kind": "bool"}, "value": true}}],
               "cardinality": "single_source",
               "conversion": "exact",
               "accepted_absence": []
@@ -1724,6 +1738,13 @@
                   "value": {"type": {"kind": "point2d"}, "value": {"coordinate_frame": "blob.image", "unit": "pixel", "x": 0, "y": 0}}
                 }
               ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {"kind": "parameter", "id": "embed_images"},
+              "sources": [{"kind": "constant", "value": {"type": {"kind": "bool"}, "value": true}}],
               "cardinality": "single_source",
               "conversion": "exact",
               "accepted_absence": []

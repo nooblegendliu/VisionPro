@@ -66,11 +66,12 @@ struct State {
     explicit State(const DataValue& value)
         : type(value.type()), published(*value.field(key<FieldId>("published"))->as_int64()),
           cursor(*value.field(key<FieldId>("cursor"))->as_int64()), previous(*value.field(key<FieldId>("previous"))),
-          cache(*value.field(key<FieldId>("cache"))), seen(*value.field(key<FieldId>("seen"))) {}
+          cache(*value.field(key<FieldId>("cache"))), seen(*value.field(key<FieldId>("seen"))),
+          folder_root(*value.field(key<FieldId>("folder_root"))->as_string()) {}
     DataValue value() const {
         return take(DataValue::record(type, {{key<FieldId>("published"), DataValue::integer(published)},
             {key<FieldId>("cursor"), DataValue::integer(cursor)}, {key<FieldId>("previous"), previous}, {key<FieldId>("cache"), cache},
-            {key<FieldId>("seen"), seen}}));
+            {key<FieldId>("seen"), seen}, {key<FieldId>("folder_root"), text(folder_root)}}));
     }
     DataType type;
     std::int64_t published;
@@ -78,6 +79,7 @@ struct State {
     DataValue previous;
     DataValue cache;
     DataValue seen;
+    std::string folder_root;
 };
 
 void put(ToolCompletion& result, std::string_view id, OutputContent content)
@@ -102,33 +104,40 @@ ImageHandle decode(const Settings& settings, std::span<const std::byte> bytes)
     return mode == "RGB24" ? take(image_source::convert(image, ChannelOrder::RGB)) : image;
 }
 
-ImageHandle load_member(const Settings& settings, State& state, const fs::path& path, std::optional<std::string_view> digest)
+ImageHandle load_member(const Settings& settings, State& state, const fs::path& path,
+    std::optional<std::string_view> digest, std::optional<LocalImageVersion> expected = {})
 {
     const auto capacity = static_cast<std::size_t>(settings.number("cache_size"));
     const auto name = path_text(path);
-    std::error_code io;
-    const auto stamp = fs::last_write_time(path, io).time_since_epoch().count();
-    const bool has_stamp = !io;
-    const auto file_size = fs::file_size(path, io);
-    const bool cacheable = capacity && has_stamp && !io && file_size <= INT64_MAX;
+    const auto version = local_image_version(path);
+    if (expected && version != expected) {
+        fail(ErrorCode::ResourceVersionMismatch, "图片已发生变化，请重新选择：" + name);
+    }
+    const bool cacheable = capacity && version && version->size <= INT64_MAX;
     auto verified = digest ? take(read_file_bytes(path, digest)) : nullptr;
-    if (cacheable) {
+    if (cacheable && !settings.call.local_image && !expected) {
         for (const auto& item : *state.cache.elements()) {
-            if (*item.field(key<FieldId>("path"))->as_string() == name && *item.field(key<FieldId>("stamp"))->as_int64() == stamp
-                && *item.field(key<FieldId>("size"))->as_int64() == static_cast<std::int64_t>(file_size)) {
+            if (*item.field(key<FieldId>("path"))->as_string() == name
+                && *item.field(key<FieldId>("stamp"))->as_int64() == version->written
+                && *item.field(key<FieldId>("changed"))->as_int64() == version->changed
+                && *item.field(key<FieldId>("size"))->as_int64() == static_cast<std::int64_t>(version->size)) {
                 return item.field(key<FieldId>("frame"))->as_image()->image;
             }
         }
     }
     auto bytes = verified ? std::move(verified) : take(read_file_bytes(path));
     auto image = decode(settings, *bytes);
+    if (version && local_image_version(path) != version) {
+        fail(ErrorCode::ResourceVersionMismatch, "读取时图片已发生变化，请重新选择：" + name);
+    }
     if (cacheable) {
         auto entries = *state.cache.elements();
         std::erase_if(entries, [&](const auto& item){ return *item.field(key<FieldId>("path"))->as_string() == name; });
         if (entries.size() >= capacity) { entries.erase(entries.begin()); }
         const auto type = *state.cache.type().element_type();
         entries.push_back(take(DataValue::record(type, {{key<FieldId>("path"), text(name)},
-            {key<FieldId>("stamp"), DataValue::integer(stamp)}, {key<FieldId>("size"), DataValue::integer(static_cast<std::int64_t>(file_size))},
+            {key<FieldId>("stamp"), DataValue::integer(version->written)}, {key<FieldId>("changed"), DataValue::integer(version->changed)},
+            {key<FieldId>("size"), DataValue::integer(static_cast<std::int64_t>(version->size))},
             {key<FieldId>("frame"), take(DataValue::image({image, {}, {}}))}})));
         state.cache = take(DataValue::list(type, entries));
     }
@@ -148,8 +157,18 @@ std::optional<SourceFrame> local_frame(const Settings& settings, State& state, s
     std::vector<fs::path> directory;
     std::size_t initial = 0;
     std::size_t count = 0;
+    const auto& pick = settings.call.local_image;
+    const bool folder_event = settings.flag("subscribe_folder") && settings.call.changed_image_files.has_value();
     if (settings.flag("subscribe_folder")) {
         const auto& folder = *settings.bound("folder_path").as_string();
+        if (folder_event && settings.call.changed_image_files->empty()) { return {}; }
+        if (state.folder_root != folder) {
+            state.folder_root = folder;
+            state.cursor = -1;
+            state.previous = DataValue::none(DataType::image());
+            state.seen = take(DataValue::list(DataType::string(), {}));
+            state.cache = take(DataValue::list(*state.cache.type().element_type(), {}));
+        }
         directory = take(image_directory_files(native_path(folder)));
         files = directory;
         count = files.size();
@@ -162,13 +181,42 @@ std::optional<SourceFrame> local_frame(const Settings& settings, State& state, s
             files = sequence->files(); initial = sequence->initial_index(); count = files.size();
         } else { fail(ErrorCode::ResourceKindMismatch, "Local image source needs a file or sequence lease."); }
     }
-    if (!count && settings.flag("subscribe_folder")) {
-        state.seen = take(DataValue::list(DataType::string(), {}));
-        return {};
-    }
     const auto configured_index = [sequence](std::size_t position) {
         return sequence ? sequence->configured_index(position) : position;
     };
+    if (pick) {
+        // Resolve only against the actual lease/listing. Never read an arbitrary UI path.
+        const auto requested = native_path(pick->path).lexically_normal();
+        if (folder_event || !requested.is_absolute() || (!pick->debug && settings.flag("auto_next"))
+            || (settings.flag("subscribe_folder") ? pick->resource.has_value()
+                : pick->resource != settings.call.resources.front().lease->reference().id)) {
+            fail(ErrorCode::InvalidRunRequest, "图片来源已改变，请重新选择图片。");
+        }
+        for (std::size_t index = 0; index < count; ++index) {
+            const auto& path = single ? single->path() : files[index];
+            if (pick->resource && pick->index != configured_index(index)) { continue; }
+            std::error_code io;
+            if (path.lexically_normal() != requested && (!pick->resource || !fs::equivalent(path, requested, io) || io)) { continue; }
+            if (!pick->debug && settings.flag("selected_only")) {
+                const auto& selection = *settings.fixed(pick->resource ? "selected_indices" : "selected_files").elements();
+                if (std::ranges::none_of(selection, [&](const auto& entry) {
+                    return pick->resource ? *entry.as_int64() == static_cast<std::int64_t>(pick->index)
+                        : *entry.as_string() == path_text(path.filename());
+                })) { fail(ErrorCode::InputUnavailable, "固定图片未勾选，请重新选择图片。"); }
+            }
+            if (single && pick->version && local_image_version(path) != pick->version) {
+                fail(ErrorCode::ResourceVersionMismatch, "图片已更改，请重新选择：" + pick->path);
+            }
+            auto image = single ? decode(settings, single->bytes())
+                : load_member(settings, state, path, sequence ? sequence->digest(index) : std::nullopt, pick->version);
+            return SourceFrame{{std::move(image), {}, {}}, path, configured_index(index), false};
+        }
+        fail(ErrorCode::InputUnavailable, "指定图片已移除或不可用，请重新选择：" + pick->path);
+    }
+    if (!count && settings.flag("subscribe_folder")) {
+        if (folder_event) { return {}; }
+        fail(ErrorCode::InputUnavailable, "订阅文件夹内暂无可读取的图片。");
+    }
     std::vector<std::size_t> active;
     if (settings.flag("selected_only") && settings.flag("subscribe_folder")) {
         std::set<std::string> selected;
@@ -204,7 +252,6 @@ std::optional<SourceFrame> local_frame(const Settings& settings, State& state, s
     auto start = std::ranges::lower_bound(active, initial, {}, configured_index);
     const auto first = start == active.end() ? 0 : static_cast<std::size_t>(start - active.begin());
     auto cursor = sequence || state.cursor < 0 ? first : static_cast<std::size_t>(state.cursor);
-    const bool folder_event = settings.flag("subscribe_folder") && settings.call.changed_image_files.has_value();
     if (folder_event) {
         std::set<fs::path> changed;
         for (const auto& path : *settings.call.changed_image_files) { changed.insert(native_path(path).lexically_normal()); }
@@ -212,16 +259,25 @@ std::optional<SourceFrame> local_frame(const Settings& settings, State& state, s
         if (match == active.end()) { return {}; }
         cursor = static_cast<std::size_t>(match - active.begin());
     } else if (settings.flag("subscribe_folder") && settings.flag("auto_next")) {
-        std::set<std::string> present;
-        for (const auto index : active) { present.insert(path_text(files[index])); }
+        std::vector<std::string> versions;
+        for (const auto index : active) {
+            auto name = path_text(files[index]);
+            // A replaced member participates again even if the path did not change.
+            if (const auto version = local_image_version(files[index])) {
+                name += "|" + std::to_string(version->size) + "|" + std::to_string(version->written)
+                    + "|" + std::to_string(version->changed);
+            }
+            versions.push_back(std::move(name));
+        }
+        const std::set<std::string> present(versions.begin(), versions.end());
         std::set<std::string> seen;
         for (const auto& path : *state.seen.elements()) {
             if (present.contains(*path.as_string())) { seen.insert(*path.as_string()); }
         }
-        const auto next = std::ranges::find_if(active, [&](auto index) { return !seen.contains(path_text(files[index])); });
-        if (next == active.end()) { seen.clear(); }
-        const auto position = next == active.end() ? 0 : static_cast<std::size_t>(next - active.begin());
-        seen.insert(path_text(files[active[position]]));
+        const auto next = std::ranges::find_if(versions, [&](const auto& item) { return !seen.contains(item); });
+        if (next == versions.end()) { seen.clear(); }
+        const auto position = next == versions.end() ? 0 : static_cast<std::size_t>(next - versions.begin());
+        seen.insert(versions[position]);
         std::vector<DataValue> values;
         for (const auto& member : seen) { values.push_back(text(member)); }
         state.seen = take(DataValue::list(DataType::string(), values));
@@ -233,7 +289,7 @@ std::optional<SourceFrame> local_frame(const Settings& settings, State& state, s
     const auto index = active[position];
     const auto& path = single ? single->path() : files[index];
     auto image = single ? decode(settings, single->bytes()) :
-        load_member(settings, state, path, sequence ? sequence->digest(index) : std::nullopt);
+        load_member(settings, state, path, sequence ? sequence->digest(index) : std::nullopt, settings.call.directory_version);
     // A fixed legacy/single file remains runnable on each explicit call.
     const bool advancing = settings.flag("auto_next") && !single;
     const bool final = !folder_event && settings.flag("auto_next") && settings.flag("stop_at_end") && (settings.flag("subscribe_folder")
@@ -383,6 +439,10 @@ void execute(const InvocationContextData& call, ToolCompletion& result, std::sto
     if (!call.state) { fail(ErrorCode::InvalidState, "Image source needs node session state."); }
     State state{take(call.state->read())};
     const auto type = settings.choice("source_type");
+    const auto* subscribed = type == "Local" ? settings.bound("sn_subscription").optional_value() : nullptr;
+    const auto base = subscribed ? *subscribed->as_int64() : settings.number("sn_initial");
+    const auto advance = subscribed ? std::int64_t{1} : state.published;
+    if (base > INT64_MAX - advance || state.published == INT64_MAX) { fail(ErrorCode::IdentityExhausted, "Image SN exceeds Int64."); }
     std::optional<SourceFrame> source;
     if (type == "Local") { source = local_frame(settings, state, stop); }
     else if (type == "Camera" && settings.choice("camera_input") == "Acquire") { source = capture(settings, stop, result); }
@@ -398,6 +458,7 @@ void execute(const InvocationContextData& call, ToolCompletion& result, std::sto
         // Delivered frames can bypass the local camera lease. Validate all
         // planes before publishing anything, even when only Mono8 is wanted.
         const auto& planes = raw.acquisition->strobe_channels;
+        if (planes.size() > 3) { fail(ErrorCode::InvalidImage, "分时频闪拆图最多支持三路。"); }
         for (std::size_t i = 0; i < planes.size(); ++i) {
             const auto& part = planes[i];
             if (raw.image.height() % planes.size() || part.height() != raw.image.height() / planes.size() ||
@@ -436,6 +497,7 @@ void execute(const InvocationContextData& call, ToolCompletion& result, std::sto
     }
     publish_image(result, "image", main);
     if (source->path) {
+        result.local_image_index = source->file_index;
         put(result, "file_path", text(path_text(*source->path)));
         const auto& names = *settings.fixed("source_names").elements();
         // Imported names belong to the configured files, never to a live directory listing.
@@ -444,10 +506,6 @@ void execute(const InvocationContextData& call, ToolCompletion& result, std::sto
         put(result, "file_name", named ? text(*names[source->file_index].as_string()) : text(path_text(source->path->filename())));
     }
     if (type == "Camera") { camera_results(result, *source); }
-    const auto* subscribed = type == "Local" ? settings.bound("sn_subscription").optional_value() : nullptr;
-    const auto base = subscribed ? *subscribed->as_int64() : settings.number("sn_initial");
-    const auto advance = subscribed ? std::int64_t{1} : state.published;
-    if (base > INT64_MAX - advance || state.published == INT64_MAX) { fail(ErrorCode::IdentityExhausted, "Image SN exceeds Int64."); }
     put(result, "sn", DataValue::integer(base + advance));
     ++state.published;
     if (stop.stop_requested()) { fail(ErrorCode::SourceCancelled, "Image source was cancelled before publication."); }

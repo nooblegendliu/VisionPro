@@ -1,5 +1,6 @@
 #include "node_ui_tests.hpp"
 #include "empty_solution.hpp"
+#include "image_source_fields.hpp"
 #include "control_scene.hpp"
 #include "editor_window.hpp"
 #include "workspace_toolbox.hpp"
@@ -229,6 +230,47 @@ void NodeUiTests::new_document_creates_empty_workflow()
     QVERIFY(scene(window).add_tool(registry.descriptors().front().id, QPointF(20, 20)));
     QCOMPARE(window.draft().workflows.front().nodes.size(), std::size_t{1});
     QVERIFY(window.isWindowModified());
+}
+
+void NodeUiTests::source_entries_and_output_only()
+{
+    const auto registry = take(app::make_production_tool_registry());
+    EditorWindow window(take(make_empty_solution("Source entries")), registry);
+    window.show();
+    auto& canvas = scene(window);
+    const auto type = source_key<ToolTypeId>("visionpro.image.source");
+    QVERIFY(canvas.add_tool(type, {40, 20}));
+    const auto first = canvas.selected_nodes().at(0);
+    QVERIFY(canvas.add_tool(type, {40, 120}));
+    const auto second = canvas.selected_nodes().at(0);
+    const auto a = model(window).canvas_id(first), b = model(window).canvas_id(second);
+    const auto& flow = window.draft().workflows.front();
+    QVERIFY(flow.entries == std::vector<NodeId>({first, second}));
+    QCOMPARE(model(window).nodeData(b, QtNodes::NodeRole::InPortCount).toInt(), 0);
+    QCOMPARE(model(window).nodeData(b, QtNodes::NodeRole::OutPortCount).toInt(), 1);
+    QVERIFY(!model(window).connectionPossible({a, 0, b, 0}));
+    QVERIFY(!canvas.connect_control({b, 0, a, 0}));
+    QVERIFY(flow.control_links.empty());
+    QVERIFY(canvas.copy_selected_nodes());
+    QVERIFY(canvas.paste_nodes());
+    QCOMPARE(window.draft().workflows.front().entries.size(), std::size_t{3});
+    canvas.undoStack().undo();
+    QCOMPARE(window.draft().workflows.front().entries.size(), std::size_t{2});
+    QVERIFY(canvas.add_tool(source_key<ToolTypeId>("visionpro.image.threshold"), {44, 230}));
+    const auto& linked = window.draft().workflows.front().control_links;
+    QCOMPARE(linked.size(), std::size_t{1});
+    QVERIFY(linked.front().source == second);
+    canvas.undoStack().undo();
+    QVERIFY(window.draft().workflows.front().control_links.empty());
+    QVERIFY(canvas.add_group("G", {300, 100}));
+    const auto group = canvas.selected_nodes().at(0);
+    QVERIFY(canvas.open_group(model(window).canvas_id(group)));
+    QVERIFY(canvas.add_tool(type, {30, 20}));
+    QVERIFY(canvas.add_tool(type, {30, 120}));
+    const auto* container = find_node(window.draft().workflows.front(), group);
+    QCOMPARE(std::get<GroupConfiguration>(container->configuration).entries.size(), std::size_t{2});
+    const auto capture = qEnvironmentVariable("VISIONPRO_SOURCE_CAPTURE_DIR");
+    if (!capture.isEmpty()) { QVERIFY(window.grab().save(capture + "/source-entries.png")); }
 }
 
 void NodeUiTests::keyboard_connects_steps_and_undoes()

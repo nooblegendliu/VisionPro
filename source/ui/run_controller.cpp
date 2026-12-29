@@ -1,10 +1,13 @@
 #include "run_controller.hpp"
 #include "../workflow/solution_preflight.hpp"
 #include "background_result.hpp"
+#include "image_source_fields.hpp"
+#include <visionpro/core/shared_data.hpp>
 #include <visionpro/core/id_factory.hpp>
 #include <visionpro/core/runtime_id_factory.hpp>
 #include <visionpro/core/schema_id_factory.hpp>
 #include <visionpro/infrastructure/device_migration.hpp>
+#include <visionpro/infrastructure/file_resources.hpp>
 #include <visionpro/infrastructure/camera_trigger_route.hpp>
 
 #ifdef VISIONPRO_WITH_OPENCV
@@ -20,6 +23,21 @@
 #include <utility>
 
 namespace visionpro::ui {
+std::optional<core::Diagnostic> check_fixed_images(std::span<const core::LocalImagePick> picks)
+{
+    for (const auto& pick : picks) {
+        const auto path = std::filesystem::path(std::u8string(pick.path.begin(), pick.path.end()));
+        if (!pick.version || infrastructure::local_image_version(path) != pick.version) {
+            core::Diagnostic error{core::ErrorCode::ResourceVersionMismatch, core::Severity::Error, {},
+                "固定图片已删除或更改，请重新选择图片：" + pick.path};
+            error.location.node = pick.node;
+            error.location.workflow = pick.workflow;
+            return error;
+        }
+    }
+    return {};
+}
+
 namespace {
 using namespace core;
 using namespace workflow;
@@ -74,6 +92,7 @@ struct Admission {
 Admission prepare_run(WorkflowSession& session, const Solution& draft, const RunDocument& document,
     RunArguments arguments, const std::vector<RunImageInput>& images, std::size_t subscribe_capacity)
 {
+    if (auto bad = check_fixed_images(arguments.trigger.local_images)) { return {RunRejected{*bad}}; }
     if (!supports_solution_format(draft.format_version) || (document.source && !document.source->can_save())) {
         return {RunRejected{request_issue(issue(ErrorCode::UnsupportedSolutionContent,
             "This solution contains content that cannot be submitted from the editor."), draft, arguments.target)}};
@@ -260,6 +279,7 @@ struct RunController::SolutionSeries {
     RunDocument document;
     std::vector<SolutionEntryInputs> entries;
     bool repeat;
+    std::vector<LocalImagePick> fixed_images{};
     std::optional<ConfigSnapshot> capture{};
     std::chrono::steady_clock::time_point started{};
 
@@ -269,6 +289,7 @@ struct RunController::SolutionSeries {
 Result<SolutionRunReport> RunController::SolutionSeries::execute(
     WorkflowSession& session, const ToolRegistry& registry, std::stop_token stop)
 {
+    if (auto bad = check_fixed_images(fixed_images)) { return *bad; }
     if (!supports_solution_format(draft.format_version) || (document.source && !document.source->can_save())) {
         return issue(ErrorCode::UnsupportedSolutionContent, "The editor cannot run this solution format or its unknown fields.");
     }
@@ -284,8 +305,9 @@ Result<SolutionRunReport> RunController::SolutionSeries::execute(
         }
         inputs.push_back({workflow, std::move(values)});
     }
-    const RunTrigger trigger{TriggerKind::Manual, std::get<SchemaId>(SchemaIdFactory::parse<SchemaId>(
+    RunTrigger trigger{TriggerKind::Manual, std::get<SchemaId>(SchemaIdFactory::parse<SchemaId>(
         repeat ? "visionpro.editor.series" : "visionpro.editor.solution"))};
+    trigger.local_images = fixed_images;
     if (capture) { return session.run_solution(*capture, inputs, trigger, stop); }
     const auto base = session.inspect().active;
     const auto owner = base ? Result<SolutionSessionId>{base->identity().session} : IdFactory::generate<SolutionSessionId>();
@@ -333,6 +355,8 @@ RunController::RunController(ToolRegistry registry, QObject* parent)
                     emit operation_failed(issue(ErrorCode::InvalidState, "方案结构、触发或设备资源已改变，请重新确认后运行。"));
                     return;
                 }
+                series->fixed_images.clear();
+                if (!fixed_images(draft, {}, {}, series->fixed_images)) { stop_continuous_solution(); return; }
                 document.archives = archives_;
                 document.devices = devices_;
                 series->draft = std::move(draft);
@@ -374,7 +398,7 @@ bool RunController::workflow_active(WorkflowId workflow) const noexcept
 bool RunController::can_submit(const Workflow& flow) const noexcept
 {
     // Reserve publications one at a time. Accepted work continues independently.
-    return flow.enabled && station_phase_ == StationPhase::Idle && !preparing_ && !retiring_ && !continuous_
+    return flow.enabled && station_phase_ == StationPhase::Idle && !preparing_ && !retiring_ && !continuous_ && !picking_
         && (flow.admission != WorkflowAdmission{} || !workflow_active(flow.id));
 }
 
@@ -441,14 +465,215 @@ std::shared_ptr<SolutionDevices> RunController::device_manager()
     return !retiring_ && ensure_session() ? devices_ : nullptr;
 }
 
+bool RunController::local_images_available() const
+{
+    return station_phase_ == StationPhase::Idle && !preparing_ && !retiring_ && !continuous_
+        && !solution_stop_ && active_.empty() && triggers_.empty();
+}
+
+void RunController::cancel_image_picks()
+{
+    image_jobs_.clear();
+    if (picking_) { picking_->request_stop(); }
+}
+
+void RunController::image_removed(NodeTarget target, int row, std::optional<ResourceId> replacement)
+{
+    const auto found = selections_.find({target.workflow, target.node, false});
+    if (!replacement) {
+        if (found != selections_.end()) { found->second.valid = false; }
+        unavailable_sources_.insert({target.workflow, target.node});
+        emit changed();
+        return;
+    }
+    if (found == selections_.end()) { return; }
+    auto& selection = found->second;
+    if (row >= 0 && static_cast<std::size_t>(row) == selection.pick.index) {
+        selection.valid = false;
+        unavailable_sources_.insert({target.workflow, target.node});
+        emit changed();
+    } else {
+        if (row >= 0 && static_cast<std::size_t>(row) < selection.pick.index) { --selection.pick.index; }
+        selection.pick.resource = replacement;
+    }
+}
+
+bool RunController::fixed_images(const Solution& solution, std::optional<WorkflowId> workflow,
+    std::optional<NodeId> node, std::vector<LocalImagePick>& picks)
+{
+    for (auto& [key, selection] : selections_) {
+        auto& pick = selection.pick;
+        if ((workflow && pick.workflow != *workflow) || (node && pick.node != *node)) { continue; }
+        const auto* flow = find_workflow(solution, pick.workflow);
+        const auto* source = flow && flow->enabled ? find_node(*flow, pick.node) : nullptr;
+        if (!is_image_source(source) || !source->enabled || source_enum(*source, "source_type", "Local") != "Local"
+            || source_flag(*source, "auto_next", true) || source_flag(*source, "subscribe_folder") == pick.resource.has_value()) { continue; }
+        if (selection.valid && source_flag(*source, "selected_only")) {
+            const auto* items = source_value(*source, pick.resource ? "selected_indices" : "selected_files");
+            const auto filename = std::filesystem::path(std::u8string(pick.path.begin(), pick.path.end())).filename().generic_u8string();
+            selection.valid = items && items->elements() && std::ranges::any_of(*items->elements(), [&](const auto& item) {
+                return pick.resource ? item.as_int64() && *item.as_int64() == static_cast<std::int64_t>(pick.index)
+                    : item.as_string() && *item.as_string() == std::string(filename.begin(), filename.end());
+            });
+        }
+        if (!selection.valid) {
+            auto error = issue(ErrorCode::InputUnavailable, "固定图片读取失败、已移除或未勾选，请重新选择图片：" + pick.path);
+            error.location.node = pick.node;
+            error.location.workflow = pick.workflow;
+            emit operation_failed(error);
+            emit trigger_notice(QString::fromStdString(error.message));
+            return false;
+        }
+        picks.push_back(pick);
+        picks.back().debug = false;
+    }
+    return true;
+}
+
+void RunController::debug_local_image(Solution draft, RunDocument document, LocalImagePick pick,
+    std::optional<SnapshotIdentity> current, PickReceiver receive)
+{
+    if (!local_images_available()) { emit trigger_notice(tr("正在运行，暂时无法调试图片。")); return; }
+    // Invalidate the previous successful choice as soon as the user picks a new occurrence.
+    selections_.insert_or_assign({pick.workflow, pick.node, !pick.resource}, ManualSelection{pick});
+    image_jobs_.push_back({std::move(draft), std::move(document), std::move(pick), current, std::move(receive)});
+    dispatch_image_pick();
+}
+
+void RunController::dispatch_image_pick()
+{
+    if (picking_ || image_jobs_.empty()) { return; }
+    auto job = std::move(image_jobs_.front());
+    image_jobs_.pop_front();
+    const auto generation = document_generation_;
+    if (!image_session_) {
+        auto created = WorkflowSession::create(registry_, {}, {0});
+        if (const auto* error = std::get_if<Diagnostic>(&created)) { job.receive(*error); return; }
+        image_session_ = std::shared_ptr<WorkflowSession>(std::get<std::unique_ptr<WorkflowSession>>(std::move(created)).release(),
+            [](WorkflowSession* owner) { QThreadPool::globalInstance()->start([owner] { delete owner; }); });
+    }
+    const auto token = picking_.emplace().get_token();
+    auto receive = std::move(job.receive);
+    const auto requested = std::make_shared<LocalImagePick>(std::move(job.pick));
+    on_worker(this, [job = std::move(job), requested, isolated = image_session_, production = session_, token]() mutable -> Result<RunHandle> {
+        auto& pick = *requested;
+        pick.version = local_image_version(std::filesystem::path(std::u8string(pick.path.begin(), pick.path.end())));
+        const auto* flow = find_workflow(job.draft, pick.workflow);
+        const auto* source = flow && flow->enabled ? find_node(*flow, pick.node) : nullptr;
+        if (!source || !source->enabled || !is_image_source(source) || source_enum(*source, "source_type", "Local") != "Local") {
+            return issue(ErrorCode::InvalidRunRequest, "未找到启用的本地图像源。");
+        }
+        auto session = production;
+        auto active = session ? session->inspect().active : std::nullopt;
+        const bool same_variables = active && active->solution().id == job.draft.id
+            && std::ranges::equal(active->solution().variables, job.draft.variables,
+                [](const auto& a, const auto& b) { return a.id == b.id && a.type == b.type; });
+        if (!active || !job.current || *job.current != active->identity()) {
+            // Never publish an editor draft or install a device in the production session.
+            // Only a local file resource, this node and its variable/coordinate declarations are needed.
+            session = isolated;
+            auto child = pick.node;
+            std::set<NodeId> visited{child};
+            for (;;) {
+                const auto link = std::ranges::find(flow->containment, child, &Containment::child);
+                if (link == flow->containment.end()) { break; }
+                const auto* owner = find_node(*flow, link->parent);
+                if (!owner || !owner->enabled || !std::holds_alternative<GroupConfiguration>(owner->configuration)
+                    || !visited.insert(owner->id).second) {
+                    return issue(ErrorCode::InvalidRunRequest, "图像源所在的组已禁用或不可用。");
+                }
+                child = owner->id;
+            }
+            Workflow local{flow->id, flow->name, {flow->interface.id, flow->interface.version}, {*source}, {}, {}, {pick.node}};
+            local.local_variables = local_variable_definitions(*flow, pick.node);
+            auto& node = local.nodes.front();
+            std::erase_if(node.resources, [&](const auto& slot) { return slot.resource.id != pick.resource; });
+            std::erase_if(node.bindings, [](const Binding& binding) { return std::holds_alternative<InputId>(binding.target); });
+            Solution reduced{job.draft.id, job.draft.name, job.draft.format_version, job.draft.revision,
+                {std::move(local)}, {}, job.draft.variables, {}, job.draft.coordinates};
+            for (const auto& resource : job.draft.resources) {
+                if (resource.id != pick.resource || (resource.kind != ResourceKind::Image && resource.kind != ResourceKind::DirectorySequence)) { continue; }
+                auto& entry = reduced.resources.emplace_back(resource);
+                // A missing, unrelated list member cannot veto this single explicit occurrence.
+                if (auto* list = std::get_if<ImageSequenceResource>(&entry.location); list && list->embedded_sha256.empty()) {
+                    list->missing = SequenceMissing::Skip;
+                }
+            }
+            auto built = FileResourceProvider::create(reduced, job.document.directory, job.document.roots);
+            if (const auto* bad = std::get_if<Diagnostic>(&built)) { return *bad; }
+            auto provider = std::get<std::shared_ptr<FileResourceProvider>>(std::move(built));
+            const auto base = session->inspect().active;
+            auto published = base ? session->publish(*base, reduced, provider) : session->activate(reduced, provider);
+            if (const auto* bad = std::get_if<Diagnostic>(&published)) { return *bad; }
+            active = std::get<ConfigSnapshot>(std::move(published));
+        }
+        std::vector<GlobalVariableEntry> globals;
+        if (!active->solution().variables.empty()) {
+            auto view = (same_variables ? production : session)->shared_preview();
+            if (const auto* bad = std::get_if<Diagnostic>(&view)) { return *bad; }
+            auto values = std::get<std::shared_ptr<const SharedData>>(view)->read_all();
+            if (const auto* bad = std::get_if<Diagnostic>(&values)) { return *bad; }
+            globals = std::get<std::vector<GlobalVariableEntry>>(std::move(values));
+        }
+        RunTrigger trigger{TriggerKind::Debug, source_key<SchemaId>("visionpro.editor.local_image")};
+        trigger.local_images.push_back(pick);
+        auto request = RunRequest::create(*active, NodeTarget{pick.workflow,pick.node}, {}, trigger, {},
+            DebugStatePolicy::IsolatedSession, globals);
+        if (const auto* bad = std::get_if<Diagnostic>(&request)) { return *bad; }
+        if (token.stop_requested()) { return issue(ErrorCode::SourceCancelled, "指定图片调试已取消。"); }
+        auto submitted = session->submit(std::get<RunRequest>(request));
+        if (const auto* bad = std::get_if<RunRejected>(&submitted)) { return bad->diagnostic; }
+        const auto* run = std::get_if<RunHandle>(&submitted);
+        if (!run) { return issue(ErrorCode::InvalidState, "当前流程正在运行，请稍后再试。"); }
+        std::stop_callback stop(token, [&] { (void)run->cancel(); });
+        auto waited = run->wait(RunWaitTarget::Quiescence, std::chrono::steady_clock::time_point::max());
+        if (const auto* bad = std::get_if<Diagnostic>(&waited)) { return *bad; }
+        return *run;
+    }, [this, receive = std::move(receive), requested, generation, token](Result<RunHandle> result) {
+        const auto& selected = *requested;
+        picking_.reset();
+        if (generation == document_generation_) {
+            const bool current = !token.stop_requested() && receive(result);
+            if (current && std::holds_alternative<Diagnostic>(result)) {
+                unavailable_sources_.insert({selected.workflow, selected.node});
+            }
+            if (const auto* run = std::get_if<RunHandle>(&result)) {
+                if (current) {
+                    const auto found = selections_.find({selected.workflow, selected.node, !selected.resource});
+                    if (found != selections_.end() && found->second.pick.serial == selected.serial) {
+                        auto inspected = run->inspect();
+                        const auto* status = std::get_if<RunProgress>(&inspected);
+                        if (status && status->nodes.size() == 1 && status->nodes.front().invocation) {
+                            auto value = run->lookup(*status->nodes.front().invocation);
+                            auto* record = std::get_if<std::optional<NodeResult>>(&value);
+                            found->second.valid = record && *record && (*record)->data().local_image_index.has_value();
+                            found->second.pick.version = selected.version;
+                        }
+                    }
+                    record_submission(*run, RunOrigin::Manual);
+                    refresh_progress();
+                } else {
+                    runs_.push_back(*run);
+                    trim_history();
+                }
+            }
+        }
+        dispatch_image_pick();
+        emit changed();
+    });
+    emit changed();
+}
+
 void RunController::start(Solution draft, RunDocument document, RunArguments arguments, std::vector<RunImageInput> images)
 {
-    if (station_phase_ != StationPhase::Idle || preparing_ || retiring_ || continuous_ || !ensure_session()) { return; }
+    if (station_phase_ != StationPhase::Idle || preparing_ || retiring_ || continuous_ || picking_ || !ensure_session()) { return; }
     if (auto derived = derive_camera_triggers(draft, registry_); auto* failure = std::get_if<Diagnostic>(&derived)) {
         emit operation_failed(*failure);
         return;
     }
     const auto target = std::visit([](const auto& t) { return t.workflow; }, arguments.target);
+    const auto* target_node = std::get_if<NodeTarget>(&arguments.target);
+    if (!fixed_images(draft, target, target_node ? std::optional{target_node->node} : std::nullopt, arguments.trigger.local_images)) { return; }
     const auto* selected = find_workflow(draft, target);
     if (!selected || !selected->enabled) {
         emit operation_failed(issue(ErrorCode::InvalidRunRequest, "当前流程不存在或已禁用。"));
@@ -522,6 +747,8 @@ void RunController::start(Solution draft, RunDocument document, RunArguments arg
 void RunController::start_solution(Solution draft, RunDocument document, std::vector<SolutionEntryInputs> inputs, bool continuous)
 {
     if (!can_start() || !ensure_session()) { return; }
+    std::vector<LocalImagePick> picks;
+    if (!fixed_images(draft, {}, {}, picks)) { return; }
     if (auto derived = derive_camera_triggers(draft, registry_); auto* failure = std::get_if<Diagnostic>(&derived)) {
         emit operation_failed(*failure);
         return;
@@ -537,6 +764,7 @@ void RunController::start_solution(Solution draft, RunDocument document, std::ve
     displayed_debug_.clear();
     emit solution_started(draft.id);
     auto series = std::make_shared<SolutionSeries>(std::move(draft), std::move(document), std::move(inputs), continuous);
+    series->fixed_images = std::move(picks);
     if (continuous) { continuous_ = series; }
     submit_solution_round(series);
 }
@@ -623,6 +851,7 @@ std::optional<RunHandle> RunController::displayed_workflow(WorkflowId id) const
 std::optional<RunHandle> RunController::displayed_module(WorkflowId flow, std::optional<NodeId> node) const
 {
     if (node) {
+        if (unavailable_sources_.contains({flow, *node})) { return {}; }
         const auto debug = displayed_debug_.find({flow, *node});
         if (debug != displayed_debug_.end()) { return debug->second; }
     }
@@ -675,8 +904,10 @@ void RunController::record_submission(const RunSubmission& submission, RunOrigin
         runs_.push_back(*handle);
         const auto flow = handle->identity().workflow;
         if (const auto* debug = std::get_if<NodeTarget>(&handle->request().target())) {
+            unavailable_sources_.erase({flow, debug->node});
             displayed_debug_.insert_or_assign({flow, debug->node}, *handle);
         } else {
+            std::erase_if(unavailable_sources_, [flow](const auto& id) { return id.first == flow; });
             std::erase_if(displayed_debug_, [flow](const auto& entry) { return entry.first.first == flow; });
             displayed_workflows_.insert_or_assign(flow, *handle);
         }
@@ -896,6 +1127,10 @@ void RunController::reconcile_cameras(const Solution& draft, const std::filesyst
 
 void RunController::reset_document(bool same_document)
 {
+    cancel_image_picks();
+    unavailable_sources_.clear();
+    image_session_.reset();
+    if (!same_document) { selections_.clear(); }
     camera_catalog_update_.request_stop();
     camera_catalog_.clear();
     pending_install_.reset();

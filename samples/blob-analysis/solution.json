@@ -81,6 +81,26 @@
             {
               "target": {
                 "kind": "parameter",
+                "id": "embed_images"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "bool"
+                    },
+                    "value": true
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "parameter",
                 "id": "auto_next"
               },
               "sources": [
@@ -581,6 +601,26 @@
                       "x": 0,
                       "y": 0
                     }
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "parameter",
+                "id": "embed_images"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "bool"
+                    },
+                    "value": true
                   }
                 }
               ],
@@ -1252,6 +1292,26 @@
                       "x": 0,
                       "y": 0
                     }
+                  }
+                }
+              ],
+              "cardinality": "single_source",
+              "conversion": "exact",
+              "accepted_absence": []
+            },
+            {
+              "target": {
+                "kind": "parameter",
+                "id": "embed_images"
+              },
+              "sources": [
+                {
+                  "kind": "constant",
+                  "value": {
+                    "type": {
+                      "kind": "bool"
+                    },
+                    "value": true
                   }
                 }
               ],

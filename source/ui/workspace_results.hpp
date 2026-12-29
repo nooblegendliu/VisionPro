@@ -55,7 +55,8 @@ public:
 signals:
     void view_changed();
     void source_preview_requested(const core::OutputId& output);
-    void source_variable_requested(core::WorkflowId flow, core::NodeId node, core::OutputId output, QString field_name);
+    void source_variable_requested(core::WorkflowId flow, core::NodeId node, core::OutputId output, QString field_name,
+        bool unlink_only = false);
     void condition_requested(core::WorkflowId flow, core::NodeId node, QString condition_id);
 
 private:

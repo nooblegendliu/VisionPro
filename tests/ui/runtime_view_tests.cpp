@@ -1254,7 +1254,13 @@ private slots:
         capture_station(*view, cli.part);
         if (index == 0) {
             // A fault after a good tray must also clear the on-screen product and annotation.
-            QFile next(scratch.filePath("images/P0002.png"));
+            const auto& resources = editor.draft().resources;
+            const auto sequence = std::ranges::find(resources, ResourceKind::DirectorySequence, &ResourceDefinition::kind);
+            QVERIFY(sequence != resources.end());
+            const auto& images = std::get<ImageSequenceResource>(sequence->location);
+            const auto& next_path = std::get<std::vector<ResourcePath>>(images.selection).at(1);
+            QVERIFY(next_path.base == PathBase::SolutionDirectory);
+            QFile next(scratch.filePath(QString::fromStdString(next_path.path)));
             QVERIFY(next.open(QIODevice::WriteOnly | QIODevice::Truncate));
             QCOMPARE(next.write("broken"), 6);
             next.close();

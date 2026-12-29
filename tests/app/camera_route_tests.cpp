@@ -278,7 +278,8 @@ void exercise() {
     check(std::holds_alternative<Diagnostic>(stopping.get()),"An empty batch could not be cancelled.");
     take(stream->close());
 
-    // No saved route. Within a batch each new frame can only enter one free workflow.
+    // Shared burst, no saved route. All five frames arrived while a candidate
+    // was available. Dispatching the first two must not discard the other three.
     s.workflows={a,b};
     take(derive_camera_triggers(s,registry));
     check(s.camera_trigger_routes.size()==1 && s.camera_trigger_routes.front().workflows==std::vector{a.id,b.id},
@@ -288,23 +289,111 @@ void exercise() {
     { std::lock_guard lock(factory->gate->mutex); factory->gate->blocked.insert(401); factory->gate->blocked.insert(402); }
     auto routed=next_async();
     for (auto n=401;n<=405;++n) send(n);
-    auto r1=received(take(routed.get()),a,resource.id,401);
+    const auto first_receipt=take(routed.get());
+    // Republishing replaces the route but retains the same physical camera.
+    const auto first_sequence=static_cast<std::uint64_t>(first_receipt.frame);
+    auto r1=received(first_receipt,a,resource.id,401);
     auto r2=received(take(stream->next()),b,resource.id,402);
-    for (auto n=403;n<=405;++n) {
-        auto skipped=take(stream->next());
-        check(std::holds_alternative<RunBusy>(skipped.submission) && skipped.camera->device_frame_number==n,"All-busy batch frame was reassigned.");
-    }
-    factory->gate->release(401); factory->gate->release(402); finished(r1); finished(r2);
-    auto shared=next_async();
+    auto held=next_async();
     send(406); send(407);
+    const auto blocked_stats=stream->statistics();
+    check(held.wait_for(30ms)==std::future_status::timeout && blocked_stats.ready==3 &&
+        blocked_stats.collecting==0 && blocked_stats.received==7 && blocked_stats.accepted==2 &&
+        blocked_stats.rejected==2 && blocked_stats.all_busy==2 && blocked_stats.missing==0 &&
+        blocked_stats.skipped_batches.size()==1 && blocked_stats.skipped_batches.front().first==first_sequence+5 &&
+        blocked_stats.skipped_batches.front().last==first_sequence+6,
+        "A shared burst lost accepted frames or buffered fresh all-busy pulses.");
+    factory->gate->release(402); finished(r2);
+    finished(received(take(held.get()),b,resource.id,403));
+    for (auto n=404;n<=405;++n) finished(received(take(stream->next()),b,resource.id,n));
+    factory->gate->release(401); finished(r1);
+
+    // A batch closed by its first-frame timeout obeys the same rule.
+    { std::lock_guard lock(factory->gate->mutex); factory->gate->blocked.insert({408,409}); }
+    auto timed=next_async();
+    send(408); send(409); send(410);
+    check(timed.wait_for(20ms)==std::future_status::timeout,"An incomplete burst ignored its deadline.");
+    auto early=received(take(timed.get()),a,resource.id,408);
+    auto late=received(take(stream->next()),b,resource.id,409);
+    auto last=next_async();
+    send(411);
+    check(last.wait_for(30ms)==std::future_status::timeout && stream->statistics().all_busy==3 &&
+        stream->statistics().ready==1 && stream->statistics().collecting==0,
+        "A timed burst was dropped or included a later all-busy pulse.");
+    factory->gate->release(408); finished(early);
+    finished(received(take(last.get()),a,resource.id,410));
+    factory->gate->release(409); finished(late);
+
+    auto shared=next_async();
+    send(412); send(413);
     const auto published=*session->inspect().active;
     take(session->set_workflow_enabled(published,a.id,false));
     take(session->set_workflow_enabled(published,a.id,true));
-    send(408); send(409); send(410);
-    finished(received(take(shared.get()),b,resource.id,406));
-    finished(received(take(stream->next()),b,resource.id,407));
-    for (auto n=408;n<=410;++n) finished(received(take(stream->next()),a,resource.id,n));
-    take(stream->close());
+    send(414); send(415); send(416);
+    finished(received(take(shared.get()),b,resource.id,412));
+    finished(received(take(stream->next()),b,resource.id,413));
+    for (auto n=414;n<=416;++n) finished(received(take(stream->next()),a,resource.id,n));
+    check(stream->statistics().received==16 && stream->statistics().accepted==13 &&
+        stream->statistics().rejected==3 && stream->statistics().missing==0,
+        "Per-pulse accounting changed across an enable cycle.");
+
+    // Work admitted outside this stream occupies the very same scheduler slots.
+    // Block both candidates before the next burst starts.
+    const auto occupy=[&](const Workflow& target,const RunHandle& prior) {
+        const auto& trigger=*target.trigger;
+        const std::vector inputs{RunInput{trigger.frame_input,prior.request().input(trigger.frame_input)->value},
+            RunInput{trigger.camera->image_input,prior.request().input(trigger.camera->image_input)->value}};
+        auto request=take(RunRequest::create(published,WorkflowTarget{target.id},inputs,
+            {TriggerKind::Manual,key<SchemaId>("test.external")}));
+        return std::get<RunHandle>(session->submit(request));
+    };
+    { std::lock_guard lock(factory->gate->mutex); factory->gate->blocked.insert({101,102,418,419}); }
+    const auto external_a=occupy(a,arun), external_b=occupy(b,brun);
+    auto fresh=next_async();
+    send(417);
+    const auto missed=stream->statistics();
+    factory->gate->release(101); factory->gate->release(102);
+    finished(external_a); finished(external_b);
+    check(missed.all_busy==4 && !missed.collecting,"External work failed to block a new shared pulse.");
+    for (auto n=418;n<=422;++n) send(n);
+    auto older=received(take(fresh.get()),a,resource.id,418);
+    auto newer=received(take(stream->next()),b,resource.id,419);
+    auto retained=next_async();
+    take(session->set_workflow_enabled(published,a.id,false));
+    factory->gate->release(418);
+    check(take(older.wait(RunWaitTarget::Quiescence,Clock::now()+2s)).outcome==RunWaitOutcome::Satisfied,
+        "Disabled candidate did not exit.");
+    take(session->set_workflow_enabled(published,a.id,true));
+    check(retained.wait_for(30ms)==std::future_status::timeout,
+        "A re-enabled candidate reclaimed a buffered frame from its old generation.");
+    factory->gate->release(419); finished(newer);
+    finished(received(take(retained.get()),b,resource.id,420));
+    for (auto n=421;n<=422;++n) finished(received(take(stream->next()),b,resource.id,n));
+
+    // Stop and disconnect also wake the reader when it is waiting for an
+    // idle slot rather than waiting for the next physical frame.
+    for (const bool disconnect : {false,true}) {
+        if (disconnect) stream=take(CameraTriggerStream::open_route(s,resource.id,session,devices));
+        const unsigned start=disconnect ? 428 : 423;
+        { std::lock_guard lock(factory->gate->mutex); factory->gate->blocked.insert({start,start+1}); }
+        auto pending=next_async();
+        for (auto n=start;n<start+5;++n) send(n);
+        auto left=received(take(pending.get()),a,resource.id,start);
+        auto right=received(take(stream->next()),b,resource.id,start+1);
+        auto waiting_for_slot=next_async();
+        check(waiting_for_slot.wait_for(30ms)==std::future_status::timeout,"The full batch did not wait for a receiver.");
+        if (disconnect) sim->set_connected(false);
+        else stream->request_stop();
+        check(waiting_for_slot.wait_for(2s)==std::future_status::ready &&
+            std::holds_alternative<Diagnostic>(waiting_for_slot.get()),"Stopped route admitted a buffered pulse.");
+        factory->gate->release(start); factory->gate->release(start+1);
+        finished(left); finished(right);
+        take(stream->close());
+        const auto stats=stream->statistics();
+        check(stats.accepted==(disconnect ? 2u : 20u) && stats.rejected==(disconnect ? 3u : 7u) &&
+            !stats.ready && !stats.collecting && stats.received==stats.accepted+stats.rejected,
+            "Stopping a shared batch hid or replayed waiting frames.");
+    }
     take(session->close());
 }
 }

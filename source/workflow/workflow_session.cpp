@@ -612,6 +612,16 @@ RunSubmission WorkflowSession::submit_guarded(const RunRequest& request, const A
     }
 }
 
+std::optional<CameraFrameAdmission> WorkflowSession::camera_admission(core::SolutionSessionId session,
+    std::span<const core::WorkflowId> candidates) const
+{
+    const std::lock_guard lock(impl_->mutex);
+    const auto& progress = impl_->progress;
+    if (progress.status != WorkflowSessionStatus::Active || !progress.active ||
+        progress.active->identity().session != session) { return {}; }
+    return impl_->engine->camera_admission(*progress.active, candidates);
+}
+
 RunSubmission WorkflowSession::submit_camera_candidates(const std::vector<RunRequest>& requests, const CameraGate& gate)
 {
     const auto& base = requests.front().snapshot();

@@ -1,4 +1,5 @@
 #include <visionpro/workflow/tool_execution.hpp>
+#include <visionpro/workflow/camera_strobe.hpp>
 #include "runtime_values.hpp"
 #include "tool_configuration.hpp"
 
@@ -88,6 +89,31 @@ Result<ConfigValue> fixed_parameter(const ParameterDescriptor& parameter, const 
 }
 ToolInvocationIdentity projected_identity(const ResultIdentity& result)
 { return {result.run.snapshot.session, result.run.snapshot.snapshot, result.invocation, result.attempt}; }
+
+// Delivered images bypass CameraLease. Check the physical source of this
+// frame, never the dormant camera slot of a previously edited node.
+Check validate_camera_delivery(const InvocationContextData& data, const Solution& solution)
+{
+    const auto& fixed = data.configuration.data();
+    if (fixed.tool.id.text() != "visionpro.image.source" || data.inputs.empty()) return std::monostate{};
+    const auto source = std::ranges::find_if(fixed.parameters, [](const auto& p) { return p.id.text() == "source_type"; });
+    if (source == fixed.parameters.end() || !source->value.as_enum() || source->value.as_enum()->text() != "Camera")
+        return std::monostate{};
+    const auto* image = data.inputs.front().value.as_image();
+    if (!image || !image->frame) return std::monostate{};
+    const auto resource = std::ranges::find(solution.resources, image->frame->source, &ResourceDefinition::id);
+    if (resource == solution.resources.end() || !is_camera_resource(*resource)) return std::monostate{};
+    auto expected = configured_strobe_channels(std::get<DeviceResource>(resource->location));
+    if (auto* issue = std::get_if<Diagnostic>(&expected)) {
+        issue->location.resource = resource->id;
+        return *issue;
+    }
+    const auto actual = image->acquisition ? image->acquisition->strobe_channels.size() : 0;
+    if (actual == std::get<unsigned>(expected)) return std::monostate{};
+    Diagnostic issue{ErrorCode::InvalidImage, Severity::Error, {}, "交付帧的频闪路数与本次相机配置不符。"};
+    issue.location.resource = resource->id;
+    return issue;
+}
 
 void attach_image_archive(InvocationContextData& data, InvocationResourceProvider& provider)
 {
@@ -354,6 +380,10 @@ InvocationPreparation PreparedTool::prepare(const ResolutionContext& context, co
         diagnostic.location.node = fixed.node;
         return InvocationFailure{std::move(diagnostic), std::move(bindings)};
     };
+    if (!filtered) {
+        auto checked = validate_camera_delivery(data, snapshot_.solution());
+        if (auto* d = std::get_if<core::Diagnostic>(&checked)) return resource_failure(std::move(*d));
+    }
     if (!filtered && provider) {
         attach_image_archive(data, *provider);
         for (const auto& target : bindings) {
@@ -424,6 +454,9 @@ core::Result<NodeResult> checked_node_result(const PreparedInvocation& invocatio
     NodeResultData data{{run, completion.identity.invocation, completion.identity.attempt}, ExecutionStatus::Succeeded,
         Judgement::NotEvaluated, {}, completion.diagnostics, completion.elapsed, completion.selected_control_outputs,
         completion.timings, completion.flow};
+    if (completion.status == core::ToolCompletionStatus::Succeeded) {
+        data.local_image_index = completion.local_image_index;
+    }
     switch (completion.status) {
     case core::ToolCompletionStatus::Succeeded: data.status = ExecutionStatus::Succeeded; break;
     case core::ToolCompletionStatus::Failed: data.status = ExecutionStatus::Failed; break;

@@ -1453,8 +1453,7 @@ void CameraManagementDialog::State::submit()
         return;
     }
     if (std::get<bool>(applied)) {
-        auto execution = prepared;
-        auto result = derive_camera_triggers(execution, model.tool_registry());
+        auto result = validate_camera_edit(model.draft(), prepared, model.tool_registry());
         if (auto* failure = std::get_if<Diagnostic>(&result)) {
             fail(*failure);
             return;

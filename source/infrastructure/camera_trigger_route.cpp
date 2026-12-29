@@ -49,11 +49,78 @@ bool next_version(const Solution& solution, const ToolRegistry& registry, Public
     return true;
 }
 
+// The SDK host supplies the frame for this invocation. Publish a private input
+// only in the execution copy. Explicit workflow bindings always take precedence.
+Result<std::monostate> project_sdk_input(Solution& solution, Workflow& flow, Node& source, const ToolRegistry& registry)
+{
+    const auto image = key<InputId>("image");
+    if (std::ranges::find(source.bindings, BindingTarget{image}, &Binding::target) != source.bindings.end()) {
+        return std::monostate{};
+    }
+    const auto id = key<InputId>("sdk." + flow.id.to_string() + "." + source.id.to_string());
+    const auto fail = [&](ErrorCode code, std::string text) {
+        Diagnostic d{code, Severity::Error, {}, std::move(text)};
+        d.location.solution = solution.id;
+        d.location.workflow = flow.id;
+        d.location.node = source.id;
+        d.location.input = id;
+        return d;
+    };
+    const auto* origin = setting(source, "frame_origin");
+    const auto* point = origin ? origin->as_point2d() : nullptr;
+    auto frame = std::ranges::find_if(solution.coordinates, [&](const auto& candidate) {
+        return (!point || candidate.id == point->coordinate_frame) && candidate.kind == CoordinateKind::Image
+            && candidate.unit == MeasurementUnit::Pixel;
+    });
+    if (frame == solution.coordinates.end()) {
+        if (point) { return fail(ErrorCode::InvalidCoordinate, "SDK 图像源的像素坐标系无效。"); }
+        solution.coordinates.push_back({key<CoordinateSystemId>("image." + source.id.to_string()),
+            CoordinateKind::Image, MeasurementUnit::Pixel, {0,0}, {1,0}, {0,-1}, Handedness::LeftHanded});
+        frame = std::prev(solution.coordinates.end());
+    }
+    InputDescriptor port{id, source.name + " SDK", DataType::image(), true, {}, {}, {}, {MeasurementUnit::Pixel, frame->id}};
+    Node* child = &source;
+    std::set<NodeId> seen;
+    for (;;) {
+        const auto parent = std::ranges::find(flow.containment, child->id, &Containment::child);
+        Node* group = nullptr;
+        auto* boundary = &flow.interface;
+        if (parent != flow.containment.end()) {
+            auto found = std::ranges::find(flow.nodes, parent->parent, &Node::id);
+            auto* body = found == flow.nodes.end() ? nullptr : std::get_if<GroupConfiguration>(&found->configuration);
+            if (!body || !seen.insert(found->id).second) {
+                return fail(ErrorCode::InvalidContainment, "SDK 图像源所在的组无效。");
+            }
+            group = &*found;
+            boundary = &body->interface;
+        }
+        if (std::ranges::find(boundary->inputs, id, &InputDescriptor::id) != boundary->inputs.end() ||
+            (group && std::ranges::find(group->bindings, BindingTarget{id}, &Binding::target) != group->bindings.end())) {
+            return fail(ErrorCode::DuplicateIdentity, "SDK 图像输入与显式接口冲突。");
+        }
+        if (!next_version(solution, registry, *boundary)) {
+            return fail(ErrorCode::IdentityExhausted, "SDK 图像输入的接口版本已用尽。");
+        }
+        auto forwarded = port;
+        if (group) { forwarded.binding.allowed_sources = {BindingSourceKind::PublicInput}; }
+        boundary->inputs.push_back(std::move(forwarded));
+        child->bindings.push_back({child == &source ? image : id,
+            {ScopedInputReference{flow.id, group ? std::optional{group->id} : std::nullopt, id, {}}}});
+        if (!group) { break; }
+        child = group;
+    }
+    return std::monostate{};
+}
+
 Result<std::monostate> project_source(Solution& solution, Workflow& flow, Node& node, const ToolRegistry& registry)
 {
     const auto* configuration = std::get_if<ToolConfiguration>(&node.configuration);
+    if (configuration && configuration->type.text() == "visionpro.image.source" &&
+        configuration->config_version == 1 && choice(node, "source_type") == "SDK") {
+        return project_sdk_input(solution, flow, node, registry);
+    }
     if (!configuration || configuration->type.text() != "visionpro.image.source" || configuration->config_version != 1 ||
-        choice(node, "source_type") != "Camera" || choice(node, "camera_input", "Acquire") != "Acquire") {
+        choice(node, "source_type") != "Camera") {
         return std::monostate{};
     }
     const auto camera = std::ranges::find(node.resources, key<SchemaId>("camera"), &NodeResourceBinding::slot);
@@ -65,6 +132,20 @@ Result<std::monostate> project_source(Solution& solution, Workflow& flow, Node& 
         if (camera != node.resources.end()) { d.location.resource = camera->resource.id; }
         return d;
     };
+    const auto overrides = [&](const char* name) {
+        const auto* value = setting(node, name);
+        return value && value->as_bool() && *value->as_bool();
+    };
+    const bool controls = overrides("control_exposure") || overrides("control_gain");
+    if (choice(node, "camera_input", "Acquire") != "Acquire") {
+        if (controls) {
+            auto issue = fail(ErrorCode::ConstraintViolation, "本轮图像已交付，不能覆盖曝光或增益。");
+            // The stored camera slot is inactive in Delivered mode.
+            issue.location.resource.reset();
+            return issue;
+        }
+        return std::monostate{};
+    }
     if (camera == node.resources.end()) { return fail(ErrorCode::InvalidResource, "缺少关联的相机。"); }
     auto valid = validate_resource_reference(camera->resource, solution.resources);
     if (const auto* d = std::get_if<Diagnostic>(&valid)) { return fail(d->code, d->message); }
@@ -72,16 +153,22 @@ Result<std::monostate> project_source(Solution& solution, Workflow& flow, Node& 
     const auto settings = camera_acquisition_settings(*resource);
     if (const auto* d = std::get_if<Diagnostic>(&settings)) { return fail(d->code, d->message); }
     const auto& saved = std::get<std::optional<CameraAcquisitionSettings>>(settings);
-    if (saved ? saved->mode != CameraMode::Hardware : choice(node, "mode") != "Hardware") { return std::monostate{}; }
+    const bool hardware = saved ? saved->mode == CameraMode::Hardware : choice(node, "mode") == "Hardware";
+    if (!hardware) {
+        const auto base = camera_base_settings(*resource);
+        if (const auto* d = std::get_if<Diagnostic>(&base)) { return fail(d->code, d->message); }
+        const auto& profile = std::get<std::optional<CameraBaseSettings>>(base);
+        if (profile && profile->setup.profile.locator.role == CameraAccessRole::MulticastMonitor) {
+            if (saved ? saved->mode == CameraMode::Software : choice(node, "mode") == "Software")
+                return fail(ErrorCode::ConstraintViolation, "监听角色不能发送软件触发。");
+            if (controls) return fail(ErrorCode::ConstraintViolation, "监听角色不能覆盖曝光或增益。");
+        }
+        return std::monostate{};
+    }
     if (flow.trigger) {
         return fail(ErrorCode::InvalidResource, "与已有触发入口冲突。一个流程只能接收一个硬触发来源，不能重复采图。");
     }
-    for (const auto name : {"control_exposure", "control_gain"}) {
-        const auto* value = setting(node, name);
-        if (value && value->as_bool() && *value->as_bool()) {
-            return fail(ErrorCode::ConstraintViolation, "硬触发图像已采集，不能在流程中覆盖曝光或增益。");
-        }
-    }
+    if (controls) return fail(ErrorCode::ConstraintViolation, "硬触发图像已采集，不能在流程中覆盖曝光或增益。");
     const auto* timeout = setting(node, "timeout_ms");
     const auto ms = saved ? saved->timeout.count() : timeout && timeout->as_int64() ? *timeout->as_int64() : 1000;
     if (ms < 1 || ms > 60000) { return fail(ErrorCode::ConstraintViolation, "取帧超时应在 1～60000 毫秒之间。"); }
@@ -132,7 +219,9 @@ Result<std::monostate> project_source(Solution& solution, Workflow& flow, Node& 
             return fail(ErrorCode::InvalidModel, "所属组的图像输入冲突。");
         }
         if (!next_version(solution, registry, data->interface)) { return fail(ErrorCode::IdentityExhausted, "组接口版本已用尽。"); }
-        data->interface.inputs.push_back(port);
+        auto forwarded = port;
+        forwarded.binding.allowed_sources = {BindingSourceKind::PublicInput};
+        data->interface.inputs.push_back(std::move(forwarded));
         child->bindings.push_back({image, {ScopedInputReference{flow.id, group->id, image, {}}}});
         child = &*group;
     }
@@ -222,6 +311,30 @@ Result<std::monostate> derive_camera_triggers(Solution& execution, const ToolReg
     return std::monostate{};
 }
 
+
+Result<std::monostate> validate_camera_edit(const Solution& before, const Solution& after, const ToolRegistry& registry)
+{
+    auto candidate = after;
+    // Keep validating every actual association, including other members of
+    // the same workflow and aliases of the same physical camera. An empty
+    // slot is exempt only if the same active source already had no camera.
+    const auto unassigned = [](const Node& node) {
+        const auto* tool = std::get_if<ToolConfiguration>(&node.configuration);
+        return node.enabled && tool && tool->type.text() == "visionpro.image.source" && tool->config_version == 1 &&
+            choice(node, "source_type") == "Camera" && choice(node, "camera_input", "Acquire") == "Acquire" &&
+            std::ranges::none_of(node.resources, [](const auto& slot) { return slot.slot.text() == "camera"; });
+    };
+    for (auto& flow : candidate.workflows) {
+        const auto* old = find_workflow(before, flow.id);
+        if (!old) continue;
+        for (auto& node : flow.nodes) {
+            if (!unassigned(node)) continue;
+            const auto* prior = find_node(*old, node.id);
+            if (prior && unassigned(*prior)) node.enabled = false;
+        }
+    }
+    return derive_camera_triggers(candidate, registry);
+}
 
 Result<CameraAcquisitionSettings> camera_route_acquisition(const Solution& solution, const Workflow& flow)
 {

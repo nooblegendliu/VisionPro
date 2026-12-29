@@ -61,7 +61,7 @@ struct CameraTriggerStream::Impl {
     std::mutex batches{};
     std::condition_variable_any changed{};
     std::deque<TimedFrame> collecting{}, ready{};
-    bool sealed{}, delivering{};
+    bool sealed{}, delivering{}, awaiting_route{};
     std::chrono::steady_clock::time_point deadline{};
     std::optional<Diagnostic> batch_error{};
     std::optional<RunHandle> previous_run{};
@@ -171,7 +171,14 @@ struct CameraTriggerStream::Impl {
                 if (std::ranges::none_of(next.admission.generations,[](auto generation){return (generation&1u)!=0;})) {
                     skipped(next.frame); continue;
                 }
-                const auto occupied=ready.size()+collecting.size();
+                // A new physical pulse with no idle receiver is uninspected.
+                // Already buffered members of a burst keep their place.
+                if (ordered && route && std::ranges::none_of(next.admission.idle, [](auto idle){ return idle != 0; })) {
+                    ++statistics.all_busy;
+                    skipped(next.frame);
+                    continue;
+                }
+                const auto occupied=ready.size()+collecting.size()+awaiting_route;
                 if(ordered && statistics.buffer_capacity && occupied>=statistics.buffer_capacity){
                     ++statistics.capacity_hits;statistics.last_capacity_frame=next.frame.device_frame_number.value_or(next.frame.image.frame->sequence);
                     skipped(next.frame);continue;
@@ -215,8 +222,33 @@ struct CameraTriggerStream::Impl {
         if (stop.stop_requested()) return error(ErrorCode::SourceCancelled,"条件触发已停止。");
         if (ready.empty()) { ready.swap(collecting); sealed=false; }
         delivering=true;
+        awaiting_route=route.has_value();
         auto next=std::move(ready.front()); ready.pop_front();
         return next;
+    }
+    Result<std::monostate> wait_for_candidate(const CameraFrameAdmission& captured) {
+        // The reader owns this frame until its final admission. The collector
+        // keeps observing new pulses, including ones skipped while all are busy.
+        while (!stop.stop_requested()) {
+            if (!device->while_stream_current([] {}))
+                return error(ErrorCode::SourceCancelled, "等待批次分派时相机连接已失效。");
+            const auto current=controls.front()->camera_admission(route->workflows);
+            if (!current || current->snapshot!=captured.snapshot) break;
+            bool eligible=false;
+            for (std::size_t i=0;i<current->generations.size();++i) {
+                if (!(current->generations[i]&1u) || current->generations[i]!=captured.generations[i]) continue;
+                if (current->idle[i]) return std::monostate{};
+                eligible=true;
+            }
+            // Normal dispatch records an obsolete snapshot or expired enable
+            // generation without handing the frame to a newly enabled flow.
+            if (!eligible) break;
+            std::unique_lock lock(batches);
+            changed.wait_for(lock,stop.get_token(),std::chrono::milliseconds(5),[&]{return batch_error.has_value();});
+            if (batch_error) return *batch_error;
+        }
+        if (stop.stop_requested()) return error(ErrorCode::SourceCancelled,"条件触发已停止。");
+        return std::monostate{};
     }
     void configure(const ResourceDefinition& definition) {
         const auto decoded=camera_base_settings(definition);
@@ -424,8 +456,21 @@ Result<TriggerReceipt> CameraTriggerStream::next(std::stop_token stop)
         };
         const auto before_admission=s.current_route();
         if (!before_admission) { return error(ErrorCode::ResourceVersionMismatch,"本帧的相机路由已变更。"); }
-        auto result = TriggerControl::dispatch_camera_frame(*s.route,s.controls,sequence,frame.image,correlation,
-            s.stop.get_token(),&gate,&admission);
+        auto result = [&]() -> Result<TriggerReceipt> {
+            for (;;) {
+                if (s.batched()) {
+                    auto ready=s.wait_for_candidate(admission);
+                    if (const auto* d=std::get_if<Diagnostic>(&ready)) return *d;
+                }
+                auto attempt=TriggerControl::dispatch_camera_frame(*s.route,s.controls,sequence,frame.image,correlation,
+                    s.stop.get_token(),&gate,&admission);
+                // A different submission can take the last idle slot between
+                // the observation above and the locked admission. Busy has no
+                // run identity of its own, so only this outcome may wait again.
+                const auto* receipt=std::get_if<TriggerReceipt>(&attempt);
+                if (!s.batched() || !receipt || !std::holds_alternative<RunBusy>(receipt->submission)) return attempt;
+            }
+        }();
         if (const auto* d=std::get_if<Diagnostic>(&result); d && d->code==ErrorCode::SourceCancelled &&
             !s.stop.stop_requested() && s.device->while_stream_current([] {})) {
             return rejected(*d); // A disabled candidate cannot stop another candidate's physical stream.
@@ -440,8 +485,16 @@ Result<TriggerReceipt> CameraTriggerStream::next(std::stop_token stop)
         return result;
     };
     auto delivered = dispatch();
+    if (s.route && s.batched()) {
+        const std::lock_guard lock(s.batches);
+        s.awaiting_route=false;
+    }
     if (auto* d = std::get_if<Diagnostic>(&delivered)) {
-        { std::lock_guard count(s.counts); ++s.statistics.rejected; }
+        {
+            std::lock_guard count(s.counts);
+            if (s.batched()) s.skipped(frame);
+            else ++s.statistics.rejected;
+        }
         request_stop(); return *d;
     }
     auto receipt = std::get<TriggerReceipt>(std::move(delivered));
@@ -511,7 +564,7 @@ CameraStreamStatistics CameraTriggerStream::statistics() const
     std::lock_guard lock(impl_->batches);
     std::lock_guard count(impl_->counts);
     auto result=impl_->statistics;
-    result.collecting=impl_->collecting.size(); result.ready=impl_->ready.size();
+    result.collecting=impl_->collecting.size(); result.ready=impl_->ready.size()+impl_->awaiting_route;
     return result;
 }
 } // namespace visionpro::infrastructure

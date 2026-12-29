@@ -116,6 +116,7 @@ Result<SavePreparation> prepare_save(const SolutionDocument& source, const Solut
     }
     auto validated = validate_model_shape(next);
     if (auto* failure = std::get_if<Diagnostic>(&validated)) { return std::move(*failure); }
+    detail::prepare_image_imports(next);
     const auto embed = detail::embedded_image_resources(next);
     if (!embed.empty()) {
         auto paths = detail::resource_paths(source.directory(), source.resource_roots());
@@ -126,7 +127,7 @@ Result<SavePreparation> prepare_save(const SolutionDocument& source, const Solut
             if (auto* failure = std::get_if<Diagnostic>(&staged)) { return std::move(*failure); }
         }
     }
-    prepared.manifest = detail::serialize_manifest(detail::encode_solution(next));
+    prepared.manifest = detail::serialize_manifest(detail::encode_solution(detail::persisted_image_sources(next)));
     return prepared;
 }
 

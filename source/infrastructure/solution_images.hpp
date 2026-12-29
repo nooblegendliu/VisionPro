@@ -6,6 +6,9 @@
 
 namespace visionpro::infrastructure::detail {
 
+[[nodiscard]] bool sequence_in_use(const workflow::Solution& solution, const core::ResourceId& id);
+void prepare_image_imports(workflow::Solution& model);
+[[nodiscard]] workflow::Solution persisted_image_sources(workflow::Solution model);
 [[nodiscard]] std::set<core::ResourceId> embedded_image_resources(const workflow::Solution& model);
 // Stages immutable copies in the destination. The caller commits assets only after its manifest is published.
 [[nodiscard]] core::Result<std::monostate> stage_image_resource(core::ResourceDefinition& resource,

@@ -44,7 +44,8 @@ add_library(visionpro_ui STATIC
     image_comparison.cpp image_comparison.hpp
     image_archive_dialogs.cpp image_archive_dialogs.hpp
     image_output_settings.cpp image_output_settings.hpp
-    image_source_fields.hpp image_source_strip.cpp image_source_strip.hpp
+    image_source_fields.hpp image_source_outputs.hpp image_source_strip.cpp image_source_strip.hpp
+    image_source_editor.cpp image_source_editor.hpp image_source_number.cpp image_source_number.hpp
     image_view.cpp image_view.hpp
     module_history_panel.cpp module_history_panel.hpp
     workspace_results.cpp workspace_results.hpp data_type_text.hpp

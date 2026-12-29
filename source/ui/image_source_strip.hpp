@@ -8,7 +8,6 @@
 #include <functional>
 #include <map>
 
-class QAction;
 class QCheckBox;
 class QComboBox;
 class QFileSystemWatcher;
@@ -34,7 +33,8 @@ public:
     std::function<std::optional<QString>(const workflow::GlobalReference&)> read_folder_variable;
     void refresh_bound_folder();
     void set_preview_locked(bool locked);
-    void follow_result_file(const workflow::NodeTarget& producer, const QString& path);
+    void follow_result_file(const workflow::NodeTarget& producer, const QString& path, std::optional<std::size_t> index = {});
+    std::function<void(workflow::NodeTarget, int, std::optional<core::ResourceId>)> image_removed;
     void step_preview(int offset);
     struct PreviewRequest {
         core::SolutionId solution;
@@ -44,8 +44,7 @@ public:
         int row;
         QString file;
         QString name;
-        core::CoordinateSystemId frame;
-        bool grayscale;
+        std::optional<core::ResourceId> resource;
         bool operator==(const PreviewRequest&) const = default;
     };
     std::optional<PreviewRequest> requested_preview() const;
@@ -62,9 +61,14 @@ private:
     const workflow::Node* selected_node() const;
     const core::ResourceDefinition* selected_resource() const;
     void load_entries(bool force = false);
-    void set_paths(std::vector<core::ResourcePath> paths, QStringList resolved);
+    void set_paths(std::vector<core::ResourcePath> paths, QStringList resolved, bool force = false);
+    void load_thumbnails(std::uint64_t generation, int start);
+    QString last_directory() const;
+    bool eventFilter(QObject* object, QEvent* event) override;
+    void remove_entry(int index);
     core::ImageSequenceResource explicit_sequence() const;
-    bool write_list(std::optional<core::ImageSequenceResource> sequence, int removed = -1);
+    bool write_list(std::optional<core::ImageSequenceResource> sequence, int removed = -1,
+        const QStringList& additions = {});
     void set_parameter(std::string_view name, core::ConfigValue value);
     void preview(int row);
     void update_navigation();
@@ -95,11 +99,10 @@ private:
     QLabel* count_;
     QPushButton* add_;
     QPushButton* folder_;
-    QToolButton* more_;
     QToolButton* first_;
-    QAction* remove_;
-    QAction* clear_;
-    QAction* start_;
+    QPushButton* clear_;
+    int pressed_row_{-1};
+    bool pressed_remove_{};
 };
 
 } // namespace visionpro::ui

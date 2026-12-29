@@ -1,5 +1,7 @@
 #include "solution_images.hpp"
 #include "json_codec.hpp"
+#include <visionpro/core/schema_id_factory.hpp>
+#include <algorithm>
 
 namespace visionpro::infrastructure::detail {
 namespace {
@@ -24,6 +26,21 @@ const ConfigValue* constant(const Node& node, std::string_view field)
     return nullptr;
 }
 
+// Directory sequences can also be passed as values, including inside a record,
+// list or optional. Other typed resource slots (cameras, ROI masks) cannot own one.
+bool references_sequence(const ConfigValue& value, const ResourceId& id)
+{
+    if (const auto* ref = value.as_resource_reference()) { return ref->id == id; }
+    if (const auto* item = value.optional_value()) { return references_sequence(*item, id); }
+    if (const auto* items = value.elements()) {
+        return std::ranges::any_of(*items, [&](const auto& item) { return references_sequence(item, id); });
+    }
+    if (const auto* fields = value.fields()) {
+        return std::ranges::any_of(*fields, [&](const auto& field) { return references_sequence(field.value, id); });
+    }
+    return false;
+}
+
 ResourcePath relative_path(const fs::path& file)
 {
     const auto utf8 = file.generic_u8string();
@@ -31,19 +48,147 @@ ResourcePath relative_path(const fs::path& file)
 }
 } // namespace
 
+bool sequence_in_use(const Solution& solution, const ResourceId& id)
+{
+    const auto variable = [&](const GlobalVariableDefinition& item) { return references_sequence(item.initial_value, id); };
+    const auto uses = [&](const PublicInterface& ports, const auto& variables) {
+        if (std::ranges::any_of(variables, variable)) { return true; }
+        for (const auto& input : ports.inputs) {
+            if (input.default_value && references_sequence(*input.default_value, id)) { return true; }
+            for (const auto& value : input.constraints.allowed_values) {
+                if (references_sequence(value, id)) { return true; }
+            }
+        }
+        return false;
+    };
+    if (std::ranges::any_of(solution.variables, variable)) { return true; }
+    for (const auto& resource : solution.resources) {
+        const auto* device = std::get_if<DeviceResource>(&resource.location);
+        if (device && references_sequence(device->configuration, id)) { return true; }
+    }
+    for (const auto& flow : solution.workflows) {
+        if (uses(flow.interface, flow.local_variables)) { return true; }
+        for (const auto& node : flow.nodes) {
+            for (const auto& slot : node.resources) { if (slot.resource.id == id) { return true; } }
+            for (const auto& binding : node.bindings) {
+                for (const auto& source : binding.sources) {
+                    if (const auto* ref = std::get_if<ResourceReference>(&source); ref && ref->id == id) { return true; }
+                    if (const auto* value = std::get_if<ConfigValue>(&source); value && references_sequence(*value, id)) { return true; }
+                }
+            }
+            if (const auto* group = std::get_if<GroupConfiguration>(&node.configuration)) {
+                if (uses(group->interface, group->local_variables)) { return true; }
+                if (group->loop) {
+                    for (const auto& item : group->loop->exports) {
+                        if (item.initial && references_sequence(*item.initial, id)) { return true; }
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+namespace {
+bool image_source_node(const Node& node)
+{
+    const auto* tool = std::get_if<ToolConfiguration>(&node.configuration);
+    return tool && tool->type.text() == "visionpro.image.source" && tool->config_version == 1;
+}
+
+bool save_images(const Node& node)
+{
+    const auto* embed = constant(node, "embed_images");
+    return embed && embed->as_bool() && *embed->as_bool();
+}
+
+bool file_slot(const NodeResourceBinding& slot)
+{
+    return slot.slot.text() == "source" || slot.slot.text() == "sequence";
+}
+
+void remember_paths(Node& node, const ResourceDefinition& resource)
+{
+    if (constant(node, "import_paths")) { return; }
+    std::vector<ConfigValue> paths;
+    const auto add = [&](const ResourcePath& path) { paths.push_back(checked(ConfigValue::string(path.path))); };
+    if (const auto* sequence = std::get_if<ImageSequenceResource>(&resource.location)) {
+        if (const auto* list = std::get_if<std::vector<ResourcePath>>(&sequence->selection)) {
+            for (const auto& path : *list) { add(path); }
+        } else { add(std::get<DirectorySelection>(sequence->selection).directory); }
+    } else if (const auto* file = std::get_if<ExternalFileResource>(&resource.location)) { add(file->path); }
+    else if (const auto* stored = std::get_if<ManagedResource>(&resource.location)) { add(stored->path); }
+    if (paths.empty()) { return; }
+    node.bindings.push_back({checked(SchemaIdFactory::parse<ParameterId>("import_paths")),
+        {checked(ConfigValue::list(DataType::string(), std::move(paths)))}});
+}
+}
+
+void prepare_image_imports(Solution& model)
+{
+    // Store the original paths before replacing them with package members.
+    // A shared external list must remain external for its other consumers.
+    for (auto& flow : model.workflows) {
+        for (auto& node : flow.nodes) {
+            if (!image_source_node(node)) { continue; }
+            for (auto& slot : node.resources) {
+                if (!file_slot(slot)) { continue; }
+                const auto resource = std::ranges::find(model.resources, slot.resource.id, &ResourceDefinition::id);
+                if (resource == model.resources.end()) { continue; }
+                remember_paths(node, *resource);
+                if (!save_images(node) || std::holds_alternative<ManagedResource>(resource->location)) { continue; }
+                const auto* list = std::get_if<ImageSequenceResource>(&resource->location);
+                if (list && !list->embedded_sha256.empty()) { continue; }
+                const auto original = slot.resource.id;
+                slot.resource.id = checked(IdFactory::generate<ResourceId>());
+                if (!sequence_in_use(model, original)) {
+                    slot.resource.id = original;
+                    continue;
+                }
+                auto isolated = *resource;
+                isolated.id = slot.resource.id;
+                isolated.name += " · " + isolated.id.to_string();
+                model.resources.push_back(std::move(isolated));
+            }
+        }
+    }
+}
+
+Solution persisted_image_sources(Solution model)
+{
+    std::set<ResourceId> detached;
+    for (auto& flow : model.workflows) {
+        for (auto& node : flow.nodes) {
+            if (!image_source_node(node) || save_images(node)) { continue; }
+            for (const auto& slot : node.resources) {
+                if (!file_slot(slot)) { continue; }
+                const auto resource = std::ranges::find(model.resources, slot.resource.id, &ResourceDefinition::id);
+                if (resource == model.resources.end()) { continue; }
+                remember_paths(node, *resource);
+                detached.insert(resource->id);
+            }
+            std::erase_if(node.resources, file_slot);
+            std::erase_if(node.bindings, [](const Binding& binding) {
+                const auto* id = std::get_if<ParameterId>(&binding.target);
+                return id && (id->text() == "selected_indices" || id->text() == "source_names");
+            });
+        }
+    }
+    for (const auto id : detached) {
+        if (sequence_in_use(model, id)) { continue; }
+        std::erase_if(model.resources, [&](const auto& resource) { return resource.id == id; });
+    }
+    return model;
+}
+
 std::set<core::ResourceId> embedded_image_resources(const workflow::Solution& model)
 {
     std::set<ResourceId> resources;
     for (const auto& flow : model.workflows) {
         for (const auto& node : flow.nodes) {
-            const auto* tool = std::get_if<ToolConfiguration>(&node.configuration);
-            if (!tool || tool->type.text() != "visionpro.image.source" || tool->config_version != 1) { continue; }
-            const auto* embed = constant(node, "embed_images");
-            if (!embed || !embed->as_bool() || !*embed->as_bool()) { continue; }
-            const auto* type = constant(node, "source_type");
-            if (type && (!type->as_enum() || type->as_enum()->text() != "Local")) { continue; }
+            if (!image_source_node(node) || !save_images(node)) { continue; }
             for (const auto& binding : node.resources) {
-                if (binding.slot.text() == "sequence" || binding.slot.text() == "source") { resources.insert(binding.resource.id); }
+                if (file_slot(binding)) { resources.insert(binding.resource.id); }
             }
         }
     }

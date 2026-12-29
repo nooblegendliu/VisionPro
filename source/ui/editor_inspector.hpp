@@ -3,6 +3,7 @@
 #include "module_display_settings.hpp"
 #include "binding_result_tree.hpp"
 #include "camera_binding_target.hpp"
+#include "image_source_editor.hpp"
 
 #include <visionpro/core/image.hpp>
 #include <visionpro/core/tool_execution.hpp>
@@ -38,6 +39,7 @@ public:
         QWidget* parent = nullptr, HashFile hash_file = {}, CameraManager camera_manager = {},
         DeviceManager communication_manager = {}, std::function<void()> resource_manager = {});
     void enable_module_preview(std::function<void()> layout_changed = {});
+    void observe_cameras(RunController* runs) { source_runs_ = runs; }
     ModulePreview* module_preview() const noexcept { return preview_enabled_ ? preview_ : nullptr; }
     bool active_debug() const noexcept { return active_debug_; }
     QString active_debug_label() const;
@@ -76,6 +78,8 @@ private:
     HashFile hash_file_;
     SourcePreview condition_preview_;
     CameraManager camera_manager_;
+    RunController* source_runs_{};
+    SourceConstants source_constants_;
     DeviceManager communication_manager_;
     std::function<void()> resource_manager_;
     std::optional<core::NodeId> send_result_node_;

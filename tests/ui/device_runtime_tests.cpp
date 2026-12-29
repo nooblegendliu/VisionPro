@@ -15,6 +15,7 @@
 #include "editor_inspector.hpp"
 #include <visionpro/infrastructure/solution_devices.hpp>
 #include <visionpro/infrastructure/camera_trigger.hpp>
+#include <visionpro/infrastructure/camera_trigger_route.hpp>
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QUndoStack>
@@ -404,54 +405,6 @@ void check_debug_wire_bytes(Solution draft, const ToolRegistry& registry)
 template<SchemaIdentity Id> Id key(std::string_view text)
 { return take(SchemaIdFactory::parse<Id>(text)); }
 
-const Binding* binding_for(const ControlGraphModel& model, NodeId node, const InputId& target)
-{
-    const auto* selected = find_node(model.draft().workflows.front(), node);
-    if (!selected) { return nullptr; }
-    const auto binding = std::ranges::find(selected->bindings, BindingTarget{target}, &Binding::target);
-    return binding == selected->bindings.end() ? nullptr : &*binding;
-}
-
-QString exercise_dialog(QWidget& inspector, QPushButton& start, std::initializer_list<DialogStep> steps,
-    Qt::Key final_key = Qt::Key_unknown)
-{
-    if (auto* scroll = inspector.findChild<QScrollArea*>()) { scroll->ensureWidgetVisible(&start); }
-    const auto* next = steps.begin();
-    QString stalled_at;
-    QTimer poll;
-    QTimer timeout;
-    timeout.setSingleShot(true);
-    QObject::connect(&timeout, &QTimer::timeout, [&] {
-        poll.stop();
-        if (const auto* modal = QApplication::activeModalWidget()) { stalled_at = modal->windowTitle(); }
-        for (auto* window : QApplication::topLevelWidgets()) {
-            if (auto* dialog = qobject_cast<QDialog*>(window); dialog && dialog->isVisible() && dialog->isModal()) {
-                dialog->reject();
-            }
-        }
-    });
-    QObject::connect(&poll, &QTimer::timeout, [&] {
-        auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
-        if (!dialog || next == steps.end()) { return; }
-        if (auto* button = (*next)(*dialog)) {
-            ++next;
-            if (next == steps.end() && final_key != Qt::Key_unknown) {
-                QTimer::singleShot(0, dialog, [dialog, final_key] {
-                    QTest::keyClick(dialog->focusWidget() ? dialog->focusWidget() : dialog, final_key);
-                });
-            } else {
-                QTimer::singleShot(0, button, [button] { QTest::mouseClick(button, Qt::LeftButton); });
-            }
-        }
-    });
-    poll.start(10);
-    timeout.start(5000);
-    QTest::mouseClick(&start, Qt::LeftButton);
-    if (next == steps.end() && timeout.isActive()) { return {}; }
-    return QStringLiteral("Stopped at dialog step %1 of %2 (%3).")
-        .arg(next - steps.begin() + 1).arg(steps.size()).arg(stalled_at);
-}
-
 EditorInspector& properties(EditorWindow& window)
 {
     window.findChild<QAction*>(QStringLiteral("showProperties"))->trigger();
@@ -685,6 +638,7 @@ void DeviceRuntimeTests::camera_configuration_entry_points() try
     icon()->click();
     manager = dialog();
     QVERIFY(manager);
+    QCOMPARE(manager->findChild<QListWidget*>("cameraDeviceList")->currentRow(),0);
     QVERIFY(canvas.edit_draft("Change source", [&](Solution& next) -> Result<std::monostate> {
         next.workflows.front().nodes.front().resources.front().resource.id = second.id;
         return std::monostate{};
@@ -1763,6 +1717,10 @@ void DeviceRuntimeTests::camera_device_controls() try
     connect_for_tuning(window);
     auto camera = simulated_camera();
     auto peer = simulated_camera("SIM-002");
+    // The simulated device retains its physical trigger source between
+    // documents. Free Line1 explicitly before exercising its output mode.
+    take(camera->set_trigger(CameraMode::Software, {}, {}, {}));
+    QVERIFY(camera->capabilities().trigger_mode == CameraMode::Software);
     const auto before = camera->connection_counts(), other = peer->connection_counts();
     action(window, "globalCameraManagement").trigger();
     QPointer<QDialog> dialog = window.findChild<QDialog*>("cameraManagementDialog");
@@ -2016,9 +1974,13 @@ void DeviceRuntimeTests::configures_and_acquires_saved_camera()
         auto* tabs = window.findChild<QTabBar*>("moduleConfigTabs");
         QVERIFY(tabs && tabs->count() == 1 && !tabs->isVisible());
         QCOMPARE(tabs->tabText(0), QStringLiteral("基本参数"));
-        QLabel* shared = nullptr;
-        QTRY_VERIFY((shared = window.findChild<QLabel*>("sourceSharedAcquisition")) && shared->isVisible() &&
-            shared->text().contains(QStringLiteral("硬触发")));
+        const auto hardware = take(camera_acquisition_settings(window.draft().resources.front()));
+        QVERIFY(hardware && hardware->mode == CameraMode::Hardware);
+        QVERIFY(!window.findChild<QWidget*>("sourceSharedAcquisition"));
+        for (const auto name : {"source_control_exposure","source_control_gain"}) {
+            auto* control = window.findChild<QCheckBox*>(name);
+            QVERIFY(control && !control->isEnabled() && !control->isChecked());
+        }
         auto* manage = window.findChild<QToolButton*>("openSourceCameraManager");
         QVERIFY(manage);
         manage->click();
@@ -2076,8 +2038,9 @@ void DeviceRuntimeTests::configures_and_acquires_saved_camera()
         QCOMPARE(find_node(*find_workflow(window.draft(), flow.id), node_id)->resources.front().resource.id, resource);
         QTRY_VERIFY(!window.findChild<QWidget*>("source_timeout_ms"));
         QVERIFY(!window.findChild<QComboBox*>("source_mode"));
-        QTRY_VERIFY((shared = window.findChild<QLabel*>("sourceSharedAcquisition")) && shared->isVisible() &&
-            shared->text().contains(QStringLiteral("软触发")) && shared->text().contains("1200"));
+        const auto software = take(camera_acquisition_settings(window.draft().resources.front()));
+        QVERIFY(software && software->mode == CameraMode::Software && software->timeout.count() == 1200);
+        QVERIFY(!window.findChild<QWidget*>("sourceSharedAcquisition"));
         window.transfer_document(saved, SolutionTransfer::SaveAs);
         wait_for_file(window);
         window.open_document(saved);
@@ -2139,28 +2102,32 @@ void DeviceRuntimeTests::configures_and_acquires_saved_camera()
         QVERIFY(details->toPlainText().contains(QStringLiteral("设备原始帧号 = 1")));
         run_dock->hide();
         action(window,"showProperties").trigger();
-        QComboBox* input_mode = nullptr;
-        QTRY_VERIFY((input_mode = window.findChild<QComboBox*>("source_camera_input")) && input_mode->isVisible());
-        const int delivered = input_mode->findData("Delivered");
-        QVERIFY(delivered >= 0);
-        input_mode->setCurrentIndex(delivered);
-        emit input_mode->activated(delivered);
-        QPushButton* bind = nullptr;
-        QTRY_VERIFY((bind=window.findChild<QPushButton*>("createSourceFlowInput")) && bind->isVisible());
-        bind->click();
-        bool picked = false;
-        QTimer::singleShot(0,&window,[&] {
-            auto* modal = qobject_cast<QDialog*>(QApplication::activeModalWidget());
-            if (!modal) { return; }
-            auto* options = modal->findChild<QComboBox*>();
-            if (modal->objectName() != "deliveredDebugFrame" || !options || !options->count()
-                || !options->currentText().contains(QString::fromStdString(resource.to_string()))) { modal->reject(); return; }
-            picked = true;
-            modal->accept();
-        });
-        const auto debug = complete_editor_run(window, "debugSelectedNode");
-        QVERIFY(picked);
-        check_camera_frame(debug,node_id,resource,1);
+        QTRY_VERIFY(window.findChild<QComboBox*>("selectNodeResource"));
+        QVERIFY(!window.findChild<QWidget*>("source_camera_input"));
+        QVERIFY(!window.findChild<QWidget*>("createSourceFlowInput"));
+        // Isolated debugging may explicitly supply an existing frame through
+        // the engine. It must not require a second camera lease or UI picker.
+        const auto recent = window.findChild<RunController*>()->runs().back();
+        const auto recorded = result_for(recent,node_id);
+        const auto* slot = recorded.output(key<OutputId>("image"));
+        QVERIFY(slot && std::holds_alternative<DataValue>(slot->content));
+        const auto counts_before = sim->connection_counts();
+        auto receiver = document.solution();
+        take(derive_camera_triggers(receiver,registry));
+        auto debug_session = take(WorkflowSession::create(registry));
+        const auto capture = take(debug_session->activate(receiver));
+        const auto request = take(RunRequest::create(capture,NodeTarget{flow.id,node_id},
+            {{key<InputId>("image"),std::get<DataValue>(slot->content)}},
+            {TriggerKind::Debug,key<SchemaId>("test.delivered")},{},DebugStatePolicy::IsolatedSession));
+        auto submitted = debug_session->submit(request);
+        QVERIFY(std::holds_alternative<RunHandle>(submitted));
+        const auto& debug = std::get<RunHandle>(submitted);
+        const auto done = take(debug.wait(RunWaitTarget::Quiescence,TriggerControl::Clock::now()+std::chrono::seconds(3)));
+        QCOMPARE(done.outcome,RunWaitOutcome::Satisfied);
+        check_camera_frame(take(app::summarize_run(debug,done.progress,{})),node_id,resource,1);
+        take(debug_session->close());
+        QCOMPARE(sim->connection_counts().opens,counts_before.opens);
+        QCOMPARE(sim->connection_counts().software_triggers,counts_before.software_triggers);
         action(window,"globalCameraManagement").trigger();
         auto* device_dialog=window.findChild<QDialog*>("cameraManagementDialog");
         QVERIFY(device_dialog);
@@ -2954,37 +2921,37 @@ void DeviceRuntimeTests::binds_camera_trigger_and_frame_as_one_edit() try
     QVERIFY(scroll);
     QTRY_COMPARE(scroll->horizontalScrollBar()->maximum(), 0);
     QVERIFY(scroll->viewport()->rect().contains(manager->mapTo(scroll->viewport(), manager->rect().bottomRight())));
-    auto* acquisition = inspector.findChild<QComboBox*>("source_camera_input");
-    QVERIFY(acquisition && acquisition->isVisible() && acquisition->currentData() == "Acquire");
-    QPushButton* entry{};
-    QTRY_VERIFY((entry = inspector.findChild<QPushButton*>("configureSourceCameraTrigger")) && entry->isVisible());
+    QVERIFY(!inspector.findChild<QWidget*>("source_camera_input"));
+    QVERIFY(!inspector.findChild<QWidget*>("configureSourceCameraTrigger"));
     const auto baseline = canvas.undoStack().count();
-    const auto clicked = exercise_dialog(inspector, *entry, {[](QDialog& dialog) -> QPushButton* {
-        auto* camera = dialog.findChild<QComboBox*>("triggerCameraDevice");
-        auto* frame = dialog.findChild<QComboBox*>("sourceTriggerFrameInput");
-        auto* image = dialog.findChild<QComboBox*>("triggerCameraImage");
-        if (dialog.findChild<QObject*>("newTriggerCameraDevice") ||
-            !camera || !frame || !image || !camera->currentText().contains("SIM-001")
-            || frame->currentData() != "frame" || image->currentIndex() < 0) { return nullptr; }
-        return ok_button(dialog);
-    }});
-    QVERIFY2(clicked.isEmpty(), qPrintable(clicked));
-    const auto& flow = window.draft().workflows.front();
+    devices->setCurrentIndex(0);
+    emit devices->activated(0);
+    QTRY_VERIFY(window.draft().workflows.front().nodes.front().resources.empty());
+    QCOMPARE(canvas.undoStack().count(),baseline+1);
+    canvas.undoStack().undo();
+    QCOMPARE(window.draft().workflows.front().nodes.front().resources.front().resource.id,saved.solution().resources.front().id);
+    canvas.undoStack().redo();
+    QVERIFY(window.draft().workflows.front().nodes.front().resources.empty());
+    canvas.undoStack().undo();
+    auto projected = window.draft();
+    take(derive_camera_triggers(projected,catalog));
+    const auto& flow = projected.workflows.front();
     QVERIFY(flow.trigger && flow.trigger->camera && flow.trigger->camera->device == saved.solution().resources.front().id);
     QCOMPARE(flow.interface.inputs.size(), 2u);
     QCOMPARE(flow.interface.version, original.interface.version + 1);
     const auto input = key<InputId>("image");
-    const auto* bound = binding_for(static_cast<const ControlGraphModel&>(canvas.graphModel()), id, input);
-    QVERIFY(bound && bound->sources.size() == 1);
+    const auto bound = std::ranges::find(flow.nodes.front().bindings,BindingTarget{input},&Binding::target);
+    QVERIFY(bound != flow.nodes.front().bindings.end() && bound->sources.size() == 1);
     const auto* scoped = std::get_if<ScopedInputReference>(&bound->sources.front());
     QVERIFY(scoped && scoped->workflow == flow.id && scoped->input == flow.trigger->camera->image_input);
     const auto& source = flow.nodes.front();
     const auto mode = std::ranges::find(source.bindings, BindingTarget{key<ParameterId>("camera_input")}, &Binding::target);
     QVERIFY(mode != source.bindings.end() && std::get<ConfigValue>(mode->sources.front()).as_enum()->text() == "Delivered");
     {
-        auto routed = window.draft();
+        auto routed = projected;
         const auto device = flow.trigger->camera->device;
-        routed.camera_trigger_routes = {{device, {flow.id, routed.workflows.at(1).id}}};
+        const std::vector<CameraTriggerRoute> expected{{device, {flow.id, routed.workflows.at(1).id}}};
+        QVERIFY(routed.camera_trigger_routes == expected);
         std::shared_ptr<WorkflowSession> session = take(WorkflowSession::create(catalog));
         const auto route_devices = std::make_shared<infrastructure::SolutionDevices>();
         auto provider = take(infrastructure::FileResourceProvider::create(routed, {}, {}, {}, route_devices));
@@ -3005,15 +2972,13 @@ void DeviceRuntimeTests::binds_camera_trigger_and_frame_as_one_edit() try
         take(camera->close());
         take(session->close());
     }
-    QCOMPARE(canvas.undoStack().count(), baseline + 1);
-    canvas.undoStack().undo();
+    QCOMPARE(canvas.undoStack().index(), baseline);
     QVERIFY(!window.draft().workflows.front().trigger && window.draft().workflows.front().interface.inputs.empty());
-    canvas.undoStack().redo();
-    QVERIFY(window.draft().workflows.front().trigger->camera);
-    QTRY_VERIFY(inspector.findChild<QLabel*>("sourceCameraTriggerSummary"));
+    QVERIFY(!inspector.findChild<QLabel*>("sourceCameraTriggerSummary"));
 
     // A flow may change its camera independently after the node starts using delivered frames.
-    auto delivered = window.draft();
+    auto delivered = projected;
+    delivered.camera_trigger_routes.clear();
     auto& delivered_flow = delivered.workflows.front();
     auto replacement = delivered.resources.front();
     replacement.id = take(IdFactory::generate<ResourceId>());
@@ -3029,10 +2994,13 @@ void DeviceRuntimeTests::binds_camera_trigger_and_frame_as_one_edit() try
     auto& linked_panel = properties(linked_window);
     auto* origin = linked_panel.findChild<QLabel*>("sourceDeliveredCamera");
     QVERIFY(origin && origin->text().contains(QStringLiteral("流程触发相机 B")));
+    for (const auto name : {"source_control_exposure","source_control_gain"}) {
+        auto* control = linked_panel.findChild<QCheckBox*>(name);
+        QVERIFY(control && !control->isEnabled() && !control->isChecked());
+    }
     QVERIFY(!linked_panel.findChild<QComboBox*>("selectNodeResource"));
-    auto* linked_edit = linked_panel.findChild<QPushButton*>("configureSourceCameraTrigger");
-    QVERIFY(linked_edit && linked_edit->isVisible() && linked_edit->isEnabled());
-    QVERIFY(exercise_dialog(linked_panel, *linked_edit, {[](QDialog& dialog) { return ok_button(dialog); }}).isEmpty());
+    QVERIFY(!linked_panel.findChild<QWidget*>("configureSourceCameraTrigger"));
+    QCOMPARE(linked_window.draft().workflows.front().trigger->camera->device,replacement.id);
     QVERIFY(linked_window.draft().workflows.front().nodes.front().resources.front().resource.id == saved.solution().resources.front().id);
 
     auto& public_inputs = delivered_flow.interface.inputs;
@@ -3048,15 +3016,11 @@ void DeviceRuntimeTests::binds_camera_trigger_and_frame_as_one_edit() try
     auto* generic = input_panel.findChild<QLabel*>("sourceDeliveredCamera");
     QVERIFY(generic && generic->text() == QStringLiteral("由本轮图像输入提供"));
     QVERIFY(!input_panel.findChild<QComboBox*>("selectNodeResource"));
-    auto* intake = input_panel.findChild<QComboBox*>("source_camera_input");
-    QVERIFY(intake && intake->isVisible() && intake->currentData() == "Delivered");
-    const auto acquire = intake->findData("Acquire");
-    QVERIFY(acquire >= 0);
-    intake->setCurrentIndex(acquire);
-    emit intake->activated(acquire);
-    QTRY_VERIFY(input_panel.findChild<QComboBox*>("selectNodeResource"));
-    QCOMPARE(input_panel.findChild<QComboBox*>("selectNodeResource")->currentData().toString(),
-        QString::fromStdString(saved.solution().resources.front().id.to_string()));
+    QVERIFY(!input_panel.findChild<QWidget*>("source_camera_input"));
+    const auto& preserved = input_window.draft().workflows.front().nodes.front();
+    const auto prior = std::ranges::find(preserved.bindings,BindingTarget{input},&Binding::target);
+    QVERIFY(prior != preserved.bindings.end() && std::get<ScopedInputReference>(prior->sources.front()).input == other_input);
+    QCOMPARE(preserved.resources.front().resource.id,saved.solution().resources.front().id);
 
     auto automatic = saved.solution();
     auto& other = automatic.workflows.front();
@@ -3067,9 +3031,12 @@ void DeviceRuntimeTests::binds_camera_trigger_and_frame_as_one_edit() try
     protected_window.show();
     QVERIFY(scene(protected_window).reveal_node(id));
     auto& protected_panel = properties(protected_window);
-    QTRY_VERIFY((entry = protected_panel.findChild<QPushButton*>("configureSourceCameraTrigger")) && entry->isVisible() && !entry->isEnabled());
+    QVERIFY(!protected_panel.findChild<QWidget*>("configureSourceCameraTrigger"));
     QVERIFY(protected_window.draft().workflows.front().trigger->source == key<SchemaId>("other.clock"));
-    QVERIFY(protected_panel.findChild<QPushButton*>("openSourceWorkflowTrigger")->isEnabled());
+    QVERIFY(!protected_panel.findChild<QWidget*>("openSourceWorkflowTrigger"));
+    auto conflicting = protected_window.draft();
+    const auto checked = derive_camera_triggers(conflicting,catalog);
+    QVERIFY(std::holds_alternative<Diagnostic>(checked) && std::get<Diagnostic>(checked).location.node == id);
 } catch (const std::exception& failure) { QFAIL(failure.what()); }
 
 void DeviceRuntimeTests::compares_debug_preview_with_wire_bytes()

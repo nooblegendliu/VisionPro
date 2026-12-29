@@ -60,6 +60,7 @@ private:
 
 // Resolve an explicitly bound directory using the same wildcard and ordering as catalog sequences.
 [[nodiscard]] core::Result<std::vector<std::filesystem::path>> image_directory_files(const std::filesystem::path& directory);
+[[nodiscard]] std::optional<core::LocalImageVersion> local_image_version(const std::filesystem::path& file);
 
 class FileResourceProvider final : public workflow::InvocationResourceProvider {
 public:

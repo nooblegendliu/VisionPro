@@ -497,6 +497,109 @@ void migration()
     }
 }
 
+void draft_bindings(const ToolRegistry& registry, const Solution& sample)
+{
+    auto blank = sample;
+    auto& first = blank.workflows.front().nodes.front();
+    first.resources.clear();
+    auto& second = blank.workflows.back();
+    second.trigger.reset();
+    second.interface.inputs.clear();
+    const auto other = second.nodes.front().id;
+    second.nodes.front() = first;
+    second.nodes.front().id = other;
+    auto one = blank;
+    one.workflows.front().nodes.front().resources = sample.workflows.front().nodes.front().resources;
+    take(validate_camera_edit(blank,one,registry));
+    auto strict = one;
+    const auto invalid = derive_camera_triggers(strict,registry);
+    check(std::holds_alternative<Diagnostic>(invalid) && std::get<Diagnostic>(invalid).location.node == other &&
+        !strict.workflows.front().trigger, "An unassigned draft camera escaped publication checks.");
+    auto both = one;
+    both.workflows.back().nodes.front().resources = sample.workflows.front().nodes.front().resources;
+    take(validate_camera_edit(one,both,registry));
+    check(std::holds_alternative<Diagnostic>(validate_camera_edit(both,one,registry)),
+        "Editing removed a previously assigned camera without reporting it.");
+    // Two entries of one flow may be assigned one by one, but cannot both
+    // acquire a hardware pulse or silently replace each other's public input.
+    auto pair = blank;
+    pair.layouts.clear();
+    pair.workflows.pop_back();
+    pair.workflows.front().nodes.push_back(second.nodes.front());
+    pair.workflows.front().entries.push_back(other);
+    auto assigned = pair;
+    assigned.workflows.front().nodes.front().resources = sample.workflows.front().nodes.front().resources;
+    take(validate_camera_edit(pair,assigned,registry));
+    auto repeated = assigned;
+    repeated.workflows.front().nodes.back().resources = sample.workflows.front().nodes.front().resources;
+    check(std::holds_alternative<Diagnostic>(validate_camera_edit(assigned,repeated,registry)),
+        "Two entries in one workflow were allowed to claim a hardware frame.");
+    std::get<DeviceResource>(repeated.resources.front().location).configuration = take(camera_device_config("SIM-001",0,
+        CameraAcquisitionSettings{CameraMode::Software,1s}));
+    take(validate_camera_edit(assigned,repeated,registry));
+    auto conflict = one;
+    conflict.workflows.front().nodes.front().bindings.push_back({key<ParameterId>("control_gain"),{ConfigValue::boolean(true)}});
+    const auto rejected = validate_camera_edit(blank,conflict,registry);
+    check(std::holds_alternative<Diagnostic>(rejected) && std::get<Diagnostic>(rejected).code == ErrorCode::ConstraintViolation &&
+        std::get<Diagnostic>(rejected).location.node == first.id, "A blank source masked a conflicting hardware override.");
+    auto delivered = sample;
+    auto& receiver = delivered.workflows.back().nodes.front();
+    receiver.bindings.push_back({key<ParameterId>("control_exposure"),{ConfigValue::boolean(true)}});
+    const auto attempted = derive_camera_triggers(delivered,registry);
+    check(std::holds_alternative<Diagnostic>(attempted) && std::get<Diagnostic>(attempted).code == ErrorCode::ConstraintViolation &&
+        std::get<Diagnostic>(attempted).location.node == receiver.id, "Delivered frame allowed a camera write.");
+
+    CameraBaseSettings monitor;
+    auto& locator = monitor.setup.profile.locator;
+    locator.role = CameraAccessRole::MulticastMonitor;
+    locator.multicast_ip = "239.192.1.23";
+    locator.multicast_port = 1042;
+    for (const auto mode : {CameraMode::Continuous,CameraMode::Software}) {
+        auto listener = mode == CameraMode::Software ? one : conflict;
+        std::get<DeviceResource>(listener.resources.front().location).configuration = take(camera_device_config("SIM-001", 0,
+            CameraAcquisitionSettings{mode,1s}, CameraConnectionSettings{}, monitor));
+        const auto blocked = validate_camera_edit(blank,listener,registry);
+        check(std::holds_alternative<Diagnostic>(blocked) && std::get<Diagnostic>(blocked).code == ErrorCode::ConstraintViolation &&
+            std::get<Diagnostic>(blocked).location.node == first.id, "A multicast monitor could trigger or write a control.");
+        if (mode == CameraMode::Continuous) {
+            listener.workflows.front().nodes.front().bindings.pop_back();
+            take(validate_camera_edit(blank,listener,registry));
+        }
+    }
+}
+
+void delivered_channels(const ToolRegistry& registry, Solution draft)
+{
+    draft.layouts.clear();
+    draft.workflows.erase(draft.workflows.begin());
+    auto& resource = draft.resources.front();
+    auto& flow = draft.workflows.front();
+    const auto& entry = *flow.trigger->camera;
+    std::get<DeviceResource>(resource.location).configuration = take(camera_device_config("SIM-001",2,
+        CameraAcquisitionSettings{CameraMode::Hardware,1s}));
+    flow.nodes.front().bindings.push_back({key<ParameterId>("output_mono8"),{ConfigValue::boolean(true)}});
+    auto session = take(WorkflowSession::create(registry));
+    auto snapshot = take(session->activate(draft));
+    const auto frame = [&](unsigned count, std::uint64_t number) {
+        const auto pixels = [&](unsigned height) {
+            return take(ImageHandle::copy({2,height,2,{PixelDepth::UInt8,ChannelOrder::Mono}},
+                std::vector<std::byte>(2*height),entry.coordinate_frame));
+        };
+        ImageFrame image{pixels(2),FrameId{resource.id,number},{},ImageAcquisitionInfo{"SIM-001","device"}};
+        for (unsigned i=0;i<count;++i) image.acquisition->strobe_channels.push_back(pixels(2/count));
+        const auto request = take(RunRequest::create(snapshot,WorkflowTarget{flow.id},
+            {{entry.image_input,take(DataValue::image(image))},{flow.trigger->frame_input,DataValue::integer(number)}},
+            {TriggerKind::Manual,key<SchemaId>("test.delivery")}));
+        auto submission = session->submit(request);
+        if (const auto* bad = std::get_if<RunRejected>(&submission)) throw std::runtime_error(bad->diagnostic.message);
+        const auto& run = std::get<RunHandle>(submission);
+        return take(run.wait(RunWaitTarget::Quiescence,Clock::now()+2s)).progress.status;
+    };
+    check(frame(2,1)==ExecutionStatus::Succeeded && frame(1,2)==ExecutionStatus::Failed && frame(0,3)==ExecutionStatus::Failed,
+        "Delivered camera accepted incomplete strobe channels under Mono8 suppression.");
+    take(session->close());
+}
+
 void exercise()
 {
     const auto registry = take(visionpro::app::make_production_tool_registry());
@@ -505,6 +608,8 @@ void exercise()
     const auto& flow = solution.workflows.at(1);
     const auto& device = solution.resources.front();
     const auto& entry = *flow.trigger->camera;
+    draft_bindings(registry,solution);
+    delivered_channels(registry,solution);
     {
         auto modified = solution;
         auto& workflow = modified.workflows.at(1);

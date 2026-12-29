@@ -756,7 +756,8 @@ std::vector<FixedToolInput> formatting_preview_inputs(const RunHandle& run, cons
 namespace {
 enum class SourceList { Results, Workspace, Module };
 
-std::vector<WorkspaceImageSource> image_sources(const RunHandle& run, const NodeResult& selected, SourceList list)
+std::vector<WorkspaceImageSource> image_sources(const RunHandle& run, const NodeResult& selected, SourceList list,
+    const Solution* display_layout = nullptr)
 {
     const bool include_preceding = list == SourceList::Workspace;
     std::vector<WorkspaceImageSource> sources;
@@ -807,7 +808,9 @@ std::vector<WorkspaceImageSource> image_sources(const RunHandle& run, const Node
                     if (path_value && path_value->as_string()) { local_path = QString::fromUtf8(*path_value->as_string()); }
                     const auto* filename = record.output(source_key<OutputId>("file_name"));
                     const auto* file_value = filename ? std::get_if<DataValue>(&filename->content) : nullptr;
-                    if (source_flag(*node, "show_name", true) && file_value && file_value->as_string()) {
+                    const auto* style_flow = display_layout ? find_workflow(*display_layout, flow->id) : nullptr;
+                    const auto* style = style_flow ? find_node(*style_flow, node->id) : nullptr;
+                    if (source_flag(style ? *style : *node, "show_name", true) && file_value && file_value->as_string()) {
                         channel += QStringLiteral(" · ") + QString::fromUtf8(*file_value->as_string());
                     }
                 } else if (const auto* descriptor = run.request().snapshot().find_tool(*node)) {
@@ -902,9 +905,10 @@ std::vector<WorkspaceImageSource> image_sources(const RunHandle& run, const Node
 }
 } // namespace
 
-std::vector<WorkspaceImageSource> workspace_image_sources(const RunHandle& run, const NodeResult& selected, bool include_preceding)
+std::vector<WorkspaceImageSource> workspace_image_sources(const RunHandle& run, const NodeResult& selected, bool include_preceding,
+    const Solution* display_layout)
 {
-    return image_sources(run, selected, include_preceding ? SourceList::Workspace : SourceList::Results);
+    return image_sources(run, selected, include_preceding ? SourceList::Workspace : SourceList::Results, display_layout);
 }
 
 std::vector<WorkspaceImageSource> module_image_sources(const RunHandle& run, const NodeResult& selected)

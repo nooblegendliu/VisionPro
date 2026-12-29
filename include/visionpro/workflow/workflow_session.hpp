@@ -122,6 +122,8 @@ private:
     friend class TriggerControl;
     using CameraCommit = std::function<RunSubmission(std::span<const std::uint8_t>)>;
     using CameraGate = std::function<RunSubmission(const CameraCommit&)>;
+    [[nodiscard]] std::optional<CameraFrameAdmission> camera_admission(core::SolutionSessionId session,
+        std::span<const core::WorkflowId> candidates) const;
     [[nodiscard]] RunSubmission submit_camera_candidates(const std::vector<RunRequest>& requests, const CameraGate& gate);
     // Called only at final admission, after resource preparation and capture revalidation.
     [[nodiscard]] RunSubmission submit_guarded(const RunRequest& request, const AdmissionGate* gate);

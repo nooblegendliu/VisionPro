@@ -1459,6 +1459,10 @@ void base_and_preview()
     auto capture=[&](auto& camera,CameraCaptureControls controls={}) {
         return take(camera->capture(coordinates,CameraMode::Single,1s,{},controls));
     };
+    const auto triggers=sim->connection_counts().software_triggers;
+    rejects(a->capture(coordinates,CameraMode::Software,1s,{},{9.0,3.0}),ErrorCode::ConstraintViolation);
+    rejects(a->capture(coordinates,CameraMode::Software,1s,{},{2000.0,49.0}),ErrorCode::ConstraintViolation);
+    check(sim->connection_counts().software_triggers==triggers,"Invalid overrides sent a software command.");
     capture(a,{8000,6});
     check(sim->observation().exposure_us==8000 && sim->observation().gain==6 && !sim->observation().continuous_gain,
         "A overrides each selected control only for its own capture.");

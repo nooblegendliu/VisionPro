@@ -297,7 +297,9 @@ void EditorWindow::begin_save(Continuation after)
             // A retry after a successful commit may only need the exact
             // baseline refresh. It need not publish another revision.
             if (!dirty && !current.offline_device_draft() && current.migration_notices().empty()) {
-                return CommittedDocument{std::move(current)};
+                CommittedDocument unchanged{std::move(current)};
+                unchanged.saved = candidate;
+                return unchanged;
             }
             auto saved = save_solution(current, candidate);
             if (auto* issue = std::get_if<Diagnostic>(&saved)) { return std::move(*issue); }
@@ -593,21 +595,60 @@ void EditorWindow::open_source_preview()
     if (busy_ || close_confirmed_ || !module_history_->following_latest()) { return; }
     const auto request = image_source_strip_->requested_preview();
     if (!request) { return; }
-    start_file_task(tr("加载清单预览…"), [request = *request] {
-        return app::read_preview_image(file_path(request.file), request.frame, request.grayscale);
-    }, [this, request = *request](Result<ImageHandle> result) {
-        const auto current = image_source_strip_->requested_preview();
-        if (!current || close_when_idle_ || close_confirmed_ || !module_history_->following_latest()) { return; }
-        // Keep one decode in flight and only start the last intervening selection.
-        if (*current != request) { open_source_preview(); return; }
+    auto& display = *workspace_image_selection_;
+    auto snapshot = display.last_publication;
+    if (snapshot && (!display.capture_generations.contains(*snapshot)
+        || display.capture_generations.at(*snapshot) != display.edit_generation)) { snapshot.reset(); }
+    const auto generation = display.edit_generation;
+    LocalImagePick pick{request->target.workflow, request->target.node, request->resource,
+        static_cast<std::size_t>(request->row), request->file.toStdString(), true, request->generation, request->serial};
+    run_controller_->debug_local_image(draft(), {source_, directory_, roots_, generation}, std::move(pick), snapshot,
+        [this, request = *request, generation](const Result<RunHandle>& result) {
+        auto& current = *workspace_image_selection_;
+        if (image_source_strip_->requested_preview() != request || generation != current.edit_generation
+            || close_when_idle_ || close_confirmed_ || !module_history_->following_latest()) { return false; }
         image_source_strip_->cancel_preview();
-        if (const auto* issue = std::get_if<Diagnostic>(&result)) {
-            image_source_strip_->invalidate_preview();
-            report_error(QString::fromStdString(issue->message));
-            return;
+        const auto* run = std::get_if<RunHandle>(&result);
+        if (!run) {
+            if (current.mode != WorkspaceImageSelection::Mode::DraftPreview) {
+                current.mode = WorkspaceImageSelection::Mode::SourcePreview;
+                images_->clear_frame();
+            }
+            show_status(tr("%1 · %2，请重新选择图片").arg(request.file,
+                QString::fromStdString(std::get<Diagnostic>(result).message)));
+            return true;
         }
-        accept_preview_frame(std::get<ImageHandle>(result),
-            request.name.isEmpty() ? tr("清单预览") : tr("清单预览 · %1").arg(request.name));
+        current.capture_generations.insert_or_assign(run->identity().snapshot, generation);
+        const auto inspected = run->inspect();
+        const auto* progress = std::get_if<RunProgress>(&inspected);
+        std::optional<NodeResult> record;
+        if (progress && progress->nodes.size() == 1 && progress->nodes.front().invocation) {
+            auto value = run->lookup(*progress->nodes.front().invocation);
+            if (auto* entry = std::get_if<std::optional<NodeResult>>(&value)) { record = *entry; }
+        }
+        const auto* slot = record ? record->output(source_key<OutputId>("image")) : nullptr;
+        const auto* data = slot ? std::get_if<DataValue>(&slot->content) : nullptr;
+        const auto* frame = data ? data->as_image() : nullptr;
+        if (!frame) {
+            const auto reason = record && !record->data().diagnostics.empty()
+                ? QString::fromStdString(record->data().diagnostics.front().message) : tr("本次调用未输出图像");
+            show_status(tr("%1 · %2，请重新选择图片").arg(request.file, reason));
+            if (current.mode == WorkspaceImageSelection::Mode::DraftPreview) { return true; }
+        }
+        if (frame) { show_status(tr("已读取 %1 · 图像源调试").arg(QFileInfo(request.file).fileName())); }
+        if (current.workflow == request.target.workflow && current.node == request.target.node) {
+            current.mode = WorkspaceImageSelection::Mode::Follow;
+            current.rendered_index = -2;
+            images_->set_manual_view(false);
+        } else if (frame) {
+            // A downstream consumer keeps its own result and never runs for this navigation.
+            accept_preview_frame(frame->image, request.name.isEmpty() ? tr("图像源调试") : tr("图像源调试 · %1").arg(request.name));
+            images_->set_image_name(request.name);
+        } else {
+            current.mode = WorkspaceImageSelection::Mode::SourcePreview;
+            images_->clear_frame();
+        }
+        return true;
     });
 #else
     show_status(tr("当前构建未启用图像解码。"));
@@ -631,8 +672,10 @@ void EditorWindow::open_preview_resource(ResourceReference resource, CoordinateS
 
 void EditorWindow::accept_preview_frame(const ImageHandle& image, std::optional<QString> source_label)
 {
-    inspect_flow_->setChecked(false);
-    results_->image_tabs()->setCurrentIndex(0);
+    if (!source_label) {
+        inspect_flow_->setChecked(false);
+        results_->image_tabs()->setCurrentIndex(0);
+    }
     if (const auto shown = images_->set_frame(image); const auto* failure = std::get_if<Diagnostic>(&shown)) {
         if (source_label) { image_source_strip_->invalidate_preview(); }
         report_error(QString::fromStdString(failure->message));

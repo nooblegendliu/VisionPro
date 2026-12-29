@@ -9,6 +9,7 @@
 #include "condition_result_model.hpp"
 #include "formatting_text.hpp"
 #include "image_source_fields.hpp"
+#include "image_source_outputs.hpp"
 
 #include "coordinate_text.hpp"
 #include "data_type_text.hpp"
@@ -24,6 +25,7 @@
 
 #include <visionpro/core/schema_id_factory.hpp>
 #include <visionpro/core/shared_data.hpp>
+#include <visionpro/infrastructure/camera.hpp>
 #include <QAction>
 #include <QApplication>
 #include <QClipboard>
@@ -61,6 +63,7 @@
 #include <algorithm>
 #include <iterator>
 #include <limits>
+#include <set>
 
 namespace visionpro::ui {
 namespace {
@@ -229,16 +232,47 @@ void configure_combo(QComboBox& combo, const char* name, const QString& prompt)
 struct SourceResultField {
     std::string_view id;
     const char* name;
-    std::string_view source{};
 };
+
+// Direct subscriptions and exported ports must remain repairable even if a
+// source change or strobe setting has made the field temporarily unavailable.
+std::set<OutputId> referenced_source_fields(const Workflow& flow, const Node& node)
+{
+    std::set<OutputId> fields;
+    const auto track = [&](const auto& ref) {
+        if (ref.workflow == flow.id && ref.node == node.id) {
+            if (const auto* id = std::get_if<OutputId>(&ref.output)) { fields.insert(*id); }
+        }
+    };
+    for (const auto& mapping : node.result_variables) { fields.insert(mapping.output); }
+    for (const auto& output : flow.outputs) { track(output.source); }
+    for (const auto& consumer : flow.nodes) {
+        if (const auto* group = std::get_if<GroupConfiguration>(&consumer.configuration)) {
+            for (const auto& output : group->outputs) { track(output.source); }
+        }
+        for (const auto& binding : consumer.bindings) {
+            for (const auto& source : binding.sources) {
+                if (const auto* ref = std::get_if<OutputReference>(&source)) { track(*ref); }
+                if (const auto* path = binding_selector(source)) {
+                    for (const auto& step : *path) {
+                        const auto* index = std::get_if<DynamicElementSelection>(&step);
+                        if (!index) { continue; }
+                        if (const auto* ref = std::get_if<IndexOutputReference>(&index->source)) { track(*ref); }
+                    }
+                }
+            }
+        }
+    }
+    return fields;
+}
 
 // The result tree follows the handbook. Port IDs are shared with saved bindings and the run API.
 constexpr SourceResultField source_result_fields[] = {
-    {"elapsed_ms", "耗时（ms）"}, {"image", "图像"}, {"image_1", "图像 1", "Camera"},
-    {"image_2", "图像 2", "Camera"}, {"image_3", "图像 3", "Camera"}, {"gray_image", "灰度图像"},
-    {"file_path", "当前图像路径", "Local"}, {"file_name", "当前图像名称", "Local"},
-    {"camera_frame_number", "帧号", "Camera"}, {"lost_frames", "丢帧数", "Camera"},
-    {"lost_packets", "丢包数", "Camera"}, {"acquire_failures", "相机获取失败次数", "Camera"}, {"sn", "SN 码"}
+    {"elapsed_ms", "耗时（ms）"}, {"image", "图像"}, {"image_1", "图像 1"},
+    {"image_2", "图像 2"}, {"image_3", "图像 3"}, {"gray_image", "灰度图像"},
+    {"file_path", "当前图像路径"}, {"file_name", "当前图像名称"},
+    {"camera_frame_number", "帧号"}, {"lost_frames", "丢帧数"},
+    {"lost_packets", "丢包数"}, {"acquire_failures", "相机获取失败次数"}, {"sn", "SN 码"}
 };
 } // namespace
 
@@ -1597,10 +1631,20 @@ void WorkspaceResults::update_outputs(const Node* node, const ToolDescriptor* to
         }
         return {};
     };
+    bool unavailable = false;
+    const auto dim = [&](QTreeWidgetItem* row) {
+        row->setText(1, tr("当前条件不适用"));
+        row->setToolTip(1, tr("已保留引用。可解除变量映射，或在订阅方解除绑定。"));
+        for (int column : {0, 1}) { row->setForeground(column, QBrush(QColor(0x969ca4))); }
+    };
     const auto map_variable = [&](QTreeWidgetItem* row, const OutputId& port, const QString& name) {
         if (std::ranges::find(ports, port, &OutputDescriptor::id) == ports.end()) { return; }
         row->setData(0, PortIdRole, QString::fromUtf8(port.text()));
         const QString caption = variable_caption(port);
+        if (unavailable) {
+            dim(row);
+            if (caption.isEmpty()) { return; }
+        }
         auto* map = new QPushButton(workspace_icon(WorkspaceIcon::Link, QColor(0xc9cbcd)), caption, outputs_);
         map->setFlat(true);
         map->setObjectName(QStringLiteral("mapResultVariable.") + QString::fromUtf8(port.text()));
@@ -1609,8 +1653,8 @@ void WorkspaceResults::update_outputs(const Node* node, const ToolDescriptor* to
         const auto label = caption.isEmpty() ? tr("绑定全局或局部变量") : caption;
         map->setAccessibleName(tr("%1 · %2").arg(field_name, label));
         map->setToolTip(map->accessibleName());
-        connect(map, &QPushButton::clicked, this, [this,target=*source_node_,port,field_name] {
-            emit source_variable_requested(target.workflow,target.node,port,field_name);
+        connect(map, &QPushButton::clicked, this, [this,target=*source_node_,port,field_name,unavailable] {
+            emit source_variable_requested(target.workflow,target.node,port,field_name,unavailable);
         });
         outputs_->setItemWidget(row, 2, map);
     };
@@ -1717,6 +1761,10 @@ void WorkspaceResults::update_outputs(const Node* node, const ToolDescriptor* to
                 const bool threshold_mask = is_image_threshold(node) && id == "mask_image";
                 entry->setData(0, Qt::UserRole, threshold_image ? QStringLiteral("image_data") : id);
                 entry->setData(0, Qt::UserRole + 2, true);
+                if (is_image_source(node)) {
+                    entry->setData(0, PortIdRole, id);
+                    if (unavailable) { dim(entry); }
+                }
                 if (threshold_image) {
                     const auto data_id = source_key<OutputId>("image_data");
                     if (const auto* data = result ? result->output(data_id) : nullptr) {
@@ -1781,10 +1829,24 @@ void WorkspaceResults::update_outputs(const Node* node, const ToolDescriptor* to
         }
         root->setExpanded(root_expanded);
     } else if (root) {
+        const auto references = editable_node ? referenced_source_fields(*editable_flow, *editable_node) : std::set<OutputId>{};
+        const ImageSourceOutputs configured(run ? run->request().snapshot().solution() : draft, *node);
+        const auto produced = [&](const OutputId& id) {
+            const auto* slot = result ? result->output(id) : nullptr;
+            return slot && std::holds_alternative<DataValue>(slot->content);
+        };
+        const bool actual_frame = produced(source_key<OutputId>("image"));
         for (const auto& field : source_result_fields) {
-            if (!field.source.empty() && field.source != source) { continue; }
             const auto port = std::ranges::find(ports, field.id, [](const auto& p) { return p.id.text(); });
-            if (port != ports.end()) { add_port(*port, tr(field.name)); }
+            if (port == ports.end()) { continue; }
+            const bool dynamic_image = field.id == "gray_image" || field.id.starts_with("image_");
+            unavailable = actual_frame && dynamic_image ? !produced(port->id) : !configured.allows(field.id);
+            if (unavailable && !references.contains(port->id)) {
+                const auto prefix = std::string(field.id) + "_";
+                if (port->type != DataType::image() || std::ranges::none_of(references,
+                    [&](const OutputId& id) { return id.text().starts_with(prefix); })) { continue; }
+            }
+            add_port(*port, tr(field.name));
         }
         root->setExpanded(root_expanded);
     } else {

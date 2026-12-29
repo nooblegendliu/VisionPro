@@ -1,5 +1,6 @@
 #include "control_scene.hpp"
 #include "editor_inspector.hpp"
+#include "editor_window.hpp"
 #include "empty_solution.hpp"
 #include "image_source_fields.hpp"
 #include "module_config.hpp"
@@ -10,12 +11,28 @@
 #include "vision/descriptor_fields.hpp"
 #include "vision/threshold.hpp"
 #include "visual_preview.hpp"
+#include "workspace_style.hpp"
 
 #include <visionpro/core/id_factory.hpp>
 #include <visionpro/infrastructure/region_text.hpp>
 #include <visionpro/infrastructure/solution_file.hpp>
 #include <visionpro/workflow/validation.hpp>
 #include <QComboBox>
+#include <QAction>
+#include <QApplication>
+#include <QFontDatabase>
+#include <QCheckBox>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QDir>
+#include <QGraphicsView>
+#include <QPointer>
+#include <QScrollArea>
+#include <QScrollBar>
+#include <QSettings>
+#include <QSlider>
+#include <QToolButton>
+#include <QTreeWidget>
 #include <QCryptographicHash>
 #include <QFile>
 #include <QImage>
@@ -33,6 +50,7 @@
 #include <array>
 #include <chrono>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 
@@ -189,12 +207,216 @@ RegionDefinition set_file_roi(Solution& draft, Node& node, const SchemaId& slot,
 class ModuleConfigTests final : public QObject {
     Q_OBJECT
 private slots:
+    void initTestCase()
+    {
+        if (const auto font = qEnvironmentVariable("VISIONPRO_CAPTURE_FONT"); !font.isEmpty()) {
+            QVERIFY(QFontDatabase::addApplicationFont(font) >= 0);
+            qApp->setFont(workspace_font());
+        }
+    }
+
+    void image_source_window()
+    {
+        auto solution = take(make_empty_solution("图像源"));
+        const auto variable = take(IdFactory::generate<VariableId>());
+        solution.variables.push_back({variable, "图像编号", DataType::integer(), ConfigValue::integer(41)});
+        solution.variables.push_back({take(IdFactory::generate<VariableId>()), "无关文本", DataType::string(), take(ConfigValue::string(""))});
+        QTemporaryDir files;
+        QSettings local(files.filePath("window.ini"), QSettings::IniFormat);
+        EditorWindow window(std::move(solution),take(app::make_production_tool_registry()),nullptr,&local);
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        auto* canvas = window.findChild<QGraphicsView*>("workflowCanvas");
+        QVERIFY(canvas);
+        auto& scene = dynamic_cast<ControlScene&>(*canvas->scene());
+        QVERIFY(scene.add_tool(source_key<ToolTypeId>("visionpro.image.source"),{150,130}));
+        const auto source = scene.selected_nodes().front();
+        const auto node = [&]() -> const Node& { return *find_node(window.draft().workflows.front(),source); };
+        auto* open = window.findChild<QAction*>("showProperties");
+        QVERIFY(open && open->isEnabled());
+        open->trigger();
+        auto* pane = window.findChild<QDialog*>("propertiesDialog");
+        QTRY_VERIFY(pane && pane->isVisible() && !pane->isModal());
+        auto* original = pane;
+        open->trigger();
+        QCOMPARE(original,window.findChild<QDialog*>("propertiesDialog"));
+        QCOMPARE(pane->width(),400);
+        QVERIFY(pane->windowFlags().testFlag(Qt::FramelessWindowHint));
+        QVERIFY(pane->findChild<QToolButton*>("sourceClose")->isVisible());
+        QVERIFY(pane->findChild<QToolButton*>("sourceHelp")->isVisible());
+        QVERIFY(!pane->findChild<QDialogButtonBox*>()->isVisible());
+        QVERIFY(!pane->findChild<QTabBar*>("moduleConfigTabs")->isVisible());
+        QVERIFY(!pane->findChild<QWidget*>("modulePreview")->isVisible());
+        QVERIFY(!pane->findChild<QPushButton*>("debugConfiguredNode")->isVisible());
+        const auto check = [pane](const char* name) { return pane->findChild<QCheckBox*>(name); };
+        const auto field = [pane](const char* name) { return pane->findChild<QLineEdit*>(name); };
+        const auto capture = [](QWidget* widget, const QString& name) {
+            const auto path = qEnvironmentVariable("VISIONPRO_SOURCE_CAPTURE_DIR");
+            if (path.isEmpty()) { return true; }
+            const QPointer guard(widget);
+            QCoreApplication::processEvents();
+            return guard && QDir().mkpath(path) && widget->grab().save(QDir(path).filePath(name+".png"));
+        };
+        const auto sourceChoice = [pane](const char* key, const char* id) {
+            auto* combo = pane->findChild<QComboBox*>(key);
+            if (!combo || !combo->isVisible()) { return false; }
+            const auto i = combo->findData(QString::fromLatin1(id));
+            if (i < 0) { return false; }
+            combo->setCurrentIndex(i);
+            emit combo->activated(i);
+            return true;
+        };
+        QTRY_VERIFY(field("source_cache_size"));
+        QCOMPARE(field("source_cache_size")->text(),"0");
+        QCOMPARE(field("source_sn_initial")->text(),"1");
+        QVERIFY(check("source_auto_next")->isChecked());
+        QVERIFY(check("source_show_name")->isChecked());
+        QVERIFY(!check("source_stop_at_end")->isChecked());
+        QVERIFY(!check("source_embed_images")->isChecked());
+        QVERIFY(!check("source_output_mono8"));
+        QCOMPARE(pane->findChild<QComboBox*>("source_decode_mode")->count(),2);
+        auto* scroll = pane->findChild<QScrollArea*>();
+        QVERIFY(scroll && scroll->findChild<QWidget*>("imageSourceForm"));
+        QTRY_COMPARE(scroll->horizontalScrollBar()->maximum(),0);
+        const auto localHeight = pane->height();
+        QVERIFY(capture(pane,"parameters-local"));
+        auto* cache = field("source_cache_size");
+        QTest::mouseClick(cache,Qt::LeftButton);
+        auto* slider = cache->findChild<QSlider*>("sourceNumberSlider");
+        QTRY_VERIFY(slider && slider->isVisible());
+        QCOMPARE(slider->maximum(),5);
+        const int before = scene.undoStack().index();
+        QTest::mousePress(slider,Qt::LeftButton,{},QPoint(6,10));
+        slider->setValue(2);
+        slider->setValue(4);
+        QCOMPARE(*source_value(node(),"cache_size")->as_int64(),4);
+        QTest::mouseRelease(slider,Qt::LeftButton,{},QPoint(slider->width()-4,10));
+        QCOMPARE(scene.undoStack().index(),before+1);
+        scene.undoStack().undo();
+        QTRY_COMPARE(field("source_cache_size")->text(),"0");
+        cache = field("source_cache_size");
+        QTest::mouseClick(cache,Qt::LeftButton);
+        QTRY_VERIFY(cache->findChild<QWidget*>("sourceNumberPopup")->isVisible());
+        QVERIFY(capture(cache->findChild<QWidget*>("sourceNumberPopup"),"parameters-slider"));
+        QTest::keyClick(cache,Qt::Key_Escape);
+        QVERIFY(!cache->findChild<QWidget*>("sourceNumberPopup")->isVisible());
+        QVERIFY(pane->isVisible());
+        auto* sn = field("source_sn_initial");
+        sn->setFocus();
+        sn->selectAll();
+        QTest::keyClicks(sn,"9223372036854775807");
+        QCOMPARE(*source_value(node(),"sn_initial")->as_int64(),std::numeric_limits<std::int64_t>::max());
+        QTest::keyClicks(sn,"0");
+        QTest::keyClick(sn,Qt::Key_Return);
+        QCOMPARE(sn->text(),"9223372036854775807");
+        QCOMPARE(*source_value(node(),"sn_initial")->as_int64(),std::numeric_limits<std::int64_t>::max());
+
+        auto* subscribe = pane->findChild<QPushButton*>("editBinding");
+        QVERIFY(subscribe && subscribe->isVisible());
+        subscribe->click();
+        auto* pending = field("source_sn_subscription");
+        QVERIFY(pending && pending->isReadOnly() && pending->isVisible());
+        QCOMPARE(*source_value(node(),"sn_initial")->as_int64(),std::numeric_limits<std::int64_t>::max());
+        auto* chain = pending->findChild<QAction*>("sourceChooseReference");
+        QVERIFY(chain);
+        chain->trigger();
+        auto picker = [pane]() -> QDialog* {
+            for (auto* dialog : pane->findChildren<QDialog*>("sourceSubscription")) {
+                if (dialog->isVisible()) { return dialog; }
+            }
+            return nullptr;
+        };
+        QTRY_VERIFY(picker());
+        if (auto* expand = picker()->findChild<QToolButton*>("sourceSubscriptionExpand")) { expand->click(); }
+        QTRY_VERIFY(picker() && picker()->findChild<QCheckBox*>("sourceSubscriptionDefault"));
+        auto* tree = picker()->findChild<QTreeWidget*>("bindingResultTree");
+        QVERIFY(tree && tree->topLevelItem(0)->text(0) == tr("无"));
+        QVERIFY(capture(pane,"parameters-selecting"));
+        QVERIFY(capture(picker(),"parameters-subscription"));
+        tree->expandAll();
+        const auto flags = Qt::MatchContains|Qt::MatchRecursive;
+        QVERIFY(tree->findItems(tr("无关文本"),flags).empty());
+        const auto items = tree->findItems(tr("图像编号"),flags);
+        QCOMPARE(items.size(),1);
+        tree->setCurrentItem(items.front());
+        QTest::keyClick(tree,Qt::Key_Return);
+        QTRY_VERIFY(field("source_sn_subscription") && !field("source_sn_subscription")->text().isEmpty());
+        QVERIFY(field("source_sn_subscription")->isReadOnly());
+        const auto binding = std::ranges::find(node().bindings,BindingTarget{source_key<ParameterId>("sn_subscription")},&Binding::target);
+        QVERIFY(binding != node().bindings.end());
+        QCOMPARE(std::get<GlobalReference>(binding->sources.front()).variable,variable);
+        QCOMPARE(binding->conversion, ConversionKind::WrapOptional);
+        scene.undoStack().undo();
+        QTRY_VERIFY(field("source_sn_initial"));
+        QCOMPARE(field("source_sn_initial")->text(),"9223372036854775807");
+        field("source_sn_initial")->selectAll();
+        QTest::keyClicks(field("source_sn_initial"),"1");
+        QCOMPARE(*source_value(node(),"sn_initial")->as_int64(),1);
+        check("source_auto_next")->click();
+        QTRY_VERIFY(check("source_stop_at_end") && !check("source_stop_at_end")->isEnabled());
+        QVERIFY(sourceChoice("source_decode_mode","RGB24"));
+        QTRY_VERIFY(check("source_output_mono8"));
+        check("source_subscribe_folder")->click();
+        QTRY_VERIFY(field("source_folder_path") && !check("source_embed_images")->isEnabled());
+        QVERIFY(!check("source_refresh_thumbnails")->isChecked());
+        QVERIFY(!check("source_trigger_flow")->isChecked());
+        QVERIFY(pane->findChild<QToolButton*>("sourceBrowseFolder"));
+        auto* path = field("source_folder_path");
+        path->setFocus();
+        QTest::keyClicks(path,"relative/path");
+        QTest::keyClick(path,Qt::Key_Return);
+        QVERIFY(path->text().isEmpty());
+        QVERIFY(!source_value(node(),"folder_path") || source_value(node(),"folder_path")->as_string()->empty());
+        QTRY_COMPARE(scroll->horizontalScrollBar()->maximum(),0);
+        QVERIFY(capture(pane,"parameters-folder"));
+        QVERIFY(sourceChoice("source_source_type","Camera"));
+        QTRY_VERIFY(pane->findChild<QComboBox*>("selectNodeResource"));
+        QVERIFY(check("source_control_exposure") && !check("source_control_exposure")->isEnabled());
+        QVERIFY(!check("source_control_gain")->isEnabled());
+        QVERIFY(!pane->findChild<QWidget*>("source_camera_input"));
+        QVERIFY(!pane->findChild<QWidget*>("source_mode"));
+        QVERIFY(!pane->findChild<QWidget*>("source_timeout_ms"));
+        QVERIFY(pane->findChild<QToolButton*>("openSourceCameraManager")->isEnabled());
+        QVERIFY(pane->height() < localHeight);
+        QVERIFY(capture(pane,"parameters-camera"));
+        QVERIFY(sourceChoice("source_source_type","SDK"));
+        QTRY_VERIFY(!pane->findChild<QComboBox*>("selectNodeResource"));
+        QVERIFY(!pane->findChild<QPushButton*>("createSourceFlowInput"));
+        QVERIFY(window.draft().workflows.front().interface.inputs.empty());
+        QVERIFY(capture(pane,"parameters-sdk"));
+        check("source_stitch")->click();
+        QTRY_VERIFY(field("source_stitch_height"));
+        QVERIFY(source_value(node(),"stitch_origin"));
+        check("source_clear_on_trigger")->click();
+        QTRY_VERIFY(field("source_clear_value"));
+        check("source_filter_enabled")->click();
+        QTRY_VERIFY(field("source_message") && field("source_trigger_text"));
+        QVERIFY(field("source_message")->findChild<QAction*>("sourceChooseReference"));
+        QVERIFY(field("source_clear_value")->findChild<QAction*>("sourceChooseReference"));
+        QVERIFY(capture(pane,"parameters-sdk-expanded"));
+        QVERIFY(sourceChoice("source_source_type","Local"));
+        QTRY_VERIFY(field("source_folder_path"));
+        QCOMPARE(pane->findChild<QComboBox*>("source_decode_mode")->currentData().toString(),"RGB24");
+        QVERIFY(!check("source_auto_next")->isChecked());
+        QVERIFY(scene.add_tool(source_key<ToolTypeId>("visionpro.image.source"),{420,190}));
+        QVERIFY(!scene.selected_nodes().empty() && scene.selected_nodes().front() != source);
+        QTRY_VERIFY(field("source_folder_path"));
+        pane->findChild<QToolButton*>("sourceClose")->click();
+        QVERIFY(!pane->isVisible());
+        QVERIFY(source_flag(node(),"subscribe_folder"));
+        QVERIFY(scene.reveal_node(source));
+        open->trigger();
+        QTRY_VERIFY(pane->isVisible());
+        QVERIFY(scene.remove_selected_nodes());
+        QTRY_VERIFY(!pane->isVisible());
+    }
+
     void production_pages_and_standard_fallback()
     {
         Fixture f;
         struct Expected { const char* type; int pages; bool visual; bool active; };
         const Expected expected[] = {
-            {"visionpro.image.source", 1, true}, {"visionpro.image.threshold", 3, true},
+            {"visionpro.image.source", 1, false}, {"visionpro.image.threshold", 3, true},
             {"visionpro.locate.blob_analysis", 4, true}, {"visionpro.image.output", 4, true},
             {"visionpro.logic.condition_detection", 2}, {"visionpro.logic.branch", 1},
             {"visionpro.logic.condition_branch", 1},

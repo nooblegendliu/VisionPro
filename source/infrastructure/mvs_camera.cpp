@@ -1139,9 +1139,7 @@ public:
         const std::lock_guard lock(mutex_);
         auto stopped = halt_stream();
         if (std::holds_alternative<Diagnostic>(stopped)) { return stopped; }
-        auto exposure = restore_control("ExposureTime", "ExposureAuto", exposure_);
-        auto gain = restore_control("Gain", "GainAuto", gain_);
-        return std::holds_alternative<Diagnostic>(exposure) ? exposure : gain;
+        return restore_controls();
     }
     Check stop_preview() override
     {
@@ -1892,6 +1890,19 @@ private:
         return std::monostate{};
     }
 
+    Check restore_controls()
+    {
+        // A partial write may leave both settings to restore. Always attempt
+        // both, including when returning to a manually started acquisition.
+        auto exposure = restore_control("ExposureTime", "ExposureAuto", exposure_);
+        auto gain = restore_control("Gain", "GainAuto", gain_);
+        if (auto* issue = std::get_if<Diagnostic>(&exposure)) {
+            if (auto* other = std::get_if<Diagnostic>(&gain)) issue->related.push_back(std::move(*other));
+            return exposure;
+        }
+        return gain;
+    }
+
     Check set_control(const char* feature, const char* automatic, unsigned once,unsigned continuous,
         std::optional<double> value, std::optional<Override>& saved)
     {
@@ -1899,7 +1910,7 @@ private:
         MVCC_FLOATVALUE range{};
         int code = MV_CC_GetFloatValue(handle_, feature, &range);
         if (code != MV_OK) { return sdk_error(ErrorCode::MissingCapability, feature, code); }
-        if (*value < range.fMin || *value > range.fMax) {
+        if (!std::isfinite(*value) || *value < range.fMin || *value > range.fMax) {
             return error(ErrorCode::ConstraintViolation, std::string(feature) + " is outside the supported camera range.");
         }
         if (!saved) {
@@ -1972,10 +1983,14 @@ private:
             if(rc!=MV_OK)return sdk_error(ErrorCode::InvalidResource,"MV_CC_StartGrabbing",rc);
             grabbing_=true;mode_=mode;controls_=controls;received_in_stream_=0;return std::monostate{};
         }
-        if (auto set = set_control("ExposureTime", "ExposureAuto", MV_EXPOSURE_AUTO_MODE_ONCE, MV_EXPOSURE_AUTO_MODE_CONTINUOUS, controls.exposure_us, exposure_);
-            auto* issue = std::get_if<Diagnostic>(&set)) { return *issue; }
-        if (auto set = set_control("Gain", "GainAuto", MV_GAIN_MODE_ONCE, MV_GAIN_MODE_CONTINUOUS, controls.gain, gain_);
-            auto* issue = std::get_if<Diagnostic>(&set)) { return *issue; }
+        if (!controls.exposure_us && !controls.gain) {
+            if (auto restored = restore_controls(); std::holds_alternative<Diagnostic>(restored)) return restored;
+        } else {
+            if (auto set = set_control("ExposureTime", "ExposureAuto", MV_EXPOSURE_AUTO_MODE_ONCE, MV_EXPOSURE_AUTO_MODE_CONTINUOUS, controls.exposure_us, exposure_);
+                auto* issue = std::get_if<Diagnostic>(&set)) { return *issue; }
+            if (auto set = set_control("Gain", "GainAuto", MV_GAIN_MODE_ONCE, MV_GAIN_MODE_CONTINUOUS, controls.gain, gain_);
+                auto* issue = std::get_if<Diagnostic>(&set)) { return *issue; }
+        }
         auto setting = set_enum(handle_, "AcquisitionMode", mode == CameraMode::Single ? "SingleFrame" : "Continuous");
         if (auto* failure = std::get_if<Diagnostic>(&setting)) { return *failure; }
         const auto line = applied_ && applied_->trigger_line ? applied_->trigger_line :

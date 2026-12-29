@@ -89,6 +89,7 @@ struct TriggerControl::Impl {
     std::optional<DeviceResource> camera_device{};
     std::optional<SnapshotIdentity> pinned;
     std::optional<InputId> sdk_input;
+    std::vector<LocalImagePick> fixed_images;
     std::optional<std::int64_t> accepted_delivery;
     bool serial_ticks{};
     bool tick_in_progress{};
@@ -251,7 +252,8 @@ struct TriggerControl::Impl {
     {
         const auto published_kind = !pinned ? kind : (sdk_input ? TriggerKind::Sdk :
             (entry.mode == TriggerMode::Continuous ? TriggerKind::ImageSequence : TriggerKind::ImageDirectory));
-        const RunTrigger trigger{published_kind, entry.source, std::move(changes)};
+        RunTrigger trigger{published_kind, entry.source, std::move(changes)};
+        trigger.local_images = fixed_images;
         if (!correlation) {
             auto key = RuntimeIdFactory::correlation(domain, std::to_string(frame));
             if (auto* error = std::get_if<Diagnostic>(&key)) {
@@ -363,10 +365,15 @@ Result<std::shared_ptr<TriggerControl>> TriggerControl::start_sdk(std::shared_pt
 }
 
 Result<std::shared_ptr<TriggerControl>> TriggerControl::start_local(std::shared_ptr<WorkflowSession> session,
-    const SnapshotIdentity& target, WorkflowId workflow, std::uint32_t interval_ms, Clock::time_point now)
+    const SnapshotIdentity& target, WorkflowId workflow, std::uint32_t interval_ms, Clock::time_point now,
+    std::vector<LocalImagePick> fixed_images)
 {
     auto source = std::get<SchemaId>(SchemaIdFactory::parse<SchemaId>(interval_ms ? "image.sequence" : "image.directory"));
-    return start_image_entry(std::move(session), target, workflow, std::move(source), {}, interval_ms, now);
+    auto result = start_image_entry(std::move(session), target, workflow, std::move(source), {}, interval_ms, now);
+    if (auto* control = std::get_if<std::shared_ptr<TriggerControl>>(&result)) {
+        (*control)->impl_->fixed_images = std::move(fixed_images);
+    }
+    return result;
 }
 
 TriggerReceipt TriggerControl::sdk_frame(std::int64_t delivery, const ImageFrame& image,
@@ -411,14 +418,8 @@ std::optional<CameraFrameAdmission> TriggerControl::camera_admission(std::span<c
 {
     const auto owner = impl_->session.lock();
     if (!owner) { return {}; }
-    const auto current = owner->inspect();
-    if (current.status != WorkflowSessionStatus::Active || !current.active ||
-        current.active->identity().session != impl_->session_id) { return {}; }
-    CameraFrameAdmission result{current.active->identity(), {}};
-    result.generations.reserve(std::max<std::size_t>(1, candidates.size()));
-    if (candidates.empty()) { result.generations.push_back(current.active->workflow_generation(impl_->workflow)); }
-    for (const auto id : candidates) { result.generations.push_back(current.active->workflow_generation(id)); }
-    return result;
+    if (candidates.empty()) { candidates = std::span(&impl_->workflow, 1); }
+    return owner->camera_admission(impl_->session_id, candidates);
 }
 
 Result<TriggerReceipt> TriggerControl::dispatch_camera_frame(const CameraTriggerRoute& route,

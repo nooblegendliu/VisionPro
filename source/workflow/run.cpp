@@ -81,6 +81,19 @@ Result<RunRequest> RunRequest::create(const ConfigSnapshot& snapshot, RunTarget 
             return contextualize(error(ErrorCode::InvalidRunRequest, "目标流程或提供的公开输入与通信事件规则不符。"));
         }
     }
+    std::set<std::pair<core::WorkflowId, core::NodeId>> picked;
+    for (const auto& item : trigger.local_images) {
+        const auto* node = std::get_if<NodeTarget>(&target);
+        const auto* owner = find_workflow(snapshot.solution(), item.workflow);
+        const auto* definition = owner ? find_node(*owner, item.node) : nullptr;
+        const auto* tool = definition ? snapshot.find_tool(*definition) : nullptr;
+        if (!tool || tool->id.text() != "visionpro.image.source" || item.path.empty()
+            || !picked.emplace(item.workflow, item.node).second || !trigger.directories.empty()
+            || (item.debug && (trigger.kind != TriggerKind::Debug || debug_state != DebugStatePolicy::IsolatedSession
+                || !node || node->workflow != item.workflow || node->node != item.node))) {
+            return contextualize(error(ErrorCode::InvalidRunRequest, "指定图片与本次图像源调用不匹配，请重新选择。"));
+        }
+    }
     const auto generation = snapshot.workflow_generation(workflow_id);
     if (!workflow || !(generation & 1u)) {
         return contextualize(error(ErrorCode::InvalidRunRequest, "Request workflow is absent or disabled in this snapshot."));

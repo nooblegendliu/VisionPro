@@ -475,7 +475,7 @@ void NodeUiTests::browses_ten_thousand_blob_results()
     QCOMPARE(view->scene()->items().size(), graphics);
 }
 
-void NodeUiTests::displays_binarized_image_and_roi_mask_separately()
+void NodeUiTests::displays_binarized_image_and_roi_mask_separately() try
 {
     QTemporaryDir temporary;
     QVERIFY(temporary.isValid());
@@ -615,9 +615,11 @@ void NodeUiTests::displays_binarized_image_and_roi_mask_separately()
             QVERIFY(caption() && caption()->isVisible());
             QCOMPARE(caption()->pos(), QPointF(cx - 0.5, saved.height() - 0.5));
 
-            const auto other = directory / "circle";
-            QVERIFY(fs::create_directory(other));
-            for (const auto file : {"solution.json", "gray-levels.png"}) { QVERIFY(fs::copy_file(directory / file, other / file)); }
+            QTemporaryDir alternate_root;
+            QVERIFY(alternate_root.isValid());
+            const auto other = fs::path(alternate_root.path().toStdU16String()) / "circle";
+            // Save As also transfers the image now owned by the package.
+            take(transfer_solution(other, with_sources.solution(), SolutionTransfer::SaveAs, &with_sources));
             const auto alternate = take(load_solution(other, registry));
             auto circular = alternate.solution();
             auto& next_node = *std::ranges::find(circular.workflows.front().nodes, node->id, &Node::id);
@@ -697,7 +699,7 @@ void NodeUiTests::displays_binarized_image_and_roi_mask_separately()
     QVERIFY(toggle->isVisible() && panel.frame());
     const auto masked_sources = workspace_image_sources(*masked_run, masked_result);
     QVERIFY(std::ranges::none_of(masked_sources, [&](const auto& entry) { return entry.output == mask; }));
-}
+} catch (const std::exception& ex) { QFAIL(ex.what()); }
 
 void NodeUiTests::shares_rgb_and_gray_origin_across_blob_preview()
 {

@@ -409,6 +409,13 @@ ImagePanel::ImagePanel(QWidget* parent)
     connect(previous_, &QToolButton::clicked, this, &ImagePanel::previous_requested);
     connect(next_, &QToolButton::clicked, this, &ImagePanel::next_requested);
     provenance_->setParent(screens_);
+    image_name_ = new QLabel(view_->viewport());
+    image_name_->setObjectName("sourceImageName");
+    image_name_->setFont(secondary);
+    image_name_->setTextFormat(Qt::PlainText);
+    image_name_->setStyleSheet("QLabel { color:#ededed; background:rgba(17,18,19,176); padding:2px 5px; border:0; }");
+    image_name_->hide();
+    view_->viewport()->installEventFilter(this);
     provenance_->setAttribute(Qt::WA_StyledBackground);
     provenance_->setAlignment(Qt::AlignCenter);
     provenance_->setStyleSheet("QLabel#imageProvenance { color:#dedfe1; background:rgba(17,18,19,165); border:0; }");
@@ -671,6 +678,16 @@ void ImagePanel::set_navigation(int row, int count, bool locked)
     position_overlays();
 }
 
+void ImagePanel::set_image_name(const QString& name)
+{
+    image_name_->setToolTip(name);
+    image_name_->setText(image_name_->fontMetrics().elidedText(name, Qt::ElideMiddle,
+        std::max(0, view_->viewport()->width() - 20)));
+    image_name_->adjustSize();
+    image_name_->move(4, view_->viewport()->height() - image_name_->height() - 4);
+    image_name_->setVisible(frame_ && !name.isEmpty());
+}
+
 void ImagePanel::position_overlays()
 {
     previous_->move(0, (screens_->height() - previous_->height()) / 2);
@@ -686,6 +703,9 @@ void ImagePanel::position_overlays()
 
 bool ImagePanel::eventFilter(QObject* object,QEvent* event)
 {
+    if (object == view_->viewport() && event->type() == QEvent::Resize && image_name_) {
+        set_image_name(image_name_->toolTip());
+    }
     if (event->type() == QEvent::Resize && object == controls_->parentWidget()) {
         const auto width = controls_->parentWidget()->width();
         const auto minimum = controls_->itemAt(0)->minimumSize().width() + controls_->itemAt(1)->minimumSize().width()
@@ -747,6 +767,7 @@ Result<std::monostate> ImagePanel::set_frame(const ImageHandle& image, const std
     roi_toggle_->setEnabled(false);
     view_->set_roi_visible(true);
     frame_ = image;
+    set_image_name({});
     const auto frame = image.coordinate_frame().text();
     image_info_->setText(QStringLiteral("%1 × %2 · %3").arg(image.width()).arg(image.height())
         .arg(image.format().order == ChannelOrder::Mono ? QStringLiteral("Mono8")
@@ -1021,6 +1042,7 @@ void ImagePanel::clear_overlays()
 
 void ImagePanel::clear_frame(bool retain_view)
 {
+    set_image_name({});
     set_input_view({});
     overlay_notice_.clear();
     view_->clear_image(retain_view);

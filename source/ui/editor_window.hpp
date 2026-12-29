@@ -122,7 +122,8 @@ private:
     void rebuild_flow_cards();
     void show_solution_resources(ResourceView view = ResourceView::All, std::optional<core::ResourceId> selected = {},
         std::optional<CameraBindingTarget> origin = {});
-    void map_source_variable(core::WorkflowId flow, core::NodeId node, core::OutputId port, QString field_name);
+    void map_source_variable(core::WorkflowId flow, core::NodeId node, core::OutputId port, QString field_name,
+        bool unlink_only = false);
     void set_overview_visible(bool visible);
     void refresh_overview();
     void refresh_properties_status();

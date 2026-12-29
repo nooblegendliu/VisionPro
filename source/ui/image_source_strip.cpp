@@ -5,10 +5,10 @@
 #include "workspace_appearance.hpp"
 #include "../infrastructure/solution_images.hpp"
 #include <visionpro/core/id_factory.hpp>
-#include <QAction>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDir>
+#include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFileSystemWatcher>
@@ -17,17 +17,19 @@
 #include <QKeyEvent>
 #include <QLabel>
 #include <QListWidget>
-#include <QMenu>
+#include <QSettings>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPushButton>
 #include <QSignalBlocker>
 #include <QStyledItemDelegate>
 #include <QStyleOptionViewItem>
-#include <QThread>
+#include <QScrollBar>
+#include <QTimer>
 #include <QToolButton>
 #include <QVBoxLayout>
 #include <set>
+#include <utility>
 
 namespace visionpro::ui {
 namespace {
@@ -79,7 +81,9 @@ protected:
 
 class SourceThumbnails final : public QStyledItemDelegate {
 public:
-    explicit SourceThumbnails(QListWidget* parent) : QStyledItemDelegate(parent) {}
+    explicit SourceThumbnails(QListWidget* parent) : QStyledItemDelegate(parent), list_(parent) {}
+    static QRect check_rect(QRect rect) { return {rect.topLeft() + QPoint{3, 3}, QSize{16, 16}}; }
+    static QRect remove_rect(QRect rect) { return {rect.topRight() + QPoint{-19, 3}, QSize{16, 16}}; }
     QSize sizeHint(const QStyleOptionViewItem&, const QModelIndex&) const override
     { return {thumb_width + 4, thumb_height + 2}; }
 
@@ -100,40 +104,42 @@ public:
         }
         p->setPen(current ? QColor(0xff821f) : hovered ? QColor(0xb7b8ba) : QColor(0x454647));
         p->drawRect(area.adjusted(0, 0, -1, -1));
-        if (checked || (hovered && index.flags().testFlag(Qt::ItemIsUserCheckable))) {
-            const auto box = check_rect(option);
+        if (list_->property("showChecks").toBool()) {
+            const auto box = check_rect(option.rect);
             p->fillRect(box, checked ? QColor(0xd65c08) : QColor(0x292a2c));
             p->setPen(QColor(0xbcbdbf));
             p->drawRect(box.adjusted(0, 0, -1, -1));
             if (checked) {
+                p->save();
                 p->translate(box.topLeft());
                 p->setRenderHint(QPainter::Antialiasing);
                 p->setPen(QPen(Qt::white, 1.8));
                 p->drawPolyline(QPolygonF{{3, 8}, {6, 11}, {12, 4}});
+                p->restore();
             }
+        }
+        if (hovered && list_->isEnabled() && list_->property("removable").toBool()) {
+            const auto box = remove_rect(option.rect);
+            p->fillRect(box, QColor(0x282a2c));
+            p->setRenderHint(QPainter::Antialiasing);
+            p->setPen(QPen(Qt::white, 1.4));
+            p->drawLine(box.topLeft() + QPoint(4,4), box.bottomRight() - QPoint(4,4));
+            p->drawLine(box.topRight() + QPoint(-4,4), box.bottomLeft() + QPoint(4,-4));
         }
         p->restore();
     }
 
-    bool editorEvent(QEvent* event, QAbstractItemModel* model, const QStyleOptionViewItem& option,
+    bool editorEvent(QEvent* event, QAbstractItemModel* model, const QStyleOptionViewItem&,
         const QModelIndex& index) override
     {
-        if (!index.flags().testFlag(Qt::ItemIsUserCheckable) || !option.state.testFlag(QStyle::State_Enabled)) { return false; }
-        if (event->type() == QEvent::KeyPress) {
-            if (static_cast<QKeyEvent*>(event)->key() != Qt::Key_Space) { return false; }
-        } else if (event->type() == QEvent::MouseButtonPress || event->type() == QEvent::MouseButtonRelease
-            || event->type() == QEvent::MouseButtonDblClick) {
-            const auto* mouse = static_cast<QMouseEvent*>(event);
-            if (mouse->button() != Qt::LeftButton || !check_rect(option).contains(mouse->position().toPoint())) { return false; }
-            if (event->type() != QEvent::MouseButtonRelease) { return true; }
-        } else { return false; }
+        if (event->type() != QEvent::KeyPress || static_cast<QKeyEvent*>(event)->key() != Qt::Key_Space
+            || !index.flags().testFlag(Qt::ItemIsUserCheckable) || !list_->isEnabled()) { return false; }
         const bool checked = index.data(Qt::CheckStateRole).toInt() == Qt::Checked;
         return model->setData(index, checked ? Qt::Unchecked : Qt::Checked, Qt::CheckStateRole);
     }
 
 private:
-    static QRect check_rect(const QStyleOptionViewItem& option)
-    { return {option.rect.topLeft() + QPoint{3, 3}, QSize{16, 16}}; }
+    QListWidget* list_;
 };
 
 enum class SourceIcon { Add, Folder, Clear };
@@ -285,74 +291,17 @@ std::optional<NodeTarget> local_image_source(const ControlGraphModel& model, Nod
     return NodeTarget{flow->id, *origins.local.begin()};
 }
 
-// Directory sequences can also be passed as values, including inside a record,
-// list or optional. Other typed resource slots (cameras, ROI masks) cannot own one.
-bool references_sequence(const ConfigValue& value, const ResourceId& id)
-{
-    if (const auto* ref = value.as_resource_reference()) { return ref->id == id; }
-    if (const auto* item = value.optional_value()) { return references_sequence(*item, id); }
-    if (const auto* items = value.elements()) {
-        return std::ranges::any_of(*items, [&](const auto& item) { return references_sequence(item, id); });
-    }
-    if (const auto* fields = value.fields()) {
-        return std::ranges::any_of(*fields, [&](const auto& field) { return references_sequence(field.value, id); });
-    }
-    return false;
-}
+using visionpro::infrastructure::detail::sequence_in_use;
 
-bool sequence_in_use(const Solution& solution, const ResourceId& id)
-{
-    const auto variable = [&](const GlobalVariableDefinition& item) { return references_sequence(item.initial_value, id); };
-    const auto uses = [&](const PublicInterface& ports, const auto& variables) {
-        if (std::ranges::any_of(variables, variable)) { return true; }
-        for (const auto& input : ports.inputs) {
-            if (input.default_value && references_sequence(*input.default_value, id)) { return true; }
-            for (const auto& value : input.constraints.allowed_values) {
-                if (references_sequence(value, id)) { return true; }
-            }
-        }
-        return false;
-    };
-    if (std::ranges::any_of(solution.variables, variable)) { return true; }
-    for (const auto& resource : solution.resources) {
-        const auto* device = std::get_if<DeviceResource>(&resource.location);
-        if (device && references_sequence(device->configuration, id)) { return true; }
-    }
-    for (const auto& flow : solution.workflows) {
-        if (uses(flow.interface, flow.local_variables)) { return true; }
-        for (const auto& node : flow.nodes) {
-            for (const auto& slot : node.resources) { if (slot.resource.id == id) { return true; } }
-            for (const auto& binding : node.bindings) {
-                for (const auto& source : binding.sources) {
-                    if (const auto* ref = std::get_if<ResourceReference>(&source); ref && ref->id == id) { return true; }
-                    if (const auto* value = std::get_if<ConfigValue>(&source); value && references_sequence(*value, id)) { return true; }
-                }
-            }
-            if (const auto* group = std::get_if<GroupConfiguration>(&node.configuration)) {
-                if (uses(group->interface, group->local_variables)) { return true; }
-                if (group->loop) {
-                    for (const auto& item : group->loop->exports) {
-                        if (item.initial && references_sequence(*item.initial, id)) { return true; }
-                    }
-                }
-            }
-        }
-    }
-    return false;
-}
-
-template<class Work, class Apply>
-void read_images(QWidget* owner, Work work, Apply apply)
-{
-    using Value = std::invoke_result_t<Work>;
-    auto result = std::make_shared<Value>();
-    auto* thread = QThread::create([result, work = std::move(work)] {
-        try { *result = work(); } catch (...) { *result = {}; }
-    });
-    QObject::connect(thread, &QThread::finished, owner, [result, apply = std::move(apply)]() mutable { apply(std::move(*result)); });
-    QObject::connect(thread, &QThread::finished, thread, &QObject::deleteLater);
-    thread->start();
-}
+struct Thumbnail {
+    int row;
+    QString file;
+    int revision;
+    QImage pixels{};
+    QString error{};
+};
+constexpr int thumbnail_revision = Qt::UserRole + 1;
+constexpr int thumbnail_queued = Qt::UserRole + 2;
 
 std::vector<ConfigValue> checked_indices(const QListWidget& list, int omit = -1)
 {
@@ -374,7 +323,7 @@ ImageSourceStrip::ImageSourceStrip(QWidget* parent) : QWidget(parent), watcher_(
     // File pickers opened from this strip remain light. Scope rules to the strip's own controls.
     setStyleSheet(QStringLiteral(R"(
         QWidget#imageSourceStrip { background:#2d2f31; border-top:1px solid #252729; }
-        #imageSourceCount, #imageSourceTitle { color:#d4d5d6; background:transparent; border:none; }
+        #imageSourceCount { color:#d4d5d6; background:transparent; border:none; }
         #imageSourceThumbnails { background:#2d2f31; border:none; outline:none; }
         #imageSourceThumbnails QScrollBar:horizontal { background:#242527; height:6px; margin:0; }
         #imageSourceThumbnails QScrollBar::handle:horizontal { background:#74777b; min-width:24px; }
@@ -383,15 +332,13 @@ ImageSourceStrip::ImageSourceStrip(QWidget* parent) : QWidget(parent), watcher_(
         #imageSourceRange { color:#d8dbdf; background:#222427; border:1px solid #515358; padding:1px 5px; }
         #imageSourceRange::drop-down { width:15px; border:none; }
         #imageSourceRange:disabled { color:#a8abaf; }
-        #imageSourceRange QAbstractItemView, QMenu#imageSourceMenu {
+        #imageSourceRange QAbstractItemView {
             color:#e1e1e2; background:#313234; selection-background-color:#565759; selection-color:white;
         }
-        QMenu#imageSourceMenu::item:disabled { color:#a0a3a7; }
         #imageSourceStrip > QPushButton, #imageSourceStrip > QToolButton, QToolButton#firstSourceImage {
             color:#c5c6c8; border:none; padding:0; background:transparent;
         }
         QToolButton#firstSourceImage { background:#3d3e40; }
-        #imageSourceOptions::menu-indicator { image:none; }
         #imageSourceStrip > QPushButton:hover:enabled, #imageSourceStrip > QToolButton:hover:enabled,
         QToolButton#firstSourceImage:hover:enabled { background:#505154; }
         #imageSourceStrip > QPushButton:focus, #imageSourceStrip > QToolButton:focus,
@@ -424,67 +371,44 @@ ImageSourceStrip::ImageSourceStrip(QWidget* parent) : QWidget(parent), watcher_(
     add_->setObjectName("addSourceImages");
     folder_ = command(SourceIcon::Folder, tr("添加文件夹"));
     folder_->setObjectName("addSourceFolder");
-    more_ = new QToolButton(this);
-    more_->setText(QStringLiteral("⋯"));
-    more_->setObjectName("imageSourceOptions");
-    more_->setToolTip(tr("更多清单操作"));
-    more_->setAccessibleName(more_->toolTip());
-    more_->setFixedSize(22, 23);
-    more_->setPopupMode(QToolButton::InstantPopup);
-    auto* menu = new QMenu(more_);
-    menu->setObjectName("imageSourceMenu");
-    menu->setPalette(workbench_palette());
-    more_->setMenu(menu);
-    const auto menu_button = [&](const QString& label, auto fn) {
-        return menu->addAction(label, this, std::move(fn));
-    };
-    connect(folder_, &QPushButton::clicked, this, [this] {
-        const auto path = QFileDialog::getExistingDirectory(this, tr("添加文件夹内的图像"));
-        if (path.isEmpty()) { return; }
-        const auto target = target_;
-        read_images(this, [path] { return folder_images(path); }, [this, target](QStringList files) {
-            if (target != target_ || !editable_) { return; }
+    const auto import_files = [this](QStringList chosen, QString folder) {
+        on_worker(this, [chosen = std::move(chosen), folder]() mutable -> Result<QStringList> {
+            if (!folder.isEmpty()) {
+                auto listed = infrastructure::image_directory_files(std::filesystem::path(folder.toStdU16String()));
+                if (const auto* bad = std::get_if<Diagnostic>(&listed)) { return *bad; }
+                for (const auto& path : std::get<std::vector<std::filesystem::path>>(listed)) {
+                    chosen.push_back(QDir::fromNativeSeparators(path_text(path)));
+                }
+            }
+            static const QStringList supported{"bmp", "png", "jpg", "jpeg", "tif", "tiff", "pgm", "ppm", "webp"};
+            QStringList invalid;
+            for (auto& path : chosen) {
+                path = QDir::cleanPath(path);
+                QFile file(path);
+                if (!supported.contains(QFileInfo(path).suffix(), Qt::CaseInsensitive)) { invalid << path + tr("（格式不支持）"); }
+                else if (!file.open(QIODevice::ReadOnly) || file.size() <= 0) { invalid << path + tr("（文件为空或无法读取）"); }
+            }
+            if (!invalid.isEmpty()) {
+                return Diagnostic{ErrorCode::InputUnavailable, Severity::Error, {},
+                    tr("本次未导入，以下图片不可用：%1").arg(invalid.join(QStringLiteral("、"))).toStdString()};
+            }
+            return chosen;
+        }, [this, target = target_, generation = generation_](Result<QStringList> result) {
+            if (target != target_ || generation != generation_ || !editable_ || preview_locked_) { return; }
+            if (const auto* bad = std::get_if<Diagnostic>(&result)) { emit notice(QString::fromStdString(bad->message)); return; }
+            const auto& files = std::get<QStringList>(result);
             if (files.empty()) { emit notice(tr("文件夹内没有可读图像")); return; }
             add_files(files);
         });
+    };
+    connect(folder_, &QPushButton::clicked, this, [this, import_files] {
+        const auto path = QFileDialog::getExistingDirectory(this, tr("添加文件夹内的图像"), last_directory());
+        if (!path.isEmpty()) { import_files({}, path); }
     });
-    start_ = menu_button(tr("从当前图像开始运行"), [this] {
-        const int row = list_->currentRow();
-        const auto* resource = selected_resource();
-        const auto* current = resource ? std::get_if<ImageSequenceResource>(&resource->location) : nullptr;
-        if (!current || row < 0 || current->initial_index == static_cast<std::size_t>(row)) { return; }
-        auto next = *current;
-        next.initial_index = static_cast<std::size_t>(row);
-        write_list(std::move(next));
-    });
-    remove_ = menu_button(tr("移除当前项"), [this] {
-        const int i = list_->currentRow();
-        if (i < 0 || static_cast<std::size_t>(i) >= files_.size()) { return; }
-        if (files_.size() == 1) { write_list({}); return; }
-        auto sequence = explicit_sequence();
-        auto& paths = std::get<std::vector<ResourcePath>>(sequence.selection);
-        paths.erase(paths.begin() + i);
-        auto& hashes = sequence.embedded_sha256;
-        if (!hashes.empty()) {
-            if (hashes.size() != files_.size()) { emit notice(tr("图像清单与摘要数量不一致。")); return; }
-            hashes.erase(hashes.begin() + i);
-        }
-        if (sequence.initial_index > static_cast<std::size_t>(i)) { --sequence.initial_index; }
-        sequence.initial_index = std::min(sequence.initial_index, paths.size() - 1);
-        write_list(std::move(sequence), i);
-    });
-    clear_ = menu_button(tr("清空图像清单"), [this] { write_list({}); });
-    auto* clear_button = new QToolButton(this);
-    clear_button->setObjectName("clearSourceImages");
-    clear_->setIcon(source_icon(SourceIcon::Clear));
-    clear_button->setDefaultAction(clear_);
-    connect(clear_, &QAction::visibleChanged, clear_button, [this, clear_button] { clear_button->setVisible(clear_->isVisible()); });
-    clear_button->setAccessibleName(clear_->text());
-    clear_button->setFixedSize(23, 23);
-    clear_button->setIconSize({17, 17});
-    auto* title = new QLabel(tr("图像清单"), this);
-    title->setObjectName("imageSourceTitle");
-    bar->addWidget(title);
+    clear_ = command(SourceIcon::Clear, tr("清空图像清单"));
+    clear_->setObjectName("clearSourceImages");
+    connect(clear_, &QPushButton::clicked, this, [this] { write_list({}); });
+    bar->addWidget(count_);
     bar->addStretch();
     bar->addWidget(next_);
     bar->addSpacing(8);
@@ -492,8 +416,7 @@ ImageSourceStrip::ImageSourceStrip(QWidget* parent) : QWidget(parent), watcher_(
     bar->addSpacing(6);
     bar->addWidget(add_);
     bar->addWidget(folder_);
-    bar->addWidget(clear_button);
-    bar->addWidget(more_);
+    bar->addWidget(clear_);
     auto* collapse = new QToolButton(this);
     collapse->setObjectName("collapseImageSourceStrip");
     collapse->setAutoRaise(true);
@@ -504,8 +427,6 @@ ImageSourceStrip::ImageSourceStrip(QWidget* parent) : QWidget(parent), watcher_(
     collapse->setToolTip(collapse->accessibleName());
     bar->addWidget(collapse);
     layout->addLayout(bar);
-    count_->setWordWrap(true);
-    layout->addWidget(count_);
     list_ = new QListWidget(this);
     list_->setObjectName("imageSourceThumbnails");
     list_->setAccessibleName(tr("本地图像缩略图与运行选择"));
@@ -515,6 +436,8 @@ ImageSourceStrip::ImageSourceStrip(QWidget* parent) : QWidget(parent), watcher_(
     list_->setMovement(QListView::Static);
     list_->setItemDelegate(new SourceThumbnails(list_));
     list_->setMouseTracking(true);
+    list_->installEventFilter(this);
+    list_->viewport()->installEventFilter(this);
     list_->setUniformItemSizes(true);
     list_->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
     list_->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
@@ -529,7 +452,7 @@ ImageSourceStrip::ImageSourceStrip(QWidget* parent) : QWidget(parent), watcher_(
     first_->setObjectName("firstSourceImage");
     first_->setArrowType(Qt::RightArrow);
     first_->setFixedSize(15, thumb_height);
-    first_->setToolTip(tr("显示首张图像"));
+    first_->setToolTip(tr("调试首张图像"));
     first_->setAccessibleName(first_->toolTip());
     connect(first_, &QToolButton::clicked, this, [this] {
         if (!preview_locked_ && list_->count()) { list_->setCurrentRow(0); preview(0); }
@@ -542,8 +465,9 @@ ImageSourceStrip::ImageSourceStrip(QWidget* parent) : QWidget(parent), watcher_(
         thumbnails->setVisible(!folded);
         collapse->setArrowType(folded ? Qt::RightArrow : Qt::DownArrow);
     });
-    connect(add_, &QPushButton::clicked, this, [this] {
-        add_files(QFileDialog::getOpenFileNames(this, tr("添加图像"), {}, tr("图像 (*.png *.jpg *.jpeg *.bmp *.tif *.tiff *.pgm *.ppm *.webp);;所有文件 (*)")));
+    connect(add_, &QPushButton::clicked, this, [this, import_files] {
+        auto files = QFileDialog::getOpenFileNames(this, tr("添加图像"), last_directory(), tr("图像 (*.png *.jpg *.jpeg *.bmp *.tif *.tiff *.pgm *.ppm *.webp);;所有文件 (*)"));
+        if (!files.empty()) { import_files(std::move(files), {}); }
     });
     connect(next_, &QCheckBox::toggled, this, [this](bool on) { set_parameter("auto_next", ConfigValue::boolean(on)); });
     connect(range_, &QComboBox::activated, this, [this](int index) { set_parameter("selected_only", ConfigValue::boolean(index == 1)); });
@@ -560,9 +484,84 @@ ImageSourceStrip::ImageSourceStrip(QWidget* parent) : QWidget(parent), watcher_(
         } else { set_parameter("selected_indices", std::get<ConfigValue>(ConfigValue::list(DataType::integer(), checked_indices(*list_)))); }
     });
     connect(list_, &QListWidget::itemClicked, this, [this](QListWidgetItem* item) { preview(list_->row(item)); });
-    connect(list_, &QListWidget::itemActivated, this, [this](QListWidgetItem* item) { preview(list_->row(item)); });
     connect(watcher_, &QFileSystemWatcher::directoryChanged, this, [this] { if (watching_) { load_entries(true); } });
+    connect(watcher_, &QFileSystemWatcher::fileChanged, this, [this](const QString& file) {
+        if (!watching_ && !watched_path_.isEmpty()) { return; }
+        const QSignalBlocker blocked(list_);
+        int first = -1;
+        for (int i = 0; i < list_->count(); ++i) {
+            if (resolved_.at(i) != file) { continue; }
+            if (first < 0) { first = i; }
+            auto* item = list_->item(i);
+            item->setData(thumbnail_revision, item->data(thumbnail_revision).toInt() + 1);
+            item->setData(thumbnail_queued, false);
+            item->setIcon({});
+        }
+        if (first >= 0) { load_thumbnails(generation_, first); }
+    });
     hide();
+}
+
+QString ImageSourceStrip::last_directory() const
+{
+    const auto* node = selected_node();
+    const auto* stored = node ? source_value(*node, "import_paths") : nullptr;
+    const auto* paths = stored ? stored->elements() : nullptr;
+    if (files_.empty() && paths && !paths->empty() && paths->front().as_string()) {
+        const QFileInfo hint(QString::fromStdString(*paths->front().as_string()));
+        if (hint.isAbsolute()) { return hint.absolutePath(); }
+        if (directory_) { return QFileInfo(QDir(path_text(*directory_)), hint.filePath()).absolutePath(); }
+    }
+    return QSettings().value("imageSource/lastDirectory").toString();
+}
+
+bool ImageSourceStrip::eventFilter(QObject* object, QEvent* event)
+{
+    if (object == list_ && event->type() == QEvent::KeyPress) {
+        const auto key = static_cast<QKeyEvent*>(event)->key();
+        if (key == Qt::Key_Return || key == Qt::Key_Enter) { preview(list_->currentRow()); return true; }
+    }
+    if (object != list_->viewport() || (event->type() != QEvent::MouseButtonPress
+        && event->type() != QEvent::MouseButtonDblClick && event->type() != QEvent::MouseButtonRelease)) { return false; }
+    const auto* mouse = static_cast<QMouseEvent*>(event);
+    if (mouse->button() != Qt::LeftButton) { return false; }
+    const auto point = mouse->position().toPoint();
+    auto* item = list_->itemAt(point);
+    const auto rect = item ? list_->visualItemRect(item) : QRect{};
+    const bool remove = item && list_->property("removable").toBool() && SourceThumbnails::remove_rect(rect).contains(point);
+    const bool check = item && list_->property("showChecks").toBool() && SourceThumbnails::check_rect(rect).contains(point);
+    // Both edges belong to the overlay. Neither may change the current row or generate a pick.
+    if (event->type() != QEvent::MouseButtonRelease) {
+        pressed_row_ = (remove || check) ? list_->row(item) : -1;
+        pressed_remove_ = remove;
+        return pressed_row_ >= 0;
+    }
+    const int row = std::exchange(pressed_row_, -1);
+    if (row < 0) { return false; }
+    if (!preview_locked_ && item && list_->row(item) == row) {
+        if (remove && pressed_remove_) { remove_entry(row); }
+        if (check && !pressed_remove_ && item->flags().testFlag(Qt::ItemIsUserCheckable)) {
+            item->setCheckState(item->checkState() == Qt::Checked ? Qt::Unchecked : Qt::Checked);
+        }
+    }
+    return true;
+}
+
+void ImageSourceStrip::remove_entry(int i)
+{
+    if (i < 0 || static_cast<std::size_t>(i) >= files_.size() || !clear_->isEnabled()) { return; }
+    if (files_.size() == 1) { write_list({}); return; }
+    auto sequence = explicit_sequence();
+    auto& paths = std::get<std::vector<ResourcePath>>(sequence.selection);
+    paths.erase(paths.begin() + i);
+    auto& hashes = sequence.embedded_sha256;
+    if (!hashes.empty()) {
+        if (hashes.size() != files_.size()) { emit notice(tr("图像清单与摘要数量不一致。")); return; }
+        hashes.erase(hashes.begin() + i);
+    }
+    if (sequence.initial_index > static_cast<std::size_t>(i)) { --sequence.initial_index; }
+    sequence.initial_index = std::min(sequence.initial_index, paths.size() - 1);
+    write_list(std::move(sequence), i);
 }
 
 const Node* ImageSourceStrip::selected_node() const
@@ -604,23 +603,19 @@ void ImageSourceStrip::set_selection(ControlGraphModel* model, ControlScene* sce
         if (!files_.empty() || requested_) { invalidate_preview(); }
         ++generation_;
         if (!watcher_->directories().isEmpty()) { watcher_->removePaths(watcher_->directories()); }
+        if (!watcher_->files().isEmpty()) { watcher_->removePaths(watcher_->files()); }
         watched_path_.clear(); files_.clear(); resolved_.clear(); list_->clear();
     }
     if (!local) { update_navigation(); return; }
     const QSignalBlocker a(next_), b(range_);
     next_->setChecked(source_flag(*node, "auto_next", true));
     range_->setCurrentIndex(source_flag(*node, "selected_only") ? 1 : 0);
-    count_->setToolTip(tr("%1 · 预览不会改变运行起点。配置起点用于初始化，实际输入还取决于运行范围和当前游标。")
-        .arg(QString::fromStdString(node->name)));
+    count_->setToolTip(QString::fromStdString(node->name));
     const bool managing = consumer_ == target_;
     add_->setVisible(managing);
     folder_->setVisible(managing);
-    more_->setVisible(managing);
-    for (auto* action : {start_, clear_, remove_}) { action->setVisible(managing); }
-    const bool files_editable = managing && editable_ && !source_flag(*node, "subscribe_folder");
-    next_->setEnabled(editable_); range_->setEnabled(editable_); add_->setEnabled(files_editable);
-    folder_->setEnabled(files_editable); clear_->setEnabled(files_editable); remove_->setEnabled(files_editable);
-    start_->setEnabled(files_editable);
+    clear_->setVisible(managing);
+    update_navigation();
     load_entries(watching_ && !previously_watching);
 }
 
@@ -678,14 +673,34 @@ void ImageSourceStrip::load_entries(bool force)
     if (watching_ && !folder.isEmpty() && !watcher_->directories().contains(folder)) { watcher_->addPath(folder); }
     if (!folder.isEmpty()) {
         if (!changed && !force) { update_checks(); return; }
+        if (changed && !resolved_.empty()) { set_paths({}, {}); }
         const auto generation = ++generation_;
-        read_images(this, [folder,pattern,descending] {
-            auto files = folder_images(folder, pattern); if (descending) { std::ranges::reverse(files); } return files;
-        }, [this,generation](QStringList files) {
+        on_worker(this, [folder,pattern,descending]() -> Result<QStringList> {
+            QStringList files;
+            if (pattern.isEmpty()) {
+                auto result = infrastructure::image_directory_files(std::filesystem::path(folder.toStdU16String()));
+                if (const auto* bad = std::get_if<Diagnostic>(&result)) { return *bad; }
+                for (const auto& file : std::get<std::vector<std::filesystem::path>>(result)) {
+                    files << QDir::fromNativeSeparators(path_text(file));
+                }
+            } else { files = folder_images(folder, pattern); }
+            if (descending) { std::ranges::reverse(files); }
+            return files;
+        }, [this,generation](Result<QStringList> result) {
             if (generation != generation_) { return; }
+            if (std::holds_alternative<Diagnostic>(result)) {
+                if (!property("folderOffline").toBool()) { emit notice(tr("订阅目录暂不可用：%1").arg(watched_path_)); }
+                setProperty("folderOffline", true);
+                QTimer::singleShot(1000, this, [this,generation] {
+                    if (watching_ && generation_ == generation) { load_entries(true); }
+                });
+                return;
+            }
+            setProperty("folderOffline", false);
+            auto files = std::get<QStringList>(std::move(result));
             std::vector<ResourcePath> entries;
             for (const auto& f : files) { entries.push_back({PathBase::Absolute, f.toStdString(), {}}); }
-            set_paths(std::move(entries), std::move(files));
+            set_paths(std::move(entries), std::move(files), true);
         });
     } else {
         if (changed) { ++generation_; }
@@ -695,14 +710,15 @@ void ImageSourceStrip::load_entries(bool force)
     }
 }
 
-void ImageSourceStrip::set_paths(std::vector<ResourcePath> paths, QStringList resolved)
+void ImageSourceStrip::set_paths(std::vector<ResourcePath> paths, QStringList resolved, bool force)
 {
     const auto* node = selected_node();
     const auto* stored = node && !source_flag(*node, "subscribe_folder") ? source_value(*node, "source_names") : nullptr;
     const auto* names = stored ? stored->elements() : nullptr;
     files_ = std::move(paths);
-    const bool same_files = resolved_ == resolved && list_->count() == resolved.size();
-    if (!same_files) { invalidate_preview(); }
+    const bool same_files = !force && resolved_ == resolved && list_->count() == resolved.size();
+    if (!same_files) { pressed_row_ = -1; invalidate_preview(); }
+    const auto row = list_->currentRow();
     const auto previous = resolved_.value(list_->currentRow());
     resolved_ = std::move(resolved);
     const QSignalBlocker block(list_);
@@ -712,27 +728,67 @@ void ImageSourceStrip::set_paths(std::vector<ResourcePath> paths, QStringList re
         const auto shown = QString::fromStdString(files_[i].path);
         auto* item = same_files ? list_->item(static_cast<int>(i)) : new QListWidgetItem(list_);
         item->setText(name && !name->empty() ? QString::fromStdString(*name) : QFileInfo(shown).fileName());
-        item->setToolTip(item->text() + "\n" + shown);
+        item->setToolTip(item->text() + "\n" + resolved_.value(static_cast<int>(i), shown));
     }
     if (same_files) { update_checks(); return; }
     const auto generation = ++generation_;
-    list_->setCurrentRow(std::max(0, static_cast<int>(resolved_.indexOf(previous))));
+    if (!watcher_->files().isEmpty()) { watcher_->removePaths(watcher_->files()); }
+    if ((watching_ || watched_path_.isEmpty()) && !resolved_.isEmpty()) {
+        auto watched = resolved_;
+        watched.removeAll(QString{});
+        watched.removeDuplicates();
+        if (!watched.empty()) { watcher_->addPaths(watched); }
+    }
+    list_->setCurrentRow(row >= 0 && resolved_.value(row) == previous ? row : std::max(0, static_cast<int>(resolved_.indexOf(previous))));
     update_checks();
-    if (resolved_.isEmpty()) { return; }
-    read_images(this, [files = resolved_] {
-        QList<QImage> images;
-        for (const auto& path : files) {
-            QImageReader reader(path); const auto size = reader.size();
+    load_thumbnails(generation, 0);
+}
+
+void ImageSourceStrip::load_thumbnails(std::uint64_t generation, int start)
+{
+    if (generation != generation_ || start >= resolved_.size()) { return; }
+    const QSignalBlocker quiet(list_);
+    std::vector<Thumbnail> batch;
+    const auto enqueue = [&](int row) {
+        auto* item = list_->item(row);
+        if (!item || item->data(thumbnail_queued).toBool()) { return; }
+        item->setData(thumbnail_queued, true);
+        batch.push_back({row, resolved_.at(row), item->data(thumbnail_revision).toInt()});
+    };
+    const int width = list_->gridSize().width();
+    const int first = list_->horizontalScrollBar()->value() / width;
+    const int last = std::min(list_->count(), first + list_->viewport()->width() / width + 2);
+    for (int row = first; row < last; ++row) { enqueue(row); }
+    while (start < list_->count() && batch.size() < 20) { enqueue(start++); }
+    if (batch.empty()) { return; }
+    using Loaded = Result<std::vector<Thumbnail>>;
+    on_worker(this, [batch = std::move(batch)]() mutable -> Loaded {
+        for (auto& item : batch) {
+            const auto path = std::filesystem::path(item.file.toStdU16String());
+            const auto before = infrastructure::local_image_version(path);
+            if (!before) { item.error = tr("文件不可访问"); continue; }
+            QImageReader reader(item.file);
+            const auto size = reader.size();
             if (size.isValid()) { reader.setScaledSize(size.scaled(thumb_width, thumb_height, Qt::KeepAspectRatio)); }
-            images << reader.read();
+            item.pixels = reader.read();
+            if (item.pixels.isNull()) { item.error = reader.errorString(); }
+            else if (infrastructure::local_image_version(path) != before) {
+                item.pixels = {};
+                item.error = tr("图片正在更改");
+            }
         }
-        return images;
-    }, [this, generation](QList<QImage> icons) {
+        return std::move(batch);
+    }, [this, generation, start](Loaded result) {
         if (generation != generation_) { return; }
+        if (const auto* bad = std::get_if<Diagnostic>(&result)) { emit notice(QString::fromStdString(bad->message)); return; }
         const QSignalBlocker blocked(list_);
-        for (int i = 0; i < list_->count() && i < icons.size(); ++i) {
-            if (!icons[i].isNull()) { list_->item(i)->setIcon(QPixmap::fromImage(icons[i])); }
+        for (const auto& entry : std::get<std::vector<Thumbnail>>(result)) {
+            auto* item = list_->item(entry.row);
+            if (!item || item->data(thumbnail_revision).toInt() != entry.revision) { continue; }
+            item->setToolTip(item->text() + "\n" + entry.file + (entry.error.isEmpty() ? QString{} : "\n" + entry.error));
+            if (!entry.pixels.isNull()) { item->setIcon(QPixmap::fromImage(entry.pixels)); }
         }
+        load_thumbnails(generation, start);
     });
 }
 
@@ -751,7 +807,7 @@ void ImageSourceStrip::update_checks()
     const QSignalBlocker block(list_);
     for (int i = 0; i < list_->count(); ++i) {
         auto* item = list_->item(i);
-        item->setFlags(item->flags().setFlag(Qt::ItemIsUserCheckable, editable_));
+        item->setFlags(item->flags().setFlag(Qt::ItemIsUserCheckable, editable_ && range_->currentIndex() == 1));
         const auto name = QFileInfo(resolved_.value(i)).fileName().toStdString();
         const bool checked = indices && std::ranges::any_of(*indices, [i,&name,folder](const auto& v) {
             return folder ? v.as_string() && *v.as_string() == name : v.as_int64() && *v.as_int64() == i;
@@ -775,27 +831,29 @@ void ImageSourceStrip::update_navigation()
     const int row = list_->currentRow();
     const bool available = target_ && !preview_locked_ && row >= 0 && row < list_->count();
     const auto* node = selected_node();
-    const auto* resource = selected_resource();
-    const auto* sequence = resource ? std::get_if<ImageSequenceResource>(&resource->location) : nullptr;
-    const auto preview = preview_locked_ ? tr("历史锁定 · 暂停预览")
-        : available ? tr("预览第 %1 张 / 共 %2 张").arg(row + 1).arg(list_->count()) : tr("暂无图像");
-    const auto start = node && source_flag(*node, "subscribe_folder") ? tr("按目录策略运行")
-        : list_->count() ? tr("配置起点第 %1 张").arg(sequence ? sequence->initial_index + 1 : 1) : tr("起点未设置");
-    int checked = 0;
-    for (int i = 0; i < list_->count(); ++i) {
-        if (list_->item(i)->checkState() == Qt::Checked) { ++checked; }
-    }
-    count_->setText(tr("%1　·　%2　·　已选 %3 张").arg(preview, start).arg(checked));
+    const bool managing = node && editable_ && !preview_locked_ && consumer_ == target_;
+    const bool files_editable = managing && !source_flag(*node, "subscribe_folder");
+    next_->setEnabled(node && editable_ && !preview_locked_);
+    range_->setEnabled(node && editable_ && !preview_locked_);
+    add_->setEnabled(files_editable);
+    folder_->setEnabled(files_editable);
+    clear_->setEnabled(files_editable && !files_.empty());
+    list_->setProperty("removable", files_editable);
+    list_->setProperty("showChecks", range_->currentIndex() == 1);
+    count_->setText(tr("图像源 (%1/%2)").arg(row + 1).arg(list_->count()));
     first_->setEnabled(available);
     emit navigation_changed(row, list_->count(), preview_locked_ || !target_);
 }
 
-void ImageSourceStrip::follow_result_file(const NodeTarget& producer, const QString& path)
+void ImageSourceStrip::follow_result_file(const NodeTarget& producer, const QString& path, std::optional<std::size_t> index)
 {
     if (producer != target_ || requested_ || path.isEmpty() || resolved_.size() < 2) { return; }
     const auto file = QDir::cleanPath(path);
     int match = -1;
-    for (int i = 0; i < resolved_.size(); ++i) {
+    if (index && *index < static_cast<std::size_t>(resolved_.size()) && QDir::cleanPath(resolved_[static_cast<int>(*index)]) == file) {
+        match = static_cast<int>(*index);
+    }
+    else for (int i = 0; i < resolved_.size(); ++i) {
         if (QDir::cleanPath(resolved_[i]) != file) { continue; }
         if (match != -1) { return; } // Repeated file paths do not identify a unique sequence entry.
         match = i;
@@ -818,7 +876,7 @@ void ImageSourceStrip::step_preview(int offset)
 
 void ImageSourceStrip::set_parameter(std::string_view name, ConfigValue value)
 {
-    if (!editable_ || !target_) { return; }
+    if (!editable_ || preview_locked_ || !target_) { return; }
     const auto target = *target_;
     scene_->edit_draft(tr("编辑图像序列设置"), [&](Solution& draft) -> Result<std::monostate> {
         if (auto* node = edit_target(draft, target)) { set_source_value(*node, name, value); }
@@ -845,12 +903,12 @@ ImageSequenceResource ImageSourceStrip::explicit_sequence() const
 void ImageSourceStrip::add_files(const QStringList& files)
 {
     const auto* node = selected_node();
-    if (files.isEmpty() || consumer_ != target_ || !editable_ || !node || source_flag(*node, "subscribe_folder")) { return; }
+    if (files.isEmpty() || preview_locked_ || consumer_ != target_ || !editable_ || !node || source_flag(*node, "subscribe_folder")) { return; }
     std::vector<ResourcePath> added;
     added.reserve(files.size());
     for (const auto& file : files) {
         if (!QDir::isAbsolutePath(file)) { emit notice(tr("请选择具有绝对路径的图片")); return; }
-        added.push_back({PathBase::Absolute, file.toStdString(), {}});
+        added.push_back({PathBase::Absolute, QDir::cleanPath(file).toStdString(), {}});
     }
     const auto* resource = selected_resource();
     const auto* sequence = resource ? std::get_if<ImageSequenceResource>(&resource->location) : nullptr;
@@ -865,7 +923,7 @@ void ImageSourceStrip::add_files(const QStringList& files)
         auto next = explicit_sequence();
         auto& paths = std::get<std::vector<ResourcePath>>(next.selection);
         paths.insert(paths.end(), added.begin(), added.end());
-        write_list(std::move(next));
+        write_list(std::move(next), -1, files);
         return;
     }
     if (!directory_) { emit notice(tr("请先保存方案，再追加内嵌图片。")); return; }
@@ -882,7 +940,7 @@ void ImageSourceStrip::add_files(const QStringList& files)
         auto paths = storage::resource_paths(directory, roots);
         if (const auto* error = std::get_if<Diagnostic>(&paths)) { return *error; }
         return storage::stage_image_append(*before, std::move(added), std::get<storage::ResourcePaths>(paths), *transaction);
-    }, [this, before, transaction, generation = generation_, target = target_, directory = directory_](Prepared result) {
+    }, [this, before, transaction, files, generation = generation_, target = target_, directory = directory_](Prepared result) {
         if (target != target_ || directory != directory_) { return; }
         if (const auto* error = std::get_if<Diagnostic>(&result)) {
             emit notice(QString::fromStdString(error->message));
@@ -894,13 +952,15 @@ void ImageSourceStrip::add_files(const QStringList& files)
             emit notice(tr("图像清单已更改或不可编辑，请重新追加图片。"));
             return;
         }
-        if (write_list(std::get<ImageSequenceResource>(std::move(result)))) { transaction->confirm_publication(); }
+        if (write_list(std::get<ImageSequenceResource>(std::move(result)), -1, files)) { transaction->confirm_publication(); }
     });
 }
 
-bool ImageSourceStrip::write_list(std::optional<ImageSequenceResource> sequence, int removed)
+bool ImageSourceStrip::write_list(std::optional<ImageSequenceResource> sequence, int removed, const QStringList& additions)
 {
-    if (!editable_ || !target_ || consumer_ != target_ || !scene_) { return false; }
+    if (preview_locked_ || !editable_ || !target_ || consumer_ != target_ || !scene_) { return false; }
+    const auto row = list_->currentRow();
+    std::optional<ResourceId> replacement;
     const auto target = *target_;
     std::optional<ResourceId> created;
     const bool edited = scene_->edit_draft(tr("编辑本地图像清单"), [&](Solution& draft) -> Result<std::monostate> {
@@ -923,16 +983,29 @@ bool ImageSourceStrip::write_list(std::optional<ImageSequenceResource> sequence,
                 checked.push_back(ConfigValue::integer(static_cast<std::int64_t>(i)));
             }
             set_source_value(*node, "selected_indices", std::get<ConfigValue>(ConfigValue::list(DataType::integer(), checked)));
-            if (const auto* stored = source_value(*node, "source_names"); stored && stored->elements()) {
-                auto names = *stored->elements();
-                if (names.size() > files_.size()) { names.erase(names.begin() + files_.size(), names.end()); }
-                if (removed >= 0 && static_cast<std::size_t>(removed) < names.size()) { names.erase(names.begin() + removed); }
-                if (!sequence || names.empty()) {
-                    const BindingTarget id{source_key<ParameterId>("source_names")};
+            for (const auto key : {"source_names", "import_paths"}) {
+                if (!sequence) {
+                    const BindingTarget id{source_key<ParameterId>(key)};
                     std::erase_if(node->bindings, [&](const auto& binding) { return binding.target == id; });
-                } else {
-                    set_source_value(*node, "source_names", std::get<ConfigValue>(ConfigValue::list(DataType::string(), names)));
+                    continue;
                 }
+                const auto* stored = source_value(*node, key);
+                const auto* old = stored ? stored->elements() : nullptr;
+                const bool names = std::string_view(key) == "source_names";
+                std::vector<ConfigValue> values;
+                for (int i=0; i<resolved_.size(); ++i) {
+                    if (i == removed) { continue; }
+                    const auto path = QDir::cleanPath(resolved_.at(i));
+                    if (old && static_cast<std::size_t>(i) < old->size()) { values.push_back((*old)[i]); }
+                    else {
+                        values.push_back(std::get<ConfigValue>(ConfigValue::string((names ? QFileInfo(path).fileName() : path).toStdString())));
+                    }
+                }
+                for (const auto& added : additions) {
+                    const auto value = names ? QFileInfo(added).fileName() : QDir::cleanPath(added);
+                    values.push_back(std::get<ConfigValue>(ConfigValue::string(value.toStdString())));
+                }
+                set_source_value(*node, key, std::get<ConfigValue>(ConfigValue::list(DataType::string(), values)));
             }
         }
         if (!sequence) {
@@ -949,10 +1022,20 @@ bool ImageSourceStrip::write_list(std::optional<ImageSequenceResource> sequence,
             draft.resources.push_back({*created, name, ResourceKind::DirectorySequence, std::move(*sequence)});
             existing = std::prev(draft.resources.end());
         } else { existing->location = std::move(*sequence); }
+        replacement = existing->id;
         node->resources.push_back({source_key<SchemaId>("sequence"), {existing->id, ResourceKind::DirectorySequence, {}}});
         return std::monostate{};
     });
     if (edited && created) { created_sequences_.emplace(*created, target); }
+    if (edited && image_removed) { image_removed(target, removed, replacement); }
+    if (edited && (!sequence || removed >= 0)) {
+        if (sequence && list_->count()) {
+            list_->setCurrentRow(std::clamp(row - (removed < row), 0, list_->count() - 1));
+        }
+    }
+    if (edited && !additions.isEmpty()) {
+        QSettings().setValue("imageSource/lastDirectory", QFileInfo(additions.front()).absolutePath());
+    }
     return edited;
 }
 
@@ -974,17 +1057,12 @@ void ImageSourceStrip::preview(int row)
 {
     const auto* node = selected_node();
     if (preview_locked_ || !node || row < 0 || row >= resolved_.size()) { return; }
-    const auto* value = source_value(*node, "frame_origin");
-    const auto* origin = value ? value->as_point2d() : nullptr;
-    if (!origin || resolved_[row].isEmpty()) {
-        invalidate_preview();
-        emit notice(tr("请检查图像路径和像素坐标系"));
-        return;
-    }
+    const auto* resource = source_flag(*node, "subscribe_folder") ? nullptr : selected_resource();
+    list_->scrollToItem(list_->item(row));
     update_navigation();
     requested_ = PreviewRequest{model_->draft().id, *target_, generation_, ++preview_serial_, row, resolved_[row],
         source_flag(*node, "show_name", true) ? list_->item(row)->text() : QString{},
-        origin->coordinate_frame, source_enum(*node, "decode_mode", "Gray8") == "Gray8"};
+        resource ? std::optional{resource->id} : std::nullopt};
     emit preview_requested();
 }
 

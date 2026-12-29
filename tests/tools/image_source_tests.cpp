@@ -9,6 +9,7 @@
 #include <visionpro/infrastructure/file_resources.hpp>
 #include <visionpro/infrastructure/solution_file.hpp>
 #include <visionpro/workflow/workflow_session.hpp>
+#include <visionpro/workflow/validation.hpp>
 
 #include <algorithm>
 #include <filesystem>
@@ -100,6 +101,92 @@ const DataValue& output(const NodeResult& result, std::string_view name) {
 bool absent(const NodeResult& result, std::string_view name) {
     return std::holds_alternative<NotProduced>(result.output(key<OutputId>(name))->content);
 }
+void source_contract() {
+    Fixture f;
+    const auto& desc = f.tool.descriptor;
+    const auto flag = [&](std::string_view name) {
+        const auto p = std::ranges::find(desc.parameters, key<ParameterId>(name), &ParameterDescriptor::id);
+        check(p != desc.parameters.end() && p->default_value && p->default_value->as_bool(), "Missing Boolean default");
+        return *p->default_value->as_bool();
+    };
+    check(flag("auto_next") && !flag("stop_at_end") && !flag("embed_images"), "New local sources wrap by default");
+    std::size_t fields = 0;
+    const auto expect = [&](std::string_view name, const DataType& type) {
+        const auto field = std::ranges::find(desc.outputs, key<OutputId>(name), &OutputDescriptor::id);
+        check(field != desc.outputs.end() && field->type == type, "Incorrect image result port or type");
+        ++fields;
+    };
+    expect("elapsed_ms", DataType::real());
+    for (const std::string name : {"image", "image_1", "image_2", "image_3", "gray_image"}) {
+        expect(name, DataType::image());
+        expect(name + "_width", DataType::integer());
+        expect(name + "_height", DataType::integer());
+        expect(name == "image" ? "pixel_format" : name + "_pixel_format", DataType::integer());
+    }
+    for (const auto name : {"file_path", "file_name"}) { expect(name, DataType::string()); }
+    for (const auto name : {"sn", "camera_frame_number", "lost_packets", "lost_frames", "acquire_failures"}) {
+        expect(name, DataType::integer());
+    }
+    check(fields == 28, "The user-facing result contract excludes diagnostic ports");
+}
+
+NodeId add_order_loop(Fixture& f);
+
+void required_source_subscriptions() {
+    for (const bool filter : {true, false}) {
+        Fixture f;
+        f.select("source_type", "SDK");
+        f.image_input();
+        if (filter) { f.set("filter_enabled", ConfigValue::boolean(true)); }
+        else {
+            f.set("stitch", ConfigValue::boolean(true));
+            f.coordinate("stitch_origin", f.joined);
+            f.set("clear_on_trigger", ConfigValue::boolean(true));
+        }
+        f.flow.nodes.push_back(f.node);
+        Solution model{fresh<SolutionId>(), "Source subscriptions", 1, 1, {f.flow}, {}, {}, {},
+            {{f.joined, CoordinateKind::Image, MeasurementUnit::Pixel, {0,0},{1,0},{0,-1},Handedness::LeftHanded}}};
+        const auto result = validate_solution(model, f.registry.descriptors());
+        const auto* issue = std::get_if<Diagnostic>(&result);
+        check(issue && issue->location.parameter == key<ParameterId>(filter ? "message" : "clear_value"),
+            "Active trigger controls must specify their subscription");
+    }
+}
+
+void multiple_sources(bool nested) {
+    Fixture f;
+    f.select("source_type", "SDK");
+    f.image_input();
+    std::optional<NodeId> group;
+    if (nested) {
+        group = add_order_loop(f);
+        f.flow.entries = {*group};
+    }
+    auto second = f.node;
+    second.id = fresh<NodeId>();
+    second.name = "Second";
+    second.bindings.back().sources = {OutputReference{f.fid, f.id, key<OutputId>("image"), {}}};
+    if (group) { f.flow.containment.push_back({*group, second.id}); }
+    f.flow.nodes.push_back(second);
+    f.flow.nodes.push_back(f.node);
+    Solution model{fresh<SolutionId>(), "Sources", 1, 1, {f.flow}};
+    auto& flow = model.workflows.front();
+    auto& entries = nested ? std::get<GroupConfiguration>(flow.nodes.front().configuration).entries : flow.entries;
+    const auto validate = [&] { return validate_solution(model, f.registry.descriptors()); };
+    const auto missing = validate();
+    const auto* d = std::get_if<Diagnostic>(&missing);
+    check(d && d->code == ErrorCode::IncompleteExecutionScope && d->location.node == second.id,
+        "Subscription alone cannot activate a second image source");
+    entries.push_back(second.id);
+    const auto index = take(validate());
+    check(index.scopes.back().reachable.size() == 2 && index.scopes.back().data.size() == 1,
+        "Two explicit sources share one scope, the subscription only orders their data");
+    flow.nodes.back().bindings.back().sources = {OutputReference{f.fid, second.id, key<OutputId>("image"), {}}};
+    const auto cycle = validate();
+    check(std::holds_alternative<Diagnostic>(cycle) && std::get<Diagnostic>(cycle).code == ErrorCode::DependencyCycle,
+        "Parallel sources cannot wait on each other");
+}
+
 struct DelayedRun {
     std::atomic<unsigned> calls{};
     bool close_first_branch{};
@@ -695,6 +782,83 @@ struct Files {
         return path;
     }
 };
+void selected_source_invocation() {
+    Files files;
+    const auto path = [](const fs::path& file) {
+        const auto name = file.generic_u8string();
+        return ResourcePath{PathBase::Absolute, {name.begin(), name.end()}, {}};
+    };
+    const auto a = path(files.write("A.png", visionpro::test_fixtures::png));
+    const auto b = path(files.write("B.png", visionpro::test_fixtures::png));
+    const auto c = path(files.write("C.png", visionpro::test_fixtures::png));
+    Fixture f;
+    const auto id = fresh<ResourceId>();
+    const auto variable = fresh<VariableId>();
+    f.variables = {{variable, "production", DataType::integer(), ConfigValue::integer(-1)}};
+    f.node.result_variables = {{key<OutputId>("sn"), VariableScope::Global, variable}};
+    f.coordinate("frame_origin", f.raw);
+    f.set("sn_initial", ConfigValue::integer(7));
+    f.set("stop_at_end", ConfigValue::boolean(true));
+    f.set("selected_only", ConfigValue::boolean(true));
+    f.set("selected_indices", take(ConfigValue::list(DataType::integer(), {ConfigValue::integer(0), ConfigValue::integer(2)})));
+    f.resources.push_back({id, "Picked images", ResourceKind::DirectorySequence, ImageSequenceResource{
+        std::vector{a,b,c,a}, SequenceSort::ExplicitOrder, SequenceAdvance::PerInvocation, SequenceRepeat::Stop,
+        SequenceMissing::Skip, SequenceTrigger::Manual, 0}});
+    f.node.resources.push_back({key<SchemaId>("sequence"), {id, ResourceKind::DirectorySequence, {}}});
+    auto session = f.activate();
+    const auto pick = [&](std::size_t index, const ResourcePath& member, bool debug, bool success,
+                          std::optional<LocalImageVersion> version = {}) {
+        RunTrigger trigger{debug ? TriggerKind::Debug : TriggerKind::Manual, key<SchemaId>("test.image.pick")};
+        trigger.local_images.push_back({f.fid, f.id, id, index, member.path, debug});
+        trigger.local_images.back().version = version;
+        const RunTarget target = debug ? RunTarget{NodeTarget{f.fid,f.id}} : RunTarget{WorkflowTarget{f.fid}};
+        const auto request = take(RunRequest::create(*session->inspect().active, target, {}, trigger, {},
+            debug ? std::optional{DebugStatePolicy::IsolatedSession} : std::nullopt));
+        auto submission = session->submit(request);
+        if (const auto* rejected = std::get_if<RunRejected>(&submission)) { throw std::runtime_error(rejected->diagnostic.message); }
+        const auto run = std::get<RunHandle>(submission);
+        const auto result = take(run.wait(RunWaitTarget::Quiescence, std::chrono::steady_clock::now() + 5s));
+        check(result.progress.status == (success ? ExecutionStatus::Succeeded : ExecutionStatus::Failed)
+            && result.progress.nodes.size() == 1 && !result.progress.end_continuous, "A pick runs one node, never ends traversal");
+        const auto record = take(run.lookup(*result.progress.nodes.front().invocation)).value();
+        if (success) {
+            check(record.data().local_image_index == index && *output(record,"file_name").as_string()
+                == fs::path(member.path).filename().string(), "A pick uses the requested occurrence");
+        } else {
+            check(absent(record, "image") && absent(record, "sn") && !record.data().local_image_index,
+                "An invalid pick must not fall back to another image");
+        }
+        return record;
+    };
+    check(f.run(*session).data().local_image_index == 0, "Production begins at the configured selection");
+    const auto globals = take(session->shared_preview());
+    const auto first = pick(1, b, true, true);
+    pick(2, b, true, false);
+    const auto repeat = pick(3, a, true, true);
+    check(*output(first, "sn").as_int64() == 7 && *output(repeat, "sn").as_int64() == 8
+        && take(globals->read(variable)).revision == 1, "Debug SN is independent; failed picks and debug variables do not leak");
+    const auto last = f.run(*session);
+    check(last.data().local_image_index == 2 && *output(last,"sn").as_int64() == 8
+        && last.data().flow == InvocationFlow::EndContinuous, "Manual picks must not consume the production cursor or SN");
+    const auto snapshot = *session->inspect().active;
+    auto fixed = snapshot.solution();
+    fixed.workflows.front().nodes.front().bindings.push_back({key<ParameterId>("auto_next"), {ConfigValue::boolean(false)}});
+    take(session->publish(snapshot, fixed, take(FileResourceProvider::create(fixed, {}))));
+    pick(1,b,false,false);
+    const auto pinned = pick(2,c,false,true);
+    check(*output(pinned,"sn").as_int64() == 7, "An unchecked fixed item cannot advance SN");
+    const auto captured = local_image_version(files.directory / "C.png");
+    check(captured.has_value(), "The selected file must have a version");
+    fs::remove(files.directory / "C.png");
+    pick(2,c,false,false);
+    files.write("C.png", visionpro::test_fixtures::png);
+    fs::last_write_time(files.directory / "C.png", fs::file_time_type::clock::now() + 3s);
+    pick(2,c,false,false,captured);
+    check(*output(pick(0,a,false,true),"sn").as_int64() == 8, "A deleted fixed item cannot select the following item");
+    const auto refreshed = local_image_version(files.directory / "C.png");
+    check(*output(pick(2,c,false,true,refreshed),"sn").as_int64() == 9,
+        "Only a fresh choice accepts a replacement at the same path");
+}
 void sparse_sequence() {
     Files files;
     const auto path = [](const fs::path& file) {
@@ -709,6 +873,7 @@ void sparse_sequence() {
     f.coordinate("frame_origin", f.raw);
     f.select("decode_mode", "Native8");
     f.set("cache_size", ConfigValue::integer(3));
+    f.set("stop_at_end", ConfigValue::boolean(true));
     f.set("selected_only", ConfigValue::boolean(true));
     f.set("selected_indices", take(ConfigValue::list(DataType::integer(), {ConfigValue::integer(0),
         ConfigValue::integer(1), ConfigValue::integer(3), ConfigValue::integer(4)})));
@@ -748,6 +913,7 @@ void sparse_sequence() {
 void sequence() {
     Files files;
     Fixture f;
+    f.set("stop_at_end", ConfigValue::boolean(true));
     f.coordinate("frame_origin", f.raw); f.select("decode_mode","RGB24");
     f.set("output_mono8",ConfigValue::boolean(true)); f.set("cache_size", ConfigValue::integer(2));
     const auto to_path = [](const fs::path& file) { const auto text = file.generic_u8string();
@@ -768,6 +934,25 @@ void sequence() {
     check(image.format().order == ChannelOrder::RGB && image.copy_pixels()[2] == std::byte{255}
         && output(a,"gray_image").as_image()->image.copy_pixels()[0] == std::byte{29}, "RGB bytes and same-frame gray are correct");
     check(*output(a,"sn").as_int64() == 41 && *output(b,"sn").as_int64() == 41, "Subscribed SN uses input plus one per accepted frame");
+    Fixture wrap;
+    wrap.coordinate("frame_origin", wrap.raw);
+    wrap.resources = f.resources;
+    wrap.node.resources = f.node.resources;
+    auto wrapping = wrap.activate();
+    const auto first = wrap.run(*wrapping);
+    const auto last = wrap.run(*wrapping);
+    const auto next = wrap.run(*wrapping);
+    check(last.data().flow == InvocationFlow::Continue &&
+        *output(first,"file_name").as_string() == *output(next,"file_name").as_string() &&
+        *output(next,"sn").as_int64() == *output(first,"sn").as_int64() + 2,
+        "Default final-frame behaviour wraps without resetting the production counter");
+    wrap.set("sn_subscription", ConfigValue::some(ConfigValue::integer(INT64_MAX)));
+    wrap.flow.nodes.clear(); // Fixture::activate inserts the updated node for the next session.
+    auto overflow = wrap.activate();
+    const auto rejected = wrap.run(*overflow, {}, ExecutionStatus::Failed);
+    check(!rejected.output(key<OutputId>("image")) ||
+        !std::holds_alternative<DataValue>(rejected.output(key<OutputId>("image"))->content),
+        "An overflowing subscribed SN cannot publish an image");
     Fixture legacy;
     legacy.coordinate("frame_origin", legacy.raw); legacy.select("decode_mode","Native8");
     legacy.resources = f.resources;
@@ -815,9 +1000,11 @@ void sequence() {
 }
 int main() {
     try {
+        source_contract(); required_source_subscriptions(); multiple_sources(false); multiple_sources(true);
         sdk(); strobe_frames(); camera(); camera_inspection_result(); camera_failure_boundaries(); sdk_order(); result_variables(); group_result_variables();
 #ifdef VISIONPRO_WITH_OPENCV
         sequence();
+        selected_source_invocation();
         sparse_sequence();
 #endif
         return 0;
