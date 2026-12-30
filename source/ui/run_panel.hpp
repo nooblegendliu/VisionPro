@@ -20,6 +20,9 @@ QString run_diagnostic_hint(const core::Diagnostic& item, const workflow::Soluti
 QString run_source_text(const workflow::SourceTrace& source);
 QString run_source_label(const workflow::SourceTrace& source, const workflow::Workflow* flow);
 QString execution_status_text(workflow::ExecutionStatus status);
+QString run_kind_text(const workflow::RunRequest& request);
+struct RunStatusText { QString state, summary; };
+RunStatusText run_status_text(const workflow::RunRequest& request, const workflow::RunProgress& progress);
 QString node_execution_text(const workflow::RunNodeProgress& call);
 QString condition_branch_result_text(const workflow::NodeResult& result);
 QString integer_branch_result_text(const workflow::NodeResult& result, const workflow::Workflow& flow,

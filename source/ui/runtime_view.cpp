@@ -1347,6 +1347,21 @@ bool EditorWindow::runtime_layout_valid(const Solution& solution) const
     return layout && !layout->missing_sources();
 }
 
+bool EditorWindow::runtime_layout_uses_workflow(WorkflowId id) const
+{
+    // Decode without resolving channels. Even a temporarily missing port retains its workflow.
+    const auto key = QString::fromStdString(id.to_string());
+    const auto uses = [&](const QByteArray& bytes) {
+        const auto layout = decode_layout(bytes, {});
+        return layout && std::ranges::any_of(layout->items, [&](const Item& item) {
+            return item.unresolved && item.unresolved->value("workflow").toString() == key;
+        });
+    };
+    if (uses(stored_layout(runtime_layouts_, layout_settings_, draft().id))) { return true; }
+    auto* designer = findChild<QDialog*>(QStringLiteral("runtimeDesignerWindow"), Qt::FindDirectChildrenOnly);
+    return designer && uses(static_cast<Designer*>(designer)->encoded_layout());
+}
+
 void EditorWindow::show_runtime_mode()
 {
     if (activate_existing(*this, QStringLiteral("runtimeWindow"))) { return; }

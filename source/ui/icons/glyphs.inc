@@ -1,3 +1,7 @@
+// Two-tone toolbox variants. Canvas glyphs below keep their status colours.
+    {"ToolImageSource", R"svg(<rect x="2" y="4" width="20" height="16" rx="1"/><path fill="#e9d7c5" stroke="none" d="m4 18 6-8 4 5 2-2 4 5z"/><circle cx="17" cy="9" r="1.4" stroke="none" fill="#e9d7c5"/>)svg"},
+    {"ToolImageOutput", R"svg(<path d="M10 20H2V4h20v6"/><path fill="#e9d7c5" stroke="none" d="m4 18 6-8 3 4-2 4z"/><circle cx="17" cy="9" r="1.4" stroke="none" fill="#e9d7c5"/><path stroke="#e9d7c5" d="M13 13h8l2 2v7H13zM16 13v3h4v-3m-4 9v-3h4v3" stroke-width="1.4"/>)svg"},
+    {"ActiveCamera", R"svg(<path d="M2 7h4l2-3h8l2 3h4v13H2z"/><circle stroke="#f5e7d9" cx="12" cy="13" r="3"/>)svg"},
 // SVG paths from the supplied VisionMaster prototype (ICON and the module palette).
     {"ImageSource", R"svg(<rect x="2" y="4" width="20" height="16" rx="2"/><circle cx="8" cy="9" r="2"/><path d="m3 18 5-5 3 3 5-6 6 7"/>)svg"},
     {"Camera", R"svg(<path d="M13.997 4a2 2 0 0 1 1.76 1.05l.486.9A2 2 0 0 0 18.003 7H20a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2h1.997a2 2 0 0 0 1.759-1.048l.489-.904A2 2 0 0 1 10.004 4z"/><circle cx="12" cy="13" r="3"/>)svg"},

@@ -1,17 +1,24 @@
 #include "node_ui_tests.hpp"
+#include "context_menu_capture.hpp"
 #include "empty_solution.hpp"
 #include "image_source_fields.hpp"
 #include "control_scene.hpp"
 #include "editor_window.hpp"
 #include "workspace_toolbox.hpp"
 
+#include <visionpro/core/id_factory.hpp>
 #include <QtNodes/GraphicsView>
 #include <QAction>
 #include <QAbstractButton>
 #include <QApplication>
+#include <QContextMenuEvent>
 #include <QInputDialog>
 #include <QLineEdit>
+#include <QGroupBox>
+#include <QMessageBox>
+#include <QSettings>
 #include <QSlider>
+#include <QTabBar>
 #include <QTest>
 #include <QToolButton>
 #include <QMimeData>
@@ -35,6 +42,7 @@
 #include <QScopeGuard>
 #include <QScrollArea>
 #include <QScrollBar>
+#include <QSignalSpy>
 #include <QUndoStack>
 #include <algorithm>
 #include <QProcess>
@@ -392,6 +400,7 @@ void NodeUiTests::drag_icon_onto_canvas()
     const auto original = take(make_empty_solution("Drag"));
     EditorWindow window(original, take(app::make_production_tool_registry()));
     window.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&window));
     const auto tool_id = QStringLiteral("visionpro.logic.format");
     auto* search = window.findChild<QLineEdit*>(QStringLiteral("toolSearch"));
     auto* toolbox = window.findChild<WorkspaceToolbox*>();
@@ -410,23 +419,96 @@ void NodeUiTests::drag_icon_onto_canvas()
     QVERIFY(!canvas->drop_tool(*tile, &data, target));
     QCOMPARE(window.draft().workflows.front().nodes.size(), original.workflows.front().nodes.size());
     const QPoint global_target = canvas->viewport()->mapToGlobal(target);
-    const auto center = (*tile)->rect().center();
-    QMouseEvent press(QEvent::MouseButtonPress, center, (*tile)->mapToGlobal(center),
-        Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
-    QApplication::sendEvent(*tile, &press);
-    const auto drag_position = center + QPoint(QApplication::startDragDistance() + 2, 0);
-    QMouseEvent move(QEvent::MouseMove, drag_position, (*tile)->mapToGlobal(drag_position),
-        Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
-    QApplication::sendEvent(*tile, &move);
-    QMouseEvent release(QEvent::MouseButtonRelease, (*tile)->mapFromGlobal(global_target), global_target,
-        Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
-    QApplication::sendEvent(*tile, &release);
+    auto* drawer = window.findChild<QWidget*>("toolDrawer");
+    auto* open = window.findChild<QToolButton*>("emptyCanvasOpen");
+    QVERIFY(drawer && open && open->isVisible());
+    QSignalSpy opens(open, &QToolButton::clicked);
+    const auto start = [](QAbstractButton* button, int distance) {
+        const auto center = button->rect().center();
+        QMouseEvent press(QEvent::MouseButtonPress, center, button->mapToGlobal(center),
+            Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(button, &press);
+        const auto position = center + QPoint(distance, 0);
+        QMouseEvent move(QEvent::MouseMove, position, button->mapToGlobal(position),
+            Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(button, &move);
+    };
+    const auto release = [](QAbstractButton* button, QPoint position) {
+        QMouseEvent event(QEvent::MouseButtonRelease, button->mapFromGlobal(position), position,
+            Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+        QApplication::sendEvent(button, &event);
+    };
+    const int threshold = QApplication::startDragDistance();
+    start(*tile, threshold - 1);
+    release(*tile, global_target);
+    QVERIFY(drawer->isVisible() && window.draft().workflows.front().nodes.empty());
+    start(*tile, threshold);
+    release(*tile, open->mapToGlobal(open->rect().center()));
+    QCOMPARE(opens.count(), 0);
+    QVERIFY(drawer->isHidden() && window.draft().workflows.front().nodes.empty());
+    search->setText(tool_id);
+    start(*tile, threshold);
+    QTest::keyClick(*tile, Qt::Key_Escape);
+    QVERIFY(drawer->isHidden());
+    release(*tile, global_target);
+    QVERIFY(window.draft().workflows.front().nodes.empty());
+    search->setText(tool_id);
+    start(*tile, threshold);
+    QEvent lost_grab(QEvent::UngrabMouse);
+    QApplication::sendEvent(*tile, &lost_grab);
+    release(*tile, global_target);
+    QVERIFY(drawer->isHidden() && window.draft().workflows.front().nodes.empty());
+    search->setText(tool_id);
+    start(*tile, threshold);
+    QTest::keyClick(*tile, Qt::Key_Return);
+    QVERIFY(window.draft().workflows.front().nodes.empty());
+    release(*tile, global_target);
+    QVERIFY(drawer->isHidden());
     QCOMPARE(window.draft().workflows.front().nodes.size(), original.workflows.front().nodes.size() + 1);
     const auto& node = window.draft().workflows.front().nodes.back();
     QCOMPARE(std::get<ToolConfiguration>(node.configuration).type.text(), std::string_view("visionpro.logic.format"));
     const auto& placement = window.draft().layouts.front().nodes.back();
     QCOMPARE(placement.node, node.id);
     QCOMPARE(QPointF(placement.x, placement.y), expected_position);
+
+    // Dropping an aligned image source must not turn the original entry into its successor.
+    const auto entry = node.id;
+    const auto acquisition = std::ranges::find_if(buttons, [](auto* button) { return button->text() == "采集"; });
+    QVERIFY(acquisition != buttons.end());
+    QTest::mouseClick(*acquisition, Qt::LeftButton);
+    const auto source = std::ranges::find_if(buttons, [](auto* button) {
+        return button->property("toolType").toString() == "visionpro.image.source";
+    });
+    QVERIFY(source != buttons.end() && (*source)->isVisible());
+    const auto above = canvas->mapFromScene(expected_position - QPointF(0, 60));
+    start(*source, threshold);
+    release(*source, canvas->viewport()->mapToGlobal(above));
+    QVERIFY(drawer->isHidden() && !(*acquisition)->isChecked());
+    const auto& flow = window.draft().workflows.front();
+    QCOMPARE(flow.id, original.workflows.front().id);
+    QCOMPARE(flow.nodes.size(), 2u);
+    QVERIFY(flow.control_links.empty());
+    QVERIFY(flow.entries == std::vector<NodeId>({entry, flow.nodes.back().id}));
+    action(window, "undoDraft").trigger();
+    QCOMPARE(window.draft().workflows.front().nodes.size(), 1u);
+    QCOMPARE(window.draft().workflows.front().nodes.front().id, entry);
+
+    search->setText("@group");
+    const auto group = std::ranges::find_if(buttons, [](auto* button) {
+        return button->property("toolType").toString() == "@group";
+    });
+    QVERIFY(group != buttons.end() && (*group)->isVisible());
+    bool closed_before_prompt = false;
+    QTimer::singleShot(0, &window, [&] {
+        if (auto* dialog = qobject_cast<QInputDialog*>(QApplication::activeModalWidget())) {
+            closed_before_prompt = drawer->isHidden();
+            dialog->reject();
+        }
+    });
+    start(*group, threshold);
+    release(*group, global_target);
+    QVERIFY(closed_before_prompt);
+    QCOMPARE(window.draft().workflows.front().nodes.size(), 1u);
 }
 
 void NodeUiTests::canvas_remembers_workflow_and_group_views()
@@ -843,6 +925,178 @@ void NodeUiTests::saved_canvas_runs_in_cli_process()
     const auto report = cli.readAllStandardOutput();
     QVERIFY2(cli.exitStatus() == QProcess::NormalExit && cli.exitCode() == 0, cli.readAllStandardError().constData());
     QCOMPARE(QJsonDocument::fromJson(report).object().value(QStringLiteral("status")).toString(), QStringLiteral("Succeeded"));
+}
+
+void NodeUiTests::workflow_context_targets()
+{
+    auto draft = take(make_empty_solution("外观检测"));
+    draft.workflows.push_back(take(make_empty_solution("备用")).workflows.front());
+    for (auto& flow : draft.workflows) { flow.name = "轮廓检测"; }
+    const auto first = draft.workflows.front().id;
+    const auto second = draft.workflows.back().id;
+    draft.layouts.push_back({second, {}});
+    EditorWindow window(draft, take(app::make_production_tool_registry()));
+    window.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&window));
+    auto* tabs = window.findChild<QTabBar*>("workflowSelector");
+    QVERIFY(tabs && tabs->count() == 2);
+    auto& history = scene(window).undoStack();
+    auto& overview = action(window, "showSolutionOverview");
+    auto open = [&](QWidget* target, QPoint point) {
+        QTest::mouseClick(target, Qt::RightButton, {}, point);
+        return qobject_cast<QMenu*>(QApplication::activePopupWidget());
+    };
+    auto choose = [&](QMenu* menu, bool remove, bool accept) {
+        QVERIFY(menu && menu->objectName() == "workflowContextMenu");
+        QCOMPARE(menu->actions().size(), 2);
+        QCOMPARE(menu->actions().at(0)->text(), QStringLiteral("重命名"));
+        QCOMPARE(menu->actions().at(1)->text(), QStringLiteral("删除"));
+        QVERIFY(menu->actions().at(remove)->isEnabled());
+        QCOMPARE(tabs->currentIndex(), 0);
+        QVERIFY(model(window).workflow_id() == first);
+        const auto before = QString::fromStdString(find_workflow(window.draft(), second)->name);
+        const auto after = overview.isChecked() ? QStringLiteral("尺寸检测") : QStringLiteral("缺陷检测");
+        QTimer response;
+        bool matched = false;
+        connect(&response, &QTimer::timeout, &window, [&] {
+            if (auto* dialog = qobject_cast<QInputDialog*>(QApplication::activeModalWidget())) {
+                matched = !remove && dialog->textValue() == before;
+                dialog->setTextValue(after);
+                if (accept) { dialog->accept(); } else { dialog->reject(); }
+            } else if (auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget())) {
+                matched = remove && box->text().contains(before)
+                    && box->text().contains(QString::fromStdString(second.to_string()))
+                    && box->defaultButton() == box->button(QMessageBox::Cancel);
+                box->button(accept ? QMessageBox::Yes : QMessageBox::Cancel)->click();
+            }
+        });
+        response.start(10);
+        QTest::mouseClick(menu, Qt::LeftButton, {}, menu->actionGeometry(menu->actions().at(remove)).center());
+        response.stop();
+        QVERIFY(matched);
+        QCOMPARE(tabs->currentIndex(), 0);
+        QVERIFY(model(window).workflow_id() == first);
+        QCOMPARE(window.draft().workflows.front().name, draft.workflows.front().name);
+    };
+
+    const auto tab = [&] { return open(tabs, tabs->tabRect(1).center()); };
+    auto* first_menu = tab();
+    QVERIFY(first_menu);
+    const auto point = tabs->tabRect(1).center();
+    QContextMenuEvent native(QContextMenuEvent::Mouse, point, tabs->mapToGlobal(point));
+    QApplication::sendEvent(tabs, &native);
+    QCOMPARE(QApplication::activePopupWidget(), first_menu);
+    choose(first_menu, false, false);
+    QCOMPARE(history.index(), 0);
+    choose(tab(), false, true);
+    QCOMPARE(history.index(), 1);
+    QCOMPARE(tabs->tabText(1), QStringLiteral("缺陷检测"));
+    QVERIFY(window.draft().workflows.back().id == second);
+    action(window, "undoDraft").trigger();
+    QCOMPARE(tabs->tabText(1), tabs->tabText(0));
+    action(window, "redoDraft").trigger();
+    auto* renamed = tab();
+    QVERIFY(renamed);
+    capture_context_menu(window, "workflow-tab");
+    choose(renamed, true, false);
+    QCOMPARE(history.index(), 1);
+    choose(tab(), true, true);
+    QCOMPARE(history.index(), 2);
+    QVERIFY(!find_workflow(window.draft(), second) && window.draft().layouts.empty());
+    action(window, "undoDraft").trigger();
+    QVERIFY(find_workflow(window.draft(), second) && window.draft().layouts.size() == 1);
+
+    overview.trigger();
+    const auto card_menu = [&]() -> QMenu* {
+        QApplication::processEvents();
+        for (auto* card : window.findChildren<QGroupBox*>("workflowCard")) {
+            if (!card->isVisible() || card->property("workflowId").toString() != QString::fromStdString(second.to_string())) { continue; }
+            auto* title = card->findChild<QPushButton*>();
+            return open(title, {title->width() - 20, title->height() / 2});
+        }
+        return nullptr;
+    };
+    auto* menu = card_menu();
+    QVERIFY(menu && overview.isChecked());
+    menu->setActiveAction(menu->actions().front());
+    capture_context_menu(window, "workflow-card");
+    QVERIFY(menu->actionGeometry(menu->actions().front()).width() >= menu->width() - 4);
+    choose(menu, false, true);
+    QCOMPARE(tabs->tabText(1), QStringLiteral("尺寸检测"));
+    QVERIFY(overview.isChecked());
+    choose(card_menu(), true, true);
+    QVERIFY(overview.isChecked() && !find_workflow(window.draft(), second));
+    action(window, "undoDraft").trigger();
+    QVERIFY(overview.isChecked() && find_workflow(window.draft(), second));
+    menu = tab();
+    QVERIFY(menu && overview.isChecked());
+    action(window, "redoDraft").trigger();
+    QVERIFY(overview.isChecked() && !find_workflow(window.draft(), second));
+    menu->actions().front()->trigger();
+    menu->close();
+    QCOMPARE(history.index(), 3);
+    QVERIFY(model(window).workflow_id() == first);
+}
+
+void NodeUiTests::workflow_removal_references()
+{
+    auto draft = canvas_fixture();
+    draft.workflows.push_back(take(make_empty_solution("备用")).workflows.front());
+    const auto active = draft.workflows.front().id;
+    const auto target = draft.workflows.back().id;
+    const auto catalog = canvas_registry();
+    auto blocked = [&](const QString& expected) {
+        ControlGraphModel graph(draft, active, catalog);
+        ControlScene canvas(graph);
+        QSignalSpy errors(&canvas, &ControlScene::edit_failed);
+        QVERIFY(!canvas.remove_workflow(target));
+        QCOMPARE(errors.size(), 1);
+        QVERIFY(errors.front().front().toString().contains(expected));
+        QCOMPARE(canvas.undoStack().count(), 0);
+        QVERIFY(find_workflow(graph.draft(), target));
+    };
+    draft.format_version = solution_graph_manifest_version;
+    draft.graph = SolutionGraph{{target}, {}, {}};
+    blocked("方案入口");
+    draft.graph = SolutionGraph{{active}, {{active, target}}, {}};
+    blocked("控制连线");
+    draft.graph = SolutionGraph{{active}, {}, {{target, source_key<OutputId>("value"), active, source_key<InputId>("input")}}};
+    blocked("端口映射");
+    draft.graph.reset();
+    const auto device = take(IdFactory::generate<ResourceId>());
+    draft.camera_trigger_routes.push_back({device, {target}});
+    blocked("相机硬触发");
+    draft.camera_trigger_routes.clear();
+    draft.communication_events.push_back({take(IdFactory::generate<CommunicationEventId>()), "触发", false,
+        device, TcpFrameEvent{}, {{target}}});
+    blocked("通信接收事件");
+    draft.communication_events.clear();
+    draft.communication_signals.push_back({take(IdFactory::generate<CommunicationSignalId>()), "完成", false,
+        device, WorkflowStateSignal{WorkflowSignalState::Idle, target, 1}, TcpSignalPayload{}});
+    blocked("通信发送事件");
+    draft.communication_signals.clear();
+    auto& source = std::get<OutputReference>(draft.workflows.front().nodes.at(4).bindings.front().sources.front());
+    source.selector.push_back(DynamicElementSelection{IndexInputReference{target, {}, source_key<InputId>("index"), {}}});
+    blocked("模块结果");
+    source.selector.clear();
+
+    QTemporaryDir local;
+    QVERIFY(local.isValid());
+    QSettings settings(local.filePath("layout.ini"), QSettings::IniFormat);
+    settings.setValue(QStringLiteral("runtime/layout/") + QString::fromStdString(draft.id.to_string()),
+        QByteArray(R"({"version":1,"pages":1,"items":[{"kind":4,"title":"","page":1,"x":0,"y":0,"width":1,"height":1,"commands":0,"source":{"workflow":"ID"}}]})")
+            .replace("ID", QByteArray::fromStdString(target.to_string())));
+    EditorWindow window(draft, catalog, nullptr, &settings);
+    window.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&window));
+    auto* tabs = window.findChild<QTabBar*>("workflowSelector");
+    QVERIFY(tabs);
+    QTest::mouseClick(tabs, Qt::RightButton, {}, tabs->tabRect(1).center());
+    auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
+    QVERIFY(menu && menu->actions().size() == 2 && !menu->actions().back()->isEnabled());
+    QVERIFY(menu->actions().back()->toolTip().contains("运行界面"));
+    QTest::keyClick(menu, Qt::Key_Escape);
+    QCOMPARE(scene(window).undoStack().count(), 0);
 }
 
 } // namespace visionpro::ui

@@ -57,6 +57,7 @@ public:
     std::optional<core::ImageHandle> roi_input(const core::NodeId& node) const;
     RegionOutput roi_output(const core::WorkflowId& flow, const core::NodeId& node) const;
     void edit_workflow_trigger(QWidget* owner, core::WorkflowId flow);
+    void rename_workflow(QWidget* owner, core::WorkflowId flow);
     void edit_debug_port(QWidget* owner, core::WorkflowId flow, bool input, int row);
     QWidget* debug_field(QWidget* owner, workflow::NodeTarget node, const core::ParameterDescriptor& parameter);
     void pin(std::optional<workflow::NodeTarget> target);

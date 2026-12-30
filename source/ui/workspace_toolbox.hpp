@@ -12,8 +12,10 @@
 
 class QButtonGroup;
 class QFrame;
+class QGridLayout;
 class QLabel;
 class QLineEdit;
+class QMenu;
 class QMimeData;
 class QScrollArea;
 class QSlider;
@@ -28,20 +30,16 @@ public:
     static constexpr int rail_width = 46;
     QToolButton* make_search_button(QWidget* owner);
     QString selected_type() const;
+    void populate_tool_menu(QMenu& menu) const;
     void filter(const QString& query);
     void attach_to_slot(QWidget& slot);
-    bool pinned() const;
-    bool docked() const { return pinned() && !drawer_->isHidden(); }
-    void set_pinned(bool pinned);
-    int drawer_width() const { return drawer_width_; }
-    void set_drawer_width(int width);
+    void close_drawer();
     bool accepts_drag(const QObject* source, const QMimeData* payload) const;
 
 signals:
     void selectionChanged();
     void toolActivated();
     void toolDropped(const QObject* source, QPoint global_position);
-    void drawerChanged(bool docked);
 
 private:
     bool eventFilter(QObject* watched, QEvent* event) override;
@@ -52,23 +50,21 @@ private:
         QLabel* label;
         std::vector<QToolButton*> tiles;
     };
-    void close_drawer();
     void update_sections();
     void position_drawer();
+    int panel_width() const;
     void place_panel();
     std::vector<Section> sections_;
     QButtonGroup* selection_;
     QWidget* rail_;
     QWidget* drawer_;
     QPointer<QToolButton> search_button_;
-    QToolButton* pin_{};
     QPointer<QWidget> slot_;
-    int drawer_width_{294};
     QLineEdit* search_;
     QLabel* title_;
-    QLabel* hint_;
     QLabel* empty_;
     QScrollArea* tools_;
+    QGridLayout* grid_;
     std::optional<std::size_t> category_;
     bool browsing_all_{};
 };
@@ -85,6 +81,7 @@ public:
     void restore_view(qreal scale, QPointF center);
 
 protected:
+    void mouseMoveEvent(QMouseEvent* event) override;
     void dragEnterEvent(QDragEnterEvent* event) override;
     void dragMoveEvent(QDragMoveEvent* event) override;
     void dropEvent(QDropEvent* event) override;

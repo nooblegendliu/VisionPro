@@ -9,6 +9,7 @@
 #include <QKeySequence>
 #include <QMainWindow>
 #include <QPointer>
+#include <QtNodes/Definitions>
 
 #include <functional>
 #include <map>
@@ -73,6 +74,7 @@ public:
     void preview_selected_roi();
 
 protected:
+    bool event(QEvent* event) override;
     void closeEvent(QCloseEvent* event) override;
 
 private:
@@ -91,7 +93,9 @@ private:
     void record_event(const QString& message);
     void create_run_actions(QMenu& menu);
     void create_run_dock();
-    void add_workspace_tool(const QString& type, std::optional<QPointF> drop = {});
+    void add_workspace_tool(const QString& type, std::optional<QPointF> drop = {}, const QString& group_name = {});
+    void show_canvas_menu(QPointF position, QPoint screen, QtNodes::NodeId node,
+        std::optional<QtNodes::ConnectionId> connection);
     void choose_control_connection();
     void show_properties();
     void refresh_properties_layout();
@@ -120,6 +124,11 @@ private:
     QWidget* overview_page_{};
     QWidget* flow_cards_{};
     void rebuild_flow_cards();
+    void bind_workflow_menu(QWidget* surface, std::optional<core::WorkflowId> card = {});
+    void show_workflow_menu(core::WorkflowId id, const QPoint& position);
+    QString workflow_removal_blocker(core::WorkflowId id) const;
+    void confirm_workflow_removal(core::WorkflowId id);
+    bool runtime_layout_uses_workflow(core::WorkflowId id) const;
     void show_solution_resources(ResourceView view = ResourceView::All, std::optional<core::ResourceId> selected = {},
         std::optional<CameraBindingTarget> origin = {});
     void map_source_variable(core::WorkflowId flow, core::NodeId node, core::OutputId port, QString field_name,

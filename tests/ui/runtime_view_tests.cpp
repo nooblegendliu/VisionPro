@@ -1377,7 +1377,7 @@ private slots:
             QVERIFY(!history->following_latest() && !history->selected_run() && !history->selected_invocation());
             QVERIFY(history->selection_message().contains(QStringLiteral("已淘汰")));
             QVERIFY(!panel->frame());
-            child<QPushButton>(editor, "resumeLatestResult")->click();
+            QTest::keyClick(rows, Qt::Key_Escape);
         } else {
             history->browse_run(latest);
             history->set_following(false);

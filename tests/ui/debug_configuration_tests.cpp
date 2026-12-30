@@ -210,15 +210,17 @@ private slots:
         tabs->setCurrentIndex(0);
         auto* details = child<QTableView>(window, "blobResults");
         QTRY_COMPARE(details->model()->rowCount(), 2);
-        auto* banner = child<QLabel>(window, "workspaceBrowseContext");
-        QVERIFY(banner->isVisible() && banner->text().contains("历史锁定") && banner->text().contains("调用"));
+        const auto pinned = history->selected_invocation();
+        auto* toolbar = child<QWidget>(*child<ImagePanel>(window, "imagePanel"), "imageControls");
+        const auto top = toolbar->mapTo(&window, QPoint{}).y();
         auto* fold = child<QToolButton>(window, "collapseResults");
         auto* columns = child<QSplitter>(window, "workspaceSplitter");
         const auto widths = columns->sizes();
         fold->click();
         QCoreApplication::processEvents();
         QCOMPARE(columns->sizes(), widths);
-        QVERIFY(banner->isVisible() && child<QPushButton>(window, "resumeLatestResult")->isVisible());
+        QCOMPARE(toolbar->mapTo(&window, QPoint{}).y(), top);
+        QVERIFY(!history->following_latest() && history->selected_invocation() == pinned);
         fold->click();
         QCoreApplication::processEvents();
         QCOMPARE(columns->sizes(), widths);
@@ -235,7 +237,8 @@ private slots:
         QCOMPARE(thumbnails->currentRow(), 4);
         QCOMPARE(scene->selected_nodes(), std::vector<NodeId>{flow.nodes[1].id});
         QTRY_COMPARE(details->model()->rowCount(), 3);
-        QVERIFY(!child<QPushButton>(window, "resumeLatestResult")->isVisible());
+        QCOMPARE(toolbar->mapTo(&window, QPoint{}).y(), top);
+        QCOMPARE(history->selected_run()->identity(), controller->runs().back().identity());
     }
 
     void popup_preserves_history_and_roundtrips_parameter()

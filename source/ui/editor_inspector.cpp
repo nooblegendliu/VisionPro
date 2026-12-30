@@ -1271,10 +1271,10 @@ QCheckBox* checkbox(QWidget* owner, bool initial, const char* name, Toggle toggl
 std::optional<std::string> rename(QWidget* owner, const QString& title, const QString& current)
 {
     bool accepted = false;
-    const auto value = QInputDialog::getText(owner, title, QStringLiteral("Display name"), QLineEdit::Normal, current, &accepted);
+    const auto value = QInputDialog::getText(owner, title, QStringLiteral("显示名称"), QLineEdit::Normal, current, &accepted);
     if (!accepted || value == current) { return std::nullopt; }
     if (value.trimmed().isEmpty()) {
-        warn(owner, QStringLiteral("Enter a display name."));
+        warn(owner, QStringLiteral("请输入显示名称。"));
         return std::nullopt;
     }
     return utf8(value);
@@ -1397,13 +1397,8 @@ void workflow_properties(QVBoxLayout& panel, const InspectorContext& context, co
     auto* form = new QFormLayout(group);
     const auto name = qtext(flow.name);
     const auto id = flow.id;
-    auto* field = action(group, button_text(name), "renameWorkflow", [context, id, name] {
-        const auto updated = rename(context.owner, QStringLiteral("重命名流程"), name);
-        if (!updated) { return; }
-        context.edit_flow(id, QStringLiteral("重命名流程"), [&](Solution&, Workflow& draft) -> Check {
-            draft.name = *updated;
-            return std::monostate{};
-        });
+    auto* field = action(group, button_text(name), "renameWorkflow", [context, id] {
+        context.inspector->rename_workflow(context.owner, id);
     });
     field->setToolTip(name);
     form->addRow(QStringLiteral("名称"), field);
@@ -3814,6 +3809,22 @@ QWidget* EditorInspector::debug_field(QWidget* owner, NodeTarget target, const P
     if (parameter.type.kind() == TypeKind::Bool) { hint.editor = FieldEditor::Toggle; }
     return constant_field(owner, context, target.workflow, target.node, parameter,
         binding == node->bindings.end() ? nullptr : &*binding, &hint, true);
+}
+
+void EditorInspector::rename_workflow(QWidget* owner, WorkflowId id)
+{
+    const auto* flow = find_workflow(model_.draft(), id);
+    if (!flow || !isEnabled()) { return; }
+    const QPointer<ControlScene> scene(&scene_);
+    const auto revision = scene->revision();
+    const auto updated = rename(owner, tr("重命名流程"), qtext(flow->name));
+    if (!updated || !scene || revision != scene->revision() || !isEnabled()) { return; }
+    const InspectorContext context{model_, scene_, registry_, owner, preview_image_, hash_file_, refresh_pending_, pinned_,
+        camera_manager_, communication_manager_, this};
+    context.edit_flow(id, tr("重命名流程"), [&](Solution&, Workflow& draft) -> Check {
+        draft.name = *updated;
+        return std::monostate{};
+    });
 }
 
 void EditorInspector::edit_debug_port(QWidget* owner, WorkflowId id, bool input, int row)

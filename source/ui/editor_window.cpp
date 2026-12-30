@@ -28,6 +28,7 @@
 #include <QtNodes/GraphicsView>
 #include <visionpro/core/shared_data.hpp>
 #include <QtNodes/internal/NodeGraphicsObject.hpp>
+#include <QAbstractSpinBox>
 #include <QAction>
 #include <QCloseEvent>
 #include <QComboBox>
@@ -49,6 +50,7 @@
 #include <QPushButton>
 #include <QResizeEvent>
 #include <QTabBar>
+#include <QTextEdit>
 #include <QStackedWidget>
 #include <QTreeWidget>
 #include <QSignalBlocker>
@@ -303,6 +305,24 @@ const Solution& EditorWindow::draft() const noexcept { return model_->draft(); }
 bool EditorWindow::writable() const noexcept
 { return !source_ || source_->can_save(); }
 
+bool EditorWindow::event(QEvent* event)
+{
+    // Editable fields normally claim these themselves. Also keep unhandled keys
+    // (e.g. Delete in a read-only text view) from reaching the graph actions.
+    if (event->type() == QEvent::ShortcutOverride) {
+        const auto* key = static_cast<QKeyEvent*>(event);
+        if (key->matches(QKeySequence::Copy) || key->matches(QKeySequence::Paste) || key->matches(QKeySequence::Delete)) {
+            auto* focus = QApplication::focusWidget();
+            if (qobject_cast<QLineEdit*>(focus) || qobject_cast<QTextEdit*>(focus)
+                || qobject_cast<QPlainTextEdit*>(focus) || qobject_cast<QAbstractSpinBox*>(focus)) {
+                event->accept();
+                return true;
+            }
+        }
+    }
+    return QMainWindow::event(event);
+}
+
 QAction* EditorWindow::action(QMenu& menu, const QString& label, const char* name, Continuation invoke,
     const QKeySequence& shortcut)
 {
@@ -374,7 +394,7 @@ void EditorWindow::create_actions()
         }
     });
     remove_workflow_ = action(graph, tr("移除当前流程"), "removeWorkflow", [this] {
-        if (const auto id = model_->workflow_id()) { scene_->remove_workflow(*id); }
+        if (const auto id = model_->workflow_id()) { confirm_workflow_removal(*id); }
     });
     add_tool_ = action(graph, tr("添加选中工具"), "addTool", [this] {
         add_workspace_tool(tools_->selected_type());
@@ -438,7 +458,7 @@ void EditorWindow::create_actions()
         if (!run_controller_->clear_retained_results()) { show_status(tr("请先停止运行和触发任务")); return; }
         results_->clear_records();
         module_history_->update_runs({});
-        scene_->display_run({}, {}, {});
+        scene_->display_runs({}, {});
         auto& selection = *workspace_image_selection_;
         selection.mode = WorkspaceImageSelection::Mode::Follow;
         selection.consumer.reset();
@@ -671,6 +691,7 @@ void EditorWindow::create_actions()
     flow_commands_->addAction(workspace_trigger_);
     flow_commands_->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
     flow_commands_->hide();
+    bind_workflow_menu(workflows_);
 
     new_workflow_->setIcon(prototype_icon("Plus"));
     strip->addAction(new_workflow_);
@@ -801,23 +822,6 @@ void EditorWindow::create_docks()
     toolbox->setFixedWidth(WorkspaceToolbox::rail_width);
     tools_ = new WorkspaceToolbox(registry_, this);
     tools_->attach_to_slot(*toolbox);
-    connect(tools_, &WorkspaceToolbox::drawerChanged, this, [this, toolbox, columns](bool open) {
-        auto sizes = columns->sizes();
-        if (sizes.size() != 3) { return; }
-        if (open) {
-            toolbox->setMaximumWidth(QWIDGETSIZE_MAX);
-            toolbox->setMinimumWidth(240);
-        } else {
-            toolbox->setFixedWidth(WorkspaceToolbox::rail_width);
-        }
-        const int left = open ? tools_->drawer_width() : WorkspaceToolbox::rail_width;
-        sizes[1] = std::max(0, sizes[1] + sizes[0] - left);
-        sizes[0] = left;
-        columns->setSizes(sizes);
-    });
-    connect(columns, &QSplitter::splitterMoved, tools_, [this, columns] {
-        if (tools_->docked()) { tools_->set_drawer_width(columns->sizes().front()); }
-    });
 
     // Diagnostics dock beneath the canvas, leaving the image and history visible.
     auto* editor = new QWidget(columns);
@@ -1169,16 +1173,8 @@ void EditorWindow::replace_canvas(Solution replacement, bool editable, bool same
             show_properties();
         });
     });
-    connect(scene_.get(), &QtNodes::BasicGraphicsScene::nodeContextMenu, this, [this](QtNodes::NodeId node, const QPointF& point) {
-        const auto id = model_->domain_node(node);
-        if (!id || !scene_->reveal_node(*id)) { return; }
-        auto* menu = new QMenu(view_);
-        menu->setAttribute(Qt::WA_DeleteOnClose);
-        menu->addAction(tr("属性…"), this, [this] { show_properties(); });
-        const auto* flow = model_->workflow_id() ? find_workflow(draft(), *model_->workflow_id()) : nullptr;
-        if (!flow || !is_image_source(find_node(*flow, *id))) { menu->addAction(debug_node_); }
-        menu->popup(view_->viewport()->mapToGlobal(view_->mapFromScene(point)));
-    });
+    connect(scene_.get(), &ControlScene::canvas_context_requested, this, &EditorWindow::show_canvas_menu);
+    connect(scene_.get(), &ControlScene::clipboard_changed, this, &EditorWindow::refresh_actions);
     connect(model_.get(), &QtNodes::AbstractGraphModel::modelReset, this, [this] {
         if (!showing_run_image_) {
             images_->clear_overlays();
@@ -1258,20 +1254,95 @@ void EditorWindow::refresh_canvas()
     refresh_workspace_selection();
 }
 
-void EditorWindow::add_workspace_tool(const QString& type, std::optional<QPointF> drop)
+void EditorWindow::show_canvas_menu(QPointF position, QPoint screen, QtNodes::NodeId node,
+    std::optional<QtNodes::ConnectionId> connection)
+{
+    const auto workflow = model_->workflow_id();
+    const auto* flow = workflow ? find_workflow(draft(), *workflow) : nullptr;
+    if (!flow || overview_action_->isChecked()) { return; }
+    const auto target = model_->domain_node(node);
+    const auto selected = target ? scene_->selected_nodes() : std::vector<NodeId>{};
+    if (node != QtNodes::InvalidNodeId && (!target || std::ranges::find(selected, *target) == selected.end())) { return; }
+    const auto current = [this, scene = QPointer(scene_.get()), revision = scene_->revision(),
+                             workflow, scope = model_->scope(), selected] {
+        return scene && scene == scene_.get() && scene->revision() == revision && !busy_ && !close_confirmed_
+            && !overview_action_->isChecked() && model_->workflow_id() == workflow && model_->scope() == scope
+            && (selected.empty() || std::ranges::is_permutation(selected, scene->selected_nodes()));
+    };
+
+    auto* menu = new QMenu(view_);
+    menu->setObjectName("canvasContextMenu");
+    menu->setAttribute(Qt::WA_DeleteOnClose);
+    style_context_menu(*menu);
+    const auto command = [&](const QString& label, const char* name, bool enabled, Continuation invoke) {
+        auto* item = action(*menu, label, name, [current, invoke = std::move(invoke)] {
+            if (current()) { invoke(); }
+        });
+        item->setEnabled(enabled && !busy_ && !close_confirmed_);
+    };
+    const auto forward = [&](const QString& label, const char* name, QAction* original) {
+        command(label, name, original->isEnabled(), [original] {
+            if (original->isEnabled()) { original->trigger(); }
+        });
+    };
+    if (connection) {
+        command(tr("删除"), "deleteControl", writable(), [this, edge = *connection] {
+            if (model_->connectionExists(edge)) { scene_->remove_control(edge); }
+        });
+    } else if (target) {
+        forward(tr("复制"), "copySelection", copy_);
+        forward(tr("删除"), "deleteSelection", remove_nodes_);
+        menu->addSeparator();
+        for (const bool enabled : {true, false}) {
+            if (std::ranges::none_of(selected, [&](const auto& id) { return find_node(*flow, id)->enabled != enabled; })) {
+                continue;
+            }
+            command(enabled ? tr("启用") : tr("禁用"), enabled ? "enableSelection" : "disableSelection", writable(),
+                [this, selected, enabled] { scene_->set_nodes_enabled(selected, enabled); });
+        }
+        if (selected.size() == 1) {
+            menu->addSeparator();
+            command(tr("属性…"), "selectionProperties", true, [this] { show_properties(); });
+            const auto* source = find_node(*flow, *target);
+            const auto* group = std::get_if<GroupConfiguration>(&source->configuration);
+            if (!is_image_source(source) && !(group && group->loop)) {
+                forward(debug_node_->text(), "debugSelection", debug_node_);
+            }
+        }
+    } else {
+        command(tr("粘贴"), "pasteAtCursor", paste_->isEnabled(), [this, position] { scene_->paste_nodes(position); });
+        menu->addSeparator();
+        tools_->populate_tool_menu(*menu);
+        connect(menu, &QMenu::triggered, this, [this, current, position](QAction* choice) {
+            if (!choice->data().isValid() || !current() || !tools_->isEnabled()) { return; }
+            try { add_workspace_tool(choice->data().toString(), position, choice->text()); }
+            catch (const std::exception& error) { report_error(QString::fromUtf8(error.what())); }
+            catch (...) { report_error(tr("无法添加工具。")); }
+        });
+    }
+    menu->popup(screen);
+}
+
+void EditorWindow::add_workspace_tool(const QString& type, std::optional<QPointF> drop, const QString& group_name)
 {
     if (!writable() || busy_ || close_confirmed_ || !model_->workflow_id() || type.isEmpty()) { return; }
     const auto position = drop.value_or(view_->view_center());
     if (type == QStringLiteral("@group") || type == QStringLiteral("@loop")) {
         const bool loop = type == QStringLiteral("@loop");
-        if (const auto name = ask_name(this, loop ? tr("新建循环") : tr("新建工具组"), loop ? tr("循环") : tr("工具组"))) {
+        const QPointer<ControlScene> scene = scene_.get();
+        const auto revision = scene->revision();
+        const auto name = group_name.isEmpty()
+            ? ask_name(this, loop ? tr("新建循环") : tr("新建工具组"), loop ? tr("循环") : tr("工具组"))
+            : std::optional{group_name.toStdString()};
+        if (name) {
+            if (!scene || scene != scene_.get() || scene->revision() != revision || !tools_->isEnabled()) { return; }
             scene_->add_group(*name, position, loop ? ControlScene::GroupKind::Loop : ControlScene::GroupKind::Group, !drop);
         }
         return;
     }
     const auto parsed = SchemaIdFactory::parse<ToolTypeId>(type.toStdString());
     if (const auto* id = std::get_if<ToolTypeId>(&parsed); id && registry_.find_descriptor(*id)) {
-        scene_->add_tool(*id, position, !drop);
+        scene_->add_tool(*id, position, drop ? ControlScene::ToolPlacement::Exact : ControlScene::ToolPlacement::FindSpace);
     }
 }
 
@@ -1621,7 +1692,7 @@ void EditorWindow::refresh_actions()
     rename_->setEnabled(editable);
     add_frame_->setEnabled(editable);
     new_workflow_->setEnabled(editable);
-    remove_workflow_->setEnabled(editable && active);
+    remove_workflow_->setEnabled(editable && active && run_controller_->can_remove_workflow(*model_->workflow_id()));
     tools_->setEnabled(editable && active);
     add_tool_->setEnabled(editable && active && !tools_->selected_type().isEmpty());
     add_group_->setEnabled(editable && active);
@@ -1632,13 +1703,13 @@ void EditorWindow::refresh_actions()
     remove_invalid_link_->setEnabled(editable && displayed_validation_revision_ == validation_revision_
         && issue >= 0 && static_cast<std::size_t>(issue) < issues_.size()
         && issues_[static_cast<std::size_t>(issue)].location.control_link.has_value());
-    copy_->setEnabled(!busy_ && has_nodes);
-    paste_->setEnabled(editable && active);
+    copy_->setEnabled(available && has_nodes);
+    scene_->set_editing_enabled(editable);
+    paste_->setEnabled(editable && active && scene_->can_paste_nodes());
     undo_->setEnabled(editable && history.canUndo());
     redo_->setEnabled(editable && history.canRedo());
     up_->setEnabled(model_->scope().has_value());
     inspector_->setEnabled(editable);
-    scene_->set_editing_enabled(editable);
     const auto name = QString::fromStdString(draft().name);
     setWindowTitle(QStringLiteral("VisionPro · %1[*]").arg(name));
     const auto caption = !writable() ? tr("只读 · %1").arg(name)
@@ -1761,8 +1832,7 @@ void EditorWindow::restore_default_layout()
     restoreState(default_window_state_, workspace_layout_version);
     toolbar_->show();
     canvas_host_->restoreState(default_canvas_state_, workspace_layout_version);
-    tools_->set_drawer_width(294);
-    tools_->set_pinned(false);
+    tools_->close_drawer();
     show_history_->setChecked(true);
     workspace_splitter_->setSizes({WorkspaceToolbox::rail_width, 700, 650});
     results_splitter_->setSizes({510, 215});
@@ -1780,8 +1850,6 @@ void EditorWindow::restore_workspace_layout()
         settings.endGroup();
         return;
     }
-    tools_->set_drawer_width(settings.value("drawerWidth", 294).toInt());
-    tools_->set_pinned(settings.value("pinned").toBool());
     // Qt matches toolbars by objectName even after they move under the ribbon or a tab.
     // Replaying the old dock rows positions these children outside their parents' clips.
     const bool restored = restoreGeometry(settings.value("geometry").toByteArray())
@@ -1789,7 +1857,7 @@ void EditorWindow::restore_workspace_layout()
             && canvas_host_->restoreState(settings.value("canvasWindow").toByteArray(), workspace_layout_version)))
         && workspace_splitter_->restoreState(settings.value("columns").toByteArray())
         && results_splitter_->restoreState(settings.value("results").toByteArray());
-    if (restored && !tools_->docked()) {
+    if (restored) {
         // Older layouts reserved a wider first column. Give the space back to the canvas.
         auto sizes = workspace_splitter_->sizes();
         if (sizes.front() != WorkspaceToolbox::rail_width) {
@@ -1819,8 +1887,8 @@ void EditorWindow::save_workspace_layout()
     settings.setValue("columns", workspace_splitter_->saveState());
     settings.setValue("results", results_splitter_->saveState());
     settings.setValue("showResults", show_history_->isChecked());
-    settings.setValue("pinned", tools_->docked());
-    settings.setValue("drawerWidth", tools_->docked() ? workspace_splitter_->sizes().front() : tools_->drawer_width());
+    settings.remove("pinned");
+    settings.remove("drawerWidth");
     settings.setValue("propertiesSize", properties_dialog_->property("sourceLayout").toBool()
         ? properties_dialog_->property("standardSize").toSize() : properties_dialog_->size());
     settings.endGroup();

@@ -22,6 +22,10 @@ private slots:
     void saves_explicitly_arranged_positions();
     void imports_reusable_subgraphs_as_undoable_edits();
     void workflow_and_clipboard_share_history();
+    void canvas_menu_batch_commands();
+    void canvas_menu_placement_and_paste();
+    void canvas_menu_disconnect();
+    void canvas_menu_permissions();
     void locates_cross_scope_link();
     void condition_status_load_notices();
     void file_operations_use_the_editor_draft();
@@ -35,6 +39,7 @@ private slots:
     void selects_each_iteration_of_the_same_node();
     void canvas_zoom_controls_stay_visible_when_scrolling();
     void toolbox_search_add_and_compact_view();
+    void toolbox_floating_grid();
     void toolbox_shortcuts_avoid_existing_cards();
     void toolbox_uses_declared_visual_ports();
     void new_document_creates_empty_workflow();
@@ -78,6 +83,7 @@ private slots:
     void image_output_keeps_exact_history_and_result_fields();
     void binarization_shield_vertices_display_and_export_coordinates();
     void image_source_workbench();
+    void canvas_status_follows_execution();
     void source_dynamic_result_fields();
     void image_source_sequence_edits();
     void image_source_embedded_edits();
@@ -85,6 +91,8 @@ private slots:
     void image_source_preview_preserves_manual_and_history();
     void edits_image_result_variables();
     void restricts_image_result_variables_to_direct_group();
+    void workflow_context_targets();
+    void workflow_removal_references();
 
 private:
     QTemporaryDir settings_directory_;

@@ -16,7 +16,6 @@ class QDialog;
 class QDockWidget;
 class QLabel;
 class QPlainTextEdit;
-class QPushButton;
 class QMenu;
 class QTabBar;
 class QStackedWidget;
@@ -106,9 +105,6 @@ private:
     std::optional<core::ExecutionScopeId> flow_output_scope_;
     bool flow_output_live_{};
     QLabel* context_;
-    QWidget* browse_bar_;
-    QLabel* browse_label_;
-    QPushButton* resume_latest_;
     QLabel* current_;
     QWidget* blob_controls_;
     QToolButton* blob_fields_;

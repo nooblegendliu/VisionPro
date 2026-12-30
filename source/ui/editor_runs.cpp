@@ -120,9 +120,7 @@ QString module_status(const std::optional<RunHandle>& run, const std::optional<N
 {
     if (!run) { return QObject::tr("暂无本模块的运行记录"); }
     const auto& id = run->identity();
-    const auto kind = std::holds_alternative<NodeTarget>(run->request().target())
-        ? (run->request().debug_state() == DebugStatePolicy::Active ? QObject::tr("模块执行") : QObject::tr("模块调试"))
-        : QObject::tr("流程运行");
+    const auto kind = run_kind_text(run->request());
     auto status = QObject::tr("%1 · 第 %2 轮 · 配置快照 %3").arg(kind).arg(id.run.value()).arg(id.snapshot.snapshot.value());
     if (historical) { status.prepend(QObject::tr("历史 · ")); }
     if (result) {
@@ -488,16 +486,43 @@ void EditorWindow::refresh_workspace_statistics()
     if (image_source_strip_ && module_history_) {
         image_source_strip_->set_preview_locked(!module_history_->following_latest() || !run_controller_->local_images_available());
     }
-    if (scene_) {
-        scene_->display_run(module_history_->selected_run(), module_history_->selected_scope(), module_history_->selected_invocation());
-    }
-    workspace_stats_->setText(module_history_->statistics_text());
-    workspace_stats_->setToolTip(module_history_->statistics_details());
-    workspace_stats_->setAccessibleDescription(module_history_->statistics_details());
-    if (!model_ || !workspace_image_selection_) { return; }
+    if (!model_ || !scene_ || !workspace_image_selection_) { return; }
     const auto& display = *workspace_image_selection_;
     const auto* flow = display.workflow ? find_workflow(draft(), *display.workflow) : nullptr;
     const auto workspace_run = module_history_->selected_run();
+    const bool follow = module_history_->following_latest();
+    ControlScene::DisplayOptions options;
+    std::vector<RunHandle> runs;
+    if (!follow) {
+        // Only explicit history browsing narrows the whole canvas to a particular call.
+        if (workspace_run) { runs.push_back(*workspace_run); }
+        options.scope = module_history_->selected_scope();
+        options.invocation = module_history_->selected_invocation();
+    } else if (flow) {
+        // The controller retires all node overrides in this flow on a new formal round.
+        const auto formal = run_controller_->displayed_workflow(flow->id);
+        if (formal) { runs.push_back(*formal); }
+        for (const auto& node : flow->nodes) {
+            const auto current = run_controller_->displayed_module(flow->id, node.id);
+            if (!current) {
+                if (formal) { options.unavailable.insert(node.id); }
+            } else if (std::holds_alternative<NodeTarget>(current->request().target())) {
+                runs.push_back(*current);
+            }
+        }
+        for (const auto& run : runs) {
+            const auto& snapshot = run.identity().snapshot;
+            const auto generation = display.capture_generations.find(snapshot);
+            if (generation == display.capture_generations.end() || generation->second != display.edit_generation) {
+                options.previous.insert(snapshot);
+            }
+        }
+    }
+    scene_->display_runs(runs, options);
+    const auto& details = follow ? scene_->statistics_details() : module_history_->statistics_details();
+    workspace_stats_->setText(follow ? scene_->statistics() : module_history_->statistics_text());
+    workspace_stats_->setToolTip(details);
+    workspace_stats_->setAccessibleDescription(details);
     const auto* result_flow = workspace_run ? find_workflow(workspace_run->request().snapshot().solution(), workspace_run->identity().workflow) : flow;
     const auto* node = result_flow && display.node ? find_node(*result_flow, *display.node) : nullptr;
     if (inspector_) {
@@ -542,7 +567,7 @@ void EditorWindow::refresh_workspace_statistics()
         if (generation == display.capture_generations.end() || generation->second != display.edit_generation) {
             source << tr("结果来自此前配置");
         }
-        source << tr("流程第 %1 轮").arg(workspace_run->identity().run.value());
+        source << tr("%1第 %2 轮").arg(run_kind_text(workspace_run->request())).arg(workspace_run->identity().run.value());
         if (const auto selected_call = module_history_->selected_invocation()) {
             source << tr("调用 %1").arg(selected_call->invocation.value());
         }

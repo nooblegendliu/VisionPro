@@ -18,6 +18,8 @@
 #include <QtNodes/internal/ConnectionGraphicsObject.hpp>
 #include <QtNodes/internal/NodeGraphicsObject.hpp>
 
+#include <QApplication>
+#include <QContextMenuEvent>
 #include <QFontMetrics>
 #include <QImage>
 #include <QJsonDocument>
@@ -167,6 +169,9 @@ private Q_SLOTS:
     void keeps_exported_integer_routes();
     void replays_edits_across_group_scopes();
     void protects_existing_links_with_shared_endpoints();
+    void right_click_hits_visible_content_once();
+    void rejects_invalid_clipboard_fragment();
+    void right_click_does_not_wire_ports();
     void handles_mouse_gestures();
 };
 
@@ -224,7 +229,8 @@ void CanvasTests::repaints_existing_nodes_and_connections()
         const auto& colors = ui::workspace_colors();
         QTRY_VERIFY(contains_color(view.viewport()->grab(card_rect).toImage(), colors.node));
         const auto tile = view.viewport()->grab(QRect(tile_point, QSize(1, 1))).toImage().pixelColor(0, 0);
-        QVERIFY(tile.green() >= 175 && tile.red() < 30 && tile.blue() < 90);
+        // A newly created group has no successful execution, even when selected.
+        QVERIFY(tile.lightness() > 225 && tile.saturation() < 25);
         QTRY_VERIFY(contains_color(view.viewport()->grab(wire_rect).toImage(), colors.connectionSelected));
         const auto background = view.viewport()->grab(QRect(3, 3, 72, 72)).toImage();
         QVERIFY(contains_color(background, colors.grid));
@@ -916,6 +922,154 @@ void CanvasTests::protects_existing_links_with_shared_endpoints()
     QCOMPARE(scene.undoStack().count(), 0);
     QVERIFY(std::ranges::equal(links, initial_links, {}, &workflow::ControlLink::id, &workflow::ControlLink::id));
     QVERIFY(scene.connectionGraphicsObject(link));
+}
+
+void CanvasTests::rejects_invalid_clipboard_fragment()
+{
+    const Fixture fixture;
+    auto draft = fixture.solution();
+    auto& group = std::get<workflow::GroupConfiguration>(draft.workflows.front().nodes[4].configuration);
+    group.entries = {fixture.spare}; // Outside the Group.
+    ui::ControlGraphModel graph(std::move(draft), fixture.workflow_id, fixture.registry);
+    ui::ControlScene scene(graph);
+    QVERIFY(scene.reveal_node(fixture.first));
+    QVERIFY(scene.copy_selected_nodes() && scene.can_paste_nodes());
+    QVERIFY(scene.reveal_node(fixture.group));
+    QSignalSpy errors(&scene, &ui::ControlScene::edit_failed);
+    QVERIFY(!scene.copy_selected_nodes());
+    QCOMPARE(errors.size(), 1);
+    QVERIFY(!scene.can_paste_nodes());
+    QCOMPARE(scene.undoStack().count(), 0);
+}
+
+void CanvasTests::right_click_hits_visible_content_once()
+{
+    using namespace QtNodes;
+    const Fixture fixture;
+    ui::ControlGraphModel graph(fixture.solution(), fixture.workflow_id, fixture.registry);
+    ui::ControlScene scene(graph);
+    GraphicsView view(&scene);
+    view.resize(1000, 550);
+    view.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&view));
+    view.resetTransform();
+    view.centerOn(scene.itemsBoundingRect().center());
+    auto* viewport = view.viewport();
+    const auto first = graph.canvas_id(fixture.first);
+    const auto second = graph.canvas_id(fixture.second);
+    const auto join = graph.canvas_id(fixture.join);
+    const auto center = [&](NodeId id) { return view.mapFromScene(scene.nodeGraphicsObject(id)->sceneBoundingRect().center()); };
+    QTest::mouseClick(viewport, Qt::LeftButton, Qt::NoModifier, center(first));
+    QTest::mouseClick(viewport, Qt::LeftButton, Qt::ControlModifier, center(second));
+    QCOMPARE(scene.selected_nodes().size(), std::size_t{2});
+
+    int requests = 0;
+    NodeId node = InvalidNodeId;
+    std::optional<ConnectionId> link;
+    connect(&scene, &ui::ControlScene::canvas_context_requested, this,
+        [&](QPointF, QPoint, NodeId hit, std::optional<ConnectionId> edge) {
+            ++requests;
+            node = hit;
+            link = edge;
+        });
+    const auto right_click = [&](QPoint point) {
+        QTest::mouseClick(viewport, Qt::RightButton, Qt::NoModifier, point);
+        QContextMenuEvent native(QContextMenuEvent::Mouse, point, viewport->mapToGlobal(point));
+        QApplication::sendEvent(viewport, &native);
+    };
+    right_click(center(first));
+    QCOMPARE(requests, 1);
+    QCOMPARE(node, first);
+    QVERIFY(!link);
+    QCOMPARE(scene.selected_nodes().size(), std::size_t{2});
+
+    const ConnectionId connection{second, 0, join, 0};
+    const auto* edge = scene.connectionGraphicsObject(connection);
+    QVERIFY(edge);
+    const auto on_edge = view.mapFromScene(edge->mapToScene(edge->out() + QPointF(24, 0)));
+    // Qt Test's QWidget overload warps the system cursor when no button is down.
+    // Send the move through the test window so it also reaches an inactive desktop.
+    QTest::mouseMove(view.windowHandle(), viewport->mapTo(&view, on_edge));
+    QTRY_VERIFY(edge->connectionState().hovered());
+    right_click(on_edge);
+    QCOMPARE(requests, 2);
+    QCOMPARE(node, InvalidNodeId);
+    QVERIFY(link == connection);
+    QCOMPARE(scene.selected_nodes().size(), std::size_t{2});
+
+    // Transparent margin above the card is not the card or a port.
+    right_click(view.mapFromScene(scene.nodeGraphicsObject(first)->mapToScene(QPointF(35, -6))));
+    QCOMPARE(requests, 3);
+    QCOMPARE(node, InvalidNodeId);
+    QVERIFY(!link);
+    right_click(center(join));
+    QCOMPARE(requests, 4);
+    QCOMPARE(node, join);
+    QCOMPARE(scene.selected_nodes(), std::vector{fixture.join});
+    QCOMPARE(scene.undoStack().count(), 0);
+}
+
+void CanvasTests::right_click_does_not_wire_ports()
+{
+    using namespace QtNodes;
+    const Fixture fixture;
+    ui::ControlGraphModel graph(fixture.solution(), fixture.workflow_id, fixture.registry);
+    ui::ControlScene scene(graph);
+    ui::WorkspaceToolbox toolbox(fixture.registry);
+    ui::WorkflowCanvas view(&scene, &toolbox, [](const QString&, QPointF) {});
+    view.resize(1000, 550);
+    view.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&view));
+    view.resetTransform();
+    view.centerOn(scene.itemsBoundingRect().center());
+    auto* viewport = view.viewport();
+    const auto route = graph.canvas_id(fixture.route);
+    const auto join = graph.canvas_id(fixture.join);
+    const auto spare = graph.canvas_id(fixture.spare);
+    const auto out = view_port_position(view, scene, route, PortType::Out, 2);
+    const auto in = view_port_position(view, scene, join, PortType::In, 0);
+    const auto initial = graph.allConnectionIds(route);
+    int requests = 0;
+    connect(&scene, &ui::ControlScene::canvas_context_requested, this, [&] { ++requests; });
+    const auto dragging = [&] {
+        const auto* grabber = qgraphicsitem_cast<ConnectionGraphicsObject*>(scene.mouseGrabberItem());
+        return grabber && grabber->connectionState().requiresPort();
+    };
+    for (const auto point : {out, in, view_port_position(view, scene, spare, PortType::In, 0),
+             view_port_position(view, scene, spare, PortType::Out, 0)}) {
+        QTest::mousePress(viewport, Qt::RightButton, Qt::NoModifier, point);
+        const bool started = dragging();
+        QTest::mouseRelease(viewport, Qt::RightButton, Qt::NoModifier, point);
+        QContextMenuEvent native(QContextMenuEvent::Mouse, point, viewport->mapToGlobal(point));
+        QApplication::sendEvent(viewport, &native);
+        QVERIFY(!started && !scene.mouseGrabberItem());
+        QCOMPARE(requests, 0);
+        QVERIFY(graph.allConnectionIds(route) == initial);
+        QCOMPARE(scene.undoStack().count(), 0);
+    }
+
+    const ConnectionId candidate{route, 2, join, 0};
+    for (bool left_first : {false, true}) {
+        QTest::mousePress(viewport, Qt::LeftButton, Qt::NoModifier, out);
+        QTest::mouseMove(viewport, in);
+        const bool started = dragging();
+        const auto cancel_point = left_first ? in : QPoint(45, 40);
+        QTest::mousePress(viewport, Qt::RightButton, Qt::NoModifier, cancel_point);
+        const bool cancelled = !dragging();
+        const auto center = view.view_center();
+        QTest::mouseRelease(viewport, left_first ? Qt::LeftButton : Qt::RightButton, Qt::NoModifier, cancel_point);
+        if (!left_first) { QTest::mouseMove(viewport, in); }
+        QTest::mouseRelease(viewport, left_first ? Qt::RightButton : Qt::LeftButton, Qt::NoModifier, in);
+        QCOMPARE(view.view_center(), center);
+        QVERIFY(started && cancelled && !scene.mouseGrabberItem());
+        QCOMPARE(requests, 0);
+        QVERIFY(graph.allConnectionIds(route) == initial);
+        QVERIFY(!graph.connectionExists(candidate));
+        QCOMPARE(scene.undoStack().count(), 0);
+    }
+    drag(view, out, in);
+    QVERIFY(graph.connectionExists(candidate));
+    QCOMPARE(scene.undoStack().count(), 1);
 }
 
 void CanvasTests::handles_mouse_gestures()

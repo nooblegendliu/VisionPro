@@ -622,13 +622,9 @@ ModuleHistoryPanel::RunSummary ModuleHistoryPanel::summarize(const RunHandle& ru
     }
     const auto& progress = std::get<RunProgress>(inspected);
     summary.complete = progress.quiescent;
-    auto state = execution_status_text(progress.status);
-    if (!progress.quiescent && progress.status != ExecutionStatus::Pending && progress.status != ExecutionStatus::Running) {
-        state += QStringLiteral("（清理中）");
-    }
-    summary.run_statistics = QStringLiteral("执行%1").arg(state);
+    const auto [state, statistics] = run_status_text(run.request(), progress);
+    summary.run_statistics = statistics;
     summary.dispatch_count = QStringLiteral("已派发 %1 次").arg(progress.call_order.size());
-    if (progress.elapsed) { summary.run_statistics += QStringLiteral(" · 流程 %1").arg(elapsed_text(progress.elapsed)); }
     if (!definition) {
         if (flow && !node_) {
             summary.node_name = summary.flow_name;
@@ -652,7 +648,7 @@ ModuleHistoryPanel::RunSummary ModuleHistoryPanel::summarize(const RunHandle& ru
         if (call.node != definition->id || !record_visible(run.identity(), call)) { continue; }
         auto label = QString::number(run.identity().run.value());
         if (std::holds_alternative<NodeTarget>(run.request().target())) {
-            label += run.request().debug_state() == DebugStatePolicy::Active ? tr(" · 模块执行") : tr(" · 隔离调试");
+            label += QStringLiteral(" · ") + run_kind_text(run.request());
         }
         auto tooltip = QStringLiteral("快照 %1").arg(run.identity().snapshot.snapshot.value());
         if (call.scope) {

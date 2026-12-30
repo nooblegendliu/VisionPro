@@ -378,6 +378,7 @@ WorkspaceResults::WorkspaceResults(QDockWidget& upper, QDockWidget& lower, Image
     image_tabs_ = tabs(&upper, "workspaceOutputTabs", {tr("图像"), tr("模块结果")});
     result_tabs_ = tabs(&lower, "workspaceResultTabs", {tr("当前结果"), tr("历史结果"), tr("帮助")});
     auto* top = top_ = new QStackedWidget(&upper);
+    top->setObjectName("workspaceImagesSurface");
     top->addWidget(&image);
     auto* flow = new QWidget(top);
     auto* flow_layout = new QVBoxLayout(flow);
@@ -554,30 +555,7 @@ WorkspaceResults::WorkspaceResults(QDockWidget& upper, QDockWidget& lower, Image
         reference_->setToolTip(reference_->text());
     });
     top->addWidget(output_page);
-    auto* display = new QWidget(&upper);
-    display->setObjectName("workspaceImagesSurface");
-    auto* display_layout = new QVBoxLayout(display);
-    display_layout->setContentsMargins(0, 0, 0, 0);
-    display_layout->setSpacing(0);
-    browse_bar_ = new QWidget(display);
-    auto* browse_row = new QHBoxLayout(browse_bar_);
-    browse_row->setContentsMargins(8, 2, 6, 2);
-    browse_label_ = new QLabel(browse_bar_);
-    browse_label_->setObjectName("workspaceBrowseContext");
-    browse_label_->setTextFormat(Qt::PlainText);
-    browse_label_->setWordWrap(true);
-    browse_label_->setMinimumHeight(22);
-    browse_row->addWidget(browse_label_, 1);
-    resume_latest_ = new QPushButton(tr("返回最新"), browse_bar_);
-    resume_latest_->setObjectName("resumeLatestResult");
-    resume_latest_->setStyleSheet("QPushButton { color:#ffbc7b; border:1px solid #c37738; padding:3px 8px; }"
-                                  "QPushButton:hover, QPushButton:focus { background:#65432e; }");
-    connect(resume_latest_, &QPushButton::clicked, &history_, [this] { history_.set_following(true); });
-    browse_row->addWidget(resume_latest_);
-    browse_bar_->hide();
-    display_layout->addWidget(browse_bar_);
-    display_layout->addWidget(top, 1);
-    upper.setWidget(display);
+    upper.setWidget(top);
     camera_image_ = new ImagePanel(top);
     camera_image_->setObjectName("resourceImage");
     top->addWidget(camera_image_);
@@ -906,17 +884,10 @@ void WorkspaceResults::update(const Solution& draft, const Workflow* draft_flow,
     const ToolRegistry& registry, std::uint64_t edit_generation, const QString& context, bool editable)
 {
     if (controller_ && !std::holds_alternative<std::monostate>(resource_)) {
-        browse_bar_->hide();
         update_resource(draft, edit_generation, editable);
         return;
     }
     const auto run = history_.selected_run();
-    const bool locked = !history_.following_latest();
-    resume_latest_->setVisible(locked);
-    browse_label_->setText((locked ? tr("历史锁定 · ") : tr("最新结果 · "))
-        + (run ? context : tr("记录已淘汰")));
-    browse_label_->setToolTip(context + u'\n' + history_.statistics_details());
-    browse_bar_->setVisible(run.has_value() || locked);
     context_->setText(history_.following_latest() ? context : tr("历史已锁定 · %1").arg(context));
     context_->setToolTip(context);
     context_->setVisible(history_.details_visible() && !context_->text().isEmpty());

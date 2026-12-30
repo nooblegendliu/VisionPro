@@ -2,6 +2,7 @@
 #include "workspace_appearance.hpp"
 
 #include <QFontDatabase>
+#include <QMenu>
 #include <QMenuBar>
 #include <QPainter>
 #include <QPalette>
@@ -70,6 +71,20 @@ QFont workspace_font(WorkspaceText role)
     case WorkspaceText::Body: break;
     }
     return font;
+}
+
+void style_context_menu(QMenu& menu)
+{
+    menu.setFont(workspace_font());
+    menu.setPalette(configuration_palette());
+    menu.setMinimumWidth(166);
+    menu.setStyleSheet(QStringLiteral(R"(
+        QMenu { background: #ffffff; color: #393b3e; border: 1px solid #c7c9cc; }
+        QMenu::item { padding: 6px 28px 6px 20px; border-bottom: 1px solid transparent; }
+        QMenu::item:selected:enabled { background: #e9e7e6; border-bottom-color: #ef7915; }
+        QMenu::item:disabled { color: #83858a; }
+        QMenu::separator { height: 1px; margin: 6px 5px; background: #d4d1ce; }
+    )"));
 }
 
 void style_workspace_bars(QMenuBar& menu, QToolBar& commands, QStatusBar& status)
@@ -172,7 +187,7 @@ void style_debug_workspace(QSplitter& workspace)
         }
         #moduleOutputTree QPushButton:hover, #copySourceReference:hover { color: #ff9647; background: #535659; }
         #sourceOutputReference { background: #252627; color: #e0e1e2; border: none; padding: 3px 6px; }
-        #moduleHistoryDock QLabel, #resultContext, #currentDetectionResult, #workspaceBrowseContext,
+        #moduleHistoryDock QLabel, #resultContext, #currentDetectionResult,
         #moduleOutputOrigin, #imageSourceTitle { color: #ededed; }
         #moduleHelpScroll, #moduleHelpScroll > QWidget, #moduleHelp {
             background: #3c3d3f; color: #eeeeee; border: none;

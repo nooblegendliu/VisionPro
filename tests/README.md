@@ -267,7 +267,13 @@ if ($LASTEXITCODE -ne 0) { throw '默认 CTest 失败' }
 
 将 `VISIONPRO_COMM_SCREENSHOTS` 设为可写目录后，运行 `visionpro_node_ui_tests`、`visionpro_device_editor_tests` 和 `visionpro_device_runtime_tests` 可留存工作台、全局触发、通信各栏目、协议表单和本机回环试发截图。未设置时不写截图。设备页可核对启用时的锁定状态、结束符展开和收发切换。事件页分别覆盖文本解析、比对、字节匹配、PLC 和发送组装。心跳和响应页验证行内编辑、切页校验和状态预览。
 
-将 `VISIONPRO_WORKSPACE_SCREENSHOTS` 设为可写目录后，运行 `visionpro_node_ui_tests` 中的 `blob_analysis_workspace_layout` 和 `condition_detection_history_and_overlay` 可留存工具箱、流程节点、执行状态和图像叠加截图。可配合 `QT_SCALE_FACTOR=1.25` 检查高分屏显示。
+将 `VISIONPRO_WORKSPACE_SCREENSHOTS` 设为可写目录后，运行 `visionpro_node_ui_tests` 中的 `toolbox_floating_grid`、`blob_analysis_workspace_layout` 和 `condition_detection_history_and_overlay` 可留存工具箱、流程节点、执行状态和图像叠加截图。可配合 `QT_SCALE_FACTOR=1.25` 检查高分屏显示。
+
+工具箱回归使用 `toolbox_floating_grid` 检查三列布局、悬停、分类切换和收起，`drag_icon_onto_canvas` 检查拖动阈值、缩放后的落点、取消、无效投放和对齐后保留原入口，`remembers_and_resets_workspace_layout` 检查旧版固定布局兼容性。
+
+右键交互专项在 `visionpro_canvas_tests` 运行 `right_click_hits_visible_content_once`、`right_click_does_not_wire_ports` 和 `rejects_invalid_clipboard_fragment`，覆盖鼠标按下、释放、原生上下文事件去重、临时线取消和无效剪贴内容。在 `visionpro_node_ui_tests` 运行 `canvas_menu_batch_commands`、`canvas_menu_placement_and_paste`、`canvas_menu_disconnect`、`canvas_menu_permissions`、`workflow_context_targets` 和 `workflow_removal_references`，检查菜单操作、撤销、引用与权限。设置 `VISIONPRO_CONTEXT_CAPTURE_DIR` 为已有可写目录可抓取工作台和弹出菜单，测试按全局位置合并各自的 Qt 窗口截图。离屏中文字体设置同上。
+
+`canvas_status_follows_execution` 使用同一截图目录，按顺序记录初始状态、缩略图调试、取消选中、改选输出、正式运行、读图失败、改选后保留失败、点选历史、按 Esc 恢复最新和清空结果。用例在临时目录运行图像二值化样例，检查工具栏紧贴页签、图标颜色、统计文字、调试与正式轮次隔离及参数修改后的状态。
 
 普通分支使用 `visionpro_integer_branch_tests` 和 `visionpro_solution_save_tests branch-subgraph` 验证选路与迁移。画布用例 `wires_integer_branch_by_target`、`keeps_exported_integer_routes` 覆盖判重、断线、撤销、复制和公开出口。节点界面用例 `edits_integer_branch_routes`、`replays_integer_branch_choices_by_run` 检查试跑、提交与历史回看。设置 `VISIONPRO_CONDITION_SCREENSHOTS` 可留存两种模式的参数窗截图。
 

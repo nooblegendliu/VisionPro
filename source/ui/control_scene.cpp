@@ -13,21 +13,23 @@
 #include <QtNodes/internal/DefaultConnectionPainter.hpp>
 #include <QtNodes/internal/NodeGraphicsObject.hpp>
 #include <QFontMetrics>
+#include <QGraphicsSceneContextMenuEvent>
 #include <QGraphicsSceneMouseEvent>
 #include <QGraphicsView>
 #include <QPainterPathStroker>
 #include <QSignalBlocker>
 #include <QTextDocument>
+#include <QUndoStack>
 
 #include <visionpro/core/id_factory.hpp>
 #include <visionpro/core/schema_id_factory.hpp>
-#include <visionpro/workflow/copy.hpp>
 
 #include <algorithm>
 #include <cmath>
 #include <exception>
 #include <iterator>
 #include <set>
+#include <utility>
 
 namespace visionpro::ui {
 
@@ -163,31 +165,25 @@ public:
         painter->save();
         painter->setRenderHint(QPainter::Antialiasing);
         const bool condition = type == QStringLiteral("visionpro.logic.condition_detection");
-        const bool branch = type == QStringLiteral("visionpro.logic.condition_branch")
-            || type == QStringLiteral("visionpro.logic.branch");
-        auto status_color = condition ? std::optional{badge.judgement} : std::nullopt;
-        if (branch && badge.completion) { status_color = *badge.completion ? Judgement::OK : Judgement::NG; }
-        const bool origin = type == QStringLiteral("visionpro.image.source");
-        const bool enabled = !origin || find_node(*find_workflow(model.draft(), *model.workflow_id()), *model.domain_node(id))->enabled;
-        if (origin) {
-            status_color = !enabled ? Judgement::NotEvaluated
-                : badge.status == ExecutionStatus::Succeeded ? Judgement::OK
-                : badge.status == ExecutionStatus::Failed || badge.status == ExecutionStatus::TimedOut
-                    ? Judgement::NG : Judgement::NotEvaluated;
+        const bool branch = is_branch(type);
+        // The tile represents execution. Business verdicts and branch choices have their own indicators.
+        std::optional<QColor> tile;
+        if (!badge.disabled && !badge.closed) {
+            if (badge.status == ExecutionStatus::Succeeded) { tile = QColor(0x0bb945); }
+            if (badge.status == ExecutionStatus::Failed || badge.status == ExecutionStatus::TimedOut) { tile = QColor(0xd62f28); }
         }
-        const bool idle = origin && status_color == Judgement::NotEvaluated;
-        paint_body(*painter, node, body, origin, branch, status_color);
-        const auto icon_key = !enabled ? type + ".disabled" : idle ? type + ".idle" : type;
+        paint_body(*painter, node, body, body_path(body, type), tile);
+        const auto icon_key = badge.disabled ? type + ".disabled" : !tile ? type + ".idle" : type;
         auto icon = icons_.find(icon_key);
         if (icon == icons_.end()) {
             const auto entry = toolbox_entry(type.toStdString(), {});
             icon = icons_.insert(icon_key, prototype_icon(entry.glyph,
-                !enabled ? QColor(0x898d91) : idle ? QColor(0xe0741b) : QColor(Qt::white)));
+                badge.disabled ? QColor(0x898d91) : !tile ? QColor(0xe0741b) : QColor(Qt::white)));
         }
         icon->paint(painter, QRect((tile_width - icon_side) / 2, (title_height - icon_side) / 2, icon_side, icon_side));
         auto caption = geometry.captionRect(id);
         constexpr int flags = Qt::AlignLeft | Qt::AlignVCenter | Qt::TextSingleLine;
-        painter->setPen(enabled ? colors.nodeText : QColor(0x898d91));
+        painter->setPen(badge.disabled ? QColor(0x898d91) : colors.nodeText);
         painter->setFont(geometry.ordinal_font);
         const int prefix = painter->fontMetrics().horizontalAdvance(ordinal) + 2;
         const QFontMetrics title_metrics(geometry.title_font, painter->device());
@@ -208,7 +204,8 @@ public:
         } else if (badge.completion && (!branch || badge.status != ExecutionStatus::Succeeded)) {
             detail += QObject::tr(" · 模块状态码 %1").arg(*badge.completion);
         }
-        node.setToolTip(Qt::convertFromPlainText(ordinal + QStringLiteral("  ") + name + u'\n' + detail + badge.elapsed));
+        node.setToolTip(Qt::convertFromPlainText(ordinal + QStringLiteral("  ") + name + u'\n' + detail + badge.elapsed
+            + (badge.origin.isEmpty() ? QString{} : u'\n' + badge.origin)));
 
         const bool reveal = scene.show_available_ports(node);
         const auto draw_port = [&](PortType type, PortIndex index) {
@@ -240,13 +237,11 @@ public:
         painter->restore();
     }
 
-private:
-    static void paint_body(QPainter& painter, const NodeGraphicsObject& node, const QRectF& body, bool origin, bool branch,
-        std::optional<Judgement> condition)
+    static QPainterPath body_path(const QRectF& body, const QString& type)
     {
-        const qreal radius = origin ? title_height / 2.0 : 4.0;
+        const qreal radius = type == QStringLiteral("visionpro.image.source") ? title_height / 2.0 : 4.0;
         QPainterPath card;
-        if (branch && body.height() == title_height) {
+        if (is_branch(type) && body.height() == title_height) {
             const qreal center = body.width() / 2;
             card.moveTo(center, 0);
             card.lineTo(body.width(), 6);
@@ -258,6 +253,18 @@ private:
         } else {
             card.addRoundedRect(body, radius, radius);
         }
+        return card;
+    }
+
+private:
+    static bool is_branch(const QString& type)
+    {
+        return type == QStringLiteral("visionpro.logic.condition_branch") || type == QStringLiteral("visionpro.logic.branch");
+    }
+
+    static void paint_body(QPainter& painter, const NodeGraphicsObject& node, const QRectF& body, const QPainterPath& card,
+        const std::optional<QColor>& tile)
+    {
         painter.setPen(Qt::NoPen);
         painter.fillPath(card.translated(0, 2), QColor(26, 26, 26, 100));
         painter.fillPath(card.translated(0, 3), QColor(26, 26, 26, 36));
@@ -267,17 +274,7 @@ private:
         painter.fillPath(card, surface);
         painter.save();
         painter.setClipPath(card, Qt::IntersectClip);
-        const QRectF tile_rect(0, 0, tile_width, title_height);
-        if (condition) {
-            const auto color = *condition == Judgement::NG ? 0xd62f28
-                : *condition == Judgement::OK ? 0x0bb945 : 0x626e7c;
-            if (!origin || *condition != Judgement::NotEvaluated) { painter.fillRect(tile_rect, QColor(color)); }
-        } else {
-            QLinearGradient tile(0, 0, tile_width, 0);
-            tile.setColorAt(0, QColor(0x0eb647));
-            tile.setColorAt(1, QColor(0x13c24d));
-            painter.fillRect(tile_rect, tile);
-        }
+        if (tile) { painter.fillRect(QRectF(0, 0, tile_width, title_height), *tile); }
         painter.restore();
         if (body.height() > title_height) {
             painter.setPen(QColor(0xd4d8dd));
@@ -503,6 +500,25 @@ EditResult delete_subgraph(Solution& draft, Workflow& flow, const std::set<core:
     return std::monostate{};
 }
 
+// Layout, caption and display-only edits advance the editor generation too. A different
+// generation alone does not invalidate the last execution of an unchanged module.
+bool same_module_settings(const Node& current, const Node& captured)
+{
+    if (current.enabled != captured.enabled || current.execution_policy != captured.execution_policy
+        || current.configuration.index() != captured.configuration.index()) { return false; }
+    if (const auto* tool = std::get_if<ToolConfiguration>(&current.configuration)) {
+        const auto& old = std::get<ToolConfiguration>(captured.configuration);
+        if (tool->type != old.type || tool->config_version != old.config_version
+            || tool->shared_targets != old.shared_targets || tool->send_definition != old.send_definition) { return false; }
+    }
+    return std::ranges::equal(current.bindings, captured.bindings, [](const Binding& a, const Binding& b) {
+        return a.target == b.target && a.sources == b.sources && a.cardinality == b.cardinality
+            && a.conversion == b.conversion && a.availability.accepted_absence == b.availability.accepted_absence;
+    }) && std::ranges::equal(current.resources, captured.resources, [](const NodeResourceBinding& a, const NodeResourceBinding& b) {
+        return a.slot == b.slot && a.resource == b.resource;
+    });
+}
+
 } // namespace
 
 ControlScene::ControlScene(ControlGraphModel& model, QObject* parent)
@@ -510,6 +526,9 @@ ControlScene::ControlScene(ControlGraphModel& model, QObject* parent)
 {
     setNodePainter(std::make_unique<ControlNodePainter>());
     setConnectionPainter(std::make_unique<ControlConnectionPainter>());
+    // Moves and ordinary wire edits do not reset the model. Undo followed by a
+    // different edit can also reuse a stack index while a popup is open.
+    connect(&undoStack(), &QUndoStack::indexChanged, this, [this] { ++revision_; });
     onModelReset();
 }
 
@@ -560,29 +579,54 @@ std::vector<core::NodeId> ControlScene::selected_nodes() const
     return result;
 }
 
-void ControlScene::display_run(const std::optional<RunHandle>& run, std::optional<core::ExecutionScopeId> scope,
-    std::optional<core::InvocationKey> invocation)
+void ControlScene::display_runs(std::span<const RunHandle> runs, const DisplayOptions& options)
 {
-    if (run && finished_run_ == run->identity() && display_scope_ == scope && display_call_ == invocation) { return; }
-    finished_run_.reset();
-    display_scope_ = scope;
-    display_call_ = invocation;
+    if (!runs.empty() && options == display_options_
+        && std::ranges::equal(finished_runs_, runs, {}, std::identity{}, &RunHandle::identity)) { return; }
+    finished_runs_.clear();
+    display_options_ = options;
     std::map<core::NodeId, NodeBadge> next;
-    if (run && run->identity().workflow == model_.workflow_id()) {
-        auto inspected = run->inspect();
+    QStringList summaries, details;
+    for (const auto& run : runs) {
+        if (run.identity().workflow != model_.workflow_id()) { continue; }
+        const auto* target = std::get_if<NodeTarget>(&run.request().target());
+        const auto* flow = find_workflow(run.request().snapshot().solution(), run.identity().workflow);
+        const auto* module = target && flow ? find_node(*flow, target->node) : nullptr;
+        const auto kind = run_kind_text(run.request());
+        const auto round = tr("第 %1 轮").arg(run.identity().run.value());
+        const bool previous = options.previous.contains(run.identity().snapshot);
+        auto origin = kind + QStringLiteral(" · ") + round;
+        if (previous) { origin += tr(" · 此前配置"); }
+        // A node run owns only its target, even if inspection fails or no result was published.
+        if (target) { next.erase(target->node); }
+        auto inspected = run.inspect();
         if (const auto* progress = std::get_if<RunProgress>(&inspected)) {
+            auto summary = round + QStringLiteral(" · ") + run_status_text(run.request(), *progress).summary;
+            if (previous) { summary += tr(" · 此前配置"); }
+            summaries << summary;
+            const auto name = module ? module->name : flow ? flow->name : std::string{};
+            details << tr("%1 · %2 · 快照 %3 · 已派发 %4 次").arg(QString::fromStdString(name), summary)
+                .arg(run.identity().snapshot.snapshot.value()).arg(progress->call_order.size());
             for (const auto& call : progress->nodes) {
+                if ((target && target->node != call.node) || options.unavailable.contains(call.node)) { continue; }
                 // Root progress has no explicit scope; its invocation uses scope zero.
-                if (scope && scope->value() != (call.scope ? call.scope->value() : 0)) { continue; }
-                if (invocation && call.node == invocation->node && call.invocation != invocation) { continue; }
+                if (options.scope && options.scope->value() != (call.scope ? call.scope->value() : 0)) { continue; }
+                if (options.invocation && call.node == options.invocation->node && call.invocation != options.invocation) { continue; }
                 auto [item, unique] = next.try_emplace(call.node);
                 if (!unique) { item->second = {tr("请选择调用")}; continue; }
                 auto& badge = item->second;
+                badge.origin = origin;
+                const auto* definition = flow ? find_node(*flow, call.node) : nullptr;
+                if (previous && definition) {
+                    const auto* current = find_node(*model_.active_workflow(), call.node);
+                    if (!current || !same_module_settings(*current, *definition)) {
+                        badge.text = tr("配置已更改，请重新运行");
+                        continue;
+                    }
+                }
                 badge.status = call.status;
                 auto& label = badge.text;
                 label = node_execution_text(call);
-                const auto* flow = find_workflow(run->request().snapshot().solution(), run->identity().workflow);
-                const auto* definition = flow ? find_node(*flow, call.node) : nullptr;
                 if (is_image_output(definition) || is_blob_analysis(definition) || is_condition_branch(definition)
                     || is_integer_branch(definition)
                     || (is_image_threshold(definition)
@@ -590,10 +634,12 @@ void ControlScene::display_run(const std::optional<RunHandle>& run, std::optiona
                     badge.completion = module_completion_code(call.status);
                 }
                 if (call.invocation && call.status == ExecutionStatus::Succeeded) {
-                    const auto lookup = run->lookup(*call.invocation);
+                    const auto lookup = run.lookup(*call.invocation);
                     if (const auto* result = std::get_if<std::optional<NodeResult>>(&lookup); result && *result) {
                         const auto& data = (*result)->data();
                         badge.judgement = data.judgement;
+                        badge.closed = data.flow == core::InvocationFlow::CloseBranch;
+                        if (badge.closed) { label = tr("未产生输出（分支已关闭）"); }
                         if (is_condition_detection(definition)) {
                             const auto* slot = (*result)->output(source_key<core::OutputId>("module_status"));
                             const auto* value = slot ? std::get_if<core::DataValue>(&slot->content) : nullptr;
@@ -604,7 +650,7 @@ void ControlScene::display_run(const std::optional<RunHandle>& run, std::optiona
                                 : integer_branch_result_text(**result, *flow, *definition);
                             if (!choice.isEmpty()) {
                                 label = choice + QStringLiteral(" · ") + label;
-                                const auto* descriptor = run->request().snapshot().find_tool(*definition);
+                                const auto* descriptor = run.request().snapshot().find_tool(*definition);
                                 if (descriptor) {
                                     for (const auto& port : descriptor->control_outputs) {
                                         const bool selected = std::ranges::find(data.selected_control_outputs, port.id) != data.selected_control_outputs.end();
@@ -619,9 +665,17 @@ void ControlScene::display_run(const std::optional<RunHandle>& run, std::optiona
                     }
                 }
             }
-            if (progress->quiescent) { finished_run_ = run->identity(); }
+            if (progress->quiescent) { finished_runs_.push_back(run.identity()); }
         }
     }
+    statistics_ = summaries.isEmpty() ? tr("等待运行") : summaries.front();
+    if (summaries.size() > 1) {
+        const bool formal = std::holds_alternative<WorkflowTarget>(runs.front().request().target());
+        const auto count = summaries.size() - (formal ? 1 : 0);
+        statistics_ = (formal ? statistics_ + QStringLiteral("  |  ") : QString{})
+            + (count == 1 ? summaries.back() : tr("单模块调试 %1 项").arg(count));
+    }
+    statistics_details_ = details.join(u'\n');
     if (next == statuses_) { return; }
     next.swap(statuses_);
     for (auto id : model_.allNodeIds()) {
@@ -658,9 +712,14 @@ bool ControlScene::unselected_branch(ConnectionId connection) const
 
 ControlScene::NodeBadge ControlScene::node_badge(NodeId id) const
 {
-    if (const auto entry = statuses_.find(*model_.domain_node(id)); entry != statuses_.end()) { return entry->second; }
     const auto& node = model_.active_workflow()->nodes[model_.nodes_.at(id).source_index];
-    return NodeBadge{node.enabled ? tr("未运行") : tr("已禁用")};
+    const auto entry = statuses_.find(node.id);
+    if (!node.enabled) {
+        NodeBadge disabled{tr("已禁用")};
+        disabled.disabled = true;
+        return disabled;
+    }
+    return entry == statuses_.end() ? NodeBadge{tr("未运行")} : entry->second;
 }
 
 bool ControlScene::report_edit(core::Result<bool> result)
@@ -759,8 +818,118 @@ bool ControlScene::add_workflow(std::string name)
     return changed;
 }
 
+namespace {
+
+bool inherits_from(const core::ConfigValue& value, core::WorkflowId id)
+{
+    if (const auto* region = value.as_region2d()) {
+        const auto matches = [id](const core::RegionSource& source) {
+            const auto* ref = std::get_if<core::InheritedRegion>(&source);
+            return ref && ref->workflow == id;
+        };
+        return matches(region->source) || std::ranges::any_of(region->exclusions, matches);
+    }
+    if (const auto* fields = value.fields()) {
+        for (const auto& field : *fields) { if (inherits_from(field.value, id)) { return true; } }
+    }
+    if (const auto* items = value.elements()) {
+        for (const auto& item : *items) { if (inherits_from(item, id)) { return true; } }
+    }
+    return value.optional_value() && inherits_from(*value.optional_value(), id);
+}
+
+// Incomplete drafts may still contain direct cross-workflow references even
+// though a runnable solution must use public ports for these subscriptions.
+bool references_workflow(const Workflow& flow, core::WorkflowId id)
+{
+    const auto uses_index = [id](const Selector& selector) {
+        for (const auto& step : selector) {
+            if (const auto* index = std::get_if<DynamicElementSelection>(&step)) {
+                const auto* output = std::get_if<IndexOutputReference>(&index->source);
+                const auto* input = std::get_if<IndexInputReference>(&index->source);
+                if ((output && output->workflow == id) || (input && input->workflow == id)) { return true; }
+            }
+        }
+        return false;
+    };
+    const auto uses_output = [&](const auto& item) {
+        return item.source.workflow == id || uses_index(item.source.selector);
+    };
+    const auto uses_scope = [&](const auto& scope) {
+        if (std::ranges::any_of(scope.outputs, uses_output)) { return true; }
+        for (const auto& variable : scope.local_variables) {
+            if (inherits_from(variable.initial_value, id)) { return true; }
+        }
+        for (const auto& input : scope.interface.inputs) {
+            if (input.default_value && inherits_from(*input.default_value, id)) { return true; }
+            for (const auto& value : input.constraints.allowed_values) {
+                if (inherits_from(value, id)) { return true; }
+            }
+        }
+        return false;
+    };
+    if (uses_scope(flow)) { return true; }
+    for (const auto& node : flow.nodes) {
+        if (const auto* group = std::get_if<GroupConfiguration>(&node.configuration)) {
+            if (uses_scope(*group)) { return true; }
+            if (group->loop) {
+                for (const auto& item : group->loop->exports) {
+                    if (item.initial && inherits_from(*item.initial, id)) { return true; }
+                }
+            }
+        }
+        if (std::ranges::any_of(node.display_styles, uses_output)) { return true; }
+        for (const auto& binding : node.bindings) {
+            for (const auto& source : binding.sources) {
+                if (const auto* output = std::get_if<OutputReference>(&source); output && output->workflow == id) { return true; }
+                if (const auto* input = std::get_if<ScopedInputReference>(&source); input && input->workflow == id) { return true; }
+                if (const auto* selector = binding_selector(source); selector && uses_index(*selector)) { return true; }
+                if (const auto* value = std::get_if<core::ConfigValue>(&source); value && inherits_from(*value, id)) { return true; }
+            }
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+QString ControlScene::workflow_removal_blocker(core::WorkflowId id) const
+{
+    const auto& solution = model_.draft();
+    if (!find_workflow(solution, id)) { return tr("目标流程已不存在。"); }
+    if (const auto& graph = solution.graph) {
+        const auto uses = [id](const auto& edge) { return edge.source == id || edge.target == id; };
+        if (std::ranges::find(graph->entries, id) != graph->entries.end()) { return tr("请先取消此流程的方案入口设置。"); }
+        if (std::ranges::any_of(graph->links, uses)) { return tr("请先在方案入口与映射中解除流程控制连线。"); }
+        if (std::ranges::any_of(graph->bindings, uses)) { return tr("请先解除此流程的跨流程端口映射。"); }
+    }
+    for (const auto& route : solution.camera_trigger_routes) {
+        if (std::ranges::find(route.workflows, id) != route.workflows.end()) { return tr("请先解除相机硬触发与此流程的关联。"); }
+    }
+    for (const auto& event : solution.communication_events) {
+        if (std::ranges::find(event.targets, id, &CommunicationEventTarget::workflow) != event.targets.end()) {
+            return tr("通信接收事件“%1”仍以此流程为目标。").arg(QString::fromStdString(event.name));
+        }
+    }
+    for (const auto& rule : solution.communication_signals) {
+        const auto* signal = std::get_if<WorkflowStateSignal>(&rule.source);
+        if (signal && signal->workflow == id) { return tr("通信发送事件“%1”仍订阅此流程状态。").arg(QString::fromStdString(rule.name)); }
+    }
+    for (const auto& variable : solution.variables) {
+        if (inherits_from(variable.initial_value, id)) { return tr("全局变量“%1”仍引用此流程。").arg(QString::fromStdString(variable.name)); }
+    }
+    for (const auto& other : solution.workflows) {
+        if (other.id != id && references_workflow(other, id)) {
+            return tr("流程“%1”仍引用此流程的输入或模块结果。").arg(QString::fromStdString(other.name));
+        }
+    }
+    return {};
+}
+
 bool ControlScene::remove_workflow(core::WorkflowId workflow)
 {
+    if (!editing_enabled_) { return false; }
+    if (auto reason = workflow_removal_blocker(workflow); !reason.isEmpty()) { Q_EMIT edit_failed(reason); return false; }
     return edit_draft(tr("Delete workflow"), [workflow](workflow::Solution& draft) -> EditResult {
         if (!std::erase_if(draft.workflows, [workflow](const auto& flow) { return flow.id == workflow; })) {
             return edit_error(core::ErrorCode::UnknownTarget, "The workflow is absent from the draft.");
@@ -803,7 +972,7 @@ QPointF ControlScene::available_position(const Node& node, QPointF center)
     }
 }
 
-bool ControlScene::add_tool(core::ToolTypeId type, QPointF position, bool find_space)
+bool ControlScene::add_tool(core::ToolTypeId type, QPointF position, ToolPlacement placement)
 {
     std::optional<core::NodeId> added;
     const bool changed = edit_draft(tr("Add tool"), [&](workflow::Solution& draft) -> EditResult {
@@ -815,8 +984,8 @@ bool ControlScene::add_tool(core::ToolTypeId type, QPointF position, bool find_s
         workflow::Node node{*added, tool->display_name, workflow::ToolConfiguration{type, tool->config_version}, {}, {}};
         const auto initialized = ModuleEditorRegistry::initialize(draft, node, *tool);
         if (const auto* failure = std::get_if<core::Diagnostic>(&initialized)) { return *failure; }
-        if (find_space) { position = available_position(node, position); }
-        return append_node(draft, model_, std::move(node), position, !find_space);
+        if (placement == ToolPlacement::FindSpace) { position = available_position(node, position); }
+        return append_node(draft, model_, std::move(node), position, placement == ToolPlacement::AlignWithSource);
     });
     if (changed) { reveal_node(*added); }
     return changed;
@@ -877,15 +1046,52 @@ bool ControlScene::remove_selected_nodes()
     });
 }
 
+bool ControlScene::set_nodes_enabled(std::span<const core::NodeId> nodes, bool enabled)
+{
+    const auto* flow = model_.active_workflow();
+    if (!editing_enabled_ || !flow || nodes.empty()) { return false; }
+    std::vector<std::size_t> changes;
+    for (const auto& id : nodes) {
+        const auto canvas = model_.canvas_id(id);
+        if (!model_.visible(canvas)) { return false; }
+        const auto index = model_.nodes_.at(canvas).source_index;
+        if (flow->nodes[index].enabled != enabled) { changes.push_back(index); }
+    }
+    if (changes.empty()) { return false; }
+    return edit_draft(enabled ? tr("启用模块") : tr("禁用模块"), [&](Solution& draft) -> EditResult {
+        auto& edited = *editable_workflow(draft, flow->id);
+        for (const auto index : changes) { edited.nodes[index].enabled = enabled; }
+        return std::monostate{};
+    });
+}
+
 bool ControlScene::copy_selected_nodes()
 {
     try {
         auto selected = selected_nodes();
         const auto* flow = model_.active_workflow();
         if (!flow || selected.empty()) { return false; }
-        Clipboard copied{*flow, model_.scope(), std::move(selected), {}};
-        copied.placements.reserve(flow->nodes.size());
+        // A diagnosed draft can contain an invalid Group. Reject it at copy
+        // time, keeping the validated fragment for the first paste.
+        auto fragment = clone_subgraph(*flow, selected, ExternalReferencePolicy::Preserve);
+        if (auto* error = std::get_if<core::Diagnostic>(&fragment)) {
+            clipboard_.reset();
+            ++revision_;
+            Q_EMIT clipboard_changed();
+            Q_EMIT edit_failed(QString::fromStdString(error->message));
+            return false;
+        }
+        Clipboard copied{*flow, model_.scope(), std::move(selected), {}, {}, std::get<SubgraphCopy>(std::move(fragment))};
+        // Only the visible roots share coordinates. Descendants keep their Group-local placements.
+        copied.top_left = model_.position(model_.canvas_id(copied.selection.front()));
+        for (const auto& id : copied.selection) {
+            const auto point = model_.position(model_.canvas_id(id));
+            copied.top_left.rx() = std::min(copied.top_left.x(), point.x());
+            copied.top_left.ry() = std::min(copied.top_left.y(), point.y());
+        }
+        copied.placements.reserve(copied.prepared->nodes.size());
         for (const auto& node : flow->nodes) {
+            if (!copied.prepared->identities.nodes.contains(node.id)) { continue; }
             if (const auto* saved = find_placement(model_.draft(), flow->id, node.id)) {
                 copied.placements.push_back(*saved);
             } else {
@@ -894,6 +1100,8 @@ bool ControlScene::copy_selected_nodes()
             }
         }
         clipboard_ = std::move(copied);
+        ++revision_;
+        Q_EMIT clipboard_changed();
         return true;
     } catch (const std::exception& error) {
         Q_EMIT edit_failed(QString::fromUtf8(error.what()));
@@ -901,23 +1109,33 @@ bool ControlScene::copy_selected_nodes()
     }
 }
 
-bool ControlScene::paste_nodes()
+bool ControlScene::can_paste_nodes() const
+{
+    return editing_enabled_ && clipboard_ && clipboard_->source.id == model_.workflow_id()
+        && clipboard_->scope == model_.scope();
+}
+
+bool ControlScene::paste_nodes(std::optional<QPointF> anchor)
 {
     if (!editing_enabled_ || !clipboard_) { return false; }
-    if (model_.workflow_id() != clipboard_->source.id || model_.scope() != clipboard_->scope) {
+    if (!can_paste_nodes()) {
         Q_EMIT edit_failed(tr("Paste into the workflow and Group where the nodes were copied."));
         return false;
     }
     std::vector<core::NodeId> roots;
     std::size_t omitted = 0;
     const bool changed = edit_draft(tr("Paste nodes"), [&](workflow::Solution& draft) -> EditResult {
-        auto copied = workflow::clone_subgraph(clipboard_->source, clipboard_->selection,
-            workflow::ExternalReferencePolicy::Preserve);
+        // Further pastes need new identities, including after undo.
+        auto copied = clipboard_->prepared
+            ? core::Result<SubgraphCopy>{std::move(*clipboard_->prepared)}
+            : clone_subgraph(clipboard_->source, clipboard_->selection, ExternalReferencePolicy::Preserve);
+        clipboard_->prepared.reset();
         if (auto* failure = std::get_if<core::Diagnostic>(&copied)) { return std::move(*failure); }
         auto& fragment = std::get<workflow::SubgraphCopy>(copied);
         auto& flow = *editable_workflow(draft, clipboard_->source.id);
         auto& placements = layout_for(draft, flow.id).nodes;
         const double offset = 28.0 * (static_cast<double>(clipboard_->paste_count) + 1.0);
+        const QPointF delta = anchor ? *anchor - clipboard_->top_left : QPointF(offset, offset);
         for (const auto& position : clipboard_->placements) {
             const auto id = fragment.identities.nodes.find(position.node);
             if (id == fragment.identities.nodes.end()) { continue; }
@@ -934,7 +1152,7 @@ bool ControlScene::paste_nodes()
                 const auto mapped = fragment.identities.nodes.find(ref.node);
                 if (mapped != fragment.identities.nodes.end()) { ref.node = mapped->second; }
             });
-            if (root) { clone.x += offset; clone.y += offset; }
+            if (root) { clone.x += delta.x(); clone.y += delta.y(); }
             placements.push_back(std::move(clone));
         }
         const auto first_copy = flow.nodes.size();
@@ -966,7 +1184,7 @@ bool ControlScene::paste_nodes()
         return std::monostate{};
     });
     if (!changed) { return false; }
-    ++clipboard_->paste_count;
+    if (!anchor) { ++clipboard_->paste_count; }
     clearSelection();
     for (const auto& root : roots) {
         if (auto* item = nodeGraphicsObject(model_.canvas_id(root))) { item->setSelected(true); }
@@ -1070,6 +1288,8 @@ std::optional<ConnectionId> ControlScene::selected_control() const
 
 void ControlScene::onModelReset()
 {
+    ++revision_;
+    finished_runs_.clear();
     const bool had_selection = !selectedItems().isEmpty();
     const auto selected = selected_nodes();
     drag_origins_.clear();
@@ -1089,6 +1309,7 @@ void ControlScene::onModelReset()
 
 void ControlScene::cancel_gesture()
 {
+    context_press_.reset();
     set_wiring_target(InvalidNodeId);
     resetDraftConnection();
     for (const auto& move : drag_origins_) {
@@ -1103,6 +1324,73 @@ void ControlScene::focusOutEvent(QFocusEvent* event)
 {
     cancel_gesture();
     BasicGraphicsScene::focusOutEvent(event);
+}
+
+void ControlScene::request_context(QPointF position, QPoint screen)
+{
+    // The item list is in stacking order. A node's bounding box also includes
+    // transparent space for its ports, which is not part of the card.
+    for (auto* item : items(position)) {
+        if (auto* node = qgraphicsitem_cast<NodeGraphicsObject*>(item)) {
+            const auto id = node->nodeId();
+            const auto local = node->mapFromScene(position);
+            for (const auto side : {PortType::In, PortType::Out}) {
+                if (nodeGeometry().checkPortHit(id, side, local) != InvalidPortIndex) { return; }
+            }
+            const QRectF body(QPointF{}, nodeGeometry().size(id));
+            const auto type = model_.nodeData(id, NodeRole::Type).toString();
+            if (!ControlNodePainter::body_path(body, type).contains(local)) { continue; }
+            if (!node->isSelected()) {
+                clearSelection();
+                node->setSelected(true);
+            }
+            Q_EMIT canvas_context_requested(position, screen, id, std::nullopt);
+            return;
+        }
+        if (const auto* link = qgraphicsitem_cast<ConnectionGraphicsObject*>(item)) {
+            if (!link->connectionState().requiresPort()) {
+                Q_EMIT canvas_context_requested(position, screen, InvalidNodeId, link->connectionId());
+            }
+            return;
+        }
+    }
+    Q_EMIT canvas_context_requested(position, screen, InvalidNodeId, std::nullopt);
+}
+
+void ControlScene::contextMenuEvent(QGraphicsSceneContextMenuEvent* event)
+{
+    // Native mouse context events can arrive on press or release. Only the
+    // right-button sequence below dispatches mouse requests.
+    event->accept();
+    if (event->reason() != QGraphicsSceneContextMenuEvent::Mouse && !mouseGrabberItem()) {
+        request_context(event->scenePos(), event->screenPos());
+    }
+}
+
+void ControlScene::mousePressEvent(QGraphicsSceneMouseEvent* event)
+{
+    context_press_.reset();
+    if (event->button() != Qt::RightButton) {
+        if (event->button() == Qt::LeftButton) { wire_cancelled_ = false; }
+        BasicGraphicsScene::mousePressEvent(event);
+        return;
+    }
+    // QtNodes starts a wire in NodeGraphicsObject::mousePressEvent without
+    // checking the button. Never forward a right press to the item.
+    event->accept();
+    if (const auto* link = qgraphicsitem_cast<ConnectionGraphicsObject*>(mouseGrabberItem());
+        link && link->connectionState().requiresPort()) {
+        cancel_gesture();
+        wire_cancelled_ = event->buttons().testFlag(Qt::LeftButton);
+    } else if (!mouseGrabberItem() && event->buttons() == Qt::RightButton) {
+        context_press_ = ContextPress{event->scenePos(), event->screenPos(), revision()};
+    }
+}
+
+void ControlScene::mouseDoubleClickEvent(QGraphicsSceneMouseEvent* event)
+{
+    if (event->button() == Qt::RightButton) { mousePressEvent(event); }
+    else { BasicGraphicsScene::mouseDoubleClickEvent(event); }
 }
 
 void ControlScene::mouseMoveEvent(QGraphicsSceneMouseEvent* event)
@@ -1175,6 +1463,11 @@ void ControlScene::finish_connection(const ConnectionId& draft, const QPointF& s
 
 void ControlScene::mouseReleaseEvent(QGraphicsSceneMouseEvent* event)
 {
+    if (wire_cancelled_ && event->button() == Qt::LeftButton) {
+        wire_cancelled_ = false;
+        event->accept();
+        return;
+    }
     if (auto* link = qgraphicsitem_cast<ConnectionGraphicsObject*>(mouseGrabberItem())) {
         const auto connection = link->connectionId();
         const bool draft = link->connectionState().requiredPort() != PortType::None;
@@ -1187,6 +1480,18 @@ void ControlScene::mouseReleaseEvent(QGraphicsSceneMouseEvent* event)
             link->ungrabMouse();
         }
         event->accept();
+        return;
+    }
+    if (event->button() == Qt::RightButton) {
+        event->accept();
+        const auto press = std::exchange(context_press_, std::nullopt);
+        if (event->buttons() != Qt::NoButton) { return; }
+        if (auto* grabbed = mouseGrabberItem()) {
+            // A left drag can finish while the right button is still down.
+            grabbed->ungrabMouse();
+        } else if (press && press->revision == revision()) {
+            request_context(press->position, press->screen);
+        }
         return;
     }
     if (event->button() == Qt::LeftButton) {

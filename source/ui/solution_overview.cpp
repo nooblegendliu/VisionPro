@@ -1,33 +1,79 @@
 #include "editor_window.hpp"
 
 #include "control_graph_model.hpp"
+#include "editor_inspector.hpp"
 #include "run_controller.hpp"
 #include "run_panel.hpp"
 #include "workspace_toolbox.hpp"
 #include "workspace_icons.hpp"
 #include "workspace_results.hpp"
+#include "workspace_style.hpp"
+#include <visionpro/core/id_factory.hpp>
 #include <visionpro/workflow/model.hpp>
 #include "control_scene.hpp"
 #include "run_image.hpp"
 
 #include <QAction>
 #include <QCheckBox>
+#include <QContextMenuEvent>
 #include <QGridLayout>
 #include <QGroupBox>
 #include <QLabel>
+#include <QMenu>
+#include <QMessageBox>
 #include <QMouseEvent>
 #include <QPushButton>
 #include <QToolButton>
 #include <QHeaderView>
 #include <QStackedWidget>
+#include <QTabBar>
 #include <QToolBar>
 #include <QTreeWidget>
 #include <algorithm>
+#include <utility>
 
 namespace visionpro::ui {
 using namespace workflow;
 
 namespace {
+// QTabBar can emit tabBarClicked on press, before the platform's context event.
+// Consume the whole right click, including clicks on a card's child controls.
+class WorkflowMenuFilter final : public QObject {
+public:
+    WorkflowMenuFilter(QWidget* surface, std::function<void(QPoint)> show)
+        : QObject(surface), show_(std::move(show))
+    {
+        surface->installEventFilter(this);
+        for (auto* widget : surface->findChildren<QWidget*>()) { widget->installEventFilter(this); }
+    }
+
+    bool eventFilter(QObject* object, QEvent* event) override
+    {
+        if (event->type() == QEvent::ContextMenu) {
+            auto* context = static_cast<QContextMenuEvent*>(event);
+            if (context->reason() != QContextMenuEvent::Mouse) { show_(context->globalPos()); }
+            return true;
+        }
+        if (event->type() != QEvent::MouseButtonPress && event->type() != QEvent::MouseButtonDblClick
+            && event->type() != QEvent::MouseButtonRelease) { return false; }
+        auto* mouse = static_cast<QMouseEvent*>(event);
+        if (mouse->button() != Qt::RightButton) { return false; }
+        if (event->type() == QEvent::MouseButtonRelease) {
+            const auto position = std::exchange(press_, std::nullopt);
+            if (position && mouse->buttons() == Qt::NoButton && static_cast<QWidget*>(object)->isVisible()) {
+                show_(*position);
+            }
+        } else {
+            press_ = mouse->globalPosition().toPoint();
+        }
+        return true;
+    }
+
+private:
+    std::function<void(QPoint)> show_;
+    std::optional<QPoint> press_;
+};
+
 class CameraCard final : public QPushButton {
 public:
     using QPushButton::QPushButton;
@@ -42,6 +88,79 @@ protected:
     }
 };
 } // namespace
+
+void EditorWindow::bind_workflow_menu(QWidget* surface, std::optional<core::WorkflowId> card)
+{
+    new WorkflowMenuFilter(surface, [this, surface, card](QPoint position) {
+        if (!scene_ || !surface->isVisible()) { return; }
+        auto target = card;
+        if (!target) {
+            const auto row = workflows_->tabAt(workflows_->mapFromGlobal(position));
+            if (row < 0) { return; }
+            const auto id = core::IdFactory::parse<core::WorkflowId>(workflows_->tabData(row).toString().toStdString());
+            if (const auto* parsed = std::get_if<core::WorkflowId>(&id)) { target = *parsed; }
+        }
+        if (target && find_workflow(draft(), *target)) { show_workflow_menu(*target, position); }
+    });
+}
+
+QString EditorWindow::workflow_removal_blocker(core::WorkflowId id) const
+{
+    if (!run_controller_->can_remove_workflow(id)) { return tr("请先停止运行、触发或通信监听，等待当前任务结束。"); }
+    auto reason = scene_->workflow_removal_blocker(id);
+    if (reason.isEmpty() && runtime_layout_uses_workflow(id)) {
+        return tr("运行界面仍绑定此流程，请先在运行界面设计中移除或更换来源。");
+    }
+    return reason;
+}
+
+void EditorWindow::show_workflow_menu(core::WorkflowId id, const QPoint& position)
+{
+    auto* menu = new QMenu(this);
+    menu->setObjectName("workflowContextMenu");
+    menu->setAttribute(Qt::WA_DeleteOnClose);
+    style_context_menu(*menu);
+    const auto valid = [this, id, scene = QPointer(scene_.get()), revision = scene_->revision(),
+            overview = overview_action_->isChecked(), active = model_->workflow_id(), scope = model_->scope()] {
+        return scene && scene == scene_.get() && scene->revision() == revision && new_workflow_->isEnabled()
+            && overview_action_->isChecked() == overview && model_->workflow_id() == active
+            && model_->scope() == scope && find_workflow(draft(), id);
+    };
+    auto* rename = action(*menu, tr("重命名"), "renameWorkflowHere", [this, id, valid] {
+        if (valid()) { inspector_->rename_workflow(this, id); }
+    });
+    auto* remove = action(*menu, tr("删除"), "removeWorkflowHere", [this, id, valid] {
+        if (valid()) { confirm_workflow_removal(id); }
+    });
+    const bool editable = valid();
+    const auto reason = editable ? workflow_removal_blocker(id) : QString{};
+    rename->setEnabled(editable);
+    remove->setEnabled(editable && reason.isEmpty());
+    if (!reason.isEmpty()) {
+        menu->setToolTipsVisible(true);
+        remove->setToolTip(reason);
+    }
+    menu->popup(position);
+}
+
+void EditorWindow::confirm_workflow_removal(core::WorkflowId id)
+{
+    if (!new_workflow_->isEnabled()) { return; }
+    const auto* flow = find_workflow(draft(), id);
+    if (!flow) { return; }
+    if (auto reason = workflow_removal_blocker(id); !reason.isEmpty()) { report_error(reason); return; }
+    const QPointer<ControlScene> scene(scene_.get());
+    const auto revision = scene->revision();
+    const auto name = QString::fromStdString(flow->name);
+    const auto impact = tr("确定删除流程“%1”吗？\n流程 ID  %2\n将同时删除其中的 %3 个模块、连线、布局、局部变量和触发设置。方案资源和其他流程将保留。")
+        .arg(name, QString::fromStdString(id.to_string()), QString::number(flow->nodes.size()));
+    QMessageBox box(QMessageBox::Question, tr("删除流程"), impact, QMessageBox::Yes | QMessageBox::Cancel, this);
+    box.setTextFormat(Qt::PlainText);
+    box.setDefaultButton(QMessageBox::Cancel);
+    if (box.exec() != QMessageBox::Yes || !scene || revision != scene->revision() || !new_workflow_->isEnabled()) { return; }
+    if (auto reason = workflow_removal_blocker(id); !reason.isEmpty()) { report_error(reason); return; }
+    scene->remove_workflow(id);
+}
 
 void EditorWindow::set_overview_visible(bool visible)
 {
@@ -178,6 +297,7 @@ void EditorWindow::rebuild_flow_cards()
         };
         connect(run_controller_, &RunController::changed, card, update);
         update();
+        bind_workflow_menu(card, id);
         place(card);
     }
     const auto resource = [&](const QString& name, WorkspaceResults::ResourceSubject id) {

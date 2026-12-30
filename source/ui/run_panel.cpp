@@ -379,6 +379,28 @@ QString execution_status_text(workflow::ExecutionStatus status)
     return QStringLiteral("—");
 }
 
+QString run_kind_text(const workflow::RunRequest& request)
+{
+    if (std::holds_alternative<workflow::WorkflowTarget>(request.target())) { return QObject::tr("流程"); }
+    return request.debug_state() == workflow::DebugStatePolicy::Active ? QObject::tr("模块执行") : QObject::tr("隔离调试");
+}
+
+RunStatusText run_status_text(const workflow::RunRequest& request, const workflow::RunProgress& progress)
+{
+    using workflow::ExecutionStatus;
+    auto state = execution_status_text(progress.status);
+    if (!progress.quiescent && progress.status != ExecutionStatus::Pending && progress.status != ExecutionStatus::Running) {
+        state += QObject::tr("（清理中）");
+    }
+    const bool module = std::holds_alternative<workflow::NodeTarget>(request.target());
+    auto summary = (module ? run_kind_text(request) : QObject::tr("执行")) + state;
+    if (progress.elapsed) {
+        summary += QObject::tr(" · %1 %2 ms").arg(module ? QObject::tr("模块") : QObject::tr("流程"))
+            .arg(std::chrono::duration<double, std::milli>(*progress.elapsed).count(), 0, 'g', 5);
+    }
+    return {state, summary};
+}
+
 QString node_execution_text(const workflow::RunNodeProgress& call)
 {
     using workflow::NodeSkipReason;

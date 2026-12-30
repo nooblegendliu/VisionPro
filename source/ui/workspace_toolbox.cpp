@@ -1,5 +1,6 @@
 #include "workspace_toolbox.hpp"
 #include "canvas_overview.hpp"
+#include "control_scene.hpp"
 #include "prototype_icons.hpp"
 #include "workspace_appearance.hpp"
 #include "toolbox_catalog.hpp"
@@ -8,9 +9,12 @@
 #include <QApplication>
 #include <QButtonGroup>
 #include <QDragEnterEvent>
+#include <QGraphicsDropShadowEffect>
+#include <QGridLayout>
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMenu>
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QMimeData>
@@ -31,7 +35,26 @@ namespace visionpro::ui {
 namespace {
 
 const QString mime_type = QStringLiteral("application/x-visionpro-tool-type");
-constexpr int panel_width = 199;
+constexpr int columns = 3;
+constexpr int column_gap = 2;
+constexpr int panel_padding = 5;
+constexpr int shadow_margin = 6;
+constexpr int scrollbar_width = 5;
+const QColor tool_accent(0xf18120);
+
+QSize tile_size(const QFontMetrics& metrics)
+{
+    // Keep five full-width characters legible in every column, including at larger font sizes.
+    return {std::max(62, 5 * metrics.horizontalAdvance(u'模') + 4),
+        std::max(68, workspace_size::tool_icon + metrics.height() + 24)};
+}
+
+QIcon toolbox_icon(const QString& glyph)
+{
+    if (glyph == "ImageSource") { return prototype_icon("ToolImageSource", tool_accent); }
+    if (glyph == "FolderOutput") { return prototype_icon("ToolImageOutput", tool_accent); }
+    return prototype_icon(glyph, tool_accent);
+}
 
 struct PaletteSection {
     const char* title;
@@ -58,27 +81,32 @@ class CategoryButton final : public QToolButton {
 public:
     CategoryButton(const QString& glyph, bool available, QWidget* parent)
         : QToolButton(parent), normal_(prototype_icon(glyph, QColor(available ? 0xc7c9cc : 0x929497))),
-          highlighted_(prototype_icon(glyph, Qt::white))
+          highlighted_(prototype_icon(glyph, Qt::white)),
+          active_(prototype_icon(glyph == "Camera" ? QStringLiteral("ActiveCamera") : glyph, tool_accent))
     {
         setIcon(normal_);
+        connect(this, &QToolButton::toggled, this, [this](bool checked) {
+            setIcon(checked ? active_ : (underMouse() ? highlighted_ : normal_));
+        });
     }
 
 protected:
     void enterEvent(QEnterEvent* event) override
     {
-        setIcon(highlighted_);
+        if (!isChecked()) { setIcon(highlighted_); }
         QToolButton::enterEvent(event);
     }
 
     void leaveEvent(QEvent* event) override
     {
-        setIcon(normal_);
+        if (!isChecked()) { setIcon(normal_); }
         QToolButton::leaveEvent(event);
     }
 
 private:
     QIcon normal_;
     QIcon highlighted_;
+    QIcon active_;
 };
 
 class ToolTile final : public QToolButton {
@@ -89,35 +117,50 @@ public:
         setCheckable(true);
         setAutoRaise(true);
         setFocusPolicy(Qt::StrongFocus);
-        setIconSize({18, 18});
-        setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+        setIconSize({workspace_size::tool_icon, workspace_size::tool_icon});
+        setToolButtonStyle(Qt::ToolButtonTextUnderIcon);
+        setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
     }
 
-    QSize sizeHint() const override { return {panel_width - 2, std::max(18, fontMetrics().height()) + 16}; }
-    QSize minimumSizeHint() const override { return {0, sizeHint().height()}; }
-    bool is_dragging() const { return dragging_; }
+    QSize sizeHint() const override { return tile_size(fontMetrics()); }
+    QSize minimumSizeHint() const override { return sizeHint(); }
 
 signals:
     void activated();
     void dropped(QPoint global_position);
+    void dragCancelled();
 
 protected:
     void paintEvent(QPaintEvent*) override
     {
         QPainter painter(this);
-        if (underMouse() || isDown() || isChecked()) { painter.fillRect(rect(), QColor(0x505357)); }
-        if (isChecked()) { painter.fillRect(0, 0, 2, height(), QColor(0xeb8213)); }
-        if (hasFocus()) {
+        if (isEnabled() && (underMouse() || isDown())) {
+            painter.fillRect(rect(), QColor(255, 255, 255, isDown() ? 82 : 60));
+        }
+        if (hasFocus() && window()->testAttribute(Qt::WA_KeyboardFocusChange)) {
             painter.setPen(QColor(0xffae6b));
             painter.drawRect(rect().adjusted(1, 1, -2, -2));
         }
         const int side = iconSize().height();
-        icon().paint(&painter, QRect(12, (height() - side) / 2, side, side), Qt::AlignCenter,
+        const int top = (height() - side - workspace_size::gap - fontMetrics().height()) / 2;
+        icon().paint(&painter, QRect((width() - side) / 2, top, side, side), Qt::AlignCenter,
             isEnabled() ? QIcon::Normal : QIcon::Disabled);
-        const auto label = rect().adjusted(22 + side, 0, -10, 0);
-        painter.setPen(isEnabled() ? QColor(0xf2f3f4) : QColor(0xabadb1));
-        painter.drawText(label, Qt::AlignLeft | Qt::AlignVCenter,
+        const QRect label(1, top + side + workspace_size::gap, width() - 2, fontMetrics().height());
+        painter.setPen(isEnabled() ? QColor(0xe2e2e2) : QColor(0xabadb1));
+        painter.drawText(label, Qt::AlignCenter,
             fontMetrics().elidedText(text(), Qt::ElideRight, label.width()));
+    }
+
+    void enterEvent(QEnterEvent* event) override
+    {
+        if (isEnabled()) { setCursor(Qt::SizeAllCursor); }
+        QToolButton::enterEvent(event);
+    }
+
+    void leaveEvent(QEvent* event) override
+    {
+        if (!dragging_) { unsetCursor(); }
+        QToolButton::leaveEvent(event);
     }
 
     void mousePressEvent(QMouseEvent* event) override
@@ -134,7 +177,7 @@ protected:
             setChecked(true);
             setDown(false);
             dragging_ = true;
-            setCursor(Qt::DragCopyCursor);
+            setCursor(Qt::SizeAllCursor);
         }
         if (dragging_) { event->accept(); }
         else { QToolButton::mouseMoveEvent(event); }
@@ -165,8 +208,7 @@ protected:
 
     void keyPressEvent(QKeyEvent* event) override
     {
-        if (event->key() == Qt::Key_Escape && dragging_) {
-            cancel_drag();
+        if (dragging_ || press_point_) {
             event->accept();
             return;
         }
@@ -188,9 +230,11 @@ private:
 
     bool event(QEvent* event) override
     {
-        if (dragging_ && (event->type() == QEvent::UngrabMouse || event->type() == QEvent::Hide
+        if ((dragging_ || press_point_) && (event->type() == QEvent::UngrabMouse || event->type() == QEvent::Hide
             || event->type() == QEvent::WindowDeactivate || (event->type() == QEvent::EnabledChange && !isEnabled()))) {
+            const bool cancelled = dragging_ && event->type() != QEvent::Hide;
             cancel_drag();
+            if (cancelled) { emit dragCancelled(); }
         }
         return QToolButton::event(event);
     }
@@ -211,7 +255,8 @@ WorkspaceToolbox::WorkspaceToolbox(const core::ToolRegistry& registry, QWidget* 
         #toolCategoryRail, #categoryList, QScrollArea { background: #202123; }
         #toolCategoryRail { border-right: 1px solid #191a1d; }
         QToolButton { background: transparent; border: none; border-left: 2px solid transparent; }
-        QToolButton:hover, QToolButton:checked { background: #393a3d; border-left-color: #eb8213; }
+        QToolButton:hover { background: #393a3d; }
+        QToolButton:checked { background: #191a1c; border-left-color: #eb8213; }
         QToolButton:focus { outline: 1px solid #ffae6b; outline-offset: -2px; }
     )"));
     auto* rail_layout = new QVBoxLayout(rail_);
@@ -242,30 +287,31 @@ WorkspaceToolbox::WorkspaceToolbox(const core::ToolRegistry& registry, QWidget* 
     if (!parent) { rail_layout->addWidget(make_search_button(rail_)); }
 
     drawer_->setObjectName(QStringLiteral("toolDrawer"));
+    drawer_->setFont(workspace_font(WorkspaceText::Secondary));
+    drawer_->setAttribute(Qt::WA_NoMousePropagation);
+    auto* shadow = new QGraphicsDropShadowEffect(drawer_);
+    shadow->setBlurRadius(8);
+    shadow->setOffset(1, 2);
+    shadow->setColor(QColor(0, 0, 0, 160));
+    drawer_->setGraphicsEffect(shadow);
     drawer_->setStyleSheet(QStringLiteral(R"(
-        #toolDrawer { background: #393b3f; border: 1px solid #1f2123; }
-        #toolDrawerHeading { background: #292a2e; }
-        #toolDrawerHeading QLabel { color: white; }
-        #toolDrawerHeading QToolButton {
-            background: transparent; border: 1px solid transparent; padding: 3px;
-        }
-        #toolDrawerHeading QToolButton:hover, #toolDrawerHeading QToolButton:checked { background: #505357; }
-        #toolDrawerHeading QToolButton:checked { border-bottom-color: #eb8213; }
-        #toolDrawerHeading QToolButton:focus, QLineEdit:focus { border-color: #ffae6b; }
+        #toolDrawer { background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #242424, stop:1 #323232);
+                      border: 1px solid #171717; border-radius: 3px; }
+        #toolDrawerTitle { color: #d9d9d9; border-left: 2px solid #8b8b8b; padding-left: 7px; }
+        QLineEdit:focus { border-color: #ffae6b; }
         QLineEdit { background: #393b3f; color: #fafafa; border: 1px solid #6b6e73; padding: 2px; }
-        QScrollArea, #toolDrawerList { background: #393b3f; }
-        QLabel { color: #c4c6cb; }
+        QScrollArea, #toolDrawerList, QLabel { background: transparent; color: #c4c6cb; }
     )"));
     drawer_->hide();
     auto* drawer_layout = new QVBoxLayout(drawer_);
-    drawer_layout->setContentsMargins(0, 0, 0, 4);
+    drawer_layout->setContentsMargins(panel_padding, 0, panel_padding, 10);
     drawer_layout->setSpacing(0);
     auto* heading = new QWidget(drawer_);
     heading->setObjectName(QStringLiteral("toolDrawerHeading"));
     auto* actions = new QHBoxLayout(heading);
-    actions->setContentsMargins(12, 4, 6, 4);
-    actions->setSpacing(2);
+    actions->setContentsMargins(6, 10, 6, 10);
     title_ = new QLabel(heading);
+    title_->setObjectName(QStringLiteral("toolDrawerTitle"));
     title_->setFont(workspace_font(WorkspaceText::Category));
     actions->addWidget(title_, 1);
     search_ = new QLineEdit(heading);
@@ -273,37 +319,20 @@ WorkspaceToolbox::WorkspaceToolbox(const core::ToolRegistry& registry, QWidget* 
     search_->setPlaceholderText(tr("搜索模块…"));
     search_->setClearButtonEnabled(true);
     search_->setAccessibleName(tr("搜索模块"));
-    search_->installEventFilter(this);
     actions->addWidget(search_, 1);
-    const auto header_button = [&](const char* name, const char* icon, const QString& label) {
-        auto* button = new QToolButton(heading);
-        button->setObjectName(QString::fromLatin1(name));
-        button->setIcon(prototype_icon(QString::fromLatin1(icon), QColor(0xe1e3e6)));
-        button->setToolTip(label);
-        button->setAccessibleName(label);
-        button->setFocusPolicy(Qt::StrongFocus);
-        button->installEventFilter(this);
-        actions->addWidget(button);
-        return button;
-    };
-    pin_ = header_button("pinToolDrawer", "Pin", tr("固定或取消固定模块箱"));
-    pin_->setCheckable(true);
-    connect(pin_, &QToolButton::toggled, this, [this](bool pinned) {
-        emit drawerChanged(pinned && !drawer_->isHidden());
-        position_drawer();
-    });
-    auto* close = header_button("closeToolDrawer", "X", tr("关闭模块箱"));
-    connect(close, &QToolButton::clicked, this, &WorkspaceToolbox::close_drawer);
     drawer_layout->addWidget(heading);
     tools_ = scroll(drawer_);
     tools_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
     drawer_layout->addWidget(tools_, 1);
     auto* content = new QWidget;
     content->setObjectName("toolDrawerList");
-    auto* list = new QVBoxLayout(content);
-    list->setContentsMargins(0, 0, 0, 0);
-    list->setSpacing(0);
+    grid_ = new QGridLayout(content);
+    grid_->setContentsMargins(0, 0, 0, 0);
+    grid_->setHorizontalSpacing(column_gap);
+    grid_->setVerticalSpacing(6);
+    grid_->setAlignment(Qt::AlignTop | Qt::AlignLeft);
     tools_->setWidget(content);
+    content->setAutoFillBackground(false);
     struct TileSpec {
         QString id;
         QString original;
@@ -335,12 +364,10 @@ WorkspaceToolbox::WorkspaceToolbox(const core::ToolRegistry& registry, QWidget* 
         header->setMaximumHeight(53);
         header->setFocusPolicy(Qt::StrongFocus);
         header->setCheckable(true);
-        header->installEventFilter(this);
         rail_buttons->addWidget(header, 1);
         auto* label = new QLabel(title, content);
         label->setMargin(6);
         label->setFont(workspace_font(WorkspaceText::Secondary));
-        list->addWidget(label);
         const auto index = sections_.size();
         sections_.push_back({header, label, {}});
         connect(header, &QToolButton::clicked, this, [this, index] {
@@ -353,35 +380,31 @@ WorkspaceToolbox::WorkspaceToolbox(const core::ToolRegistry& registry, QWidget* 
         });
         for (const auto& [id, original, status, entry] : tiles) {
             auto* tile = new ToolTile(content);
-            tile->installEventFilter(this);
+            tile->setFont(drawer_->font());
             tile->setText(entry.name);
             tile->setAccessibleName(entry.name);
             tile->setAccessibleDescription(status + tr("。双击或 Enter 添加，拖动定位。"));
-            const QColor ink(0x7fe994);
-            tile->setIcon(prototype_icon(entry.glyph, ink));
+            tile->setIcon(toolbox_icon(entry.glyph));
             tile->setProperty("toolType", id);
             QStringList tip{entry.name, status};
             if (!original.isEmpty() && original != entry.name) { tip << original; }
             tip << id;
             tile->setToolTip(tip.join(u'\n'));
-            list->addWidget(tile);
             selection_->addButton(tile);
             sections_.back().tiles.push_back(tile);
             connect(tile, &ToolTile::activated, this, &WorkspaceToolbox::toolActivated);
-            connect(tile, &ToolTile::dropped, this, [this, tile](QPoint position) { emit toolDropped(tile, position); });
+            connect(tile, &ToolTile::dropped, this, [this, tile](QPoint position) {
+                // Leave hit testing to the canvas, then dismiss even if no canvas accepted the drop.
+                emit toolDropped(tile, position);
+                close_drawer();
+            });
+            connect(tile, &ToolTile::dragCancelled, this, &WorkspaceToolbox::close_drawer);
         }
     }
     empty_ = new QLabel(content);
     empty_->setObjectName(QStringLiteral("toolDrawerEmpty"));
     empty_->setMargin(9);
     empty_->setWordWrap(true);
-    list->addWidget(empty_);
-    list->addStretch();
-    hint_ = new QLabel(tr("双击或 Enter 添加，拖动定位"), drawer_);
-    hint_->setMargin(7);
-    hint_->setWordWrap(true);
-    hint_->setFont(workspace_font(WorkspaceText::Secondary));
-    drawer_layout->addWidget(hint_);
     connect(search_, &QLineEdit::textChanged, this, &WorkspaceToolbox::filter);
     connect(categories->verticalScrollBar(), &QScrollBar::valueChanged, this, &WorkspaceToolbox::place_panel);
     update_sections();
@@ -407,7 +430,6 @@ QToolButton* WorkspaceToolbox::make_search_button(QWidget* owner)
     button->setAccessibleName(button->toolTip());
     button->setFocusPolicy(Qt::StrongFocus);
     button->setEnabled(isEnabled());
-    button->installEventFilter(this);
     connect(button, &QToolButton::clicked, this, [this] {
         browsing_all_ = !browsing_all_;
         category_.reset();
@@ -426,26 +448,54 @@ QString WorkspaceToolbox::selected_type() const
     return selected && selected->isVisibleTo(this) ? selected->property("toolType").toString() : QString{};
 }
 
+void WorkspaceToolbox::populate_tool_menu(QMenu& menu) const
+{
+    // The drawer may be filtered or closed. Its sections still contain the full registry in display order.
+    for (const auto& section : sections_) {
+        if (section.tiles.empty()) { continue; }
+        auto* category = menu.addMenu(section.header->text());
+        category->setMinimumWidth(menu.minimumWidth());
+        category->setPalette(menu.palette());
+        category->setFont(menu.font());
+        category->setEnabled(isEnabled());
+        for (const auto* tile : section.tiles) {
+            auto* action = category->addAction(tile->text().replace(u'&', "&&"));
+            action->setData(tile->property("toolType"));
+            action->setEnabled(tile->isEnabled());
+        }
+    }
+}
+
 bool WorkspaceToolbox::eventFilter(QObject* watched, QEvent* event)
 {
-    if (slot_ && (watched == slot_ || watched == slot_->parentWidget())) {
-        if (event->type() == QEvent::Move || event->type() == QEvent::Resize || event->type() == QEvent::Show) {
-            position_drawer();
-        }
+    const auto type = event->type();
+    if ((type == QEvent::Move || type == QEvent::Resize || type == QEvent::Show)
+        && slot_ && (watched == slot_ || watched == slot_->parentWidget())) {
+        position_drawer();
+    }
+    if (drawer_->isHidden()) { return false; }
+    if (type == QEvent::ApplicationStateChange && qApp->applicationState() != Qt::ApplicationActive) {
+        close_drawer();
         return false;
     }
-    if ((event->type() == QEvent::ShortcutOverride || event->type() == QEvent::KeyPress) && !drawer_->isHidden()) {
+    if (type == QEvent::MouseButtonPress || type == QEvent::MouseButtonDblClick
+        || type == QEvent::NonClientAreaMouseButtonPress) {
+        auto* widget = qobject_cast<QWidget*>(watched);
+        if (widget && widget != drawer_ && !drawer_->isAncestorOf(widget) && widget != search_button_
+            && std::ranges::none_of(sections_, [widget](const Section& section) { return widget == section.header; })) {
+            close_drawer();
+        }
+    }
+    if (type == QEvent::ShortcutOverride || type == QEvent::KeyPress) {
+        const auto* widget = qobject_cast<QWidget*>(watched);
+        if (!widget || widget->window() != window()) { return false; }
         const auto* key = static_cast<QKeyEvent*>(event);
         if (key->key() == Qt::Key_Escape && key->modifiers() == Qt::NoModifier) {
-            if (event->type() == QEvent::ShortcutOverride) {
-                // Only claim Escape when a toolbox control receives it, including during a tile drag.
-                event->accept();
-                return true;
+            if (type == QEvent::KeyPress) {
+                auto* focus = category_ ? sections_[*category_].header : search_button_.data();
+                close_drawer();
+                if (focus) { focus->setFocus(Qt::ShortcutFocusReason); }
             }
-            if (const auto* tile = qobject_cast<ToolTile*>(watched); tile && tile->is_dragging()) {
-                return false;
-            }
-            close_drawer();
             event->accept();
             return true;
         }
@@ -455,13 +505,12 @@ bool WorkspaceToolbox::eventFilter(QObject* watched, QEvent* event)
 
 void WorkspaceToolbox::close_drawer()
 {
-    auto* focus = category_ ? sections_[*category_].header : search_button_.data();
+    if (drawer_->isHidden()) { return; }
     category_.reset();
     browsing_all_ = false;
     const QSignalBlocker block(search_);
     search_->clear();
     update_sections();
-    if (focus) { focus->setFocus(Qt::ShortcutFocusReason); }
 }
 
 void WorkspaceToolbox::filter(const QString& query)
@@ -485,7 +534,7 @@ void WorkspaceToolbox::position_drawer()
 {
     if (slot_) {
         const auto origin = slot_->mapTo(parentWidget(), QPoint{});
-        const int width = pinned() || drawer_->isHidden() ? slot_->width() : rail_width + panel_width;
+        const int width = drawer_->isHidden() ? rail_width : rail_width + panel_width() + 2 * shadow_margin + scrollbar_width;
         setGeometry(QRect(origin, QSize(std::min(width, parentWidget()->width() - origin.x()), slot_->height())));
         raise();
     }
@@ -505,41 +554,30 @@ void WorkspaceToolbox::changeEvent(QEvent* event)
     if (event->type() == QEvent::EnabledChange && search_button_) { search_button_->setEnabled(isEnabled()); }
 }
 
+int WorkspaceToolbox::panel_width() const
+{
+    return columns * tile_size(drawer_->fontMetrics()).width() + (columns - 1) * column_gap + 2 * panel_padding;
+}
+
 void WorkspaceToolbox::place_panel()
 {
     if (drawer_->isHidden()) {
         clearMask();
         return;
     }
-    const int room = std::max(0, width() - rail_width);
-    const int width = docked() ? room : std::min(panel_width, room);
-    int top = 0;
-    int extent = height();
-    if (!pinned() && category_ && !title_->isHidden()) {
-        const auto* header = sections_[*category_].header;
-        const int desired = title_->parentWidget()->sizeHint().height() + tools_->widget()->sizeHint().height()
-            + (hint_->isHidden() ? 0 : hint_->sizeHint().height()) + 6;
-        extent = std::min(desired, height());
-        top = std::clamp(header->mapTo(this, QPoint{}).y(), 0, std::max(0, height() - extent - 4));
+    const int desired = title_->parentWidget()->sizeHint().height() + grid_->sizeHint().height()
+        + drawer_->layout()->contentsMargins().bottom();
+    const int extent = std::min(desired, std::max(0, height() - 2 * shadow_margin));
+    const int anchor = category_ ? sections_[*category_].header->mapTo(this, QPoint{}).y() : 0;
+    const int top = std::clamp(anchor, shadow_margin, std::max(shadow_margin, height() - extent - shadow_margin));
+    const int width = panel_width() + (extent < desired ? scrollbar_width : 0);
+    drawer_->setGeometry(rail_width + shadow_margin, top, width, extent);
+    // Keep the rest of the canvas available for clicks and drops.
+    if (slot_) {
+        const auto shadow = drawer_->geometry().adjusted(-shadow_margin, -shadow_margin, shadow_margin, shadow_margin);
+        setMask(QRegion(rail_->geometry()).united(shadow));
     }
-    drawer_->setGeometry(rail_width, top, width, extent);
-    // Only the floating panel covers the canvas. The space above and below still accepts drops.
-    if (slot_ && !pinned()) { setMask(QRegion(rail_->geometry()).united(drawer_->geometry())); }
-    else { clearMask(); }
 }
-
-bool WorkspaceToolbox::pinned() const { return pin_->isChecked(); }
-
-void WorkspaceToolbox::set_pinned(bool pinned)
-{
-    category_.reset();
-    browsing_all_ = pinned;
-    search_->clear();
-    pin_->setChecked(pinned);
-    update_sections();
-}
-
-void WorkspaceToolbox::set_drawer_width(int width) { drawer_width_ = std::max(240, width); }
 
 void WorkspaceToolbox::update_sections()
 {
@@ -549,30 +587,35 @@ void WorkspaceToolbox::update_sections()
     const bool open = listing || category_.has_value();
     search_->setVisible(listing);
     title_->setVisible(!listing);
-    if (category_) { title_->setText(sections_[*category_].header->text()); }
-    bool found = false;
+    if (category_ && !listing) { title_->setText(sections_[*category_].header->text()); }
+    while (grid_->count()) { delete grid_->takeAt(0); }
+    int row = 0;
     for (std::size_t i = 0; i < sections_.size(); ++i) {
         auto& section = sections_[i];
-        const bool selected = category_ == i;
+        const bool selected = !listing && category_ == i;
         const bool by_name = section.header->text().contains(term, Qt::CaseInsensitive);
         section.header->setChecked(selected);
-        bool shown = false;
+        int count = 0;
         for (auto* tile : section.tiles) {
             const bool visible = (selected || listing) && (by_name || tile->toolTip().contains(term, Qt::CaseInsensitive));
             tile->setVisible(visible);
-            shown |= visible;
+            if (!visible) { continue; }
+            if (listing && count == 0) { grid_->addWidget(section.label, row++, 0, 1, columns); }
+            grid_->addWidget(tile, row + count / columns, count % columns);
+            ++count;
         }
-        section.label->setVisible(listing && shown);
-        found |= shown;
+        section.label->setVisible(listing && count > 0);
+        row += (count + columns - 1) / columns;
     }
     empty_->setText(searching ? tr("没有匹配的模块") : tr("此分类暂无可用模块"));
-    empty_->setVisible(!found);
-    hint_->setVisible(found);
+    empty_->setVisible(open && row == 0);
+    if (open && row == 0) { grid_->addWidget(empty_, 0, 0, 1, columns); }
     tools_->verticalScrollBar()->setValue(0);
     const bool was_open = !drawer_->isHidden();
     drawer_->setVisible(open);
     if (was_open != open) {
-        emit drawerChanged(open && pinned());
+        if (open) { qApp->installEventFilter(this); }
+        else { qApp->removeEventFilter(this); }
     }
     position_drawer();
     emit selectionChanged();
@@ -745,6 +788,17 @@ void WorkflowCanvas::drawBackground(QPainter* painter, const QRectF& exposed)
     painter->restore();
 }
 
+void WorkflowCanvas::mouseMoveEvent(QMouseEvent* event)
+{
+    // Once the draft wire releases its grab, QtNodes would interpret the
+    // remaining left-button movement as a pan from the original port.
+    if (event->buttons().testFlag(Qt::LeftButton)) {
+        const auto* canvas = qobject_cast<ControlScene*>(scene());
+        if (canvas && canvas->wire_cancelled()) { event->accept(); return; }
+    }
+    GraphicsView::mouseMoveEvent(event);
+}
+
 bool WorkflowCanvas::accepts(const QDropEvent& event) const
 {
     return toolbox_->accepts_drag(event.source(), event.mimeData());
@@ -765,7 +819,11 @@ void WorkflowCanvas::dragMoveEvent(QDragMoveEvent* event)
 bool WorkflowCanvas::drop_tool(const QObject* source, const QMimeData* payload, QPoint viewport_position)
 {
     if (!toolbox_->accepts_drag(source, payload)) { return false; }
-    add_(QString::fromUtf8(payload->data(mime_type)), mapToScene(viewport_position));
+    const auto type = QString::fromUtf8(payload->data(mime_type));
+    // Creating a group can open a naming dialog. Finish the drag before entering that event loop.
+    toolbox_->close_drawer();
+    if (!viewport()->rect().contains(viewport_position)) { return false; }
+    add_(type, mapToScene(viewport_position));
     return true;
 }
 

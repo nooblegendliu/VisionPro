@@ -131,6 +131,11 @@ public:
 
     bool can_start() const noexcept { return station_phase_ == StationPhase::Idle && !preparing_ && !retiring_ && !continuous_ && active_.empty() && !picking_; }
     bool can_submit(const workflow::Workflow& flow) const noexcept;
+    bool can_remove_workflow(core::WorkflowId id) const
+    {
+        return can_start_communication_events() && !continuous_ && !solution_stop_ && !picking_
+            && !workflow_active(id) && !triggers_.contains(id) && !is_camera_receiver(id) && !route_for(id);
+    }
     bool can_cancel(const workflow::RunHandle& run) const noexcept;
     bool has_session_work() const noexcept { return session_ || devices_ || preparing_ || retiring_; }
     const std::vector<workflow::RunHandle>& runs() const noexcept { return runs_; }

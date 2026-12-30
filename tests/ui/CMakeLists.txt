@@ -37,7 +37,8 @@ if(TARGET Qt6::Test)
             visionpro_ui visionpro_product_catalog visionpro_product_tools visionpro_build_options Qt6::Test)
         add_executable(visionpro_node_ui_tests
             node_ui_tests.hpp canvas_fixture.cpp ../fixtures/simulation/simulation.cpp
-            editor_tests.cpp inspector_tests.cpp editor_run_tests.cpp visual_tests.cpp workspace_tests.cpp)
+            editor_tests.cpp inspector_tests.cpp editor_run_tests.cpp visual_tests.cpp workspace_tests.cpp
+            context_menu_tests.cpp context_menu_capture.hpp)
         target_include_directories(visionpro_node_ui_tests PRIVATE "${PROJECT_SOURCE_DIR}/tests/fixtures/simulation")
         add_dependencies(visionpro_node_ui_tests visionpro_cli)
         set_target_properties(visionpro_node_ui_tests PROPERTIES AUTOMOC ON)
