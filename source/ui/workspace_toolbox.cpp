@@ -460,6 +460,7 @@ void WorkspaceToolbox::populate_tool_menu(QMenu& menu) const
         category->setEnabled(isEnabled());
         for (const auto* tile : section.tiles) {
             auto* action = category->addAction(tile->text().replace(u'&', "&&"));
+            action->setObjectName("addToolAtCursor");
             action->setData(tile->property("toolType"));
             action->setEnabled(tile->isEnabled());
         }

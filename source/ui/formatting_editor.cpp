@@ -1,6 +1,7 @@
 #include "formatting_editor.hpp"
 #include "formatting_part_dialog.hpp"
 #include "prototype_icons.hpp"
+#include "workspace_style.hpp"
 
 #include <QComboBox>
 #include <QHBoxLayout>
@@ -9,6 +10,7 @@
 #include <QMenu>
 #include <QMessageBox>
 #include <QMouseEvent>
+#include <QPointer>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QScrollBar>
@@ -239,6 +241,7 @@ FormattingEditor::FormattingEditor(Configuration config, FormatBindings bindings
             auto& value = groups ? draft_.config.array_separator : draft_.config.separator;
             if (value == text.toStdString()) { return; }
             if (editing_separator_ != box) { remember(); editing_separator_ = box; }
+            ++revision_;
             value = text.toStdString();
             emit message(tr("规则已修改，按 F5 重新试算"));
         });
@@ -363,8 +366,12 @@ void FormattingEditor::add()
 void FormattingEditor::edit(Part value, bool existing)
 {
     if (!row()) { return; }
+    const auto revision = revision_;
+    QPointer<FormattingEditor> owner(this);
     auto proposed = draft_.bindings;
-    if (!edit_format_part(this, value, existing, proposed, sources_, draft_.config.array_separator)) { return; }
+    const auto separator = draft_.config.array_separator;
+    if (!edit_format_part(this, value, existing, proposed, sources_, separator)
+        || !owner || !isEnabled() || !isVisible() || revision != revision_) { return; }
     remember();
     draft_.bindings = std::move(proposed);
     if (existing) { *part() = std::move(value); }
@@ -414,6 +421,7 @@ void FormattingEditor::remove_selection(bool contents_only)
 
 void FormattingEditor::select(int index, int fragment)
 {
+    if (index != draft_.row || fragment != draft_.part) { ++revision_; }
     const auto update = [&](int line, bool selected) {
         if (line < 0) { return; }
         auto* number = numbers_[line];
@@ -446,6 +454,7 @@ void FormattingEditor::select(int index, int fragment)
 
 void FormattingEditor::refresh()
 {
+    ++revision_;
     editing_separator_ = nullptr;
     const QSignalBlocker block_separator(separator_), block_groups(groups_);
     separator_->setEditText(QString::fromStdString(draft_.config.separator));
@@ -490,8 +499,13 @@ void FormattingEditor::refresh()
             target->setProperty("row", i);
             target->setProperty("column", column);
             target->installEventFilter(this);
+            if (!qobject_cast<QPushButton*>(target)) {
+                target->setContextMenuPolicy(Qt::PreventContextMenu);
+                return;
+            }
             target->setContextMenuPolicy(Qt::CustomContextMenu);
             connect(target, &QWidget::customContextMenuRequested, this, [this, target, i, column](const QPoint& pos) {
+                if (!target->isEnabled() || !target->isVisible() || !isAncestorOf(target)) { return; }
                 menu(i, column, target->mapToGlobal(pos));
             });
         };
@@ -584,7 +598,8 @@ bool FormattingEditor::eventFilter(QObject* object, QEvent* event)
     if (object->property("row").isValid()) {
         const auto index = object->property("row").toInt();
         const auto column = object->property("column").toInt();
-        if (event->type() == QEvent::MouseButtonPress && !qobject_cast<QPushButton*>(object)) {
+        if (event->type() == QEvent::MouseButtonPress && !qobject_cast<QPushButton*>(object)
+            && static_cast<QMouseEvent*>(event)->button() == Qt::LeftButton) {
             select(index, column);
             grid_->setFocus();
         } else if (event->type() == QEvent::MouseButtonDblClick && column >= 0
@@ -600,15 +615,30 @@ bool FormattingEditor::eventFilter(QObject* object, QEvent* event)
 void FormattingEditor::menu(int index, int fragment, const QPoint& pos)
 {
     select(index, fragment);
-    QMenu list(this);
+    const auto current = [this, revision = revision_, index, fragment] {
+        return isEnabled() && isVisible() && revision_ == revision && draft_.row == index && draft_.part == fragment;
+    };
+    auto* list = new QMenu(this);
+    list->setObjectName("formatContextMenu");
+    list->setAttribute(Qt::WA_DeleteOnClose);
+    style_context_menu(*list);
+    const auto erase = [this, current] { if (current()) { remove_selection(); } };
     if (fragment < 0) {
-        list.addAction(tr("删除"), this, [this] { remove_selection(); });
-        list.addAction(tr("清空内容"), this, [this] { remove_selection(true); });
+        list->addAction(tr("删除"), this, erase)->setObjectName("deleteFormatRow");
+        auto* clear = list->addAction(tr("清空内容"), this, [this, current] {
+            if (current()) { remove_selection(true); }
+        });
+        clear->setObjectName("clearFormatRow");
+        clear->setEnabled(!row()->parts.empty() || row()->end != Terminator::None);
+    } else if (part()) {
+        list->addAction(tr("编辑"), this, [this, current] {
+            if (current()) { edit_selected(); }
+        })->setObjectName("editFormatPart");
+        list->addAction(tr("删除片段"), this, erase)->setObjectName("deleteFormatPart");
     } else {
-        if (part()) { list.addAction(tr("编辑"), this, &FormattingEditor::edit_selected); }
-        list.addAction(part() ? tr("删除片段") : tr("移除结束符"), this, [this] { remove_selection(); });
+        list->addAction(tr("移除结束符"), this, erase)->setObjectName("removeFormatEnding");
     }
-    list.exec(pos);
+    list->popup(pos);
 }
 
 bool FormattingEditor::focus_diagnostic(const core::DiagnosticLocation& location)

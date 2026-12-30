@@ -3,6 +3,7 @@
 #include <visionpro/infrastructure/file_resources.hpp>
 #include <visionpro/workflow/model.hpp>
 #include <visionpro/workflow/run.hpp>
+#include <QPersistentModelIndex>
 #include <QWidget>
 #include <QPointer>
 #include <functional>
@@ -65,6 +66,7 @@ private:
     void load_thumbnails(std::uint64_t generation, int start);
     QString last_directory() const;
     bool eventFilter(QObject* object, QEvent* event) override;
+    void show_file_menu(QPersistentModelIndex index, QPoint position);
     void remove_entry(int index);
     core::ImageSequenceResource explicit_sequence() const;
     bool write_list(std::optional<core::ImageSequenceResource> sequence, int removed = -1,
@@ -103,6 +105,7 @@ private:
     QPushButton* clear_;
     int pressed_row_{-1};
     bool pressed_remove_{};
+    QPersistentModelIndex pressed_thumbnail_;
 };
 
 } // namespace visionpro::ui

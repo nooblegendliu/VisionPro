@@ -6,7 +6,9 @@
 #include "named_send_editor.hpp"
 #include "prototype_icons.hpp"
 #include "workspace_appearance.hpp"
+#include "workspace_style.hpp"
 
+#include <QAbstractItemView>
 #include <QAction>
 #include <QButtonGroup>
 #include <QDialog>
@@ -14,7 +16,9 @@
 #include <QPushButton>
 #include <QLabel>
 #include <QComboBox>
+#include <QContextMenuEvent>
 #include <QLineEdit>
+#include <QMenu>
 #include <QPointer>
 #include <QScrollArea>
 #include <QMouseEvent>
@@ -23,9 +27,45 @@
 #include <QToolButton>
 #include <QVBoxLayout>
 #include <QWindow>
+#include <utility>
 
 namespace visionpro::ui {
 namespace {
+// A native right press can switch editors before customContextMenuRequested,
+// including a second attempt to leave a dirty form after the user cancelled.
+class RowMenuFilter final : public QObject {
+public:
+    explicit RowMenuFilter(QAbstractItemView* list) : QObject(list), list_(list)
+    {
+        list_->setContextMenuPolicy(Qt::CustomContextMenu);
+        list_->viewport()->installEventFilter(this);
+    }
+
+    bool eventFilter(QObject*, QEvent* event) override
+    {
+        if (event->type() == QEvent::ContextMenu) {
+            return static_cast<QContextMenuEvent*>(event)->reason() == QContextMenuEvent::Mouse;
+        }
+        if (event->type() != QEvent::MouseButtonPress && event->type() != QEvent::MouseButtonDblClick
+            && event->type() != QEvent::MouseButtonRelease) return false;
+        const auto* mouse = static_cast<QMouseEvent*>(event);
+        if (mouse->button() != Qt::RightButton) return false;
+        const auto point = mouse->position().toPoint();
+        if (event->type() == QEvent::MouseButtonRelease) {
+            const auto index = std::exchange(pressed_, QPersistentModelIndex{});
+            if (mouse->buttons() == Qt::NoButton && index.isValid() && index == list_->indexAt(point)) {
+                emit list_->customContextMenuRequested(point);
+            }
+        } else {
+            pressed_ = list_->indexAt(point);
+        }
+        return true;
+    }
+private:
+    QAbstractItemView* list_;
+    QPersistentModelIndex pressed_;
+};
+
 void style_dialog(QDialog& dialog, bool main)
 {
     dialog.setWindowFlag(Qt::FramelessWindowHint);
@@ -332,6 +372,20 @@ CommunicationAnswer show_message(QWidget* parent, const QString& title, const QS
     return CommunicationAnswer::Cancel;
 }
 } // namespace
+
+void install_communication_row_menu(QAbstractItemView* list)
+{
+    new RowMenuFilter(list);
+}
+
+QMenu* communication_row_menu(QWidget* parent, const char* name)
+{
+    auto* menu = new QMenu(parent);
+    menu->setObjectName(name);
+    menu->setAttribute(Qt::WA_DeleteOnClose);
+    style_context_menu(*menu);
+    return menu;
+}
 
 void communication_notice(QWidget* parent, const QString& title, const QString& message)
 {

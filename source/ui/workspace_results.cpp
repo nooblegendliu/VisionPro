@@ -22,6 +22,7 @@
 #include "toolbox_catalog.hpp"
 #include "workspace_icons.hpp"
 #include "workspace_appearance.hpp"
+#include "workspace_style.hpp"
 
 #include <visionpro/core/schema_id_factory.hpp>
 #include <visionpro/core/shared_data.hpp>
@@ -39,9 +40,12 @@
 #include <QFormLayout>
 #include <QFileDialog>
 #include <QHeaderView>
+#include <QKeyEvent>
 #include <QLabel>
+#include <QLineEdit>
 #include <QMenu>
 #include <QMessageBox>
+#include <QMouseEvent>
 #include <QPainter>
 #include <QPlainTextEdit>
 #include <QScrollArea>
@@ -53,6 +57,7 @@
 #include <QSpinBox>
 #include <QTabBar>
 #include <QTableView>
+#include <QTextEdit>
 #include <QTimer>
 #include <QToolButton>
 #include <QSortFilterProxyModel>
@@ -107,6 +112,7 @@ public:
 
 QString output_path(const QTreeWidgetItem* item)
 {
+    if (!item || item->data(0, Qt::UserRole + 1).toBool()) { return {}; } // "显示更多" is not a field.
     QString path;
     for (auto* part = item; part; part = part->parent()) {
         const auto key = part->data(0, Qt::UserRole).toString();
@@ -453,17 +459,8 @@ WorkspaceResults::WorkspaceResults(QDockWidget& upper, QDockWidget& lower, Image
     outputs_->header()->setSectionResizeMode(1, QHeaderView::Stretch);
     outputs_->header()->resizeSection(0, 185);
     outputs_->header()->resizeSection(2, 120);
-    outputs_->setContextMenuPolicy(Qt::ActionsContextMenu);
-    auto* copy = outputs_->addAction(tr("复制字段路径"));
-    copy->setShortcut(QKeySequence::Copy);
-    copy->setShortcutContext(Qt::WidgetShortcut);
-    connect(copy, &QAction::triggered, this, [this] {
-        if (auto* item = outputs_->currentItem()) {
-            const auto path = output_path(item);
-            if (!path.isEmpty()) { QApplication::clipboard()->setText(path); }
-        }
-    });
     camera_variable_menu_ = new QMenu(tr("设备诊断变量"), outputs_);
+    style_context_menu(*camera_variable_menu_);
     outputs_->addAction(camera_variable_menu_->menuAction());
     camera_variable_menu_->menuAction()->setVisible(false);
     connect(outputs_, &QTreeWidget::itemExpanded, this, [](QTreeWidgetItem* row) {
@@ -744,15 +741,21 @@ WorkspaceResults::WorkspaceResults(QDockWidget& upper, QDockWidget& lower, Image
     lower_ = &lower;
     records_menu_ = new QMenu(&lower);
     records_menu_->setObjectName("resultContextMenu");
+    style_context_menu(*records_menu_);
+    records_menu_->setToolTipsVisible(true);
     records_menu_->addAction(tr("清空"), this, &WorkspaceResults::clear_records)->setObjectName("clearResultRecords");
-    records_menu_->addAction(tr("保存…"), this, [this] {
-        auto* dialog = new QFileDialog(lower_, tr("保存所有结果"), QString{}, tr("CSV 摘要 (*.csv)"));
+    auto* save = records_menu_->addAction(tr("保存…"), this, [this] {
+        auto* dialog = new QFileDialog(lower_, tr("保存保留的运行结果和队列观察摘要"), QString{}, tr("CSV 摘要 (*.csv)"));
         dialog->setAttribute(Qt::WA_DeleteOnClose);
         dialog->setAcceptMode(QFileDialog::AcceptSave);
         dialog->setDefaultSuffix("csv");
-        connect(dialog, &QFileDialog::fileSelected, this, [this](const QString& path) { history_.save_records(path, queue_history_); });
+        connect(dialog, &QFileDialog::fileSelected, this, [this, generation = resource_generation_](const QString& path) {
+            if (generation == resource_generation_) { history_.save_records(path, queue_history_); }
+        });
         dialog->open();
-    })->setObjectName("saveResultRecords");
+    });
+    save->setObjectName("saveResultRecords");
+    save->setToolTip(tr("将保留的运行结果和队列观察记录保存为 CSV 摘要，不包含原图。"));
     auto* separator = records_menu_->addSeparator();
     auto* follow = records_menu_->addAction(tr("跟随最新"));
     follow->setObjectName("followLatestResult");
@@ -764,7 +767,9 @@ WorkspaceResults::WorkspaceResults(QDockWidget& upper, QDockWidget& lower, Image
     connect(details, &QAction::toggled, &history_, &ModuleHistoryPanel::set_details_visible);
     connect(details, &QAction::toggled, this, [this] { emit view_changed(); });
     connect(records_menu_, &QMenu::aboutToShow, this, [this, follow, details, separator] {
-        const bool module = std::holds_alternative<std::monostate>(resource_);
+        for (auto* action : records_menu_->actions()) { action->setEnabled(true); }
+        const bool module = source_node_ && pages_->currentIndex() == HistoryPage
+            && std::holds_alternative<std::monostate>(resource_);
         separator->setVisible(module);
         follow->setVisible(module);
         follow->setChecked(history_.following_latest());
@@ -773,17 +778,79 @@ WorkspaceResults::WorkspaceResults(QDockWidget& upper, QDockWidget& lower, Image
         follow->setEnabled(!history_.following_latest() || (current &&
             std::ranges::find(retained, current->identity(), &RunHandle::identity) != retained.end()));
         details->setVisible(module);
+        const QSignalBlocker sync(details);
+        details->setChecked(history_.details_visible());
     });
+    connect(pages_, &QStackedWidget::currentChanged, this, &WorkspaceResults::invalidate_records_menu);
     qApp->installEventFilter(this);
     connect(result_tabs_, &QTabBar::currentChanged, this, &WorkspaceResults::view_changed);
 }
 
+void WorkspaceResults::show_output_menu(const QPoint& point, bool keyboard)
+{
+    const auto* row = keyboard ? outputs_->currentItem() : outputs_->itemAt(point);
+    const auto path = output_path(row);
+    if (path.isEmpty()) { return; }
+    const QPersistentModelIndex field(outputs_->indexFromItem(row));
+    auto* menu = new QMenu(outputs_);
+    menu->setObjectName("outputContextMenu");
+    menu->setAttribute(Qt::WA_DeleteOnClose);
+    style_context_menu(*menu);
+    auto* copy = menu->addAction(tr("复制字段路径"), this, [this, field, path] {
+        if (outputs_->isVisible() && field.isValid() && output_path(outputs_->itemFromIndex(field)) == path) {
+            QApplication::clipboard()->setText(path);
+        }
+    });
+    copy->setObjectName("copyOutputPathHere");
+    if (camera_variable_menu_->menuAction()->isVisible()) { menu->addMenu(camera_variable_menu_); }
+    connect(outputs_->model(), &QAbstractItemModel::modelAboutToBeReset, menu, &QMenu::close);
+    menu->popup(outputs_->viewport()->mapToGlobal(keyboard ? outputs_->visualItemRect(row).center() : point));
+}
+
+void WorkspaceResults::invalidate_records_menu()
+{
+    if (!records_menu_->isVisible()) { return; }
+    for (auto* action : records_menu_->actions()) { action->setEnabled(false); }
+    records_menu_->close();
+}
+
 bool WorkspaceResults::eventFilter(QObject* watched, QEvent* event)
 {
+    // The window also binds Ctrl+C to copying nodes. Claim the shortcut before
+    // Qt resolves window actions, only while the tree itself has focus.
+    if (watched == outputs_ && (event->type() == QEvent::ShortcutOverride || event->type() == QEvent::KeyPress)
+        && outputs_->hasFocus() && static_cast<QKeyEvent*>(event)->matches(QKeySequence::Copy)) {
+        event->accept();
+        if (event->type() == QEvent::KeyPress) {
+            const auto path = output_path(outputs_->currentItem());
+            if (!path.isEmpty()) { QApplication::clipboard()->setText(path); }
+        }
+        return true;
+    }
+    if (event->type() == QEvent::MouseButtonPress || event->type() == QEvent::MouseButtonRelease
+        || event->type() == QEvent::MouseButtonDblClick) {
+        if (static_cast<QMouseEvent*>(event)->button() != Qt::RightButton) { return false; }
+        // A right press must not change the expression, pin an old run or switch queue messages.
+        auto* tree = qobject_cast<QTreeWidget*>(watched->parent());
+        return tree && watched == tree->viewport() && (tree == outputs_ || history_.isAncestorOf(tree)
+            || tree == resource_history_ || tree == resource_table_);
+    }
     if (event->type() != QEvent::ContextMenu) { return false; }
     auto* widget = qobject_cast<QWidget*>(watched);
-    if (!widget || widget->window() != lower_->window() || (widget != lower_ && !lower_->isAncestorOf(widget))) { return false; }
     const auto* menu = static_cast<QContextMenuEvent*>(event);
+    if (widget == outputs_->viewport() || widget == outputs_) {
+        show_output_menu(outputs_->viewport()->mapFromGlobal(menu->globalPos()), menu->reason() == QContextMenuEvent::Keyboard);
+        return true;
+    }
+    if (!widget || widget->window() != lower_->window() || (widget != lower_ && !lower_->isAncestorOf(widget))
+        || pages_->currentIndex() == HelpPage) { return false; }
+    for (auto* parent = widget; parent && parent != lower_; parent = parent->parentWidget()) {
+        if (qobject_cast<QLineEdit*>(parent) || qobject_cast<QAbstractSpinBox*>(parent)
+            || qobject_cast<QTextEdit*>(parent) || qobject_cast<QPlainTextEdit*>(parent)
+            || qobject_cast<QComboBox*>(parent) || parent->contextMenuPolicy() != Qt::DefaultContextMenu) {
+            return false;
+        }
+    }
     records_menu_->popup(menu->reason() == QContextMenuEvent::Keyboard
         ? widget->mapToGlobal(widget->rect().center()) : menu->globalPos());
     return true;
@@ -798,6 +865,7 @@ void WorkspaceResults::set_flow_inspection(bool enabled)
 
 void WorkspaceResults::clear_records()
 {
+    invalidate_records_menu();
     ++resource_generation_;
     resource_reading_ = false;
     resource_timer_->stop();
@@ -840,6 +908,8 @@ void WorkspaceResults::show_pages(bool flow, QString current_label)
 
 void WorkspaceResults::reset_document()
 {
+    invalidate_records_menu();
+    source_node_.reset();
     ++resource_generation_;
     resource_ = {};
     controller_.clear();
@@ -959,7 +1029,9 @@ void WorkspaceResults::update(const Solution& draft, const Workflow* draft_flow,
     if (blob) { current_->setText(blob_model_->summary()); }
     std::optional<ToolDescriptor> projected;
     if (!run && tool && tool->specialize) { projected = specialize_tool(*tool, *node); tool = &*projected; }
-    source_node_ = node ? std::optional{NodeTarget{flow->id,node->id}} : std::nullopt;
+    const auto target = node ? std::optional{NodeTarget{flow->id,node->id}} : std::nullopt;
+    if (target != source_node_) { invalidate_records_menu(); }
+    source_node_ = target;
     source_page_ = image_source || image_output || threshold || blob || condition;
     condition_outputs_ = condition;
     output_origin_->setVisible(history_.details_visible());
@@ -1052,6 +1124,7 @@ void WorkspaceResults::set_resource(RunController* controller, ResourceSubject s
         const QSignalBlocker block(result_tabs_);
         result_tabs_->setCurrentIndex(0);
     } else if (resource_ == subject && controller_ == controller) { return; }
+    invalidate_records_menu();
     controller_ = controller;
     resource_ = std::move(subject);
     ++resource_generation_;

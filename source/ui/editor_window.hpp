@@ -16,7 +16,7 @@
 #include <memory>
 #include <optional>
 
-namespace visionpro::infrastructure { struct CommunicationSolutionSwitch; }
+namespace visionpro::infrastructure { struct CommunicationSolutionSwitch; enum class SubgraphKind; }
 
 class QAction;
 class QCloseEvent;
@@ -54,6 +54,7 @@ class WorkspaceToolbox;
 class WorkspaceResults;
 class WorkflowCanvas;
 struct WorkspaceImageSelection;
+struct ParameterSnapshot;
 
 class EditorWindow final : public QMainWindow {
 public:
@@ -97,6 +98,9 @@ private:
     void show_canvas_menu(QPointF position, QPoint screen, QtNodes::NodeId node,
         std::optional<QtNodes::ConnectionId> connection);
     void choose_control_connection();
+    void query_modules();
+    bool can_write_parameters(workflow::NodeTarget target) const;
+    void paste_parameters(workflow::NodeTarget target);
     void show_properties();
     void refresh_properties_layout();
     void show_debug_configuration(std::optional<core::WorkflowId> workflow = {});
@@ -125,6 +129,9 @@ private:
     QWidget* flow_cards_{};
     void rebuild_flow_cards();
     void bind_workflow_menu(QWidget* surface, std::optional<core::WorkflowId> card = {});
+    void bind_overview_menu(QWidget* viewport);
+    void add_overview_queue();
+    void add_overview_camera();
     void show_workflow_menu(core::WorkflowId id, const QPoint& position);
     QString workflow_removal_blocker(core::WorkflowId id) const;
     void confirm_workflow_removal(core::WorkflowId id);
@@ -158,8 +165,13 @@ private:
     bool confirm_replacement(Continuation action);
     void choose_open();
     void choose_transfer(infrastructure::SolutionTransfer operation, Continuation after = {});
-    void choose_subgraph_export(bool selected_group);
-    void choose_subgraph_import();
+    std::function<bool()> document_edit_guard(bool check_selection = false) const;
+    bool can_export_subgraph(core::WorkflowId flow, std::optional<core::NodeId> group = {}) const;
+    void choose_subgraph_export(core::WorkflowId flow, std::optional<core::NodeId> group = {});
+    void choose_subgraph_import(std::optional<infrastructure::SubgraphKind> kind = {}, std::optional<QPointF> at = {});
+    void export_subgraph(const std::filesystem::path& directory, core::WorkflowId flow, std::optional<core::NodeId> group);
+    void import_subgraph(const std::filesystem::path& directory, std::optional<infrastructure::SubgraphKind> kind,
+        std::optional<QPointF> at);
     void begin_save(Continuation after = {});
     void begin_transfer(const std::filesystem::path& directory, infrastructure::SolutionTransfer operation,
         Continuation after);
@@ -240,6 +252,7 @@ private:
     CameraTuning* camera_tuning_{}; // owned by the current scene
     std::unique_ptr<WorkspaceImageSelection> workspace_image_selection_;
     QDialog* properties_dialog_{};
+    std::shared_ptr<const ParameterSnapshot> parameter_clipboard_;
     QPointer<ConditionDialog> condition_dialog_;
     QPointer<QDialog> branch_dialog_;
     QPointer<QDialog> formatting_dialog_;

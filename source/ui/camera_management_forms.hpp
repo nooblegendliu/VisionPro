@@ -14,6 +14,8 @@
 #include <functional>
 #include <memory>
 
+class QAbstractItemView;
+
 namespace visionpro::ui {
 
 class CameraCardForms;
@@ -28,6 +30,7 @@ class CameraManagementForms final : public QStackedWidget {
 public:
     explicit CameraManagementForms(QWidget* parent);
     ~CameraManagementForms() override;
+    static void prepare_context_view(QAbstractItemView& view);
     void show_camera(const CameraDraft* draft);
     void show_method(infrastructure::CameraConnectionMethod method, bool simulated);
     void show_readback(const CameraDraft& draft, const CameraReadback* live, bool editable, bool pending);
@@ -35,6 +38,7 @@ public:
     void show_feature_error(const QString& message);
     std::function<void(infrastructure::CameraFeatureSetting)> write_feature;
     std::function<void(std::vector<infrastructure::CameraFavoriteGroup>)> edit_favorites;
+    std::function<std::optional<quint64>()> favorite_revision;
     std::function<void(QString)> validation_error;
     std::function<void(infrastructure::CameraControlChange)> write_control;
 

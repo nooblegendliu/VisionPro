@@ -32,6 +32,7 @@
 #include <visionpro/workflow/validation.hpp>
 
 #include <QComboBox>
+#include <QContextMenuEvent>
 #include <QAction>
 #include <QDialog>
 #include <QDialogButtonBox>
@@ -47,6 +48,7 @@
 #include <QGraphicsPixmapItem>
 #include <QLabel>
 #include <QMenu>
+#include <QPointer>
 #include <QPushButton>
 #include <QScopeGuard>
 #include <QTemporaryDir>
@@ -521,6 +523,22 @@ void NodeUiTests::displays_binarized_image_and_roi_mask_separately() try
     QVERIFY(toggle);
     const auto binary = key<OutputId>("binary");
     const auto mask = key<OutputId>("mask_image");
+    ImagePanel replay;
+    replay.set_mode(ImagePanel::Mode::Module);
+    replay.resize(620, 360);
+    replay.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&replay));
+    auto* roi_switch = replay.findChild<QToolButton*>("showDetectionRoi");
+    QVERIFY(roi_switch);
+    const auto menu_at_image = [](ImagePanel& target) {
+        auto* surface = target.findChild<ImageView*>("imageView")->viewport();
+        const auto at = surface->rect().center();
+        QTest::mouseClick(surface, Qt::RightButton, {}, at);
+        QContextMenuEvent event(QContextMenuEvent::Mouse, at, surface->mapToGlobal(at));
+        QApplication::sendEvent(surface, &event);
+        return qobject_cast<QMenu*>(QApplication::activePopupWidget());
+    };
+    QVERIFY(!menu_at_image(replay));
     for (const auto& output : {binary, mask}) {
         const auto entry = std::ranges::find(sources, std::optional{output}, &WorkspaceImageSource::output);
         QVERIFY(entry != sources.end());
@@ -529,6 +547,32 @@ void NodeUiTests::displays_binarized_image_and_roi_mask_separately() try
         const auto& pixels = std::get<DataValue>(result.output(output)->content).as_image()->image;
         QVERIFY(panel.frame() && *panel.frame() == pixels);
         QCOMPARE(toggle->isVisible(), output == binary);
+        // History and computed graphics only expose display commands.
+        auto* base = menu_at_image(panel);
+        QVERIFY(base && base->objectName() == "imageContextMenu");
+        QCOMPARE(base->actions().size(), 2);
+        QCOMPARE(base->actions().front()->text(), QStringLiteral("自适应"));
+        QCOMPARE(base->actions().back()->text(), QStringLiteral("原始大小（1）"));
+        base->close();
+        take(show_run_image(replay, *run, result.data().identity.invocation, output, &document.solution(), true));
+        auto* popup = menu_at_image(replay);
+        QVERIFY(popup && popup->objectName() == "imageContextMenu");
+        QCOMPARE(popup->actions().size(), output == binary ? 3 : 2);
+        if (output == binary) {
+            auto* action = popup->actions().last();
+            QVERIFY(action->text() == "显示检测区" && action->isChecked() && roi_switch->isChecked());
+            QTest::mouseClick(popup, Qt::LeftButton, {}, popup->actionGeometry(action).center());
+            QVERIFY(!roi_switch->isChecked());
+            popup = menu_at_image(replay);
+            QVERIFY(popup);
+            QPointer<QAction> stale = popup->actions().last();
+            take(show_run_image(replay, *run, result.data().identity.invocation, output, &document.solution(), true));
+            QVERIFY(!QApplication::activePopupWidget());
+            if (stale) { stale->trigger(); }
+            QVERIFY(!roi_switch->isChecked());
+        } else {
+            popup->close();
+        }
         if (output == binary) {
             QCOMPARE(saved.size(), QSize(static_cast<int>(pixels.width()), static_cast<int>(pixels.height())));
             for (int y = 0; y < saved.height(); ++y) {

@@ -1532,13 +1532,8 @@ void node_properties(QVBoxLayout& panel, const InspectorContext& context, const 
     const auto* parent_group = group_at(flow, parent);
     const auto& entries = parent_group ? parent_group->entries : flow.entries;
     const auto parent_name = parent_node ? qtext(parent_node->name) : QObject::tr("流程根层");
-    auto* field = action(group, button_text(name), "renameNode", [context, id, selected, name] {
-        const auto updated = rename(context.owner, QObject::tr("重命名模块"), name);
-        if (!updated) { return; }
-        context.edit_node(id, selected, QStringLiteral("Rename node"), [&](Solution&, Workflow&, Node& draft) -> Check {
-            draft.name = *updated;
-            return std::monostate{};
-        });
+    auto* field = action(group, button_text(name), "renameNode", [context, id, selected] {
+        context.inspector->rename_node(context.owner, {id, selected});
     });
     field->setToolTip(name);
     form->addRow(QObject::tr("名称"), field);
@@ -1910,29 +1905,47 @@ std::vector<ParameterId> reset_fields(const ToolDescriptor& catalog, const ToolD
     return fields;
 }
 
-void reset_parameters(const InspectorContext& context, const WorkflowId& flow_id, const NodeId& id,
+std::vector<ParameterId> bound_reset_fields(const Node& node, const ToolDescriptor& tool, const ToolDescriptor& active,
     const std::optional<ParameterId>& single = {})
 {
-    const auto* flow = find_workflow(context.model.draft(), flow_id);
-    const auto* node = flow ? find_node(*flow, id) : nullptr;
-    const auto* tool = node ? metadata(context.registry, *node) : nullptr;
-    if (!tool || context.refresh_pending) { return; }
-    const auto active = specialize_tool(*tool, *node);
-    auto changes = reset_fields(*tool, active, single);
+    auto changes = reset_fields(tool, active, single);
     std::erase_if(changes, [&](const auto& key) {
-        return std::ranges::find(node->bindings, BindingTarget{key}, &Binding::target) == node->bindings.end();
+        return std::ranges::find(node.bindings, BindingTarget{key}, &Binding::target) == node.bindings.end();
     });
     // Restoring a mode can make another parameter mandatory or change its role.
     // Keep those bindings and recompute until the remaining removals are safe.
-    while (tool->specialize && !changes.empty()) {
-        auto candidate = *node;
+    while (tool.specialize && !changes.empty()) {
+        auto candidate = node;
         for (const auto& key : changes) { replace_binding(candidate, key, std::nullopt); }
-        const auto after = specialize_tool(*tool, candidate);
+        const auto after = specialize_tool(tool, candidate);
         if (!std::erase_if(changes, [&](const auto& key) {
             const auto* field = active_parameter(after, key);
             return field && !can_reset(*field, !single);
         })) { break; }
     }
+    return changes;
+}
+
+void reset_parameters(InspectorContext context, NodeTarget target, std::function<bool()> valid,
+    const std::optional<ParameterId>& single = {})
+{
+    const QPointer<EditorInspector> inspector(context.inspector);
+    const QPointer<ControlScene> scene(&context.scene);
+    const auto revision = scene->revision();
+    const auto still_valid = [&] {
+        if (!inspector || !scene || scene->revision() != revision || !inspector->isEnabled()) { return false; }
+        // Canvas actions own their selection guard even while the form rebuild is queued.
+        if (valid) { return valid(); }
+        return !context.refresh_pending && (context.pin ? *context.pin == target
+            : (context.model.workflow_id() == target.workflow && scene->selected_nodes() == std::vector<NodeId>{target.node}));
+    };
+    if (!still_valid()) { return; }
+    const auto* flow = find_workflow(context.model.draft(), target.workflow);
+    const auto* node = flow ? find_node(*flow, target.node) : nullptr;
+    const auto* tool = node ? metadata(context.registry, *node) : nullptr;
+    if (!tool) { return; }
+    const auto active = specialize_tool(*tool, *node);
+    const auto changes = bound_reset_fields(*node, *tool, active, single);
     if (changes.empty()) { return; }
     QStringList subscriptions;
     for (const auto& key : changes) {
@@ -1942,13 +1955,12 @@ void reset_parameters(const InspectorContext& context, const WorkflowId& flow_id
             subscriptions.push_back(qtext((current ? current : active_parameter(*tool, key))->display_name));
         }
     }
-    const int revision = context.scene.undoStack().index();
     if (!subscriptions.isEmpty() && QMessageBox::question(context.owner, QObject::tr("恢复默认值"),
             QObject::tr("将解除以下参数的订阅并恢复默认值，是否继续？\n%1").arg(subscriptions.join("、")),
             QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) { return; }
-    if (revision != context.scene.undoStack().index()) { return; }
-    context.edit_node(flow_id, id, QObject::tr("恢复参数默认值"), [&](Solution& solution, Workflow& workflow, Node& draft) -> Check {
-        for (const auto& target : changes) { replace_binding(draft, target, std::nullopt); }
+    if (!still_valid()) { return; }
+    context.edit_node(target.workflow, target.node, QObject::tr("恢复参数默认值"), [&](Solution& solution, Workflow& workflow, Node& draft) -> Check {
+        for (const auto& key : changes) { replace_binding(draft, key, std::nullopt); }
         if (const auto& inputs = tool->region_inputs; inputs
             && std::ranges::find(changes, inputs->region) != changes.end()) {
             auto checked = bind_roi_mask(solution, draft, tool, inputs->region);
@@ -2061,7 +2073,7 @@ void binding_row(QFormLayout& form, QWidget* owner, const InspectorContext& cont
         if (hint && can_reset(target, false) && binding != node.bindings.end()) {
             auto* reset = action(owner, QObject::tr("重置"), "resetParameter",
                 [context, id = flow.id, selected = node.id, field = target.id] {
-                    reset_parameters(context, id, selected, field);
+                    reset_parameters(context, {id, selected}, {}, field);
                 });
             reset->setProperty("bindingTarget", id_text(target.id));
             reset->setAccessibleName(QObject::tr("重置%1").arg(name));
@@ -3202,13 +3214,11 @@ void parameter_section(QVBoxLayout& page, const ConfigSectionSpec& part, const I
 void runtime_defaults(QVBoxLayout& page, const InspectorContext& context, const Workflow& flow,
     const Node& node, const ToolDescriptor& tool, const ToolDescriptor& active)
 {
-    const auto fields = reset_fields(tool, active);
-    if (fields.empty()) { return; }
+    if (reset_fields(tool, active).empty()) { return; }
+    const NodeTarget target{flow.id, node.id};
     auto* reset = action(page.parentWidget(), QObject::tr("恢复运行参数默认值"), "resetRunParameters",
-        [context, id = flow.id, selected = node.id] { reset_parameters(context, id, selected); });
-    reset->setEnabled(std::ranges::any_of(fields, [&](const auto& field) {
-        return std::ranges::find(node.bindings, BindingTarget{field}, &Binding::target) != node.bindings.end();
-    }));
+        [context, target] { context.inspector->reset_node_parameters(context.owner, target, {}); });
+    reset->setEnabled(context.inspector->can_reset_parameters(target));
     reset->setToolTip(QObject::tr("包含当前隐藏的算法参数，保留无默认值的参数、ROI、判定和显示设置。"));
     page.addWidget(reset, 0, Qt::AlignRight);
 }
@@ -3809,6 +3819,49 @@ QWidget* EditorInspector::debug_field(QWidget* owner, NodeTarget target, const P
     if (parameter.type.kind() == TypeKind::Bool) { hint.editor = FieldEditor::Toggle; }
     return constant_field(owner, context, target.workflow, target.node, parameter,
         binding == node->bindings.end() ? nullptr : &*binding, &hint, true);
+}
+
+bool EditorInspector::has_pending_parameters() const
+{
+    if (region_editor_) { return true; }
+    const auto* form = scroll_->widget();
+    if (!form || !form->isVisible()) { return false; }
+    return std::ranges::any_of(form->findChildren<QWidget*>(QStringLiteral("constantError")), &QWidget::isVisible)
+        || std::ranges::any_of(form->findChildren<QLineEdit*>(), [](const QLineEdit* field) {
+            return field->isVisible() && field->isModified();
+        });
+}
+
+bool EditorInspector::can_reset_parameters(NodeTarget target) const
+{
+    const auto* flow = find_workflow(model_.draft(), target.workflow);
+    const auto* node = flow ? find_node(*flow, target.node) : nullptr;
+    const auto* tool = node ? metadata(registry_, *node) : nullptr;
+    return tool && !bound_reset_fields(*node, *tool, specialize_tool(*tool, *node)).empty();
+}
+
+void EditorInspector::reset_node_parameters(QWidget* owner, NodeTarget target, const std::function<bool()>& valid)
+{
+    const InspectorContext context{model_, scene_, registry_, owner, preview_image_, hash_file_, refresh_pending_, pinned_,
+        camera_manager_, communication_manager_, this};
+    reset_parameters(context, target, valid);
+}
+
+void EditorInspector::rename_node(QWidget* owner, NodeTarget target, const std::function<bool()>& valid)
+{
+    const auto* flow = find_workflow(model_.draft(), target.workflow);
+    const auto* node = flow ? find_node(*flow, target.node) : nullptr;
+    if (!node || !isEnabled() || (valid && !valid())) { return; }
+    const QPointer<ControlScene> scene(&scene_);
+    const auto revision = scene->revision();
+    const auto updated = rename(owner, tr("重命名模块"), qtext(node->name));
+    if (!updated || !scene || revision != scene->revision() || !isEnabled() || (valid && !valid())) { return; }
+    const InspectorContext context{model_, scene_, registry_, owner, preview_image_, hash_file_, refresh_pending_, pinned_,
+        camera_manager_, communication_manager_, this};
+    context.edit_node(target.workflow, target.node, tr("重命名模块"), [&](Solution&, Workflow&, Node& draft) -> Check {
+        draft.name = *updated;
+        return std::monostate{};
+    });
 }
 
 void EditorInspector::rename_workflow(QWidget* owner, WorkflowId id)

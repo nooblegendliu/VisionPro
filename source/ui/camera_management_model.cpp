@@ -220,13 +220,20 @@ Result<CameraId> CameraManagementModel::add(CameraKind kind, const Solution& cur
     return number;
 }
 
-QString CameraManagementModel::rename(CameraId number, const QString& name)
+QString CameraManagementModel::check_name(CameraId number, const QString& name) const
 {
-    auto* item = find(number);
-    if (!item || name.trimmed().isEmpty()) return QObject::tr("名称不能为空");
+    if (name.trimmed().isEmpty()) return QObject::tr("名称不能为空");
     for (const auto& e : entries_) {
         if (!e.removed && e.number != number && e.name == name.trimmed()) return QObject::tr("设备名称已被使用");
     }
+    return {};
+}
+
+QString CameraManagementModel::rename(CameraId number, const QString& name)
+{
+    auto* item = find(number);
+    if (!item) return QObject::tr("相机已被移除");
+    if (const auto error = check_name(number, name); !error.isEmpty()) return error;
     item->name = name.trimmed();
     return {};
 }

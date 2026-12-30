@@ -5,12 +5,15 @@
 #include "camera_feature_widgets.hpp"
 #include "communication_workspace.hpp"
 #include "prototype_icons.hpp"
+#include "workspace_style.hpp"
 #include <QButtonGroup>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QHeaderView>
 #include <QHBoxLayout>
 #include <QMenu>
+#include <QMouseEvent>
+#include <QPersistentModelIndex>
 #include <QPointer>
 #include <QRadioButton>
 #include <QScreen>
@@ -239,6 +242,24 @@ private:
 
 } // namespace
 
+void CameraManagementForms::prepare_context_view(QAbstractItemView& view)
+{
+    // QAbstractItemView normally selects the item on press, before sending
+    // the context event. In the camera list this also starts a different poll.
+    class PreserveSelection final : public QObject {
+    public:
+        using QObject::QObject;
+        bool eventFilter(QObject*, QEvent* event) override
+        {
+            if (event->type() != QEvent::MouseButtonPress && event->type() != QEvent::MouseButtonRelease &&
+                event->type() != QEvent::MouseButtonDblClick) return false;
+            return static_cast<QMouseEvent*>(event)->button() == Qt::RightButton;
+        }
+    };
+    view.setContextMenuPolicy(Qt::CustomContextMenu);
+    view.viewport()->installEventFilter(new PreserveSelection(view.viewport()));
+}
+
 struct CameraManagementForms::Features {
     explicit Features(CameraManagementForms& parent) : owner(parent) {}
 
@@ -369,7 +390,7 @@ struct CameraManagementForms::Features {
         tree->setIndentation(15);
         tree->setColumnWidth(0, 246);
         tree->setFrameShape(QFrame::NoFrame);
-        tree->setContextMenuPolicy(Qt::CustomContextMenu);
+        prepare_context_view(*tree);
         tree->setSelectionMode(QAbstractItemView::SingleSelection);
         tree->setStyleSheet("QTreeWidget::item { min-height:30px; }");
         layout->addWidget(tree, 1);
@@ -384,19 +405,29 @@ struct CameraManagementForms::Features {
         auto* buttons = buttons_for(dialog, *layout, false);
         buttons->button(QDialogButtonBox::Ok)->setAutoDefault(false);
         connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
-        auto staged = groups;
+        const auto original = groups;
+        auto staged = original;
         connect(tree, &QTreeWidget::customContextMenuRequested, &dialog, [&](QPoint at) {
-            auto* item = tree->itemAt(at);
-            if (!item) return;
-            const auto key = item->data(0, Qt::UserRole).toString().toStdString();
-            if (key.empty()) return;
-            const auto found = std::ranges::any_of(staged, [&](const auto& group) {
-                return std::ranges::find(group.features, key) != group.features.end();
-            });
+            const QPersistentModelIndex index(tree->indexAt(at).siblingAtColumn(0));
+            const QPersistentModelIndex selection(tree->currentIndex());
+            const auto key = index.data(Qt::UserRole).toString().toStdString();
+            if (key.empty() || !owner.favorite_revision) return;
+            const auto revision = owner.favorite_revision();
+            const auto allowed = [&] {
+                return guard && dialog.isVisible() && camera == selected && editable && !pending &&
+                    revision && revision == owner.favorite_revision() && index.isValid() && selection == tree->currentIndex() &&
+                    index.data(Qt::UserRole).toString().toStdString() == key && original == groups && !staged.empty() &&
+                    std::ranges::none_of(staged, [&](const auto& group) {
+                        return std::ranges::find(group.features, key) != group.features.end();
+                    });
+            };
             const QPointer<QMenu> menu = new QMenu(&dialog);
+            menu->setObjectName("cameraFeatureMenu");
+            style_context_menu(*menu);
             auto* add = menu->addAction(tr("添加至收藏夹"));
-            add->setEnabled(editable && !pending && !found);
-            if (menu->exec(tree->viewport()->mapToGlobal(at)) == add && menu && editable && !pending && !found)
+            add->setObjectName("addCameraFavoriteHere");
+            add->setEnabled(allowed());
+            if (menu->exec(tree->viewport()->mapToGlobal(at)) == add && menu && allowed())
                 staged.front().features.push_back(key);
             delete menu.data();
         });
@@ -410,7 +441,7 @@ struct CameraManagementForms::Features {
         properties.clear();
         schema.clear();
         delete guard.data();
-        if (owner.isVisible() && camera == selected && staged != groups && owner.edit_favorites)
+        if (owner.isVisible() && owner.isEnabled() && camera == selected && original == groups && staged != original && owner.edit_favorites)
             owner.edit_favorites(std::move(staged));
     }
 

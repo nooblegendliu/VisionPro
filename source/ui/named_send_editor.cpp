@@ -20,6 +20,7 @@
 #include <QListWidget>
 #include <QMenu>
 #include <QPlainTextEdit>
+#include <QPointer>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QSignalBlocker>
@@ -212,7 +213,7 @@ NamedSendPage::NamedSendPage(QWidget* parent, ControlGraphModel& model, ControlS
     list_->setObjectName("sendDefinitionList");
     list_->setAccessibleName(title->text());
     list_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    list_->setContextMenuPolicy(Qt::CustomContextMenu);
+    install_communication_row_menu(list_);
     list_->setStyleSheet("QListWidget { border:none; outline:none; background:transparent; }"
                          "QListWidget::item {min-height:34px; padding:0 6px; border:none; }"
                          "QListWidget::item:hover {background:#e7e9eb;}"
@@ -450,20 +451,33 @@ void NamedSendPage::create_event()
 
 void NamedSendPage::event_menu(QPoint position)
 {
-    if (!editable_) return;
-    auto* item = list_->itemAt(position);
-    if (!item) return;
-    const int row = list_->row(item);
+    const int row = list_->indexAt(position).row();
+    if (row < 0) return;
+    const auto id = std::size_t(row) < ids_.size() ? std::optional{ids_[row]} : std::nullopt;
+    // A new, unapplied send event occupies the last row without a persistent ID.
+    if (!id && (!dirty_ || selected_ || row != list_->currentRow())) return;
     list_->setCurrentRow(row);
-    if (list_->currentRow() != row) return;
-    QMenu menu(this);
-    menu.addAction(findChild<QAction*>("sendEventOptions"));
-    auto* rename = menu.addAction(tr("重命名"));
-    auto* remove = menu.addAction(tr("删除"));
-    const auto* choice = menu.exec(list_->viewport()->mapToGlobal(position));
-    if (choice == rename) {
+    const auto valid = [page = QPointer<NamedSendPage>(this), scene = QPointer<ControlScene>(&scene_),
+                        revision = scene_.revision(), row, id, name = name_->text()] {
+        if (!page || !scene || scene->revision() != revision || !page->isVisible()
+            || page->list_->currentRow() != row || page->selected_ != id || page->name_->text() != name) return false;
+        if (!id) return page->dirty_ && std::size_t(row) == page->ids_.size();
+        const auto& definitions = page->model_.draft().send_definitions;
+        return std::ranges::find(definitions, *id, &SendDefinition::id) != definitions.end();
+    };
+    if (!valid()) return;
+    auto* menu = communication_row_menu(this, "sendEventMenu");
+    auto* options = findChild<QAction*>("sendEventOptions");
+    auto* advanced = menu->addAction(options->text(), this, [valid, options] {
+        if (valid()) options->trigger();
+    });
+    advanced->setObjectName("sendEventOptionsHere");
+    advanced->setCheckable(true);
+    advanced->setChecked(options->isChecked());
+    auto* rename = menu->addAction(tr("重命名"), this, [this, valid] {
+        if (!valid() || !editable_) return;
         const auto renamed = communication_name_dialog(this, tr("重命名发送事件"), name_->text());
-        if (!renamed) return;
+        if (!renamed || !valid()) return;
         const auto value = renamed->trimmed();
         if (value.isEmpty() || std::ranges::any_of(model_.draft().send_definitions,
                 [&](const auto& d) { return selected_ != d.id && QString::fromStdString(d.name) == value; })) {
@@ -471,11 +485,19 @@ void NamedSendPage::event_menu(QPoint position)
             return;
         }
         name_->setText(value);
-    } else if (choice == remove && communication_prompt(this, tr("删除发送事件"),
-        tr("确定删除“%1”？").arg(name_->text())) == CommunicationAnswer::Accept) {
+    });
+    auto* remove = menu->addAction(tr("删除"), this, [this, valid] {
+        if (!valid() || !editable_) return;
+        if (communication_prompt(this, tr("删除发送事件"), tr("确定删除“%1”？").arg(name_->text()))
+            != CommunicationAnswer::Accept || !valid()) return;
         if (selected_) remove_selected();
         else refresh({});
-    }
+    });
+    rename->setObjectName("renameSendDefinition");
+    remove->setObjectName("removeSendDefinition");
+    rename->setEnabled(editable_);
+    remove->setEnabled(editable_);
+    menu->popup(list_->viewport()->mapToGlobal(position));
 }
 
 void NamedSendPage::mark_changed()

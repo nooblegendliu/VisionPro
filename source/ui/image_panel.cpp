@@ -478,16 +478,19 @@ ImagePanel::ImagePanel(QWidget* parent)
     view_->setContextMenuPolicy(Qt::CustomContextMenu);
     connect(view_, &QWidget::customContextMenuRequested, this, [this](const QPoint& point) {
         if (!frame_) { return; }
-        QMenu menu(view_);
-        menu.addAction(tr("自适应"), view_, &ImageView::fit_image);
-        menu.addAction(tr("原始大小（1）"), view_, &ImageView::actual_size);
+        auto* menu = view_->make_image_menu();
         if (roi_toggle_->isEnabled() && mode_ == Mode::Module) {
-            auto* roi = menu.addAction(tr("显示检测区"));
+            auto* roi = menu->addAction(tr("显示检测区"));
+            roi->setObjectName("toggleDetectionRoiHere");
             roi->setCheckable(true);
             roi->setChecked(roi_toggle_->isChecked());
-            connect(roi, &QAction::toggled, roi_toggle_, &QToolButton::setChecked);
+            connect(roi, &QAction::triggered, this, [this, revision = view_->image_revision()](bool checked) {
+                if (revision == view_->image_revision() && frame_ && mode_ == Mode::Module && roi_toggle_->isEnabled()) {
+                    roi_toggle_->setChecked(checked);
+                }
+            });
         }
-        menu.exec(view_->viewport()->mapToGlobal(point));
+        menu->popup(view_->viewport()->mapToGlobal(point));
     });
     const auto button = [&](const QString& name, WorkspaceIcon icon, const QString& description, auto invoke) {
         auto* control = new QToolButton(toolbar);
@@ -1037,6 +1040,7 @@ void ImagePanel::clear_overlays()
     overlay_notice_.clear();
     view_->clear_overlays();
     roi_toggle_->hide();
+    roi_toggle_->setEnabled(false);
     view_->set_roi_visible(true);
 }
 
@@ -1047,6 +1051,7 @@ void ImagePanel::clear_frame(bool retain_view)
     overlay_notice_.clear();
     view_->clear_image(retain_view);
     roi_toggle_->hide();
+    roi_toggle_->setEnabled(false);
     frame_.reset();
     blob_result_.reset();
     text_presentation_.reset();

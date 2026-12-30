@@ -1,4 +1,5 @@
 #include "node_ui_tests.hpp"
+#include "context_menu_capture.hpp"
 #include "control_scene.hpp"
 #include "editor_window.hpp"
 #include "empty_solution.hpp"
@@ -19,6 +20,7 @@
 #include <visionpro/core/id_factory.hpp>
 #include <visionpro/core/shared_data.hpp>
 #include <visionpro/core/schema_id_factory.hpp>
+#include <visionpro/infrastructure/camera.hpp>
 #include <QtNodes/internal/AbstractNodePainter.hpp>
 #include <QtNodes/internal/NodeGraphicsObject.hpp>
 
@@ -31,6 +33,7 @@
 #include <QClipboard>
 #include <QComboBox>
 #include <QContextMenuEvent>
+#include <QDesktopServices>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QPushButton>
@@ -41,6 +44,7 @@
 #include <QFileInfo>
 #include <QDir>
 #include <QGraphicsSimpleTextItem>
+#include <QGroupBox>
 #include <QInputDialog>
 #include <QKeyEvent>
 #include <QLabel>
@@ -68,6 +72,7 @@
 #include <QToolButton>
 #include <QTreeWidget>
 #include <QUndoStack>
+#include <QUrl>
 
 #include <algorithm>
 #include <array>
@@ -139,6 +144,16 @@ QDialog* visible_properties(EditorWindow& window)
         if (dialog->isVisible()) { return dialog; }
     }
     return nullptr;
+}
+
+QMenu* open_result_menu(QWidget* surface, QPoint point)
+{
+    QTest::mouseClick(surface, Qt::RightButton, {}, point);
+    if (!QApplication::activePopupWidget()) {
+        QContextMenuEvent context(QContextMenuEvent::Mouse, point, surface->mapToGlobal(point));
+        QApplication::sendEvent(surface, &context);
+    }
+    return qobject_cast<QMenu*>(QApplication::activePopupWidget());
 }
 
 void show_module_results(EditorWindow& window)
@@ -451,6 +466,169 @@ void NodeUiTests::geometry_value_summaries()
     QVERIFY(preview.contains(QStringLiteral("100 items")) && preview.contains(QStringLiteral("…")));
     QCOMPARE(preview.count(QStringLiteral("半径 4.25")), 8);
 }
+
+void NodeUiTests::overview_blank_menu()
+try
+{
+    const auto native = QApplication::testAttribute(Qt::AA_DontUseNativeDialogs);
+    QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
+    const auto restore = qScopeGuard([native] { QApplication::setAttribute(Qt::AA_DontUseNativeDialogs, native); });
+    auto draft = take(make_empty_solution("总览菜单"));
+    const auto schema = take(DataType::record(source_key<SchemaId>("test.overview"), 1,
+        {{source_key<FieldId>("count"), DataType::integer()}}));
+    draft.queues.push_back({fixture_id<QueueId>("7822"), "检测值", schema, 2, QueueOverflowPolicy::DropOldest,
+        {EmptyQueuePolicy::Fail, 1, QueueConsumerPolicy::SingleConsumer, QueueBatchPolicy::UpToLimit}});
+    draft.resources.push_back({fixture_id<ResourceId>("7823"), "模拟相机", ResourceKind::Device,
+        DeviceResource{source_key<SchemaId>("visionpro.camera.simulated"), take(infrastructure::camera_device_config("SIM-001"))}});
+    const auto connections = infrastructure::simulated_camera()->connection_counts();
+    EditorWindow window(draft, take(app::make_production_tool_registry()));
+    window.resize(1400, 840);
+    window.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&window));
+    auto* overview = control<QAction>(window, "showSolutionOverview");
+    overview->trigger();
+    auto* cards = control<QWidget>(window, "workflowCards");
+    auto* viewport = cards->parentWidget();
+    auto& scene = dynamic_cast<ControlScene&>(*control<QGraphicsView>(window, "workflowCanvas")->scene());
+    QTRY_VERIFY(cards->isVisible() && cards->width() > 100);
+    QApplication::processEvents();
+
+    const auto right_click = [](QWidget* target, QPoint point) {
+        QTest::mouseClick(target, Qt::RightButton, {}, point);
+        auto* popup = QApplication::activePopupWidget();
+        QContextMenuEvent context(QContextMenuEvent::Mouse, point, target->mapToGlobal(point));
+        QApplication::sendEvent(target, &context);
+        if (QApplication::activePopupWidget() != popup) { throw std::runtime_error("Duplicate context menu"); }
+        return qobject_cast<QMenu*>(popup);
+    };
+    const auto open = [&](QWidget* target) {
+        // Section headings span both columns, including when there are no workflows.
+        QPoint point(2 * viewport->width() / 3, 54);
+        while (point.y() < viewport->height() && viewport->childAt(point) != cards) { point.ry() += 8; }
+        auto* menu = right_click(target, target->mapFrom(viewport, point));
+        if (!menu || menu->objectName() != "overviewContextMenu") { throw std::runtime_error("Missing overview menu"); }
+        return menu;
+    };
+    const auto tools = [](QMenu* menu) {
+        auto* entry = menu->actions().last();
+        const QPointer<QMenu> submenu = entry->menu();
+        if (!entry->isEnabled() || !submenu) { throw std::runtime_error("Overview tools unavailable"); }
+        // The offscreen plugin can discard a first hover at the popup's initial cursor position.
+        menu->setActiveAction(entry);
+        if (submenu && !submenu->isVisible()) { QTest::keyClick(menu, Qt::Key_Right); }
+        if (!QTest::qWaitFor([&] { return submenu && submenu->isVisible(); }, 1500)) {
+            throw std::runtime_error("Missing overview tools");
+        }
+        return submenu.data();
+    };
+    auto* card = control<QGroupBox>(*cards, "workflowCard");
+    auto* settings = control<QToolButton>(*card, "openFlowSettings");
+    auto* menu = right_click(settings, settings->rect().center());
+    QVERIFY(menu && menu->objectName() == "workflowContextMenu");
+    menu->close();
+    const auto headings = cards->findChildren<QLabel*>(Qt::FindDirectChildrenOnly);
+    const auto devices = cards->findChildren<QPushButton*>(Qt::FindDirectChildrenOnly);
+    QVERIFY(!headings.empty() && devices.size() == 2);
+    for (auto* title : headings) { QVERIFY(!right_click(title, title->rect().center())); }
+    for (auto* device : devices) { QVERIFY(!right_click(device, device->rect().center())); }
+    QApplication::processEvents();
+    menu = open(viewport);
+    QCOMPARE(menu->actions().size(), 3);
+    QCOMPARE(menu->actions().first()->text(), QStringLiteral("导入流程"));
+    QVERIFY(menu->actions().at(1)->isSeparator());
+    QCOMPARE(menu->actions().last()->text(), QStringLiteral("工具"));
+    auto* group = tools(menu);
+    QStringList labels;
+    for (auto* item : group->actions()) { labels << item->text(); QVERIFY(item->isEnabled()); }
+    QCOMPARE(labels, QStringList({"流程", "数据队列", "全局相机"}));
+    capture_context_menu(window, "phase2-overview");
+    QVERIFY(menu->isVisible() && group->isVisible());
+    group->close();
+    menu->close();
+
+    // Follow the actual menu actions into their existing dialogs, then cancel each one.
+    const auto cancel = [&](QMenu* parent, int index, const auto& expected) {
+        bool matched = false;
+        QTimer response;
+        connect(&response, &QTimer::timeout, &window, [&] {
+            if (auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget())) {
+                matched = expected(dialog);
+                dialog->reject();
+            }
+        });
+        response.start(20);
+        auto* action = parent->actions().at(index);
+        QTest::mouseClick(parent, Qt::LeftButton, {}, parent->actionGeometry(action).center());
+        QVERIFY(matched);
+    };
+    cancel(open(cards), 0, [](QDialog* dialog) { return qobject_cast<QFileDialog*>(dialog) != nullptr; });
+    cancel(tools(open(cards)), 0, [](QDialog* dialog) { return qobject_cast<QInputDialog*>(dialog) != nullptr; });
+    cancel(tools(open(cards)), 1, [](QDialog* dialog) { return dialog->objectName() == "addQueueDialog"; });
+    cancel(tools(open(cards)), 2, [](QDialog* dialog) {
+        auto* type = dialog->findChild<QComboBox*>("cameraType");
+        return dialog->objectName() == "cameraTypeDialog" && type && type->currentIndex() == 1;
+    });
+    auto* manager = control<QDialog>(window, "cameraManagementDialog");
+    QCOMPARE(control<QListWidget>(*manager, "cameraDeviceList")->count(), 1);
+    manager->reject();
+    QCOMPARE(infrastructure::simulated_camera()->connection_counts().opens, connections.opens);
+    QCOMPARE(window.draft().resources.size(), 1u);
+    QCOMPARE(window.draft().queues.size(), 1u);
+    QCOMPARE(window.draft().workflows.size(), 1u);
+    QCOMPARE(scene.undoStack().count(), 0);
+    QVERIFY(overview->isChecked() && !window.file_busy());
+
+    group = tools(open(cards));
+    QTimer::singleShot(0, &window, [] {
+        if (auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget())) {
+            if (auto* name = dialog->findChild<QLineEdit*>("queueName")) { name->setText("复检"); }
+            auto* buttons = dialog->findChild<QDialogButtonBox*>();
+            if (buttons && buttons->button(QDialogButtonBox::Ok)->isEnabled()) { buttons->button(QDialogButtonBox::Ok)->click(); }
+            else { dialog->reject(); }
+        }
+    });
+    QTest::mouseClick(group, Qt::LeftButton, {}, group->actionGeometry(group->actions().at(1)).center());
+    QCOMPARE(window.draft().queues.size(), 2u);
+    QCOMPARE(window.draft().queues.back().name, std::string("复检"));
+    QCOMPARE(scene.undoStack().index(), 1);
+    scene.undoStack().undo();
+    QCOMPARE(window.draft().queues.size(), 1u);
+    QVERIFY(scene.remove_workflow(draft.workflows.front().id));
+    QApplication::processEvents();
+    QVERIFY(window.draft().workflows.empty());
+    menu = open(cards);
+    QVERIFY(menu->actions().first()->isEnabled() && menu->actions().last()->isEnabled());
+    menu->close();
+    scene.undoStack().undo();
+    QApplication::processEvents();
+
+    QTemporaryDir scratch;
+    QVERIFY(scratch.isValid());
+    const auto path = fs::path(scratch.path().toStdWString()) / "editable";
+    window.transfer_document(path, infrastructure::SolutionTransfer::SaveAs);
+    QVERIFY(window.file_busy());
+    menu = open(cards);
+    QVERIFY(!menu->actions().first()->isEnabled() && !menu->actions().last()->isEnabled());
+    menu->close();
+    QTRY_VERIFY(!window.file_busy());
+    QFile file(scratch.filePath("editable/solution.json"));
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    auto manifest = file.readAll();
+    file.close();
+    manifest.insert(manifest.indexOf('{') + 1, "\"future_feature\":true,");
+    QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+    QCOMPARE(file.write(manifest), manifest.size());
+    file.close();
+    window.open_document(path);
+    QTRY_VERIFY(!window.file_busy());
+    QVERIFY(!control<QAction>(window, "saveSolutionAs")->isEnabled());
+    if (!overview->isChecked()) { overview->trigger(); }
+    QApplication::processEvents();
+    menu = open(cards);
+    QVERIFY(!menu->actions().first()->isEnabled() && !menu->actions().last()->isEnabled());
+    menu->close();
+}
+catch (const std::exception& error) { QFAIL(error.what()); }
 
 void NodeUiTests::toolbox_floating_grid()
 {
@@ -1140,6 +1318,22 @@ void NodeUiTests::condition_detection_history_and_overlay()
     QVERIFY(!history->following_latest());
     auto* menu = control<QMenu>(window, "resultContextMenu");
     auto* follow = control<QAction>(window, "followLatestResult");
+    {
+        QLineEdit input(rows);
+        input.setText("sample");
+        input.show();
+        input.setFocus();
+        input.selectAll();
+        auto* native = open_result_menu(&input, input.rect().center());
+        QVERIFY(native && native != menu && !menu->isVisible());
+        native->close();
+        QPlainTextEdit multiline(rows);
+        multiline.show();
+        multiline.setFocus();
+        native = open_result_menu(multiline.viewport(), multiline.viewport()->rect().center());
+        QVERIFY(native && native != menu && !menu->isVisible());
+        native->close();
+    }
     QContextMenuEvent request(QContextMenuEvent::Keyboard, QPoint{}, rows->mapToGlobal(QPoint{}));
     QApplication::sendEvent(rows, &request);
     QVERIFY(menu->isVisible() && follow->isEnabled() && !follow->isChecked());
@@ -1707,6 +1901,15 @@ void NodeUiTests::canvas_status_follows_execution() try
     QCOMPARE(status(output), ExecutionStatus::Succeeded);
     check_layout();
     capture("07b-latest");
+    QVERIFY(scene.reveal_node(output));
+    QVERIFY(scene.edit_draft(QStringLiteral("修改名称"), [source](Solution& draft) -> Result<std::monostate> {
+        auto& nodes = draft.workflows.front().nodes;
+        std::ranges::find(nodes, source, &Node::id)->name = "源图像";
+        return std::monostate{};
+    }));
+    QCOMPARE(status(source), ExecutionStatus::Failed);
+    QCOMPARE(status(output), ExecutionStatus::Succeeded);
+    QVERIFY(scene.reveal_node(source));
     QVERIFY(scene.edit_draft(QStringLiteral("调整输出参数"), [output](Solution& draft) -> Result<std::monostate> {
         auto& nodes = draft.workflows.front().nodes;
         set_source_value(*std::ranges::find(nodes, output, &Node::id), "output_enabled", ConfigValue::boolean(false));
@@ -1716,6 +1919,41 @@ void NodeUiTests::canvas_status_follows_execution() try
     QCOMPARE(status(source), ExecutionStatus::Failed);
     scene.undoStack().undo();
     QTRY_COMPARE(status(output), ExecutionStatus::Succeeded);
+    QTRY_VERIFY(records->isVisible());
+    const auto before_clear = stats->text();
+    auto* results = open_result_menu(records->viewport(), {100, 8});
+    QVERIFY(results && results->objectName() == "resultContextMenu");
+    QVERIFY(history->following_latest());
+    QCOMPARE(stats->text(), before_clear);
+    QCOMPARE(status(source), ExecutionStatus::Failed);
+    QStringList items;
+    for (auto* action : results->actions()) {
+        if (action->isVisible()) { items << (action->isSeparator() ? "|" : action->text()); }
+    }
+    QCOMPARE(items, QStringList({"清空", "保存…", "|", "跟随最新", "显示详情"}));
+    auto* save = control<QAction>(*results, "saveResultRecords");
+    QVERIFY(save->toolTip().contains("CSV"));
+    capture_context_menu(window, "phase2-records");
+    {
+        const auto native = QApplication::testAttribute(Qt::AA_DontUseNativeDialogs);
+        QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
+        const auto restore = qScopeGuard([native] { QApplication::setAttribute(Qt::AA_DontUseNativeDialogs, native); });
+        QTest::mouseClick(results, Qt::LeftButton, {}, results->actionGeometry(save).center());
+        auto* save_dialog = qobject_cast<QFileDialog*>(QApplication::activeModalWidget());
+        QVERIFY(save_dialog && save_dialog->defaultSuffix() == "csv");
+        save_dialog->reject();
+        QVERIFY(!history->retained_runs().empty() && history->following_latest());
+    }
+    QCOMPARE(open_result_menu(records->viewport(), records->viewport()->rect().center()), results);
+    QVERIFY(history->following_latest());
+    auto* clear = control<QAction>(*results, "clearResultRecords");
+    QTest::mouseClick(results, Qt::LeftButton, {}, results->actionGeometry(clear).center());
+    QTRY_VERIFY(history->retained_runs().empty());
+    QCOMPARE(status(source), ExecutionStatus::Failed);
+    QCOMPARE(status(output), ExecutionStatus::Succeeded);
+    QCOMPARE(stats->text(), before_clear);
+    QVERIFY(QFile::exists(scratch.filePath("gray-levels.png")));
+    QCOMPARE(controller->runs().size(), 3u);
     control<QAction>(window, "clearSolutionResults")->trigger();
     for (const auto& node : flow.nodes) { QCOMPARE(status(node.id), ExecutionStatus::Pending); }
     QCOMPARE(stats->text(), QStringLiteral("等待运行"));
@@ -1868,6 +2106,13 @@ void NodeUiTests::binarization_shield_vertices_display_and_export_coordinates()
 }
 
 namespace {
+class DirectoryRequests final : public QObject {
+    Q_OBJECT
+public:
+    QList<QUrl> urls;
+    Q_INVOKABLE void record(const QUrl& url) { urls.push_back(url); }
+};
+
 struct SequenceEditor {
     QTemporaryDir pictures;
     QTemporaryDir package;
@@ -1922,6 +2167,148 @@ struct SequenceEditor {
 };
 } // namespace
 
+void NodeUiTests::image_source_thumbnail_menu() try
+{
+    DirectoryRequests opened;
+    QDesktopServices::setUrlHandler("file", &opened, "record");
+    const auto cleanup = qScopeGuard([] { QDesktopServices::unsetUrlHandler("file"); });
+    SequenceEditor editor;
+    editor.window.resize(1500, 850);
+    auto* rows = editor.rows;
+    auto* viewport = rows->viewport();
+    QTRY_COMPARE(rows->count(), 3);
+    editor.clear_list();
+    QTRY_COMPARE(rows->count(), 0);
+    const auto folder = editor.pictures.filePath("第二批 样品");
+    QVERIFY(QDir().mkpath(folder));
+    QStringList files;
+    for (int i = 0; i < 5; ++i) {
+        QImage image(320, 200, QImage::Format_RGB32);
+        image.fill(QColor("#36414d"));
+        QPainter paint(&image);
+        paint.setRenderHint(QPainter::Antialiasing);
+        paint.setPen(QPen(QColor("#b7cad9"), 24));
+        paint.drawEllipse(QPoint(140 + i * 10, 100), 52 + i, 52 + i);
+        paint.end();
+        const auto name = QString("工件 %1.png").arg(i == 4 ? 2 : i + 1);
+        files << (i == 4 ? QDir(folder).filePath(name) : editor.pictures.filePath(name));
+        QVERIFY(image.save(files.back()));
+    }
+    editor.strip->add_files(files);
+    QTRY_COMPARE(rows->count(), 5);
+    QTRY_VERIFY(!rows->item(4)->icon().isNull());
+    QCOMPARE(rows->item(1)->text(), rows->item(4)->text());
+    auto* range = control<QComboBox>(*editor.strip, "imageSourceRange");
+    range->setCurrentIndex(1);
+    emit range->activated(1);
+    QTRY_VERIFY(rows->property("showChecks").toBool());
+    const auto rect = [rows](int row) { return rows->visualItemRect(rows->item(row)); };
+    QTest::mouseClick(viewport, Qt::LeftButton, {}, rect(1).center());
+    auto* controller = editor.window.findChild<RunController*>();
+    auto* history = editor.window.findChild<ModuleHistoryPanel*>();
+    auto* count = control<QLabel>(*editor.strip, "imageSourceCount");
+    QTRY_VERIFY(controller->can_start() && controller->runs().size() == 1 && history->selected_run() && rows->isEnabled());
+    QCOMPARE(count->text(), QString("图像源 (2/5)"));
+    const auto identity = history->selected_run()->identity();
+    const auto stats = history->statistics_text();
+    const auto undo = editor.scene().undoStack().index();
+    QSignalSpy picked(editor.strip, &ImageSourceStrip::preview_requested);
+    QSignalSpy changed(rows, &QListWidget::currentRowChanged);
+    QSignalSpy notices(editor.strip, &ImageSourceStrip::notice);
+    const auto popup = [](QPoint point, QWidget* view) {
+        QTest::mouseClick(view, Qt::RightButton, {}, point);
+        return qobject_cast<QMenu*>(QApplication::activePopupWidget());
+    };
+    const auto choose = [](QMenu* menu) {
+        QTest::mouseClick(menu, Qt::LeftButton, {}, menu->actionGeometry(menu->actions().first()).center());
+    };
+    QVERIFY(viewport->rect().contains(rect(4).center()));
+    QTest::mousePress(viewport, Qt::RightButton, {}, rect(4).center());
+    QCOMPARE(rows->currentRow(), 1);
+    QTest::mouseRelease(viewport, Qt::RightButton, {}, rect(4).center());
+    auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
+    QVERIFY(menu && menu->objectName() == "sourceThumbnailMenu");
+    QContextMenuEvent context(QContextMenuEvent::Mouse, rect(4).center(), viewport->mapToGlobal(rect(4).center()));
+    QApplication::sendEvent(viewport, &context);
+    QCOMPARE(QApplication::activePopupWidget(), menu);
+    QCOMPARE(menu->actions().size(), 1);
+    auto* open = menu->actions().front();
+    QCOMPARE(open->text(), QString("打开文件所在目录"));
+    QVERIFY(open->isEnabled());
+    menu->setActiveAction(open);
+    capture_context_menu(editor.window, "phase2-thumbnail");
+    choose(menu);
+    QCOMPARE(opened.urls, QList<QUrl>{QUrl::fromLocalFile(folder)});
+    for (const auto overlay : {rect(4).topLeft() + QPoint(11, 11), rect(4).topRight() + QPoint(-11, 11)}) {
+        menu = popup(overlay, viewport);
+        QVERIFY(menu);
+        QTest::keyClick(menu, Qt::Key_Escape);
+    }
+    const QPoint blank(viewport->width() - 4, 12);
+    QVERIFY(!rows->itemAt(blank));
+    QVERIFY(!popup(blank, viewport));
+    QCOMPARE(rows->currentRow(), 1);
+    QCOMPARE(rows->count(), 5);
+    QCOMPARE(rows->item(4)->checkState(), Qt::Checked);
+    QCOMPARE(count->text(), QString("图像源 (2/5)"));
+    QCOMPARE(editor.scene().undoStack().index(), undo);
+    QVERIFY(changed.isEmpty() && picked.isEmpty() && notices.isEmpty());
+    QCOMPARE(controller->runs().size(), 1u);
+    QVERIFY(history->selected_run() && history->selected_run()->identity() == identity);
+    QCOMPARE(history->statistics_text(), stats);
+
+    // Resolve embedded files against the reopened solution rather than import_paths or the displayed name.
+    auto draft = editor.window.draft();
+    const auto node = editor.source().id;
+    set_source_value(draft.workflows.front().nodes.front(), "embed_images", ConfigValue::boolean(true));
+    const auto root = fs::path(editor.package.path().toStdU16String());
+    take(infrastructure::write_new_solution(root, draft));
+    editor.window.open_document(root);
+    QTRY_VERIFY(!editor.window.file_busy());
+    QVERIFY(editor.scene().reveal_node(node));
+    QTRY_COMPARE(rows->count(), 5);
+    const auto stored = std::get<std::vector<ResourcePath>>(editor.sequence().selection).at(4);
+    QCOMPARE(stored.base, PathBase::SolutionDirectory);
+    const auto managed = editor.package.filePath(QString::fromStdString(stored.path));
+    menu = popup(rect(4).center(), viewport);
+    QVERIFY(menu);
+    choose(menu);
+    QCOMPARE(opened.urls.size(), 2);
+    QVERIFY(opened.urls.back().isLocalFile());
+    QVERIFY(fs::equivalent(fs::path(opened.urls.back().toLocalFile().toStdU16String()),
+        fs::path(managed.toStdU16String()).parent_path()));
+    menu = popup(rect(4).center(), viewport);
+    QVERIFY(menu && menu->actions().front()->isEnabled());
+    QVERIFY(QFile::remove(managed));
+    notices.clear();
+    choose(menu);
+    QVERIFY(!notices.isEmpty() && notices.back().front().toString().contains(QFileInfo(managed).fileName()));
+    menu = popup(rect(4).center(), viewport);
+    QVERIFY(menu && !menu->actions().front()->isEnabled());
+    QTest::keyClick(menu, Qt::Key_Escape);
+
+    // A watched folder can replace a row while the popup is open, without any draft revision.
+    QVERIFY(editor.scene().edit_draft("订阅图像目录", [&](Solution& candidate) -> Result<std::monostate> {
+        auto& source = candidate.workflows.front().nodes.front();
+        set_source_value(source, "subscribe_folder", ConfigValue::boolean(true));
+        set_source_value(source, "refresh_thumbnails", ConfigValue::boolean(true));
+        set_source_value(source, "folder_path", take(ConfigValue::string(folder.toStdString())));
+        return std::monostate{};
+    }));
+    QTRY_COMPARE(rows->count(), 1);
+    menu = popup(rect(0).center(), viewport);
+    QVERIFY(menu && menu->actions().front()->isEnabled());
+    QPointer<QAction> stale = menu->actions().front();
+    QVERIFY(QFile::copy(files.front(), QDir(folder).filePath("000.png")));
+    QTRY_COMPARE(rows->count(), 2);
+    QVERIFY(stale);
+    stale->trigger();
+    menu->close();
+    QCOMPARE(opened.urls.size(), 2);
+    QVERIFY(picked.isEmpty());
+}
+catch (const std::exception& error) { QFAIL(error.what()); }
+
 void NodeUiTests::source_dynamic_result_fields()
 {
     SequenceEditor editor;
@@ -1943,8 +2330,49 @@ void NodeUiTests::source_dynamic_result_fields()
             return std::monostate{};
         });
     };
+    auto* outputs = control<QTreeWidget>(window, "moduleOutputTree");
+    auto* viewport = outputs->viewport();
+    auto* root = outputs->topLevelItem(0);
+    QVERIFY(root && root->childCount() >= 2);
+    auto* image = root->child(1);
+    image->setExpanded(true);
+    auto* width = image->child(1);
+    QVERIFY(width && width->data(0, Qt::UserRole) == "image_width");
+    outputs->setCurrentItem(image);
+    outputs->setFocus();
+    QTRY_VERIFY(outputs->hasFocus());
+    const auto point = [outputs](QTreeWidgetItem* row) {
+        auto pos = outputs->visualItemRect(row).center();
+        pos.setX(110);
+        return pos;
+    };
+    QVERIFY(viewport->rect().contains(point(width)));
+    auto* menu = open_result_menu(viewport, point(width));
+    QVERIFY(menu && menu->objectName() == "outputContextMenu");
+    QCOMPARE(outputs->currentItem(), image);
+    QCOMPARE(menu->actions().size(), 1);
+    auto* copy = menu->actions().first();
+    QCOMPARE(copy->text(), QStringLiteral("复制字段路径"));
+    capture_context_menu(window, "phase2-output");
+    QTest::mouseClick(menu, Qt::LeftButton, {}, menu->actionGeometry(copy).center());
+    QCOMPARE(QApplication::clipboard()->text(), "image_width");
+    outputs->setFocus();
+    QTest::keyClick(outputs, Qt::Key_C, Qt::ControlModifier);
+    QCOMPARE(QApplication::clipboard()->text(), "image");
+    QVERIFY(!open_result_menu(viewport, point(root)));
+    root->setExpanded(false);
+    const QPoint blank(100, viewport->height() - 4);
+    QVERIFY(!outputs->itemAt(blank));
+    QVERIFY(!open_result_menu(viewport, blank));
+    root->setExpanded(true);
+    menu = open_result_menu(viewport, point(width));
+    QVERIFY(menu);
+    QPointer<QAction> stale = menu->actions().first();
     QVERIFY(change(true));
     QTRY_VERIFY(mapping_button(window, "gray_image_width"));
+    QVERIFY(!QApplication::activePopupWidget());
+    if (stale) { stale->trigger(); }
+    QCOMPARE(QApplication::clipboard()->text(), "image");
     const auto gray_width = fixture_id<VariableId>("6190");
     QVERIFY(editor.scene().edit_draft("定义灰度宽度", [&](Solution& draft) -> Result<std::monostate> {
         draft.variables.push_back({gray_width, "灰度宽度", DataType::integer(), ConfigValue::integer(0)});
@@ -2800,3 +3228,5 @@ void NodeUiTests::restricts_image_result_variables_to_direct_group()
 }
 
 } // namespace visionpro::ui
+
+#include "workspace_tests.moc"

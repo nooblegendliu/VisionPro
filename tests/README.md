@@ -299,6 +299,40 @@ foreach ($group in 'tcp', 'rules', 'plc', 'disable') {
 }
 ```
 
+## 第二阶段右键回归
+
+使用 `desktop-release` 和上文的 Qt 运行库路径。先运行第一阶段右键专项和 `canvas_status_follows_execution`。使用已有的空目录作为 `VISIONPRO_CONTEXT_CAPTURE_DIR`，避免覆盖历史验收截图。
+
+| 阶段 | 目标与用例 | 重点 |
+| --- | --- | --- |
+| 2A | `visionpro_node_ui_tests queries_module_instances canvas_menu_placement_and_paste toolbox_floating_grid` | 同名实例、嵌套循环、跨流程定位、空结果、取消、旧结果失效和工具新增隔离 |
+| 2B | `visionpro_node_ui_tests transfers_module_parameters canvas_menu_batch_commands canvas_menu_permissions` | 常量快照、剪贴板隔离、模式与权限、确认和撤销、属性页重置、跨流程及换方案 |
+| 2B | `visionpro_module_config_tests transfer_blob_filters_atomically transfer_condition_manual_limits transfer_format_separators_only restore_run_page_preserves_roi_and_undo reset_respects_current_and_restored_modes reset_checks_only_newly_required_parameters reset_dormant_algorithm_without_run_page automatic_reset_preserves_region_and_judgement` | 组合校验、订阅保护、结构化参数和批量重置边界 |
+| 2C | `visionpro_node_ui_tests context_packages_and_workflow_copy overview_blank_menu workflow_context_targets workflow_removal_references imports_reusable_subgraphs_as_undoable_edits workflow_and_clipboard_share_history` | 非当前流程、子控件命中、总览工具、嵌套组定位、回调过期、通用文件入口和硬触发隔离 |
+| 2C | `visionpro_copy_tests` 分别运行 `copy_solution`、`copy_subgraph`、`copy_boundaries`，`visionpro_solution_save_tests` 分别运行 `subgraph`、`branch-subgraph` | 自有身份和共享引用、错包拒绝、资源发布与回滚 |
+| 2D | `visionpro_node_ui_tests image_source_thumbnail_menu image_source_latest_preview image_source_preview_preserves_manual_and_history displays_binarized_image_and_roi_mask_separately reopens_feature_roi_and_display_configuration` | 使用 URL 处理器记录同名文件和托管文件的实际目录，验证预览与历史不变、底图菜单和必填 ROI 撤销 |
+| 2D | `visionpro_image_view_tests`、`visionpro_roi_editor_tests` | 图像坐标、主检测区确认和取消、多个屏蔽区、无合法回退、继承及绘制中保护 |
+| 2E | `visionpro_node_ui_tests source_dynamic_result_fields canvas_status_follows_execution condition_detection_history_and_overlay image_source_workbench` | 字段命中和刷新、焦点复制、输入框原生菜单、历史锁定与两种清空范围 |
+| 2E | `visionpro_formatting_editor_tests context_row_delete_and_clear context_fragment_and_ending context_rejects_changed_target` | 删除行和清空行、结束符、片段及过期操作 |
+| 2E | `visionpro_device_runtime_tests camera_configuration_entry_points camera_reference_removal camera_feature_favorites camera_card_management camera_menu_production_guard`、`visionpro_device_editor_tests communication_row_menus` | 模拟相机、生产占用和引用改绑、收藏去重、通信设备与收发事件命中及取消 |
+
+复核第二阶段菜单截图时，使用 1920 × 1080 的 Qt 离屏桌面避免弹窗被默认离屏桌面边缘挤到工作台左侧。以下命令在仓库根目录执行，使用前文设置的 Release 运行库路径。常规回归仍可直接使用 `offscreen`。
+
+```powershell
+$shots = New-Item -ItemType Directory -Path (Join-Path $buildDir ('phase2-' + (Get-Date -Format 'yyyyMMdd-HHmmss')))
+$env:VISIONPRO_CONTEXT_CAPTURE_DIR = $shots.FullName
+$env:QT_SCALE_FACTOR = '1'
+$config = Join-Path $shots.FullName 'screen.json'
+Set-Content -LiteralPath $config -Encoding utf8NoBOM -Value '{"screens":[{"name":"VisionPro","x":0,"y":0,"width":1920,"height":1080,"logicalDpi":96,"logicalBaseDpi":96,"dpr":1}]}'
+$env:QT_QPA_PLATFORM = "offscreen:configfile=$config"
+& "$buildDir/tests/ui/visionpro_node_ui_tests.exe" canvas_menu_placement_and_paste queries_module_instances transfers_module_parameters workflow_context_targets context_packages_and_workflow_copy overview_blank_menu image_source_thumbnail_menu source_dynamic_result_fields canvas_status_follows_execution
+if ($LASTEXITCODE) { throw '工作台截图测试失败' }
+& "$buildDir/tests/ui/visionpro_roi_editor_tests.exe" deletes_hit_geometry_in_draft
+if ($LASTEXITCODE) { throw 'ROI 截图测试失败' }
+& "$buildDir/tests/ui/visionpro_formatting_editor_tests.exe" context_row_delete_and_clear
+if ($LASTEXITCODE) { throw '格式化截图测试失败' }
+```
+
 ## Python 集成
 
 `$cli` 指向 `$buildDir/source/app/visionpro_cli.exe`。视觉样例使用带 OpenCV 的构建。

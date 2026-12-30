@@ -76,6 +76,8 @@
 | 模块 | [单个模块](acceptance/ui-workbench/context-module.png) · [混合启用状态多选](acceptance/ui-workbench/context-mixed-selection.png) |
 | 流程 | [非当前页签](acceptance/ui-workbench/context-workflow-tab.png) · [总览卡片](acceptance/ui-workbench/context-workflow-card.png) |
 
+第二阶段沿用同一原生菜单样式。工作台、缩略图和 ROI 等窗口的[第二阶段截图与验证记录](acceptance/ui-workbench/phase2.md)由 Qt Test 在 1920 × 1080、100% 缩放的离屏桌面抓取。核对菜单时同时检查命中项、当前项和实际可用动作。输入框保留原生文本编辑菜单。
+
 以下截图记录 UI0／UI4 阶段的真实 Qt 窗口，旧版主题切换仅见于历史记录。具体窗口尺寸、字体、缩放方式与边界见[历史验收](history/ui-workbench-acceptance.md#桌面与环境)。当前回归入口见[测试指南](../tests/README.md)。
 
 | 视图 | 窗口中可复核的内容 |

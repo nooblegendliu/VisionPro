@@ -33,6 +33,7 @@
 #include <QApplication>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QContextMenuEvent>
 #include <QDebug>
 #include <QDialog>
 #include <QDialogButtonBox>
@@ -446,6 +447,7 @@ class DeviceRuntimeTests final : public QObject {
 private slots:
     void camera_configuration_entry_points();
     void camera_reference_removal();
+    void camera_menu_production_guard();
     void camera_document_handoff_data();
     void camera_document_handoff();
     void configures_and_acquires_saved_camera();
@@ -479,6 +481,26 @@ QDialog* open_camera_from_toolbar(EditorWindow& window)
         return window.findChild<QDialog*>("cameraManagementDialog");
     }
     return nullptr;
+}
+
+bool camera_context(QAbstractItemView& view, QPoint point, const std::function<void(QMenu*)>& choose = {})
+{
+    auto* surface = view.viewport();
+    QTest::mouseClick(surface, Qt::RightButton, {}, point);
+    QTimer response;
+    response.setSingleShot(true);
+    bool opened = false;
+    QObject::connect(&response, &QTimer::timeout, &response, [&] {
+        const QPointer<QMenu> menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
+        if (!menu) return;
+        opened = true;
+        if (choose) choose(menu);
+        if (menu && menu->isVisible()) menu->close();
+    });
+    response.start(0);
+    QContextMenuEvent event(QContextMenuEvent::Mouse, point, surface->mapToGlobal(point));
+    QApplication::sendEvent(surface, &event);
+    return opened;
 }
 
 void DeviceRuntimeTests::camera_configuration_entry_points() try
@@ -600,13 +622,37 @@ void DeviceRuntimeTests::camera_configuration_entry_points() try
     manager = dialog();
     QVERIFY(manager);
     list = manager->findChild<QListWidget*>("cameraDeviceList");
-    list->setCurrentRow(1);
+    QCOMPARE(list->currentRow(), 0);
+    const auto second_row = list->visualItemRect(list->item(1)).center();
+    const auto blank = list->viewport()->rect().bottomRight() - QPoint(4, 4);
+    QVERIFY(!list->itemAt(blank) && !camera_context(*list, blank));
+    QCOMPARE(list->currentRow(), 0);
+    bool stale_prompt = false;
+    QTimer stale;
+    connect(&stale, &QTimer::timeout, manager, [&] {
+        if (auto* prompt = qobject_cast<QDialog*>(QApplication::activeModalWidget())) {
+            stale_prompt = true;
+            prompt->reject();
+        }
+    });
+    stale.start(20);
+    const auto opened = camera_context(*list, second_row, [&](QMenu* menu) {
+        QCOMPARE(list->currentRow(), 0);
+        list->setCurrentRow(1);
+        QTest::mouseClick(menu, Qt::LeftButton, {}, menu->actionGeometry(menu->actions().first()).center());
+    });
+    stale.stop();
+    QVERIFY(opened && !stale_prompt);
+    list->setCurrentRow(0);
     bool rejected_duplicate{};
-    QTimer::singleShot(0, manager, [&] {
-        auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
-        if (!menu) return;
-        if (menu->actions().size() != 2) { menu->close(); return; }
-        menu->setActiveAction(menu->actions().front());
+    const auto rename = camera_context(*list, second_row, [&](QMenu* menu) {
+        QCOMPARE(menu->objectName(), QStringLiteral("cameraDeviceMenu"));
+        QCOMPARE(menu->actions().size(), 2);
+        QCOMPARE(menu->actions().first()->objectName(), QStringLiteral("renameCameraHere"));
+        QCOMPARE(menu->actions().last()->objectName(), QStringLiteral("removeCameraHere"));
+        QCOMPARE(menu->actions().first()->text(), QStringLiteral("重命名"));
+        QCOMPARE(menu->actions().last()->text(), QStringLiteral("删除"));
+        QCOMPARE(list->currentRow(), 0);
         QTimer::singleShot(0, manager, [&] {
             auto* prompt = qobject_cast<QDialog*>(QApplication::activeModalWidget());
             if (!prompt) return;
@@ -620,10 +666,12 @@ void DeviceRuntimeTests::camera_configuration_entry_points() try
             ok_button(*prompt)->click();
             if (prompt->isVisible()) prompt->reject();
         });
-        QTest::keyClick(menu, Qt::Key_Return);
+        QTest::mouseClick(menu, Qt::LeftButton, {}, menu->actionGeometry(menu->actions().first()).center());
     });
-    emit list->customContextMenuRequested(list->visualItemRect(list->currentItem()).center());
-    QVERIFY(rejected_duplicate);
+    QVERIFY(rename && rejected_duplicate);
+    QCOMPARE(list->currentRow(), 0);
+    QCOMPARE(list->item(0)->text(), QStringLiteral("2 全局相机1"));
+    list->setCurrentRow(1);
     QCOMPARE(list->currentItem()->text(), QStringLiteral("3 侧视"));
     QVERIFY(binding() == first && window.draft().resources.back().name == second.name);
     manager->accept();
@@ -713,11 +761,13 @@ void DeviceRuntimeTests::camera_reference_removal() try
         auto* list = manager->findChild<QListWidget*>("cameraDeviceList");
         auto* live = manager->findChild<QPushButton*>("cameraLivePreview");
         QTRY_VERIFY(live && live->isEnabled());
+        const auto position = list->visualItemRect(list->item(0)).center();
+        list->setCurrentRow(1);
+        QTRY_VERIFY(live->isEnabled());
         bool rebound{};
-        QTimer::singleShot(0, manager, [&] {
-            auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
-            if (!menu) return;
-            menu->setActiveAction(menu->actions().last());
+        const auto remove = camera_context(*list, position, [&](QMenu* menu) {
+            QCOMPARE(list->currentRow(), 1);
+            QVERIFY(menu->actions().last()->isEnabled());
             QTimer::singleShot(0, manager, [&] {
                 auto* prompt = qobject_cast<QDialog*>(QApplication::activeModalWidget());
                 if (!prompt) return;
@@ -730,11 +780,11 @@ void DeviceRuntimeTests::camera_reference_removal() try
                 }
                 if (!rebound) prompt->reject();
             });
-            QTest::keyClick(menu, Qt::Key_Return);
+            QTest::mouseClick(menu, Qt::LeftButton, {}, menu->actionGeometry(menu->actions().last()).center());
         });
-        emit list->customContextMenuRequested(list->visualItemRect(list->item(0)).center());
-        QVERIFY(rebound);
+        QVERIFY(remove && rebound);
         QCOMPARE(list->count(), 1);
+        QCOMPARE(list->currentItem()->data(Qt::UserRole).toString(), QString::fromStdString(second.id.to_string()));
         QCOMPARE(window.draft().resources.size(), 2u);
         QVERIFY(a->connected() && b->connected());
         if (commit) {
@@ -926,6 +976,43 @@ void choose_value(QComboBox& field, const char* key)
     emit field.activated(index);
 }
 } // namespace
+
+void DeviceRuntimeTests::camera_menu_production_guard() try
+{
+    const auto registry = take(app::make_production_tool_registry());
+    auto draft = tuning_solution(registry, true);
+    EditorWindow window(draft, registry);
+    const auto devices = connect_for_tuning(window).existing_device_manager();
+    const SnapshotIdentity snapshot{take(IdFactory::generate<SolutionSessionId>()),
+        take(RuntimeIdFactory::from_value<ConfigSnapshotId>(1))};
+    devices->activate(snapshot, draft.resources);
+    const auto& second = draft.resources.back();
+    const auto lease = take(devices->camera(second, snapshot));
+    const auto capabilities = devices->camera_capabilities(second);
+    QVERIFY(capabilities && capabilities->stream_use == CameraStreamUse::Production);
+    const auto camera = simulated_camera("SIM-002");
+    const auto before = camera->connection_counts();
+    QPointer<QDialog> manager = open_camera_from_toolbar(window);
+    QVERIFY(manager);
+    auto* list = manager->findChild<QListWidget*>("cameraDeviceList");
+    QVERIFY(list && list->count() == 2);
+    bool blocked = false;
+    const auto opened = camera_context(*list, list->visualItemRect(list->item(1)).center(), [&](QMenu* menu) {
+        auto* remove = menu->actions().last();
+        blocked = menu->actions().first()->isEnabled() && remove->text() == QStringLiteral("删除") &&
+            !remove->isEnabled() && remove->toolTip().contains(QStringLiteral("停止"));
+    });
+    QVERIFY(opened && blocked);
+    QCOMPARE(list->currentRow(), 0);
+    manager->reject();
+    QTRY_VERIFY(!manager);
+    QCOMPARE(scene(window).undoStack().count(), 0);
+    QCOMPARE(camera->connection_counts().writes, before.writes);
+    QCOMPARE(camera->connection_counts().opens, before.opens);
+    QCOMPARE(camera->connection_counts().software_triggers, before.software_triggers);
+    take(lease->finish());
+    devices->release(snapshot.session);
+} catch (const std::exception& failure) { QFAIL(failure.what()); }
 
 void DeviceRuntimeTests::camera_tuning_and_user_set() try
 {
@@ -1121,10 +1208,15 @@ void DeviceRuntimeTests::camera_feature_favorites() try
     if (const auto path = qEnvironmentVariable("VISIONPRO_TUNING_SCREENSHOT"); !path.isEmpty())
         QVERIFY(manager->grab().save(path));
     int actions{};
+    bool category_ignored{}, selection_preserved = true;
     QTimer::singleShot(0, manager, [&] {
         auto* dialog = manager->findChild<QDialog*>("cameraPropertiesDialog");
         if (!dialog) return;
         auto* tree = dialog->findChild<QTreeWidget*>("cameraFeatureTree");
+        if (tree && tree->topLevelItemCount()) {
+            tree->setCurrentItem(tree->topLevelItem(0));
+            category_ignored = !camera_context(*tree, tree->visualItemRect(tree->currentItem()).center());
+        }
         if (tree) for (const auto& key : {"ExposureTime", "ExposureTime", "DeviceUserID"}) {
             auto* item = static_cast<QTreeWidgetItem*>(nullptr);
             for (QTreeWidgetItemIterator iter(tree); *iter; ++iter)
@@ -1132,21 +1224,25 @@ void DeviceRuntimeTests::camera_feature_favorites() try
             if (!item) continue;
             tree->expandAll();
             tree->scrollToItem(item);
-            QTimer::singleShot(0, dialog, [&] {
-                auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
-                if (!menu) return;
+            const auto rect = tree->visualItemRect(item);
+            camera_context(*tree, {80, rect.center().y()}, [&](QMenu* menu) {
+                selection_preserved &= tree->currentItem() == tree->topLevelItem(0);
+                QCOMPARE(menu->objectName(), QStringLiteral("cameraFeatureMenu"));
+                QCOMPARE(menu->actions().size(), 1);
                 auto* add = menu->actions().front();
+                QCOMPARE(add->objectName(), QStringLiteral("addCameraFavoriteHere"));
+                QCOMPARE(add->text(), QStringLiteral("添加至收藏夹"));
                 if (add->isEnabled() == (actions != 1)) ++actions;
                 if (!add->isEnabled()) { menu->close(); return; }
-                menu->setActiveAction(add);
-                QTest::keyClick(menu, Qt::Key_Return);
+                QTest::mouseClick(menu, Qt::LeftButton, {}, menu->actionGeometry(add).center());
             });
-            emit tree->customContextMenuRequested(tree->visualItemRect(item).center());
         }
         dialog->reject();
     });
     properties->click();
     QCOMPARE(actions, 3);
+    QVERIFY(category_ignored && selection_preserved);
+    QCOMPARE(sim->connection_counts().writes, initial.writes);
     QCOMPARE(manager->findChildren<QDoubleSpinBox*>("cameraFavorite_ExposureTime").size(), 1);
     QVERIFY(manager->findChild<QLineEdit*>("cameraFavorite_DeviceUserID"));
     auto* edit = manager->findChild<QPushButton*>("cameraEditFavorites");

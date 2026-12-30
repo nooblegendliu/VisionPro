@@ -249,10 +249,10 @@ public:
         tree_->setHeaderLabels({tr("资源"), tr("草稿定义"), tr("会话值 / 状态"), tr("引用位置")});
         tree_->setAccessibleName(tr("方案资源定义、运行状态和引用"));
         tree_->setAlternatingRowColors(true);
-        tree_->setContextMenuPolicy(Qt::CustomContextMenu);
+        if (communication_) install_communication_row_menu(tree_);
+        else tree_->setContextMenuPolicy(Qt::CustomContextMenu);
         connect(tree_, &QTreeWidget::customContextMenuRequested, this, [this](const QPoint& pos) {
-            tree_->setCurrentItem(tree_->itemAt(pos));
-            device_menu(tree_->viewport()->mapToGlobal(pos));
+            device_menu(tree_->itemAt(pos), tree_->viewport()->mapToGlobal(pos));
         });
         tree_->setColumnWidth(0, 175);
         tree_->setColumnWidth(1, 220);
@@ -299,10 +299,9 @@ public:
             controllers_->setModel(tree_->model());
             controllers_->setSelectionModel(tree_->selectionModel());
             list->addWidget(controllers_);
-            controllers_->setContextMenuPolicy(Qt::CustomContextMenu);
+            install_communication_row_menu(controllers_);
             connect(controllers_, &QTreeView::customContextMenuRequested, this, [this](const QPoint& pos) {
-                controllers_->setCurrentIndex(controllers_->indexAt(pos));
-                device_menu(controllers_->viewport()->mapToGlobal(pos));
+                device_menu(tree_->itemFromIndex(controllers_->indexAt(pos)), controllers_->viewport()->mapToGlobal(pos));
             });
             for (auto* device_list : {static_cast<QTreeView*>(tree_), controllers_}) {
                 device_list->setRootIsDecorated(false);
@@ -438,7 +437,9 @@ public:
         if (!communication_) {
             auto* create = buttons->addButton(tr("添加资源"), QDialogButtonBox::ActionRole);
             create->setEnabled(editable_);
-            menu->addAction(tr("数据队列…"), this, [this] { add_queue(); });
+            menu->addAction(tr("数据队列…"), this, [this] {
+                if (add_queue(this, model_.draft(), scene_, registry_)) { rebuild(); }
+            });
             create->setMenu(menu);
         } else {
             auto* add = add_button(tr("添加设备"), "addCommunicationDevice");
@@ -517,27 +518,34 @@ private:
         add->setEnabled(editable_);
         return add;
     }
-    void device_menu(const QPoint& position)
+    void device_menu(QTreeWidgetItem* item, const QPoint& position)
     {
-        auto* r = current_device();
-        if (!r || r->kind != ResourceKind::Device) return;
-        const auto id = r->id;
+        const auto* row = dynamic_cast<ResourceRow*>(item);
+        if (!row || !std::holds_alternative<ResourceId>(row->id)) return;
+        const auto id = std::get<ResourceId>(row->id);
+        tree_->setCurrentItem(item);
+        const auto* r = current_device();
+        if (!r || r->id != id || r->kind != ResourceKind::Device) return;
         const auto name = text(r->name);
-        QMenu menu(this);
+        const auto valid = [owner = QPointer<ResourceDialog>(this), scene = QPointer<ControlScene>(&scene_),
+                            revision = scene_.revision(), id] {
+            if (!owner || !scene || scene->revision() != revision || !owner->tree_->isVisible()) return false;
+            const auto* current = owner->current_device();
+            return current && current->id == id;
+        };
+        auto* menu = communication_row_menu(this, "communicationDeviceMenu");
         if (communication_) {
             for (auto* button : {edit_, connect_, disconnect_, comm_debug_}) {
-                auto* item = menu.addAction(button->text(), button, &QPushButton::click);
-                item->setEnabled(button->isEnabled());
+                auto* command = menu->addAction(button->text(), this, [valid, button] {
+                    if (valid() && button->isEnabled()) button->click();
+                });
+                command->setObjectName(button->objectName() + "Here");
+                command->setEnabled(button->isEnabled());
             }
-            menu.addSeparator();
+            menu->addSeparator();
         }
-        auto* rename = menu.addAction(tr("重命名…"));
-        auto* remove = menu.addAction(tr("删除或改绑设备…"));
-        rename->setEnabled(editable_);
-        remove->setEnabled(editable_);
-        auto* action = menu.exec(position);
-        if (!action || (action != rename && action != remove)) return;
-        if(action==rename){
+        auto* rename = menu->addAction(tr("重命名…"), this, [this, valid, id, name] {
+            if (!valid() || !editable_ || device_busy_) return;
             bool ok=false;
             QString value;
             if (communication_) {
@@ -548,13 +556,30 @@ private:
             } else {
                 value = QInputDialog::getText(this,tr("重命名设备"),tr("设备名称"),QLineEdit::Normal,name,&ok).trimmed();
             }
-            if(ok && !value.isEmpty() && value!=name) scene_.edit_draft(tr("重命名设备"),[&](Solution& draft)->Result<std::monostate>{
+            if (!ok || value.isEmpty() || value == name || !valid() || !editable_ || device_busy_) return;
+            scene_.edit_draft(tr("重命名设备"),[&](Solution& draft)->Result<std::monostate>{
                 const auto device=std::ranges::find(draft.resources,id,&ResourceDefinition::id);
                 if(device==draft.resources.end()) return Diagnostic{ErrorCode::UnknownTarget,Severity::Error,{},"设备已移除。"};
                 device->name=value.toStdString();return std::monostate{};
             });
-        } else if(action==remove) edit_device_removal(this,model_,scene_,id);
-        focus_resource(id);
+            focus_resource(id);
+        });
+        auto* remove = menu->addAction(tr("删除或改绑设备…"), this, [this, valid, id] {
+            if (!valid() || !editable_ || device_busy_) return;
+            if (communication_) {
+                edit_device_removal(this, model_.draft(), id, [this, valid](const DeviceRemovalEdit& edit) {
+                    return valid() && editable_ && !device_busy_ && scene_.edit_draft(tr("改绑并删除设备"), edit);
+                });
+            } else {
+                edit_device_removal(this, model_, scene_, id);
+                focus_resource(id);
+            }
+        });
+        rename->setObjectName("renameCommunicationDevice");
+        remove->setObjectName("removeCommunicationDevice");
+        rename->setEnabled(editable_ && !device_busy_);
+        remove->setEnabled(editable_ && !device_busy_);
+        menu->popup(position);
     }
     void device_controls(QTreeView* list, QTreeWidgetItem* row, const ResourceDefinition& device)
     {
@@ -579,9 +604,9 @@ private:
         more->setToolTip(tr("编辑、重命名或删除"));
         more->setFixedSize(22, 22);
         box->addWidget(more);
-        connect(more, &QToolButton::clicked, actions, [this, row, more] {
-            tree_->setCurrentItem(row);
-            device_menu(more->mapToGlobal(QPoint{0, more->height()}));
+        connect(more, &QToolButton::clicked, actions, [this, id = device.id, more] {
+            auto found = rows_.find(id);
+            if (found != rows_.end()) device_menu(found->second, more->mapToGlobal(QPoint{0, more->height()}));
         });
         connect(toggle, &QCheckBox::clicked, actions, [this, row, toggle](bool on) {
             tree_->setCurrentItem(row);
@@ -1224,12 +1249,19 @@ private:
             save_device(edit_endpoint(this, std::get<DeviceResource>(copy.location).adapter.text(), &copy, &model_.draft()));
         }
     }
-    void add_queue()
+public:
+    static bool add_queue(QWidget* owner, const Solution& source, ControlScene& scene, const ToolRegistry& registry,
+        const std::function<bool()>& still_current = {})
     {
-        QDialog dialog(this);
+        const QPointer<ControlScene> current(&scene);
+        const auto revision = scene.revision();
+        QDialog dialog(owner);
+        dialog.setObjectName("addQueueDialog");
+        dialog.setPalette(configuration_palette());
         dialog.setWindowTitle(tr("添加队列"));
         auto* form = new QFormLayout(&dialog);
         auto* name = new QLineEdit(&dialog);
+        name->setObjectName("queueName");
         form->addRow(tr("队列名称"), name);
         auto* schema = new QComboBox(&dialog);
         std::vector<DataType> schemas;
@@ -1240,10 +1272,11 @@ private:
             for (const auto& field : type.fields()) { fields << QString::fromUtf8(field.id.text()) + u' ' + type_text(field.type); }
             schema->addItem(type_text(type) + QStringLiteral(" · ") + fields.join(QStringLiteral(", ")));
         };
-        for (const auto& queue : model_.draft().queues) { add(queue.message_schema); }
-        for (const auto& tool : registry_.descriptors()) {
+        for (const auto& queue : source.queues) { add(queue.message_schema); }
+        for (const auto& tool : registry.descriptors()) {
             if (tool.shared_target && tool.shared_target->kind == SharedTargetKind::Queue) { add(tool.shared_target->type); }
         }
+        if (schemas.empty()) { schema->setPlaceholderText(tr("方案和工具未声明消息结构")); }
         form->addRow(tr("消息结构"), schema);
         auto* cap = new QSpinBox(&dialog);
         cap->setRange(1, std::numeric_limits<int>::max());
@@ -1261,8 +1294,11 @@ private:
         });
         connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
         connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
-        if (dialog.exec() != QDialog::Accepted) { return; }
-        scene_.edit_draft(tr("添加方案队列"), [&](Solution& draft) -> Result<std::monostate> {
+        if (dialog.exec() != QDialog::Accepted || !current || revision != current->revision()
+            || (still_current && !still_current()) || name->text().trimmed().isEmpty() || schema->currentIndex() < 0) {
+            return false;
+        }
+        return current->edit_draft(tr("添加方案队列"), [&](Solution& draft) -> Result<std::monostate> {
             auto id = IdFactory::generate<QueueId>();
             if (const auto* issue = std::get_if<Diagnostic>(&id)) { return *issue; }
             DataQueueDefinition queue{std::get<QueueId>(id), name->text().trimmed().toStdString(), schemas.at(schema->currentIndex()),
@@ -1272,9 +1308,9 @@ private:
             draft.queues.push_back(std::move(queue));
             return std::monostate{};
         });
-        rebuild();
     }
 
+private:
     void save_device(std::optional<ResourceDefinition> device)
     {
         if (!device) { return; }
@@ -1330,6 +1366,25 @@ private:
     std::map<ObjectId, ResourceRow*> rows_;
 };
 } // namespace
+
+void EditorWindow::add_overview_queue()
+{
+    const auto valid = document_edit_guard();
+    if (valid()) { ResourceDialog::add_queue(this, draft(), *scene_, registry_, valid); }
+}
+
+void EditorWindow::add_overview_camera()
+{
+    const auto valid = document_edit_guard();
+    if (!valid()) { return; }
+    show_solution_resources(ResourceView::Cameras);
+    for (auto* dialog : findChildren<CameraManagementDialog*>(dialog_name(ResourceView::Cameras))) {
+        if (dialog->isVisible()) {
+            dialog->add_camera(valid);
+            return;
+        }
+    }
+}
 
 void EditorWindow::show_solution_resources(ResourceView view, std::optional<ResourceId> selected,
     std::optional<CameraBindingTarget> origin)

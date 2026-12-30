@@ -49,6 +49,10 @@ struct SolutionCopy {
     IdentityRemap identities;
     CopyReport report;
 };
+struct WorkflowCopy {
+    Workflow workflow;
+    std::optional<WorkflowLayout> layout;
+};
 
 // Produces a detached fragment for insertion into the SAME workflow. Selecting a
 // Group includes all descendants. Parent relationships outside the selection are
@@ -61,5 +65,8 @@ struct SolutionCopy {
 // A destination workflow rebases references in a single, detached scope for insertion.
 [[nodiscard]] core::Result<SolutionCopy> clone_solution(const Solution& solution,
     ExternalReferencePolicy external_policy, std::optional<core::WorkflowId> destination_workflow = {});
+// Detached, disabled duplicate for insertion into the same solution. Host services
+// stay shared. The caller validates the merged draft, including derived camera routes.
+[[nodiscard]] core::Result<WorkflowCopy> clone_workflow(const Solution& solution, core::WorkflowId source);
 
 } // namespace visionpro::workflow

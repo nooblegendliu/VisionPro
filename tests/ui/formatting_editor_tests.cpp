@@ -1,10 +1,12 @@
 #include "formatting_editor.hpp"
+#include "context_menu_capture.hpp"
 #include "workspace_appearance.hpp"
 
 #include <visionpro/core/id_factory.hpp>
 #include <visionpro/core/schema_id_factory.hpp>
 #include <QApplication>
 #include <QComboBox>
+#include <QContextMenuEvent>
 #include <QDialog>
 #include <QDir>
 #include <QFontDatabase>
@@ -12,6 +14,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QMessageBox>
+#include <QPointer>
 #include <QPushButton>
 #include <QTest>
 #include <QTimer>
@@ -82,10 +85,37 @@ void click(QWidget& owner, const char* name)
     QTest::mouseClick(b, Qt::LeftButton);
 }
 
+QMenu* open_menu(QWidget* target)
+{
+    const auto point = target->rect().center();
+    QTest::mouseClick(target, Qt::RightButton, {}, point);
+    QContextMenuEvent request(QContextMenuEvent::Mouse, point, target->mapToGlobal(point));
+    QApplication::sendEvent(target, &request);
+    QCoreApplication::processEvents();
+    return qobject_cast<QMenu*>(QApplication::activePopupWidget());
+}
+
+QMenu* format_menu(FormattingEditor& editor, const char* name, const QStringList& expected)
+{
+    auto* menu = open_menu(button(editor, name));
+    if (!menu || menu->objectName() != "formatContextMenu") { throw std::runtime_error("Missing formatting menu"); }
+    QStringList labels;
+    for (auto* action : menu->actions()) { labels << action->text(); }
+    if (labels != expected) { throw std::runtime_error("Unexpected formatting commands"); }
+    return menu;
+}
+
+void click(QMenu* menu, const char* name)
+{
+    auto* action = menu->findChild<QAction*>(name);
+    QVERIFY2(action && action->isEnabled(), name);
+    QTest::mouseClick(menu, Qt::LeftButton, {}, menu->actionGeometry(action).center());
+}
+
 template<class Trigger, class Exercise>
 void modal(Trigger trigger, Exercise exercise)
 {
-    auto* owner = QApplication::activeWindow();
+    QPointer<QWidget> owner = QApplication::activeWindow();
     bool opened = false;
     QTimer timer;
     timer.setSingleShot(true);
@@ -230,6 +260,108 @@ private slots:
             QCOMPARE(b->geometry(), bounds);
         }
         capture(editor, QString("format-toolbar-%1").arg(width));
+    }
+
+    void context_row_delete_and_clear()
+    {
+        const auto sources = measurements();
+        const auto id = take(SchemaIdFactory::parse<InputId>("value"));
+        const Subscription source{id, Scalar::Integer, false, false, "%0d"};
+        Configuration expected{{Row{{std::string("首行")}, Terminator::LF},
+                                Row{{std::string("状态"), source}, Terminator::CRLF},
+                                Row{{std::string("末行")}, Terminator::CR}}};
+        const FormatBindings bindings{{id, sources.front().ref}};
+        FormattingEditor editor(expected, bindings, sources, nullptr);
+        show(editor);
+        const auto row_menu = [&] { return format_menu(editor, "formatRow_1", {"删除", "清空内容"}); };
+        QVERIFY(button(editor, "formatRow_0")->isChecked());
+        QVERIFY(!open_menu(button(editor, "formatRow_1")->parentWidget()));
+        QVERIFY(button(editor, "formatRow_0")->isChecked());
+        auto* menu = row_menu();
+        capture_context_menu(editor, "phase2-format");
+        QTest::keyClick(menu, Qt::Key_Escape);
+        QVERIFY(editor.config() == expected && editor.bindings() == bindings);
+        click(editor, "formatRow_2");
+        click(row_menu(), "clearFormatRow");
+        expected.rows[1] = Row{};
+        QVERIFY(editor.config() == expected && editor.bindings().empty());
+        menu = row_menu();
+        QVERIFY(!menu->actions().back()->isEnabled());
+        QTest::keyClick(menu, Qt::Key_Escape);
+        click(editor, "formatRow_0");
+        click(row_menu(), "deleteFormatRow");
+        expected.rows.erase(expected.rows.begin() + 1);
+        QVERIFY(editor.config() == expected);
+        editor.setEnabled(false);
+        QVERIFY(!open_menu(button(editor, "formatRow_0")));
+        QVERIFY(editor.config() == expected);
+    }
+
+    void context_fragment_and_ending()
+    {
+        const FormatSources sources;
+        Configuration expected{{Row{{std::string("A")}, Terminator::CR},
+                                Row{{std::string("B"), std::string("C")}, Terminator::CRLF}}};
+        FormattingEditor editor(expected, {}, sources, nullptr);
+        show(editor);
+        const auto part_menu = [&] { return format_menu(editor, "formatPart_1_1", {"编辑", "删除片段"}); };
+        const auto edit = [&](bool accept) {
+            auto* menu = part_menu();
+            modal([&] { click(menu, "editFormatPart"); }, [&](QDialog& dialog) {
+                auto* text = dialog.findChild<QLineEdit*>("formatContent");
+                QVERIFY(text);
+                QCOMPARE(text->text(), "C");
+                text->setText("new");
+                if (accept) { click(dialog, "formatConfirm"); }
+                else { QTest::keyClick(text, Qt::Key_Escape); }
+            });
+        };
+        edit(false);
+        QVERIFY(editor.config() == expected);
+        edit(true);
+        expected.rows[1].parts[1] = std::string("new");
+        QVERIFY(editor.config() == expected);
+        click(part_menu(), "deleteFormatPart");
+        expected.rows[1].parts.pop_back();
+        QVERIFY(editor.config() == expected);
+        click(format_menu(editor, "formatPart_1_1", {"移除结束符"}), "removeFormatEnding");
+        expected.rows[1].end = Terminator::None;
+        QVERIFY(editor.config() == expected);
+    }
+
+    void context_rejects_changed_target()
+    {
+        const FormatSources sources;
+        Configuration expected{{Row{{std::string("A")}}, Row{{std::string("B")}}}};
+        FormattingEditor editor(expected, {}, sources, nullptr);
+        show(editor);
+        auto* menu = format_menu(editor, "formatRow_1", {"删除", "清空内容"});
+        button(editor, "formatRow_0")->click();
+        click(menu, "deleteFormatRow");
+        QVERIFY(editor.config() == expected);
+        menu = format_menu(editor, "formatRow_1", {"删除", "清空内容"});
+        button(editor, "formatUp")->click();
+        std::swap(expected.rows.front(), expected.rows.back());
+        button(editor, "formatRow_1")->click();
+        click(menu, "clearFormatRow");
+        QVERIFY(editor.config() == expected);
+        menu = format_menu(editor, "formatPart_1_0", {"编辑", "删除片段"});
+        modal([&] { click(menu, "editFormatPart"); }, [&](QDialog& dialog) {
+            auto* text = dialog.findChild<QLineEdit*>("formatContent");
+            QVERIFY(text);
+            text->setText("obsolete");
+            button(editor, "formatPart_0_0")->click();
+            click(dialog, "formatConfirm");
+        });
+        QVERIFY(editor.config() == expected);
+        auto* separator = editor.findChild<QComboBox*>("formatSeparator");
+        QVERIFY(separator && separator->lineEdit());
+        auto* field = separator->lineEdit();
+        field->setFocus();
+        field->selectAll();
+        QTest::keyClick(field, Qt::Key_Delete);
+        expected.separator.clear();
+        QVERIFY(editor.config() == expected);
     }
 
     void editing_and_shortcuts()

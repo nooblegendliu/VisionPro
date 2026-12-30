@@ -927,6 +927,18 @@ void NodeUiTests::saved_canvas_runs_in_cli_process()
     QCOMPARE(QJsonDocument::fromJson(report).object().value(QStringLiteral("status")).toString(), QStringLiteral("Succeeded"));
 }
 
+static void verify_workflow_menu(QMenu* menu)
+{
+    QVERIFY(menu && menu->objectName() == "workflowContextMenu");
+    QStringList labels, commands;
+    for (auto* choice : menu->actions()) {
+        labels << (choice->isSeparator() ? "|" : choice->text());
+        commands << (choice->isSeparator() ? "|" : choice->objectName());
+    }
+    QCOMPARE(labels, QStringList({"流程导出", "流程拷贝", "|", "重命名", "删除"}));
+    QCOMPARE(commands, QStringList({"exportWorkflowHere", "copyWorkflowHere", "|", "renameWorkflowHere", "removeWorkflowHere"}));
+}
+
 void NodeUiTests::workflow_context_targets()
 {
     auto draft = take(make_empty_solution("外观检测"));
@@ -947,11 +959,9 @@ void NodeUiTests::workflow_context_targets()
         return qobject_cast<QMenu*>(QApplication::activePopupWidget());
     };
     auto choose = [&](QMenu* menu, bool remove, bool accept) {
-        QVERIFY(menu && menu->objectName() == "workflowContextMenu");
-        QCOMPARE(menu->actions().size(), 2);
-        QCOMPARE(menu->actions().at(0)->text(), QStringLiteral("重命名"));
-        QCOMPARE(menu->actions().at(1)->text(), QStringLiteral("删除"));
-        QVERIFY(menu->actions().at(remove)->isEnabled());
+        verify_workflow_menu(menu);
+        auto* command = menu->findChild<QAction*>(remove ? "removeWorkflowHere" : "renameWorkflowHere");
+        QVERIFY(command && command->isEnabled());
         QCOMPARE(tabs->currentIndex(), 0);
         QVERIFY(model(window).workflow_id() == first);
         const auto before = QString::fromStdString(find_workflow(window.draft(), second)->name);
@@ -971,7 +981,7 @@ void NodeUiTests::workflow_context_targets()
             }
         });
         response.start(10);
-        QTest::mouseClick(menu, Qt::LeftButton, {}, menu->actionGeometry(menu->actions().at(remove)).center());
+        QTest::mouseClick(menu, Qt::LeftButton, {}, menu->actionGeometry(command).center());
         response.stop();
         QVERIFY(matched);
         QCOMPARE(tabs->currentIndex(), 0);
@@ -997,7 +1007,7 @@ void NodeUiTests::workflow_context_targets()
     action(window, "redoDraft").trigger();
     auto* renamed = tab();
     QVERIFY(renamed);
-    capture_context_menu(window, "workflow-tab");
+    capture_context_menu(window, "phase2-workflow-tab");
     choose(renamed, true, false);
     QCOMPARE(history.index(), 1);
     choose(tab(), true, true);
@@ -1018,9 +1028,11 @@ void NodeUiTests::workflow_context_targets()
     };
     auto* menu = card_menu();
     QVERIFY(menu && overview.isChecked());
-    menu->setActiveAction(menu->actions().front());
-    capture_context_menu(window, "workflow-card");
-    QVERIFY(menu->actionGeometry(menu->actions().front()).width() >= menu->width() - 4);
+    auto* rename = menu->findChild<QAction*>("renameWorkflowHere");
+    QVERIFY(rename);
+    menu->setActiveAction(rename);
+    capture_context_menu(window, "phase2-workflow-card");
+    QVERIFY(menu->actionGeometry(rename).width() >= menu->width() - 4);
     choose(menu, false, true);
     QCOMPARE(tabs->tabText(1), QStringLiteral("尺寸检测"));
     QVERIFY(overview.isChecked());
@@ -1032,7 +1044,8 @@ void NodeUiTests::workflow_context_targets()
     QVERIFY(menu && overview.isChecked());
     action(window, "redoDraft").trigger();
     QVERIFY(overview.isChecked() && !find_workflow(window.draft(), second));
-    menu->actions().front()->trigger();
+    menu->findChild<QAction*>("renameWorkflowHere")->trigger();
+    menu->findChild<QAction*>("copyWorkflowHere")->trigger();
     menu->close();
     QCOMPARE(history.index(), 3);
     QVERIFY(model(window).workflow_id() == first);
@@ -1093,8 +1106,11 @@ void NodeUiTests::workflow_removal_references()
     QVERIFY(tabs);
     QTest::mouseClick(tabs, Qt::RightButton, {}, tabs->tabRect(1).center());
     auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
-    QVERIFY(menu && menu->actions().size() == 2 && !menu->actions().back()->isEnabled());
-    QVERIFY(menu->actions().back()->toolTip().contains("运行界面"));
+    verify_workflow_menu(menu);
+    auto* remove = menu->findChild<QAction*>("removeWorkflowHere");
+    QVERIFY(remove && !remove->isEnabled() && remove->toolTip().contains("运行界面"));
+    QVERIFY(menu->findChild<QAction*>("copyWorkflowHere")->isEnabled());
+    QVERIFY(menu->findChild<QAction*>("exportWorkflowHere")->isEnabled());
     QTest::keyClick(menu, Qt::Key_Escape);
     QCOMPARE(scene(window).undoStack().count(), 0);
 }

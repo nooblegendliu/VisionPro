@@ -1033,6 +1033,14 @@ private:
         select();
     }
 
+    auto event_guard(CommunicationEventId id)
+    {
+        return [page = QPointer<EventsPage>(this), scene = QPointer<ControlScene>(&scene_), revision = scene_.revision(), id] {
+            return page && scene && scene->revision() == revision && page->isVisible()
+                && page->selected_id() == id && page->form_id_ == id && page->current() && page->current()->saved;
+        };
+    }
+
     void setup_actions()
     {
         add_->setContextMenuPolicy(Qt::ActionsContextMenu);
@@ -1051,10 +1059,12 @@ private:
         enabled->setCheckable(true);
         for (auto* action : {rename, remove, enabled}) action->setEnabled(editable_);
         connect(rename, &QAction::triggered, this, [this] {
+            if (!editable_ || !current() || !current()->saved) return;
             const auto before = *current()->saved;
+            const auto valid = event_guard(before.id);
             auto rule = before;
             const auto renamed = communication_name_dialog(this, tr("重命名接收事件"), txt(before.name));
-            if (!renamed) return;
+            if (!renamed || !valid()) return;
             const auto name = renamed->trimmed();
             rule.name = name.toStdString();
             if (name.isEmpty() || std::ranges::any_of(model_.draft().communication_events, [&](const auto& other) {
@@ -1063,9 +1073,11 @@ private:
             if (persist(rule, &before)) { editors_[rule.id].saved = rule; rebuild(rule.id); }
         });
         connect(remove, &QAction::triggered, this, [this] {
+            if (!editable_ || !current() || !current()->saved) return;
             const auto before = *current()->saved;
+            const auto valid = event_guard(before.id);
             if (communication_prompt(this, tr("删除接收事件"), tr("确定删除“%1”？引用该事件的配置需要重新选择。")
-                .arg(txt(before.name))) != CommunicationAnswer::Accept) return;
+                .arg(txt(before.name))) != CommunicationAnswer::Accept || !valid()) return;
             scene_.edit_draft(tr("删除接收事件"), [&](Solution& draft) -> Result<std::monostate> {
                 std::erase(draft.communication_events, before);
                 return std::monostate{};
@@ -1077,22 +1089,35 @@ private:
             edit_global_triggers(this, model_, scene_, controller_, editable_, selected_id());
         });
         connect(enabled, &QAction::triggered, this, [this](bool on) {
+            if (!editable_ || !current() || !current()->saved) return;
             auto& saved = *current()->saved;
             auto next = saved;
             next.enabled = on;
             if (persist(next, &saved)) { saved = next; show_state(); }
         });
-        table_->setContextMenuPolicy(Qt::CustomContextMenu);
+        install_communication_row_menu(table_);
         connect(table_, &QWidget::customContextMenuRequested, this, [=, this](QPoint pos) {
-            auto* item = table_->itemAt(pos);
-            if (!item) return;
-            table_->setCurrentItem(item);
+            const int row = table_->indexAt(pos).row();
+            if (row < 0 || std::size_t(row) >= ids_.size()) return;
+            const auto id = ids_[row];
+            table_->setCurrentCell(row, 0);
+            const auto valid = event_guard(id);
+            if (!valid()) return;
             enabled->setChecked(current()->saved->enabled);
-            QMenu menu(this);
-            menu.addActions({rename, remove});
-            menu.addSeparator();
-            menu.addActions({enabled, advanced_edit_, triggers});
-            menu.exec(table_->viewport()->mapToGlobal(pos));
+            auto* menu = communication_row_menu(this, "receiveEventMenu");
+            // The persistent actions also serve the form. Bind this popup to its
+            // own event ID so a refresh cannot retarget an already open menu.
+            for (auto* command : {rename, remove, enabled, advanced_edit_, triggers}) {
+                if (command == enabled) menu->addSeparator();
+                auto* item = menu->addAction(command->text(), this, [valid, command] {
+                    if (valid() && command->isEnabled()) command->trigger();
+                });
+                item->setObjectName(command->objectName());
+                item->setEnabled(command->isEnabled());
+                item->setCheckable(command->isCheckable());
+                item->setChecked(command->isChecked());
+            }
+            menu->popup(table_->viewport()->mapToGlobal(pos));
         });
     }
 
@@ -1102,7 +1127,11 @@ private:
         const auto draft = model_.draft();
         const auto before = !creating && current() ? current()->saved : std::nullopt;
         if (!creating && !before) return;
+        const auto revision = scene_.revision();
+        QPointer<ControlScene> scene(&scene_);
+        QPointer<EventsPage> page(this);
         const auto rule = edit_rule(this, draft, before ? &*before : nullptr, device_);
+        if (!page || !scene || scene->revision() != revision || (before && selected_id() != before->id)) return;
         if (rule && persist(*rule, before ? &*before : nullptr)) rebuild(rule->id);
     }
 

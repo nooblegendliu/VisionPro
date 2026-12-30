@@ -5,9 +5,11 @@
 #include <functional>
 #include <optional>
 
+class QAbstractItemView;
 class QButtonGroup;
 class QDialog;
 class QDialogButtonBox;
+class QMenu;
 class QVBoxLayout;
 class QStackedWidget;
 
@@ -16,6 +18,8 @@ class ControlGraphModel;
 class ControlScene;
 class RunController;
 class NamedSendPage;
+void install_communication_row_menu(QAbstractItemView* list);
+QMenu* communication_row_menu(QWidget* parent, const char* name);
 void add_communication_title(QDialog& dialog, QVBoxLayout& layout, const QString& title);
 void add_communication_footer(QVBoxLayout& layout, QDialogButtonBox* buttons);
 std::optional<QString> communication_name_dialog(QWidget* parent, const QString& title, const QString& initial);

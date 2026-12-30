@@ -13,6 +13,7 @@
 #include "image_source_strip.hpp"
 #include "image_source_fields.hpp"
 #include "module_history_panel.hpp"
+#include "parameter_transfer.hpp"
 #include "workspace_results.hpp"
 #include "run_controller.hpp"
 #include <QApplication>
@@ -38,6 +39,7 @@
 #include <QDockWidget>
 #include <QFormLayout>
 #include <QHash>
+#include <QHeaderView>
 #include <QInputDialog>
 #include <QKeyEvent>
 #include <QLabel>
@@ -70,6 +72,7 @@
 
 #include <visionpro/core/id_factory.hpp>
 #include <visionpro/core/schema_id_factory.hpp>
+#include <visionpro/infrastructure/subgraph_package.hpp>
 #include <visionpro/workflow/validation.hpp>
 
 #include <algorithm>
@@ -356,9 +359,12 @@ void EditorWindow::create_actions()
         [this] { choose_transfer(infrastructure::SolutionTransfer::IndependentCopy); });
     file.addSeparator();
     export_workflow_ = action(file, tr("导出当前流程…"), "exportWorkflow",
-        [this] { choose_subgraph_export(false); });
+        [this] { if (const auto flow = model_->workflow_id()) { choose_subgraph_export(*flow); } });
     export_group_ = action(file, tr("导出选中的工具组…"), "exportGroup",
-        [this] { choose_subgraph_export(true); });
+        [this] {
+            const auto selected = scene_->selected_nodes();
+            if (selected.size() == 1 && model_->workflow_id()) { choose_subgraph_export(*model_->workflow_id(), selected.front()); }
+        });
     import_subgraph_ = action(file, tr("导入子图包…"), "importSubgraph",
         [this] { choose_subgraph_import(); });
     file.addSeparator();
@@ -389,8 +395,9 @@ void EditorWindow::create_actions()
 
     auto& graph = *utilities.addMenu(tr("流程(&W)"));
     new_workflow_ = action(graph, tr("添加流程…"), "addWorkflow", [this] {
+        const auto valid = document_edit_guard();
         if (const auto name = ask_name(this, tr("新建流程"), tr("流程"))) {
-            scene_->add_workflow(*name);
+            if (valid()) { scene_->add_workflow(*name); }
         }
     });
     remove_workflow_ = action(graph, tr("移除当前流程"), "removeWorkflow", [this] {
@@ -861,6 +868,7 @@ void EditorWindow::create_docks()
     card_layout->setColumnStretch(0, 1);
     card_layout->setColumnStretch(1, 1);
     scroll->setWidget(flow_cards_);
+    bind_overview_menu(scroll->viewport());
     overview_layout->addWidget(scroll, 1);
     auto* details = new QToolButton(overview_page_);
     details->setText(tr("流程关系与运行报告"));
@@ -1091,7 +1099,10 @@ void EditorWindow::replace_canvas(Solution replacement, bool editable, bool same
     view->setObjectName(QStringLiteral("workflowCanvas"));
     // The replacement is ready. Cancel unsent work for the old document before
     // exposing any widgets or definitions from the new one.
-    if (!same_document) { run_controller_->cancel_installed_document(); }
+    if (!same_document) {
+        parameter_clipboard_.reset();
+        run_controller_->cancel_installed_document();
+    }
     if (scene_) {
         close_runtime_windows();
         delete comprehensive_.data();
@@ -1301,26 +1312,184 @@ void EditorWindow::show_canvas_menu(QPointF position, QPoint screen, QtNodes::No
                 [this, selected, enabled] { scene_->set_nodes_enabled(selected, enabled); });
         }
         if (selected.size() == 1) {
-            menu->addSeparator();
-            command(tr("属性…"), "selectionProperties", true, [this] { show_properties(); });
             const auto* source = find_node(*flow, *target);
             const auto* group = std::get_if<GroupConfiguration>(&source->configuration);
+            if (!group) {
+                menu->addSeparator();
+                const NodeTarget address{*workflow, *target};
+                const auto valid = [this, current, address] { return current() && can_write_parameters(address); };
+                const bool writable_target = valid();
+                auto snapshot = capture_parameters(*source, registry_);
+                const bool transferable = snapshot.has_value();
+                command(tr("复制参数"), "copyParameters", transferable,
+                    [this, snapshot = std::move(snapshot)] {
+                        if (snapshot) { parameter_clipboard_ = std::make_shared<ParameterSnapshot>(*snapshot); }
+                    });
+                command(tr("粘贴参数"), "pasteParameters", writable_target && parameter_clipboard_
+                        && plan_parameter_paste(*parameter_clipboard_, *source, registry_).has_value(),
+                    [this, address, saved = parameter_clipboard_] {
+                        if (saved && saved == parameter_clipboard_) { paste_parameters(address); }
+                    });
+                command(tr("重置参数"), "resetParameters", writable_target && inspector_->can_reset_parameters(address),
+                    [this, address, valid] { if (valid()) { inspector_->reset_node_parameters(this, address, valid); } });
+            } else if (!group->loop) {
+                menu->addSeparator();
+                const NodeTarget address{*workflow, *target};
+                command(tr("导出Group"), "exportGroupHere", can_export_subgraph(*workflow, *target),
+                    [this, address] { choose_subgraph_export(address.workflow, address.node); });
+                command(tr("重命名"), "renameGroupHere", writable(), [this, address] {
+                    if (writable()) { inspector_->rename_node(this, address, document_edit_guard(true)); }
+                });
+            }
+            menu->addSeparator();
+            command(tr("属性…"), "selectionProperties", true, [this] { show_properties(); });
             if (!is_image_source(source) && !(group && group->loop)) {
-                forward(debug_node_->text(), "debugSelection", debug_node_);
+                forward(tr("调试所选模块…"), "debugSelection", debug_node_);
             }
         }
     } else {
         command(tr("粘贴"), "pasteAtCursor", paste_->isEnabled(), [this, position] { scene_->paste_nodes(position); });
+        command(tr("导入Group"), "importGroupHere", import_subgraph_->isEnabled(),
+            [this, position] { choose_subgraph_import(infrastructure::SubgraphKind::Group, position); });
+        command(tr("模块查询"), "queryModules", true, [this] { query_modules(); });
         menu->addSeparator();
         tools_->populate_tool_menu(*menu);
         connect(menu, &QMenu::triggered, this, [this, current, position](QAction* choice) {
-            if (!choice->data().isValid() || !current() || !tools_->isEnabled()) { return; }
+            if (choice->objectName() != "addToolAtCursor" || !current() || !tools_->isEnabled()) { return; }
             try { add_workspace_tool(choice->data().toString(), position, choice->text()); }
             catch (const std::exception& error) { report_error(QString::fromUtf8(error.what())); }
             catch (...) { report_error(tr("无法添加工具。")); }
         });
     }
     menu->popup(screen);
+}
+
+bool EditorWindow::can_write_parameters(NodeTarget target) const
+{
+    return writable() && !busy_ && !close_confirmed_ && !overview_action_->isChecked()
+        && model_->workflow_id() == target.workflow && scene_->selected_nodes() == std::vector{target.node}
+        && !formatting_dialog_ && !branch_dialog_ && (!condition_dialog_ || condition_dialog_->target() != target)
+        && (!properties_dialog_->isVisible() || !inspector_->has_pending_parameters());
+}
+
+void EditorWindow::paste_parameters(NodeTarget target)
+{
+    if (!parameter_clipboard_ || !can_write_parameters(target)) { return; }
+    const auto* flow = find_workflow(draft(), target.workflow);
+    const auto* node = flow ? find_node(*flow, target.node) : nullptr;
+    if (!node) { return; }
+    const auto plan = plan_parameter_paste(*parameter_clipboard_, *node, registry_);
+    if (!plan || plan->changes.empty()) { return; }
+    if (!plan->subscriptions.empty()) {
+        const QPointer<ControlScene> scene = scene_.get();
+        const auto revision = scene->revision();
+        const auto snapshot = parameter_clipboard_;
+        QStringList fields;
+        for (const auto& field : plan->subscriptions) { fields << QString::fromStdString(field); }
+        if (QMessageBox::question(this, tr("粘贴参数"),
+                tr("将解除以下参数的订阅并改用常量，是否继续？\n%1").arg(fields.join("、")),
+                QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) != QMessageBox::Yes
+            || !scene || scene != scene_.get() || revision != scene->revision()
+            || snapshot != parameter_clipboard_ || !can_write_parameters(target)) { return; }
+    }
+    scene_->edit_draft(tr("粘贴参数"), [&](Solution& candidate) -> Result<std::monostate> {
+        const auto owner = std::ranges::find(candidate.workflows, target.workflow, &Workflow::id);
+        if (owner != candidate.workflows.end()) {
+            const auto dest = std::ranges::find(owner->nodes, target.node, &Node::id);
+            if (dest != owner->nodes.end()) { return apply_parameter_paste(*plan, candidate, *owner, *dest, registry_); }
+        }
+        return Diagnostic{ErrorCode::UnknownTarget, Severity::Error, {}, "粘贴参数的目标模块已失效。"};
+    });
+}
+
+void EditorWindow::query_modules()
+{
+    const auto active = model_->workflow_id();
+    auto* dialog = new QDialog(this);
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setWindowTitle(tr("模块查询"));
+    dialog->setObjectName("moduleQuery");
+    dialog->setPalette(configuration_palette());
+    dialog->resize(660, 390);
+    auto* layout = new QVBoxLayout(dialog);
+    auto* filters = new QHBoxLayout;
+    auto* range = new QComboBox(dialog);
+    range->addItems({tr("当前流程"), tr("全流程")});
+    auto* name = new QLineEdit(dialog);
+    name->setPlaceholderText(tr("输入模块名称"));
+    name->setClearButtonEnabled(true);
+    filters->addWidget(range);
+    filters->addWidget(name, 1);
+    layout->addLayout(filters);
+    auto* results = new QTreeWidget(dialog);
+    results->setRootIsDecorated(false);
+    results->setHeaderLabels({tr("流程"), tr("层级路径"), tr("序号"), tr("模块名称")});
+    results->header()->setSectionResizeMode(1, QHeaderView::Stretch);
+    results->setColumnWidth(0, 150);
+    results->setColumnWidth(2, 56);
+    results->setColumnWidth(3, 180);
+    layout->addWidget(results);
+    auto* empty = new QLabel(tr("未找到匹配的模块"), dialog);
+    empty->setAlignment(Qt::AlignCenter);
+    layout->addWidget(empty);
+
+    // Keep row identities separate from labels, including duplicate names in nested groups.
+    std::vector<std::pair<WorkflowId, NodeId>> targets;
+    for (const auto& flow : draft().workflows) {
+        std::map<NodeId, NodeId> parents;
+        for (const auto& link : flow.containment) { parents.try_emplace(link.child, link.parent); }
+        std::size_t ordinal = 0;
+        for (const auto& node : flow.nodes) {
+            QStringList path;
+            auto part = parents.find(node.id);
+            while (part != parents.end() && std::size_t(path.size()) < parents.size()) {
+                const auto* group = find_node(flow, part->second);
+                if (!group) { break; }
+                path.prepend(QString::fromStdString(group->name));
+                part = parents.find(group->id);
+            }
+            auto* row = new QTreeWidgetItem(results, {QString::fromStdString(flow.name),
+                path.isEmpty() ? tr("根层级") : path.join(" / "), QString::number(++ordinal),
+                QString::fromStdString(node.name)});
+            row->setData(0, Qt::UserRole, flow.id == active);
+            row->setToolTip(1, row->text(1));
+            targets.emplace_back(flow.id, node.id);
+        }
+    }
+    const auto filter = [=] {
+        QTreeWidgetItem* first = nullptr;
+        const auto pattern = name->text().trimmed();
+        for (int i = 0; i < results->topLevelItemCount(); ++i) {
+            auto* row = results->topLevelItem(i);
+            const bool visible = (range->currentIndex() || row->data(0, Qt::UserRole).toBool())
+                && row->text(3).contains(pattern, Qt::CaseInsensitive);
+            row->setHidden(!visible);
+            if (visible && !first) { first = row; }
+        }
+        results->setCurrentItem(first);
+        empty->setVisible(!first);
+    };
+    connect(range, &QComboBox::currentIndexChanged, dialog, filter);
+    connect(name, &QLineEdit::textChanged, dialog, filter);
+    connect(model_.get(), &QtNodes::AbstractGraphModel::modelReset, dialog, &QDialog::reject);
+    connect(scene_.get(), &QObject::destroyed, dialog, &QDialog::reject);
+    const auto locate = [this, dialog, results, targets = std::move(targets), scene = QPointer(scene_.get()),
+                         revision = scene_->revision()] {
+        const int row = results->indexOfTopLevelItem(results->currentItem());
+        if (row < 0 || !dialog->isVisible() || !scene || scene != scene_.get() || scene->revision() != revision
+            || busy_ || close_confirmed_ || overview_action_->isChecked()) { return; }
+        const auto [flow, node] = targets[row];
+        const auto* owner = find_workflow(draft(), flow);
+        if (!owner || !find_node(*owner, node)) { dialog->reject(); return; }
+        dialog->accept();
+        scene->reveal_node(node);
+    };
+    connect(results, &QTreeWidget::itemClicked, dialog, locate);
+    connect(results, &QTreeWidget::itemActivated, dialog, locate);
+    connect(name, &QLineEdit::returnPressed, dialog, locate);
+    filter();
+    name->setFocus();
+    dialog->open();
 }
 
 void EditorWindow::add_workspace_tool(const QString& type, std::optional<QPointF> drop, const QString& group_name)
@@ -1583,8 +1752,8 @@ void EditorWindow::refresh_actions()
         || !source_->migration_notices().empty()));
     save_as_->setEnabled(editable);
     independent_copy_->setEnabled(editable);
-    export_workflow_->setEnabled(editable && active);
-    export_group_->setEnabled(editable && group && !group->loop);
+    export_workflow_->setEnabled(active && can_export_subgraph(*model_->workflow_id()));
+    export_group_->setEnabled(group && can_export_subgraph(*model_->workflow_id(), selected_node->id));
     import_subgraph_->setEnabled(editable);
     archive_policy_->setEnabled(editable);
     flush_archive_->setEnabled(run_controller_ && run_controller_->can_flush_archive());

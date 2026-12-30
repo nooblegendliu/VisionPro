@@ -27,6 +27,7 @@ add_library(visionpro_ui STATIC
     condition_result_model.cpp condition_result_model.hpp
     module_preview.cpp module_preview.hpp
     module_config.cpp module_config.hpp module_display.cpp module_display.hpp preview_image.hpp
+    parameter_transfer.cpp parameter_transfer.hpp
     module_display_settings.cpp module_display_settings.hpp
     control_graph_model.cpp control_graph_model.hpp
     control_scene.cpp control_scene.hpp

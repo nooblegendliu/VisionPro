@@ -142,10 +142,14 @@
 | 方案清单 | `format_version` 支持 1 与 2。方案图使用 2，旧单流程格式保有其原有语义。 |
 | 方案设备 | 有全局相机的清单写入 `device_format_version: 3`，仅有非相机设备的清单仍写入 v2。缺少标记的旧设备内容进入离线迁移草稿。 |
 | 通信配置包 | 独立 `.vpcomm` 格式，写入版本 2。导入时核对设备、协议、地址与依赖，冲突需确认。 |
-| 流程和 Group 子图包 | `subgraph.json` 使用版本 1，包含公开 Schema、内部关系、随包资源摘要和宿主依赖。 |
+| 流程和 Group 子图包 | `subgraph.json` 使用版本 1，包含公开 Schema、内部关系、随包资源摘要和宿主依赖。指定 `SubgraphKind` 的导入在解码后、复制资产前核对种类。 |
 | 工具和领域类型 | 工具配置版本、端口 Enum/Record 的 Schema 版本分别由对应工具与类型维护。 |
 
 加载时分别判断能否读取编辑、是否可无损保存、实际请求能否执行。可以识别的旧图像配置由迁移规则转换。退役工具保留可解码的配置和引用，相关执行范围可能报告 `UnknownTool`。未知结构影响无损保存时保护原文件。无效清单、格式版本不支持或资源不可读按实际加载诊断处理。新版保存不替用户确认旧设备冲突。迁移后仍须按选定目标范围判断可执行性。[加载和保存接口](../include/visionpro/infrastructure/solution_file.hpp) · [格式编解码](../source/infrastructure/solution_codec.cpp) · [设备迁移](../source/infrastructure/device_migration.cpp)
+
+同方案内的 `clone_workflow` 仅复制目标流程和对应布局，按新的自有身份重映射内部引用，校验宿主共享依赖。返回的副本默认禁用，清除流程触发入口，不改变宿主编排。编辑器在接受草稿前检查公开接口和硬触发接收者。
+
+桌面导入使用 `SubgraphImportOptions::defer_publication`，在草稿接纳完整结果后调用 `confirm_publication()`。未接纳的结果释放时仅回滚本次新增的文件和目录。已接纳的资源供撤销和重做使用。默认同步调用仍在成功返回前确认发布。
 
 `OutputPathResource` 的 `naming`、`stem`、`extension`、`overwrite` 继续参与校验和方案读写。输出图像节点从资源租约获取目录及容量，前缀、后缀和格式按节点参数确定，项目归档策略仍可接管输出位置。旧 Blob 记录类型继续用于输出图像的 `bounds` 和 `centroids` 端口，旧布局的 `class_palette` 在保存、复制和子图导入时保留。
 

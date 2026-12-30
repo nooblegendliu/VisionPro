@@ -622,14 +622,26 @@ core::Result<std::monostate> export_subgraph_package(const fs::path& directory, 
     catch (const std::exception& e) { return Diagnostic{ErrorCode::SolutionIoFailure, Severity::Error, {}, e.what()}; }
 }
 
+void SubgraphImport::confirm_publication() noexcept
+{
+    if (pending_assets_) {
+        pending_assets_->confirm_publication();
+        pending_assets_.reset();
+    }
+}
+
 core::Result<SubgraphImport> import_subgraph_package(const fs::path& directory, const Solution& draft,
     std::optional<WorkflowId> target, std::optional<NodeId> parent, const ToolRegistry& registry, const SolutionDocument* host,
-    SubgraphHostCapabilities capabilities)
+    SubgraphHostCapabilities capabilities, SubgraphImportOptions options)
 {
     try {
         check_document(draft, host);
         const auto from = require(detail::resource_paths(directory, {}));
         auto pack = decode(from.directory);
+        if (options.expected_kind && pack.group != (*options.expected_kind == SubgraphKind::Group)) {
+            fail(ErrorCode::InvalidModel, pack.group ? "请选择流程包，当前目录是 Group 包。"
+                                                     : "请选择 Group 包，当前目录是流程包。");
+        }
         const auto recorded = required_capabilities(pack, registry);
         if (pack.services.node_state != recorded.node_state || pack.services.file_leases != recorded.file_leases || pack.services.shared_data != recorded.shared_data) {
             fail(ErrorCode::InvalidModel, "The host-service manifest does not match its tool and resource dependencies.");
@@ -644,11 +656,12 @@ core::Result<SubgraphImport> import_subgraph_package(const fs::path& directory, 
         validate_package(pack, draft, registry);
         auto copied = require(clone_solution(pack.model, ExternalReferencePolicy::Preserve, pack.group ? target : std::nullopt));
         if (!host && !pack.model.resources.empty()) { fail(ErrorCode::InvalidPath, "Save the target solution before importing file assets."); }
-        detail::PackageAssets assets(draft.id);
-        copy_assets(pack, from, host ? host->directory() : fs::path{}, assets, &copied.identities);
+        auto assets = std::make_shared<detail::PackageAssets>(draft.id);
+        copy_assets(pack, from, host ? host->directory() : fs::path{}, *assets, &copied.identities);
         auto result = insert(pack, std::move(copied), draft, target, parent);
         require(validate_public_catalog(result.solution, registry.descriptors()));
-        assets.confirm_publication();
+        if (options.defer_publication) { result.pending_assets_ = std::move(assets); }
+        else { assets->confirm_publication(); }
         return result;
     } catch (detail::CodecError& e) { return std::move(e.diagnostic); }
     catch (const std::exception& e) { return Diagnostic{ErrorCode::SolutionIoFailure, Severity::Error, {}, e.what()}; }

@@ -941,6 +941,16 @@ void reusable_packages()
     const auto baseline = read(host_directory / solution_manifest_name);
     const auto count_files = [&] { return std::distance(fs::recursive_directory_iterator(host_directory), fs::recursive_directory_iterator{}); };
     const auto before = count_files();
+    const SubgraphImportOptions as_group{SubgraphKind::Group, true};
+    const SubgraphImportOptions as_flow{SubgraphKind::Workflow, true};
+    rejected(import_subgraph_package(directory, destination, target, {}, tools, &host, {}, as_flow),
+        ErrorCode::InvalidModel, "A workflow-only command refuses Group packages.");
+    rejected(import_subgraph_package(wf_package, destination, target, {}, tools, &host, {}, as_group),
+        ErrorCode::InvalidModel, "A Group-only command refuses workflow packages.");
+    rejected(import_subgraph_package(directory, destination, target, {}, tools, nullptr, {}, as_group),
+        ErrorCode::InvalidPath, "Deferred publication still needs a saved host for file assets.");
+    check(count_files() == before && read(host_directory / solution_manifest_name) == baseline,
+        "Wrong-kind packages leave host files untouched.");
     auto wrong_host = destination;
     wrong_host.variables.front().id = id<VariableId>('3');
     const auto missing = import_subgraph_package(directory, wrong_host, target, {}, tools, &host);
@@ -962,7 +972,20 @@ void reusable_packages()
     check(read(host_directory / solution_manifest_name) == baseline && count_files() == before,
         "Validation and late import failures preserve the host manifest and leave no copied assets.");
 
-    const auto first = take(import_subgraph_package(directory, destination, target, {}, tools, &host));
+    const auto first = [&] {
+        auto pending = take(import_subgraph_package(directory, destination, target, {}, tools, &host, {}, as_group));
+        SubgraphImport accepted{std::move(pending.solution), pending.workflow, pending.group};
+        pending.confirm_publication();
+        return accepted;
+    }();
+    const auto accepted_count = count_files();
+    check(accepted_count > before && first.group, "An accepted edit retains its files after the deferred result is destroyed.");
+    {
+        auto stale = take(import_subgraph_package(wf_package, first.solution, {}, {}, tools, &host, {}, as_flow));
+        check(!stale.group && count_files() > accepted_count, "An unconfirmed workflow stages its own resources.");
+    }
+    check(count_files() == accepted_count && read(host_directory / solution_manifest_name) == baseline,
+        "Dropping a stale import rolls back its files and preserves the accepted Group and host manifest.");
     const auto second = take(import_subgraph_package(directory, first.solution, target, {}, tools, &host));
     check(first.group && second.group && first.group != second.group && second.solution.coordinates.size() == 1
         && second.solution.resources.size() == 2 && second.solution.resources[0].id != second.solution.resources[1].id,
@@ -1018,6 +1041,8 @@ void reusable_packages()
     }
     check(!bundled_asset.empty(), "The exported package contains its reader's asset.");
     fs::rename(bundled_asset, fixture.scratch.path / "held-package-asset");
+    rejected(import_subgraph_package(directory, saved.solution, target, {}, tools, &host, {}, as_flow),
+        ErrorCode::InvalidModel, "Kind mismatch is reported before accessing a missing package asset.");
     const auto missing_asset = import_subgraph_package(directory, saved.solution, target, {}, tools, &host);
     rejected(missing_asset, ErrorCode::ResourceNotFound, "A missing package asset must reject the import.");
     check(std::get<Diagnostic>(missing_asset).location.resource == id<ResourceId>('1')

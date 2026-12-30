@@ -66,6 +66,8 @@ private:
     void show_flow_outputs(const workflow::Workflow* flow, const std::optional<workflow::RunHandle>& run,
         const workflow::Solution& layout, const core::ToolRegistry& registry, std::uint64_t generation);
     bool eventFilter(QObject* watched, QEvent* event) override;
+    void show_output_menu(const QPoint& point, bool keyboard);
+    void invalidate_records_menu();
     void update_flow_image(const workflow::Workflow* flow, const core::ToolRegistry& registry,
         const std::optional<workflow::RunHandle>& run, std::uint64_t edit_generation, const workflow::Solution& layout,
         const std::optional<core::InvocationKey>& overlay);

@@ -3,10 +3,13 @@
 #include "control_scene.hpp"
 #include "image_source_fields.hpp"
 #include "workspace_appearance.hpp"
+#include "workspace_style.hpp"
 #include "../infrastructure/solution_images.hpp"
 #include <visionpro/core/id_factory.hpp>
+#include <QAction>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QDesktopServices>
 #include <QDir>
 #include <QFile>
 #include <QFileDialog>
@@ -17,6 +20,7 @@
 #include <QKeyEvent>
 #include <QLabel>
 #include <QListWidget>
+#include <QMenu>
 #include <QSettings>
 #include <QMouseEvent>
 #include <QPainter>
@@ -27,6 +31,7 @@
 #include <QScrollBar>
 #include <QTimer>
 #include <QToolButton>
+#include <QUrl>
 #include <QVBoxLayout>
 #include <set>
 #include <utility>
@@ -521,11 +526,26 @@ bool ImageSourceStrip::eventFilter(QObject* object, QEvent* event)
         const auto key = static_cast<QKeyEvent*>(event)->key();
         if (key == Qt::Key_Return || key == Qt::Key_Enter) { preview(list_->currentRow()); return true; }
     }
-    if (object != list_->viewport() || (event->type() != QEvent::MouseButtonPress
-        && event->type() != QEvent::MouseButtonDblClick && event->type() != QEvent::MouseButtonRelease)) { return false; }
+    if (object != list_->viewport()) { return false; }
+    if (event->type() == QEvent::ContextMenu) { return true; }
+    if (event->type() != QEvent::MouseButtonPress && event->type() != QEvent::MouseButtonDblClick
+        && event->type() != QEvent::MouseButtonRelease) { return false; }
     const auto* mouse = static_cast<QMouseEvent*>(event);
-    if (mouse->button() != Qt::LeftButton) { return false; }
     const auto point = mouse->position().toPoint();
+    // QListWidget can change its current item on press. Own both edges of the
+    // right click, including blank space and the check/remove overlays.
+    if (mouse->button() == Qt::RightButton) {
+        if (event->type() == QEvent::MouseButtonRelease) {
+            const auto index = std::exchange(pressed_thumbnail_, QPersistentModelIndex{});
+            if (mouse->buttons() == Qt::NoButton && index.isValid() && index == list_->indexAt(point)) {
+                show_file_menu(index, mouse->globalPosition().toPoint());
+            }
+        } else {
+            pressed_thumbnail_ = list_->indexAt(point);
+        }
+        return true;
+    }
+    if (mouse->button() != Qt::LeftButton) { return false; }
     auto* item = list_->itemAt(point);
     const auto rect = item ? list_->visualItemRect(item) : QRect{};
     const bool remove = item && list_->property("removable").toBool() && SourceThumbnails::remove_rect(rect).contains(point);
@@ -545,6 +565,43 @@ bool ImageSourceStrip::eventFilter(QObject* object, QEvent* event)
         }
     }
     return true;
+}
+
+void ImageSourceStrip::show_file_menu(QPersistentModelIndex index, QPoint position)
+{
+    if (preview_locked_ || !selected_node() || !list_->isVisible()) { return; }
+    const int row = index.row();
+    const auto path = resolved_.value(row);
+    const QFileInfo file(path);
+    auto* menu = new QMenu(this);
+    menu->setObjectName("sourceThumbnailMenu");
+    menu->setAttribute(Qt::WA_DeleteOnClose);
+    style_context_menu(*menu);
+    auto* open = menu->addAction(tr("打开文件所在目录"));
+    open->setObjectName("openSourceImageDirectory");
+    open->setEnabled(file.isAbsolute() && file.isFile());
+    const auto revision = scene_ ? std::optional{scene_->revision()} : std::nullopt;
+    connect(open, &QAction::triggered, this, [this, index, row, path, revision, scene = scene_, model = model_,
+        solution = model_->draft().id, flow = model_->workflow_id(), scope = model_->scope(),
+        target = target_, consumer = consumer_, generation = generation_] {
+        if (!model || model != model_ || model->draft().id != solution || scene != scene_
+            || (revision && (!scene || *revision != scene->revision())) || model->workflow_id() != flow
+            || model->scope() != scope || target != target_ || consumer != consumer_
+            || preview_locked_ || !list_->isVisible() || !selected_node()) { return; }
+        if (generation != generation_ || !index.isValid() || index.row() != row || resolved_.value(row) != path) {
+            emit notice(tr("图像清单已更新，请重新选择图像。"));
+            return;
+        }
+        const QFileInfo current(path);
+        if (!current.isAbsolute() || !current.isFile()) {
+            emit notice(tr("图像文件不存在或无法访问：%1").arg(path));
+            return;
+        }
+        if (!QDesktopServices::openUrl(QUrl::fromLocalFile(current.absolutePath()))) {
+            emit notice(tr("无法打开文件所在目录：%1").arg(current.absolutePath()));
+        }
+    });
+    menu->popup(position);
 }
 
 void ImageSourceStrip::remove_entry(int i)

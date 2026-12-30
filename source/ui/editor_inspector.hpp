@@ -58,6 +58,10 @@ public:
     RegionOutput roi_output(const core::WorkflowId& flow, const core::NodeId& node) const;
     void edit_workflow_trigger(QWidget* owner, core::WorkflowId flow);
     void rename_workflow(QWidget* owner, core::WorkflowId flow);
+    void rename_node(QWidget* owner, workflow::NodeTarget target, const std::function<bool()>& valid = {});
+    bool has_pending_parameters() const;
+    bool can_reset_parameters(workflow::NodeTarget target) const;
+    void reset_node_parameters(QWidget* owner, workflow::NodeTarget target, const std::function<bool()>& valid);
     void edit_debug_port(QWidget* owner, core::WorkflowId flow, bool input, int row);
     QWidget* debug_field(QWidget* owner, workflow::NodeTarget node, const core::ParameterDescriptor& parameter);
     void pin(std::optional<workflow::NodeTarget> target);

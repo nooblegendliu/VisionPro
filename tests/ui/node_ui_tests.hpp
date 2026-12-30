@@ -26,6 +26,8 @@ private slots:
     void canvas_menu_placement_and_paste();
     void canvas_menu_disconnect();
     void canvas_menu_permissions();
+    void queries_module_instances();
+    void transfers_module_parameters();
     void locates_cross_scope_link();
     void condition_status_load_notices();
     void file_operations_use_the_editor_draft();
@@ -83,6 +85,7 @@ private slots:
     void image_output_keeps_exact_history_and_result_fields();
     void binarization_shield_vertices_display_and_export_coordinates();
     void image_source_workbench();
+    void image_source_thumbnail_menu();
     void canvas_status_follows_execution();
     void source_dynamic_result_fields();
     void image_source_sequence_edits();
@@ -92,6 +95,8 @@ private slots:
     void edits_image_result_variables();
     void restricts_image_result_variables_to_direct_group();
     void workflow_context_targets();
+    void overview_blank_menu();
+    void context_packages_and_workflow_copy();
     void workflow_removal_references();
 
 private:

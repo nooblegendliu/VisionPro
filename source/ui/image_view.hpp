@@ -8,6 +8,7 @@
 #include <QGraphicsView>
 #include <QImage>
 #include <QPixmap>
+#include <QPointer>
 
 #include <array>
 #include <cstdint>
@@ -17,6 +18,7 @@ class QGraphicsPixmapItem;
 class QGraphicsRectItem;
 class QGraphicsSimpleTextItem;
 class QLabel;
+class QMenu;
 
 namespace visionpro::ui {
 
@@ -75,6 +77,10 @@ public:
     void actual_size();
     void set_drawing_mode(DrawingMode mode);
     void set_editable_rectangle(std::optional<core::RotatedRect> rectangle);
+    [[nodiscard]] QMenu* make_image_menu();
+    [[nodiscard]] quint64 image_revision() const noexcept { return image_revision_; }
+    [[nodiscard]] bool dragging() const noexcept { return drag_ != Drag::None; }
+    [[nodiscard]] bool hits_region(const core::RegionSource& source, const QPoint& viewport_position) const;
 
     // Scene coordinates coincide with local Pixel coordinates. Integer positions are pixel centers.
     [[nodiscard]] std::optional<QPointF> image_coordinates(const QPoint& viewport_position) const;
@@ -133,7 +139,10 @@ private:
     void zoom_at(double scale, const QPoint& viewport_position);
     void finish_gesture();
     void update_cursor();
+    void dismiss_image_menu();
 
+    QPointer<QMenu> image_menu_;
+    quint64 image_revision_{};
     std::optional<core::ImageHandle> image_;
     QLabel* readout_{};
     QPixmap checkerboard_;

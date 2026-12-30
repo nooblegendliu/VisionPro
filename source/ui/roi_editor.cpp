@@ -5,6 +5,7 @@
 
 #include "image_view.hpp"
 #include "roi_gestures.hpp"
+#include "workspace_style.hpp"
 
 #include <visionpro/core/id_factory.hpp>
 #include <visionpro/core/region_feature.hpp>
@@ -15,6 +16,7 @@
 #include <QCheckBox>
 #include <QAction>
 #include <QComboBox>
+#include <QContextMenuEvent>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QFormLayout>
@@ -25,6 +27,9 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QMenu>
+#include <QMessageBox>
+#include <QMouseEvent>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QScopedValueRollback>
@@ -632,6 +637,25 @@ public:
         else { history_->redo(); }
     }
 
+    bool drawing() const
+    {
+        return (gestures_ && gestures_->dragging())
+            || (draw_ && draw_->isChecked() && kind() == SourceKind::Polygon);
+    }
+
+    bool allows_full_image() const
+    {
+        return source_->findData(static_cast<int>(SourceKind::FullImage)) >= 0;
+    }
+
+    void restore_full_image()
+    {
+        if (draw_) { draw_->setChecked(false); }
+        correction_->setChecked(false);
+        direction_->setText(QStringLiteral("0"));
+        select(source_, SourceKind::FullImage);
+    }
+
     Result<RegionSource> value() const
     {
         if (!target_ || source_->currentIndex() < 0) {
@@ -1131,6 +1155,7 @@ private:
         if (shield_) { shield_->set_editing(false); }
         source_->set_editing(false);
         preview_->removeEventFilter(this);
+        preview_->viewport()->removeEventFilter(this);
         preview_->setToolTip(previous_tooltip_);
         preview_->clear_overlays();
         preview_.clear();
@@ -1153,6 +1178,29 @@ private:
 
     bool eventFilter(QObject* object, QEvent* event) override
     {
+        if (preview_ && object == preview_->viewport()) {
+            if (event->type() == QEvent::MouseButtonPress || event->type() == QEvent::MouseButtonDblClick) {
+                const auto* mouse = static_cast<QMouseEvent*>(event);
+                if (mouse->button() == Qt::RightButton) {
+                    suppress_context_ = mouse->buttons() != Qt::RightButton || drawing();
+                    event->accept();
+                    return true;
+                }
+            }
+            if (event->type() == QEvent::MouseButtonRelease
+                && static_cast<QMouseEvent*>(event)->button() == Qt::RightButton) {
+                event->accept();
+                return true;
+            }
+            if (event->type() == QEvent::ContextMenu) {
+                auto* menu = static_cast<QContextMenuEvent*>(event);
+                bool consumed = true;
+                if (!(menu->reason() == QContextMenuEvent::Mouse && suppress_context_) && !drawing()) {
+                    guarded(error_, [&] { consumed = show_menu(*menu); });
+                }
+                if (consumed) { menu->accept(); return true; }
+            }
+        }
         if (object == preview_ && (event->type() == QEvent::KeyPress || event->type() == QEvent::ShortcutOverride)) {
             auto* key = static_cast<QKeyEvent*>(event);
             // Consume even an empty local undo so it cannot undo an unrelated workflow change.
@@ -1169,6 +1217,73 @@ private:
             }
         }
         return QWidget::eventFilter(object, event);
+    }
+
+    bool drawing() const { return preview_->dragging() || (shield_ ? shield_ : source_)->drawing(); }
+
+    void remove_exclusion(int index)
+    {
+        if (index < 0 || index >= list_->count()) { return; }
+        exclusions_.erase(exclusions_.begin() + index);
+        delete list_->takeItem(index);
+        if (shield_) { close_exclusion(); }
+        else { queue_preview(); }
+    }
+
+    bool show_menu(const QContextMenuEvent& event)
+    {
+        if (!isVisible() || !isEnabled() || preview_->image_revision() != image_revision_) { return true; }
+        // Only the editor's successfully rendered local draft is editable. Do
+        // not hit-test resolved inherited shapes, masks or historical overlays.
+        std::optional<int> shield;
+        bool main = false;
+        if (painted_ && !preview_pending_) {
+            if (shield_) {
+                const auto edited = shield_->value();
+                const auto* source = std::get_if<RegionSource>(&edited);
+                if (shield_index_ >= 0 && source && preview_->hits_region(*source, event.pos())) { shield = shield_index_; }
+            } else {
+                for (int i = list_->count() - 1; i >= 0; --i) {
+                    if (preview_->hits_region(exclusions_[i], event.pos())) { shield = i; break; }
+                }
+                if (!shield && !context_.shields_only) {
+                    const auto value = source_->value();
+                    const auto* source = std::get_if<RegionSource>(&value);
+                    main = source && preview_->hits_region(*source, event.pos());
+                }
+            }
+        }
+        if (!shield && !main) {
+            if (preview_->contextMenuPolicy() == Qt::CustomContextMenu) { return false; }
+            preview_->make_image_menu()->popup(event.globalPos());
+            return true;
+        }
+        auto* menu = new QMenu(this);
+        menu->setObjectName("roiContextMenu");
+        menu->setAttribute(Qt::WA_DeleteOnClose);
+        style_context_menu(*menu);
+        const auto current = [this, revision = revision_] {
+            return preview_ && !done_ && isVisible() && isEnabled() && !drawing()
+                && preview_->image_revision() == image_revision_ && revision_ == revision;
+        };
+        auto* remove = menu->addAction(tr("删除"), this, [this, shield, current] {
+            if (!current()) { return; }
+            if (shield) { remove_exclusion(*shield); return; }
+            if (!source_->allows_full_image()) { return; }
+            auto* confirm = new QMessageBox(QMessageBox::Question, tr("删除检测区"),
+                tr("删除后检测范围将扩大为全图，已有屏蔽区仍然有效。确定删除吗？"),
+                QMessageBox::Yes | QMessageBox::Cancel, this);
+            confirm->setDefaultButton(QMessageBox::Cancel);
+            confirm->setAttribute(Qt::WA_DeleteOnClose);
+            connect(confirm, &QMessageBox::finished, this, [this, current](int result) {
+                if (result == QMessageBox::Yes && current()) { source_->restore_full_image(); }
+            });
+            confirm->open();
+        });
+        remove->setObjectName("deleteRoiHere");
+        remove->setEnabled(shield.has_value() || source_->allows_full_image());
+        menu->popup(event.globalPos());
+        return true;
     }
 
     void keyPressEvent(QKeyEvent* event) override
@@ -1238,13 +1353,7 @@ private:
         connect(edit, &QPushButton::clicked, this, edit_selected);
         connect(list_, &QListWidget::itemDoubleClicked, this, edit_selected);
         connect(remove, &QPushButton::clicked, this, [this] {
-            const auto index = list_->currentRow();
-            if (index < 0) { return; }
-            guarded(error_, [this, index] {
-                exclusions_.erase(exclusions_.begin() + index);
-                delete list_->takeItem(index);
-                queue_preview();
-            });
+            guarded(error_, [this] { remove_exclusion(list_->currentRow()); });
         });
         for (const auto& source : exclusions_) { list_->addItem(source_summary(source)); }
         update_selection(list_->currentRow());
@@ -1337,9 +1446,11 @@ private:
             return;
         }
         preview_ = view;
+        image_revision_ = view->image_revision();
         previous_tooltip_ = view->toolTip();
         view->set_roi_visible(true);
         view->installEventFilter(this);
+        view->viewport()->installEventFilter(this);
         if (!context_.shields_only) { source_->monitor_drawing(*view); }
         QTimer::singleShot(0, this, [this] { if (preview_) { preview_->fit_image(); } });
     }
@@ -1356,10 +1467,12 @@ private:
 
     void queue_preview()
     {
+        ++revision_;
         if (done_ || preview_pending_) { return; }
         preview_pending_ = true;
         QTimer::singleShot(0, this, [this] {
             preview_pending_ = false;
+            painted_ = false;
             if (done_) { return; }
             guarded(error_, [this] {
                 if (preview_) { (void)preview_->set_overlays({}, {}); }
@@ -1376,7 +1489,7 @@ private:
                     if (shield_index_ < 0) { outline.exclusions.push_back(*shape); }
                     else { outline.exclusions[static_cast<std::size_t>(shield_index_)] = *shape; }
                     if (std::holds_alternative<std::monostate>(validate_region(outline))) {
-                        (void)preview_->set_overlays(outline, {});
+                        painted_ = std::holds_alternative<std::monostate>(preview_->set_overlays(outline, {}));
                     }
                     return;
                 }
@@ -1385,7 +1498,10 @@ private:
                 auto* region = std::get_if<RegionDefinition>(&draft);
                 if (!region) { return; }
                 if (context_.shields_only) {
+                    // The preview hides the dormant main shape. Permit this
+                    // synthetic empty outline without changing the draft's policy.
                     region->source = RegionPrimitive{region->coordinate_frame, region->unit, EmptyRegionShape{}};
+                    region->empty_policy = EmptyRegionPolicy::ValidEmptyOutput;
                 } else if (const auto* ref = std::get_if<InheritedRegion>(&region->source)) {
                     inherited_state_->show();
                     const auto raw = context_.inherited_output ? context_.inherited_output(*ref) : std::nullopt;
@@ -1412,6 +1528,7 @@ private:
                 }
                 if (!preview_) { return; }
                 auto painted = preview_->set_overlays(*region, {});
+                painted_ = std::holds_alternative<std::monostate>(painted);
                 if (const auto* failure = std::get_if<Diagnostic>(&painted); failure && inherited_state_->isVisible()) {
                     inherited_state_->setText(text(failure->message));
                 }
@@ -1444,6 +1561,10 @@ private:
     QListWidget* list_{};
     QLabel* error_{};
     QPointer<ImageView> preview_;
+    quint64 image_revision_{};
+    quint64 revision_{};
+    bool painted_{};
+    bool suppress_context_{};
     QString previous_tooltip_;
     bool preview_pending_{false};
 };

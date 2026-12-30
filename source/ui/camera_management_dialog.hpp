@@ -6,6 +6,7 @@
 #include <QDialog>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 
 namespace visionpro::ui {
@@ -21,6 +22,7 @@ public:
     CameraManagementDialog(QWidget* parent, ControlGraphModel&, ControlScene&, RunController&, CameraTuning&,
         bool editable, std::filesystem::path directory, std::uint64_t document_generation);
     ~CameraManagementDialog() override;
+    void add_camera(const std::function<bool()>& still_current);
     bool write_from_results(const core::ResourceDefinition& device, const infrastructure::CameraFeatureSetting& change);
     void focus_resource(std::optional<core::ResourceId> selected,
         std::optional<CameraBindingTarget> origin = {});

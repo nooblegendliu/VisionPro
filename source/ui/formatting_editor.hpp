@@ -35,6 +35,7 @@ private:
     };
     const FormatSources& sources_;
     Draft draft_;
+    quint64 revision_{}; // Row and fragment indices are valid only within this draft and selection.
     std::deque<Draft> undo_, redo_;
     std::array<QPushButton*, 3> insert_{}, ends_{};
     std::array<QPushButton*, 4> moves_{};

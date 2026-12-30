@@ -18,6 +18,7 @@ public:
     using Change = std::function<void(const core::RegionShape&, bool finished)>;
     RoiGestures(QObject& owner, ImageView& view, Change change);
     void set_shape(std::optional<core::RegionShape> shape, bool drawing);
+    bool dragging() const noexcept { return drag_.has_value(); }
 
 private:
     enum class Action { Move, Corner, Vertex, Draw, Outer, Inner, Start, End };

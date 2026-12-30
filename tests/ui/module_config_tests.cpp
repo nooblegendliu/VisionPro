@@ -1,10 +1,13 @@
+#include "condition_detection.hpp"
 #include "control_scene.hpp"
 #include "editor_inspector.hpp"
 #include "editor_window.hpp"
 #include "empty_solution.hpp"
+#include "formatting.hpp"
 #include "image_source_fields.hpp"
 #include "module_config.hpp"
 #include "module_preview.hpp"
+#include "parameter_transfer.hpp"
 #include "production_tool_catalog.hpp"
 #include "run_image.hpp"
 #include "vision/blob_analysis_registration.hpp"
@@ -186,6 +189,27 @@ struct Fixture {
             if (field->isVisible() && (key.isEmpty() || field->property("bindingTarget") == key)) { return field; }
         }
         return nullptr;
+    }
+};
+
+struct TransferFixture {
+    ToolRegistry tools = take(app::make_production_tool_registry());
+    Solution draft = take(make_empty_solution("Parameter transfer"));
+    Workflow& flow = draft.workflows.front();
+    Node source;
+    Node& target;
+
+    explicit TransferFixture(std::string_view type, std::uint32_t version = 1)
+        : source{take(IdFactory::generate<NodeId>()), "Source", ToolConfiguration{source_key<ToolTypeId>(type), version}},
+          target(flow.nodes.emplace_back(Node{take(IdFactory::generate<NodeId>()), "Target", source.configuration}))
+    {
+        flow.entries = {target.id};
+    }
+
+    std::optional<ParameterPaste> plan() const
+    {
+        const auto snapshot = capture_parameters(source, tools);
+        return snapshot ? plan_parameter_paste(*snapshot, target, tools) : std::nullopt;
     }
 };
 
@@ -516,6 +540,132 @@ private slots:
         QTRY_VERIFY(f.inspector.module_preview() && f.inspector.module_preview()->isVisible());
         f.scene.undoStack().undo();
         QTRY_VERIFY(!f.inspector.module_preview());
+    }
+
+    void transfer_blob_filters_atomically()
+    {
+        TransferFixture f("visionpro.locate.blob_analysis");
+        const auto image = source_key<InputId>("image");
+        f.flow.interface.inputs.push_back({image, "Image", DataType::image()});
+        f.target.bindings.push_back({image, {ScopedInputReference{f.flow.id, {}, image, {}}}});
+        set_source_value(f.source, "low_threshold", ConfigValue::integer(64));
+        set_source_value(f.source, "max_results", ConfigValue::integer(8));
+        set_source_value(f.source, "area_min", take(ConfigValue::real(12)));
+        set_source_value(f.source, "area_max", take(ConfigValue::real(50)));
+        set_source_value(f.source, "perimeter_filter_enabled", ConfigValue::boolean(true));
+        set_source_value(f.source, "perimeter_min", take(ConfigValue::real(15)));
+        set_source_value(f.source, "judge_area_enabled", ConfigValue::boolean(true));
+        set_source_value(f.source, "judge_area_min", take(ConfigValue::real(2)));
+        set_source_value(f.target, "perimeter_min", take(ConfigValue::real(4)));
+        set_source_value(f.target, "judge_area_enabled", ConfigValue::boolean(true));
+        set_source_value(f.target, "judge_area_min", take(ConfigValue::real(21)));
+        set_source_value(f.target, "judge_area_max", take(ConfigValue::real(28)));
+        const auto paste = f.plan();
+        QVERIFY(paste && paste->subscriptions.empty());
+        take(apply_parameter_paste(*paste, f.draft, f.flow, f.target, f.tools));
+        const auto matches = [&](const char* name, ConfigValue expected) {
+            const auto* actual = source_value(f.target, name);
+            return actual && *actual == expected;
+        };
+        QVERIFY(matches("low_threshold", ConfigValue::integer(64)));
+        QVERIFY(matches("max_results", ConfigValue::integer(8)));
+        QVERIFY(matches("area_min", take(ConfigValue::real(12))));
+        QVERIFY(matches("area_max", take(ConfigValue::real(50))));
+        QVERIFY(!source_flag(f.target, "perimeter_filter_enabled"));
+        QVERIFY(matches("perimeter_min", take(ConfigValue::real(4))));
+        QVERIFY(source_flag(f.target, "judge_area_enabled"));
+        QVERIFY(matches("judge_area_min", take(ConfigValue::real(21))));
+        QVERIFY(matches("judge_area_max", take(ConfigValue::real(28))));
+        const auto unchanged = f.plan();
+        QVERIFY(unchanged && unchanged->changes.empty());
+
+        // The source's upper bound is dynamic. Copying the lower bound alone
+        // would exceed the target's manual upper bound. Reject every field.
+        const auto upper = source_key<InputId>("range_upper");
+        f.flow.interface.inputs.push_back({upper, "Upper", DataType::real()});
+        set_source_value(f.source, "low_threshold", ConfigValue::integer(13));
+        set_source_value(f.source, "area_min", take(ConfigValue::real(70)));
+        const auto max = BindingTarget{source_key<ParameterId>("area_max")};
+        std::ranges::find(f.source.bindings, max, &Binding::target)->sources = {ScopedInputReference{f.flow.id, {}, upper, {}}};
+        const auto invalid = f.plan();
+        QVERIFY(invalid && !invalid->changes.empty());
+        const auto result = apply_parameter_paste(*invalid, f.draft, f.flow, f.target, f.tools);
+        QVERIFY(std::holds_alternative<Diagnostic>(result));
+        QVERIFY(matches("low_threshold", ConfigValue::integer(64)));
+        QVERIFY(matches("area_min", take(ConfigValue::real(12))));
+        QVERIFY(matches("area_max", take(ConfigValue::real(50))));
+    }
+
+    void transfer_condition_manual_limits()
+    {
+        namespace detection = tools::condition_detection;
+        TransferFixture f(detection::tool_id);
+        const auto shared = source_key<InputId>("same_id"), real = source_key<InputId>("new_id");
+        const auto old = source_key<InputId>("old_id"), ambiguous = source_key<InputId>("ambiguous");
+        const std::array source{
+            detection::Row{shared, "旧名称", "源注释", IntegerRange{20, 40}},
+            detection::Row{old, "间距", {}, RealRange{2.5, 12.25}},
+            detection::Row{source_key<InputId>("first"), "重复", {}, IntegerRange{1, 2}},
+            detection::Row{source_key<InputId>("second"), "重复", {}, IntegerRange{3, 4}}};
+        auto target = std::array{
+            detection::Row{real, "间距", "保留", RealRange{0, 30}},
+            detection::Row{ambiguous, "重复", {}, IntegerRange{5, 6}},
+            detection::Row{shared, "新名称", "目标注释", IntegerRange{1, 90}}};
+        set_source_value(f.source, "conditions", take(detection::encode_rows(source)));
+        set_source_value(f.target, "conditions", take(detection::encode_rows(target)));
+        const auto input = source_key<InputId>("upper");
+        f.flow.interface.inputs.push_back({input, "Upper", DataType::integer()});
+        const ScopedInputReference bound{f.flow.id, {}, input, {}};
+        f.target.bindings.push_back({detection::maximum_input(shared), {bound},
+            BindingCardinality::SingleSource, ConversionKind::WrapOptional});
+        f.target.bindings.push_back({shared, {bound}, BindingCardinality::SingleSource, ConversionKind::WrapOptional});
+        f.target.bindings.push_back({real, {ConfigValue::some(take(ConfigValue::real(3)))}});
+        f.target.bindings.push_back({ambiguous, {ConfigValue::some(ConfigValue::integer(6))}});
+        const auto lower = source_key<InputId>("lower");
+        f.flow.interface.inputs.push_back({lower, "Lower", DataType::real()});
+        f.source.bindings.push_back({detection::minimum_input(old), {ScopedInputReference{f.flow.id, {}, lower, {}}},
+            BindingCardinality::SingleSource, ConversionKind::WrapOptional});
+        const auto paste = f.plan();
+        QVERIFY(paste && paste->subscriptions.empty());
+        take(apply_parameter_paste(*paste, f.draft, f.flow, f.target, f.tools));
+        target[0].range = RealRange{0, 12.25};
+        target[2].range = IntegerRange{20, 90};
+        const auto* actual = source_value(f.target, "conditions");
+        QVERIFY(actual && *actual == take(detection::encode_rows(target)));
+        for (const auto& id : {shared, detection::maximum_input(shared)}) {
+            const auto it = std::ranges::find(f.target.bindings, BindingTarget{id}, &Binding::target);
+            QVERIFY(it != f.target.bindings.end() && it->conversion == ConversionKind::WrapOptional);
+            QVERIFY(it->sources == std::vector<BindingSource>{bound});
+        }
+        // Neither ambiguous names nor same-name rows of a different type match.
+        const std::array unmatched{target[1], detection::Row{source_key<InputId>("wrong_type"), "间距", {}, IntegerRange{0, 10}}};
+        f.target.bindings.clear();
+        set_source_value(f.target, "conditions", take(detection::encode_rows(unmatched)));
+        QVERIFY(!f.plan());
+    }
+
+    void transfer_format_separators_only()
+    {
+        namespace fmt = tools::formatting;
+        TransferFixture f(fmt::tool_id, fmt::version);
+        const fmt::Configuration origin{{fmt::Row{{std::string("源内容")}, fmt::Terminator::LF}}, "|", "[]"};
+        const fmt::Subscription values{source_key<InputId>("areas"), fmt::Scalar::Real, true, false, "%.1f"};
+        const fmt::Array group{{std::string("面积"), values}, ":", std::uint32_t{2}};
+        fmt::Configuration expected{{fmt::Row{{std::string("目标内容"), group}, fmt::Terminator::CRLF}}, ",", "()"};
+        set_source_value(f.source, "settings", take(fmt::encode(origin)));
+        set_source_value(f.target, "settings", take(fmt::encode(expected)));
+        const auto producer = take(IdFactory::generate<NodeId>());
+        const OutputReference reference{f.flow.id, producer, source_key<OutputId>("areas"), {}};
+        f.target.bindings.push_back({values.id, {reference}});
+        const auto paste = f.plan();
+        QVERIFY(paste && paste->subscriptions.empty());
+        take(apply_parameter_paste(*paste, f.draft, f.flow, f.target, f.tools));
+        expected.separator = origin.separator;
+        expected.array_separator = origin.array_separator;
+        const auto* actual = source_value(f.target, "settings");
+        QVERIFY(actual && take(fmt::decode(*actual)) == expected);
+        const auto it = std::ranges::find(f.target.bindings, BindingTarget{values.id}, &Binding::target);
+        QVERIFY(it != f.target.bindings.end() && it->sources == std::vector<BindingSource>{reference});
     }
 
     void restore_run_page_preserves_roi_and_undo()

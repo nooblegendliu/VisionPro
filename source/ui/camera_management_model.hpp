@@ -40,6 +40,7 @@ public:
     static core::Result<core::ResourceDefinition> with_feature(const core::ResourceDefinition& device,
         const infrastructure::CameraFeatureSetting& change, const infrastructure::CameraCapabilities& readback);
     core::Result<core::CameraId> add(CameraKind, const workflow::Solution& current);
+    QString check_name(core::CameraId, const QString& name) const;
     QString rename(core::CameraId, const QString& name);
     bool erase(QWidget* parent, core::CameraId, const workflow::Solution& current);
     bool has_device_edits() const;

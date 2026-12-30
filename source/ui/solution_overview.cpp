@@ -9,6 +9,9 @@
 #include "workspace_results.hpp"
 #include "workspace_style.hpp"
 #include <visionpro/core/id_factory.hpp>
+#include <visionpro/infrastructure/camera_trigger_route.hpp>
+#include <visionpro/workflow/validation.hpp>
+#include <visionpro/infrastructure/subgraph_package.hpp>
 #include <visionpro/workflow/model.hpp>
 #include "control_scene.hpp"
 #include "run_image.hpp"
@@ -40,10 +43,12 @@ namespace {
 // Consume the whole right click, including clicks on a card's child controls.
 class WorkflowMenuFilter final : public QObject {
 public:
-    WorkflowMenuFilter(QWidget* surface, std::function<void(QPoint)> show)
+    WorkflowMenuFilter(QWidget* surface, std::function<void(QPoint)> show, QWidget* viewport = nullptr)
         : QObject(surface), show_(std::move(show))
     {
         surface->installEventFilter(this);
+        // The overview owns just its two background surfaces, never card descendants.
+        if (viewport) { viewport->installEventFilter(this); return; }
         for (auto* widget : surface->findChildren<QWidget*>()) { widget->installEventFilter(this); }
     }
 
@@ -120,12 +125,37 @@ void EditorWindow::show_workflow_menu(core::WorkflowId id, const QPoint& positio
     menu->setObjectName("workflowContextMenu");
     menu->setAttribute(Qt::WA_DeleteOnClose);
     style_context_menu(*menu);
-    const auto valid = [this, id, scene = QPointer(scene_.get()), revision = scene_->revision(),
-            overview = overview_action_->isChecked(), active = model_->workflow_id(), scope = model_->scope()] {
-        return scene && scene == scene_.get() && scene->revision() == revision && new_workflow_->isEnabled()
-            && overview_action_->isChecked() == overview && model_->workflow_id() == active
-            && model_->scope() == scope && find_workflow(draft(), id);
+    const auto valid = [this, id, current = document_edit_guard()] {
+        return current() && find_workflow(draft(), id);
     };
+    auto* export_flow = action(*menu, tr("流程导出"), "exportWorkflowHere", [this, id, valid] {
+        if (valid()) { choose_subgraph_export(id); }
+    });
+    auto* copy = action(*menu, tr("流程拷贝"), "copyWorkflowHere", [this, id, valid] {
+        if (!valid()) { return; }
+        scene_->edit_draft(tr("流程拷贝"), [this, id](Solution& candidate) -> core::Result<std::monostate> {
+            auto result = clone_workflow(candidate, id);
+            if (auto* issue = std::get_if<core::Diagnostic>(&result)) { return std::move(*issue); }
+            auto& cloned = std::get<WorkflowCopy>(result);
+            candidate.workflows.push_back(std::move(cloned.workflow));
+            if (cloned.layout) { candidate.layouts.push_back(std::move(*cloned.layout)); }
+            // Disabled flows still participate in the hardware receiver plan.
+            // Check the projection without writing its execution-only fields to the draft.
+            if (std::ranges::any_of(candidate.workflows.back().nodes, [](const Node& node) {
+                    return std::ranges::any_of(node.resources, [](const auto& slot) { return slot.slot.text() == "camera"; });
+                })) {
+                auto projected = candidate;
+                auto checked = infrastructure::derive_camera_triggers(projected, registry_);
+                if (auto* issue = std::get_if<core::Diagnostic>(&checked)) { return std::move(*issue); }
+                if (const auto& trigger = projected.workflows.back().trigger; trigger && trigger->camera) {
+                    return core::Diagnostic{core::ErrorCode::InvalidModel, core::Severity::Error, {},
+                        "拷贝此流程会增加硬触发接收者，请先解除图像源的硬触发采集设置。"};
+                }
+            }
+            return validate_public_catalog(candidate, registry_.descriptors());
+        });
+    });
+    menu->addSeparator();
     auto* rename = action(*menu, tr("重命名"), "renameWorkflowHere", [this, id, valid] {
         if (valid()) { inspector_->rename_workflow(this, id); }
     });
@@ -133,6 +163,8 @@ void EditorWindow::show_workflow_menu(core::WorkflowId id, const QPoint& positio
         if (valid()) { confirm_workflow_removal(id); }
     });
     const bool editable = valid();
+    export_flow->setEnabled(editable && can_export_subgraph(id));
+    copy->setEnabled(editable);
     const auto reason = editable ? workflow_removal_blocker(id) : QString{};
     rename->setEnabled(editable);
     remove->setEnabled(editable && reason.isEmpty());
@@ -141,6 +173,42 @@ void EditorWindow::show_workflow_menu(core::WorkflowId id, const QPoint& positio
         remove->setToolTip(reason);
     }
     menu->popup(position);
+}
+
+void EditorWindow::bind_overview_menu(QWidget* viewport)
+{
+    new WorkflowMenuFilter(flow_cards_, [this, viewport](QPoint position) {
+        if (!scene_ || !overview_action_->isChecked() || !viewport->isVisible()) { return; }
+        // Labels, disabled buttons and queue/camera cards can propagate mouse
+        // events. Check the original point, not just the receiver of the event.
+        const auto local = viewport->mapFromGlobal(position);
+        const auto* hit = viewport->childAt(local);
+        if (!viewport->rect().contains(local) || (hit && hit != flow_cards_)) { return; }
+
+        auto* menu = new QMenu(this);
+        menu->setObjectName("overviewContextMenu");
+        menu->setAttribute(Qt::WA_DeleteOnClose);
+        style_context_menu(*menu);
+        const auto valid = document_edit_guard();
+        const auto command = [&](QMenu& parent, const QString& label, const char* name,
+                                 QAction* permission, Continuation invoke) {
+            auto* item = action(parent, label, name, [valid, permission, invoke = std::move(invoke)] {
+                if (valid() && permission->isEnabled()) { invoke(); }
+            });
+            item->setEnabled(valid() && permission->isEnabled());
+        };
+        command(*menu, tr("导入流程"), "importWorkflowHere", import_subgraph_,
+            [this] { choose_subgraph_import(infrastructure::SubgraphKind::Workflow); });
+        menu->addSeparator();
+        auto* tools = menu->addMenu(tr("工具"));
+        tools->setObjectName("overviewTools");
+        style_context_menu(*tools);
+        command(*tools, tr("流程"), "addOverviewWorkflow", new_workflow_, [this] { new_workflow_->trigger(); });
+        command(*tools, tr("数据队列"), "addOverviewQueue", resources_, [this] { add_overview_queue(); });
+        command(*tools, tr("全局相机"), "addOverviewCamera", cameras_, [this] { add_overview_camera(); });
+        tools->menuAction()->setEnabled(valid());
+        menu->popup(position);
+    }, viewport);
 }
 
 void EditorWindow::confirm_workflow_removal(core::WorkflowId id)

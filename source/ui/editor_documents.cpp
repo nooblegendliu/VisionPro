@@ -332,55 +332,101 @@ void EditorWindow::choose_transfer(SolutionTransfer operation, Continuation afte
 void EditorWindow::transfer_document(const fs::path& directory, SolutionTransfer operation)
 { begin_transfer(directory, operation, {}); }
 
-void EditorWindow::choose_subgraph_export(bool selected_group)
+std::function<bool()> EditorWindow::document_edit_guard(bool check_selection) const
 {
-    const auto selection = scene_->selected_nodes();
-    if (selected_group && selection.size() != 1) { return; }
-    const auto target = QFileDialog::getExistingDirectory(this, QStringLiteral("选择子图包文件夹"),
-        directory_ ? path_text(directory_->parent_path()) : QString{});
-    if (!target.isEmpty()) {
-        export_subgraph(file_path(target), selected_group ? std::optional{selection.front()} : std::nullopt);
-    }
+    return [this, scene = QPointer(scene_.get()), revision = scene_->revision(), workflow = model_->workflow_id(),
+            scope = model_->scope(), overview = overview_action_->isChecked(),
+            selection = check_selection ? std::optional{scene_->selected_nodes()} : std::nullopt] {
+        return scene && scene == scene_.get() && scene->revision() == revision && writable()
+            && !busy_ && !close_confirmed_ && !close_when_idle_ && workflow == model_->workflow_id()
+            && scope == model_->scope() && overview == overview_action_->isChecked()
+            && (!selection || std::ranges::is_permutation(*selection, scene->selected_nodes()));
+    };
 }
 
-void EditorWindow::choose_subgraph_import()
+bool EditorWindow::can_export_subgraph(WorkflowId workflow, std::optional<NodeId> group) const
 {
-    const auto target = QFileDialog::getExistingDirectory(this, QStringLiteral("打开子图包"),
+    if (busy_ || close_confirmed_ || !writable()) { return false; }
+    const auto* flow = find_workflow(draft(), workflow);
+    if (!flow || !group) { return flow != nullptr; }
+    const auto* node = find_node(*flow, *group);
+    const auto* config = node ? std::get_if<GroupConfiguration>(&node->configuration) : nullptr;
+    return config && !config->loop;
+}
+
+void EditorWindow::choose_subgraph_export(WorkflowId workflow, std::optional<NodeId> group)
+{
+    if (!can_export_subgraph(workflow, group)) { return; }
+    const auto valid = document_edit_guard(group.has_value());
+    const auto target = QFileDialog::getExistingDirectory(this, tr("选择子图包文件夹"),
         directory_ ? path_text(directory_->parent_path()) : QString{});
-    if (!target.isEmpty()) { import_subgraph(file_path(target)); }
+    if (!target.isEmpty() && valid()) { export_subgraph(file_path(target), workflow, group); }
+}
+
+void EditorWindow::choose_subgraph_import(std::optional<SubgraphKind> kind, std::optional<QPointF> at)
+{
+    const auto valid = document_edit_guard();
+    if (!valid()) { return; }
+    const auto target = QFileDialog::getExistingDirectory(this, tr("打开子图包"),
+        directory_ ? path_text(directory_->parent_path()) : QString{});
+    if (!target.isEmpty() && valid()) { import_subgraph(file_path(target), kind, at); }
 }
 
 void EditorWindow::export_subgraph(const fs::path& directory, std::optional<NodeId> group)
 {
-    if (busy_ || !writable() || !model_->workflow_id()) { return; }
+    if (const auto flow = model_->workflow_id()) { export_subgraph(directory, *flow, group); }
+}
+
+void EditorWindow::export_subgraph(const fs::path& directory, WorkflowId workflow, std::optional<NodeId> group)
+{
+    if (!can_export_subgraph(workflow, group)) { return; }
+    const auto valid = document_edit_guard(group.has_value());
     start_file_task(QStringLiteral("正在导出子图…"),
-        [directory, candidate = draft(), workflow = *model_->workflow_id(), group, registry = registry_, source = source_,
+        [directory, candidate = draft(), workflow, group, registry = registry_, source = source_,
             current = directory_, expected = pending_baseline_, roots = roots_]() mutable -> Result<std::monostate> {
             auto ready = resolve_provenance(source, current, expected, registry, roots);
             if (auto* issue = std::get_if<Diagnostic>(&ready)) { return std::move(*issue); }
             return export_subgraph_package(directory, candidate, workflow, group, registry, source ? &*source : nullptr);
         },
-        [this, directory](std::monostate) { show_status(QStringLiteral("Exported subgraph to %1.").arg(path_text(directory))); });
+        [this, directory, valid](std::monostate) {
+            if (valid()) { show_status(tr("已导出子图包至 %1").arg(path_text(directory))); }
+        });
 }
 
 void EditorWindow::import_subgraph(const fs::path& directory)
 {
-    if (busy_ || !writable()) { return; }
+    import_subgraph(directory, {}, {});
+}
+
+void EditorWindow::import_subgraph(const fs::path& directory, std::optional<SubgraphKind> kind, std::optional<QPointF> at)
+{
+    const auto valid = document_edit_guard();
+    if (!valid() || (kind == SubgraphKind::Group && (!at || !model_->workflow_id()))) { return; }
     start_file_task(QStringLiteral("正在导入子图…"),
-        [directory, candidate = draft(), workflow = model_->workflow_id(), parent = model_->scope(), registry = registry_,
+        [directory, kind, candidate = draft(), workflow = model_->workflow_id(), parent = model_->scope(), registry = registry_,
             source = source_, current = directory_, expected = pending_baseline_, roots = roots_]() mutable -> Result<SubgraphImport> {
             auto ready = resolve_provenance(source, current, expected, registry, roots);
             if (auto* issue = std::get_if<Diagnostic>(&ready)) { return std::move(*issue); }
-            return import_subgraph_package(directory, candidate, workflow, parent, registry, source ? &*source : nullptr);
+            return import_subgraph_package(directory, candidate, workflow, parent, registry, source ? &*source : nullptr,
+                {}, {kind, true});
         },
-        [this, directory](SubgraphImport imported) {
+        [this, directory, valid, at, kind](SubgraphImport imported) {
+            if (!valid()) { return; }
             if (!scene_->edit_draft(QStringLiteral("Import subgraph"), [&](Solution& candidate) -> Result<std::monostate> {
                 candidate = std::move(imported.solution);
+                if (at && imported.group) {
+                    auto layout = std::ranges::find(candidate.layouts, imported.workflow, &WorkflowLayout::workflow);
+                    if (layout == candidate.layouts.end()) {
+                        layout = candidate.layouts.insert(layout, WorkflowLayout{imported.workflow, {}});
+                    }
+                    layout->nodes.push_back({*imported.group, at->x(), at->y()});
+                }
                 return std::monostate{};
             })) { return; }
-            scene_->select_workflow(imported.workflow);
+            imported.confirm_publication();
+            if (!kind) { scene_->select_workflow(imported.workflow); }
             if (imported.group) { scene_->reveal_node(*imported.group); }
-            show_status(QStringLiteral("Imported subgraph from %1.").arg(path_text(directory)));
+            show_status(tr("已从 %1 导入子图包").arg(path_text(directory)));
         });
 }
 

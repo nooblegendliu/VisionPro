@@ -1,4 +1,5 @@
 #include <visionpro/workflow/copy.hpp>
+#include <visionpro/workflow/named_send.hpp>
 #include "model_shape.hpp"
 #include <visionpro/core/id_factory.hpp>
 
@@ -536,6 +537,68 @@ Result<SolutionCopy> clone_solution(const Solution& solution, ExternalReferenceP
     }
     if (copier.failure) { return *copier.failure; }
     return SolutionCopy{std::move(result), std::move(copier.identities), std::move(copier.report)};
+}
+
+Result<WorkflowCopy> clone_workflow(const Solution& solution, WorkflowId source)
+{
+    const auto* original = find_workflow(solution, source);
+    if (!original) { return error(ErrorCode::UnknownTarget, "要拷贝的流程已不存在。"); }
+
+    // Leave the host catalogs and orchestration outside the ownership boundary.
+    // The copier then reports every retained dependency, including nested values.
+    Solution body{solution.id, solution.name, solution.format_version, solution.revision, {*original}, {}, {}, {}, {}, {}};
+    for (const auto& layout : solution.layouts) {
+        if (layout.workflow == source) { body.layouts.push_back(layout); }
+    }
+    auto copy = clone_solution(body, ExternalReferencePolicy::Preserve);
+    if (const auto* failure = std::get_if<Diagnostic>(&copy)) { return *failure; }
+    auto& result = std::get<SolutionCopy>(copy);
+    bool checked_sends = false;
+    for (const auto& dependency : result.report.preserved_references) {
+        const auto& ref = dependency.reference;
+        Result<std::monostate> checked;
+        if (const auto* resource = std::get_if<ResourceReference>(&ref)) {
+            checked = validate_resource_reference(*resource, solution.resources);
+        } else if (const auto* variable = std::get_if<GlobalReference>(&ref)) {
+            const auto found = std::ranges::find(solution.variables, variable->variable, &GlobalVariableDefinition::id);
+            if (found == solution.variables.end()) {
+                auto issue = error(ErrorCode::InvalidGlobalVariable, "流程引用的全局变量不存在或超出作用域。");
+                issue.location.variable = variable->variable;
+                checked = std::move(issue);
+            } else { checked = validate_global_variable_definition(*found); }
+        } else if (const auto* queue = std::get_if<QueueId>(&ref)) {
+            const auto found = std::ranges::find(solution.queues, *queue, &DataQueueDefinition::id);
+            if (found == solution.queues.end()) {
+                auto issue = error(ErrorCode::InvalidQueue, "流程引用的数据队列不存在。");
+                issue.location.queue = *queue;
+                checked = std::move(issue);
+            } else { checked = validate_queue_definition(*found); }
+        } else if (std::holds_alternative<SendDefinitionId>(ref)) {
+            if (checked_sends) { continue; }
+            checked = validate_send_definitions(solution);
+            checked_sends = true;
+        } else {
+            checked = error(ErrorCode::ExternalReference, "流程含有无法保留的外部节点、端口或作用域引用。");
+        }
+        if (auto* issue = std::get_if<Diagnostic>(&checked)) {
+            issue->location.solution = solution.id;
+            if (!issue->location.workflow) { issue->location.workflow = source; }
+            if (!issue->location.node) { issue->location.node = dependency.owner; }
+            return *issue;
+        }
+    }
+
+    auto& duplicate = result.solution.workflows.front();
+    duplicate.enabled = false;
+    duplicate.trigger.reset();
+    const auto base = original->name + "_副本";
+    duplicate.name = base;
+    for (std::size_t suffix = 2; std::ranges::find(solution.workflows, duplicate.name, &Workflow::name) != solution.workflows.end(); ++suffix) {
+        duplicate.name = base + std::to_string(suffix);
+    }
+    WorkflowCopy detached{std::move(duplicate), {}};
+    if (!result.solution.layouts.empty()) { detached.layout = std::move(result.solution.layouts.front()); }
+    return detached;
 }
 
 } // namespace visionpro::workflow

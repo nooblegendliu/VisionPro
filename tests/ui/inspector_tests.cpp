@@ -32,6 +32,7 @@
 #include <QCheckBox>
 #include <QComboBox>
 #include <QCompleter>
+#include <QContextMenuEvent>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QDragEnterEvent>
@@ -44,6 +45,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QMenu>
 #include <QMessageBox>
 #include <QMimeData>
 #include <QPushButton>
@@ -913,6 +915,30 @@ void NodeUiTests::reopens_feature_roi_and_display_configuration()
     undo.undo();
     QCOMPARE(config(model.draft()).source, region.source);
     undo.redo();
+    QCoreApplication::processEvents();
+    const auto before_remove = undo.index();
+    const auto remove = exercise_dialog(inspector, *edit(), {[](QDialog& dialog) -> QPushButton* {
+        auto* view = dialog.findChild<ImageView*>("roiImageView");
+        if (!view) { return nullptr; }
+        auto* viewport = view->viewport();
+        const auto pos = view->mapFromScene(QPointF(35, 28));
+        QTest::mouseClick(viewport, Qt::RightButton, {}, pos);
+        QContextMenuEvent request(QContextMenuEvent::Mouse, pos, viewport->mapToGlobal(pos));
+        QCoreApplication::sendEvent(viewport, &request);
+        auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
+        if (!menu || menu->objectName() != "roiContextMenu" || menu->actions().size() != 1) { return nullptr; }
+        QTest::mouseClick(menu, Qt::LeftButton, {}, menu->actionGeometry(menu->actions().front()).center());
+        auto* prompt = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+        return prompt ? qobject_cast<QPushButton*>(prompt->button(QMessageBox::Yes)) : nullptr;
+    }, [](QDialog& dialog) -> QPushButton* {
+        auto* mode = dialog.findChild<QComboBox*>("roiSource");
+        return mode && mode->currentText() == "全图" ? accept_button(dialog) : nullptr;
+    }});
+    QVERIFY2(remove.isEmpty(), qPrintable(remove));
+    QCOMPARE(undo.index(), before_remove + 1);
+    QCOMPARE(config(model.draft()).source, region.source);
+    undo.undo();
+    QVERIFY(std::holds_alternative<RotatedRect>(std::get<RegionPrimitive>(config(model.draft()).source).geometry));
     QCoreApplication::processEvents();
     const int initial = undo.index();
     const auto selected = exercise_dialog(inspector, *edit(), {[](QDialog& dialog) -> QPushButton* {

@@ -26,6 +26,7 @@
 #include <QCheckBox>
 #include <QComboBox>
 #include <QClipboard>
+#include <QContextMenuEvent>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QDir>
@@ -40,6 +41,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QMenu>
 #include <QMessageBox>
 #include <QMimeData>
 #include <QPixmap>
@@ -172,6 +174,7 @@ private slots:
     void software_timeout_clears_current_result();
     void device_removal_requires_explicit_address_and_undo_restores_it();
     void creates_device_and_switches_communication_pages();
+    void communication_row_menus();
     void edits_registers_and_controller_channels_offline();
     void configures_notifications_and_heartbeats_without_sending();
     void previews_text_fields_and_preserves_bindings_by_id();
@@ -547,6 +550,137 @@ void DeviceEditorTests::creates_device_and_switches_communication_pages()
     QVERIFY(controller && !controller->existing_device_manager() && !controller->communication_events_running());
     panel->close();
 }
+
+void DeviceEditorTests::communication_row_menus() try
+{
+    using namespace infrastructure;
+    auto draft = editor_fixture();
+    CommunicationEndpoint io{"127.0.0.1", 9000, 1, CommunicationSettings{false, false}};
+    io.transport.kind = CommunicationTransportKind::SimulatedController;
+    io.transport.controller.model = "VC4000";
+    const auto tcp = id<ResourceId>('1');
+    draft.resources = {
+        {tcp, "设备一", ResourceKind::Device, DeviceResource{key<SchemaId>("visionpro.tcp"), offline_tcp_config(7331)}},
+        {id<ResourceId>('2'), "设备二", ResourceKind::Device, DeviceResource{key<SchemaId>("visionpro.tcp"), offline_tcp_config(7332)}},
+        {id<ResourceId>('3'), "控制器", ResourceKind::Device,
+            DeviceResource{key<SchemaId>("visionpro.controller.simulated"), take(communication_config(io))}}};
+    draft.communication_events = {
+        {id<CommunicationEventId>('1'), "接收一", false, tcp, TcpFrameEvent{}, {{draft.workflows.front().id}}},
+        {id<CommunicationEventId>('2'), "接收二", false, tcp, TcpFrameEvent{}, {{draft.workflows.front().id}}}};
+    draft.send_definitions = {{id<SendDefinitionId>('1'), "发送一", tcp, "OK"}, {id<SendDefinitionId>('2'), "发送二", tcp, "NG"}};
+    EditorWindow window(draft, take(app::make_production_tool_registry()));
+    window.show();
+    action(window, "communicationManagement").trigger();
+    auto* panel = window.findChild<QDialog*>("communicationManagementDialog");
+    QVERIFY(panel && panel->isVisible());
+    auto* devices = panel->findChild<QTreeWidget*>("solutionResourceTree");
+    auto* controllers = panel->findChild<QTreeView*>("controllerResourceTree");
+    QVERIFY(devices && controllers && controllers->isVisible());
+    auto& undo = scene(window).undoStack();
+    const auto index = [](QAbstractItemView* view, int row) { return view->model()->index(row, 0, view->rootIndex()); };
+    const auto open = [&](QAbstractItemView* view, int row) {
+        auto* viewport = view->viewport();
+        const auto point = row < 0 ? QPoint(8, viewport->height() - 5) : view->visualRect(index(view, row)).center();
+        if (view->indexAt(point).row() != row) throw std::runtime_error("Unexpected communication row geometry");
+        QTest::mouseClick(viewport, Qt::RightButton, {}, point);
+        auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
+        QContextMenuEvent context(QContextMenuEvent::Mouse, point, viewport->mapToGlobal(point));
+        QApplication::sendEvent(viewport, &context);
+        if (QApplication::activePopupWidget() != menu) throw std::runtime_error("Duplicate communication menu");
+        return menu;
+    };
+    const auto choose = [&](QMenu* menu, const char* command, QString name = {}, bool accept = true) {
+        auto* item = menu ? menu->findChild<QAction*>(command) : nullptr;
+        if (!item || !item->isEnabled()) return false;
+        bool handled = false;
+        QTimer answer;
+        answer.setSingleShot(true);
+        connect(&answer, &QTimer::timeout, [&] {
+            auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+            if (!dialog || dialog == panel) return;
+            auto* buttons = dialog->findChild<QDialogButtonBox*>();
+            if (!buttons) { dialog->reject(); return; }
+            if (!name.isEmpty()) {
+                auto* field = dialog->findChild<QLineEdit*>();
+                if (!field) { dialog->reject(); return; }
+                field->setText(name);
+            }
+            buttons->button(accept ? QDialogButtonBox::Ok : QDialogButtonBox::Cancel)->click();
+            handled = !dialog->isVisible();
+            if (!handled) dialog->reject();
+        });
+        answer.start(0);
+        QTest::mouseClick(menu, Qt::LeftButton, {}, menu->actionGeometry(item).center());
+        return handled;
+    };
+    QTRY_VERIFY(devices->currentIndex() == index(devices, 0));
+    QVERIFY(!open(devices, -1));
+    QVERIFY(devices->currentIndex() == index(devices, 0));
+    auto* menu = open(devices, 1);
+    QVERIFY(menu && menu->actions().size() == 7);
+    QVERIFY(!menu->findChild<QAction*>("connectSolutionDeviceHere")->isEnabled());
+    QVERIFY(!menu->findChild<QAction*>("openCommunicationDebugHere")->isEnabled());
+    QVERIFY(choose(menu, "renameCommunicationDevice", "设备乙"));
+    QCOMPARE(window.draft().resources[0].name, std::string("设备一"));
+    QCOMPARE(window.draft().resources[1].name, std::string("设备乙"));
+    QCOMPARE(undo.index(), 1);
+    QCoreApplication::processEvents();
+    QVERIFY(choose(open(controllers, 0), "renameCommunicationDevice", "模拟控制器"));
+    QCOMPARE(window.draft().resources[2].name, std::string("模拟控制器"));
+    QCoreApplication::processEvents();
+    QVERIFY(choose(open(devices, 1), "removeCommunicationDevice", {}, false));
+    QCOMPARE(undo.index(), 2);
+    QVERIFY(choose(open(controllers, 0), "removeCommunicationDevice"));
+    QCOMPARE(window.draft().resources.size(), 2u);
+    QCOMPARE(window.draft().resources.back().id, id<ResourceId>('2'));
+    undo.undo();
+    QCoreApplication::processEvents();
+    QCOMPARE(window.draft().resources.back().id, id<ResourceId>('3'));
+
+    panel->findChild<QToolButton*>("manageCommunicationEvents")->click();
+    auto* receive = panel->findChild<QTableWidget*>("communicationEventList");
+    QTRY_VERIFY(receive && receive->isVisible() && receive->rowCount() == 2);
+    QVERIFY(!open(receive, -1));
+    menu = open(receive, 1);
+    QVERIFY(menu && menu->findChild<QAction*>("eventGlobalTriggers") && menu->findChild<QAction*>("editCommunicationEvent"));
+    QVERIFY(choose(menu, "renameCommunicationEvent", "接收乙"));
+    QCOMPARE(window.draft().communication_events.front().name, std::string("接收一"));
+    QCOMPARE(window.draft().communication_events.back().name, std::string("接收乙"));
+    menu = open(receive, 1);
+    receive->setCurrentCell(0, 0);
+    QVERIFY(!choose(menu, "removeCommunicationEvent"));
+    QCOMPARE(window.draft().communication_events.size(), 2u);
+    QVERIFY(choose(open(receive, 1), "removeCommunicationEvent"));
+    QCOMPARE(window.draft().communication_events.size(), 1u);
+    QCOMPARE(window.draft().communication_events.front().id, id<CommunicationEventId>('1'));
+    undo.undo();
+
+    panel->findChild<QToolButton*>("manageCommunicationSends")->click();
+    auto* send = panel->findChild<QListWidget*>("sendDefinitionList");
+    QTRY_VERIFY(send && send->isVisible() && send->count() == 2);
+    QVERIFY(!open(send, -1));
+    menu = open(send, 1);
+    QVERIFY(menu && menu->findChild<QAction*>("sendEventOptionsHere"));
+    QVERIFY(choose(menu, "renameSendDefinition", "发送乙"));
+    QCOMPARE(window.draft().send_definitions.back().name, std::string("发送二"));
+    // Cancelling the unsaved form prompt must not cause the native context event to retry selection.
+    QTimer::singleShot(0, panel, [] {
+        if (auto* prompt = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+            prompt && prompt->objectName() == "communicationPrompt") prompt->reject();
+    });
+    QVERIFY(!open(send, 0));
+    QCOMPARE(send->currentRow(), 1);
+    panel->findChild<QPushButton*>("applySendDefinition")->click();
+    QCOMPARE(window.draft().send_definitions.back().name, std::string("发送乙"));
+    send->setCurrentRow(0);
+    QVERIFY(choose(open(send, 1), "removeSendDefinition"));
+    QCOMPARE(window.draft().send_definitions.size(), 1u);
+    QCOMPARE(window.draft().send_definitions.front().id, id<SendDefinitionId>('1'));
+    QVERIFY(panel->findChild<QAction*>("openGlobalTriggers"));
+    auto* controller = window.findChild<RunController*>();
+    QVERIFY(controller && !controller->existing_device_manager() && !controller->communication_events_running());
+}
+catch (const std::exception& error) { QFAIL(error.what()); }
 
 void DeviceEditorTests::edits_registers_and_controller_channels_offline()
 {

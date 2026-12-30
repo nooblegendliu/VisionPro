@@ -9,6 +9,7 @@
 #include "image_view.hpp"
 #include "prototype_icons.hpp"
 #include "run_controller.hpp"
+#include "workspace_style.hpp"
 #include <visionpro/infrastructure/camera_trigger_route.hpp>
 #include <visionpro/infrastructure/mvs_camera.hpp>
 #include <visionpro/infrastructure/solution_devices.hpp>
@@ -18,6 +19,7 @@
 #include <QFileDialog>
 #include <QListWidget>
 #include <QMenu>
+#include <QPersistentModelIndex>
 #include <QPointer>
 #include <QScreen>
 #include <QStandardItemModel>
@@ -214,7 +216,7 @@ struct CameraManagementDialog::State {
     std::map<CameraId, Channel> channels;
     std::uint64_t ticket{};
     std::uint64_t edit_generation{};
-    bool finishing{}, closing{};
+    bool finishing{}, closing{}, confirming_removal{};
     std::optional<ResourceId> submit_after_write;
     bool input_rejected{};
     CameraManagementForms* form{};
@@ -256,7 +258,7 @@ struct CameraManagementDialog::State {
     void rebuild(std::optional<CameraId> focus);
     void select(QListWidgetItem*);
     void focus(std::optional<ResourceId> id);
-    void add_camera();
+    void add_camera(const std::function<bool()>& still_current = {});
     void context_menu(QPoint position);
     void report(const QString& message);
     void fail(const Diagnostic& reason);
@@ -323,7 +325,7 @@ void CameraManagementDialog::State::build()
     list->setObjectName("cameraDeviceList");
     list->setTextElideMode(Qt::ElideRight);
     list->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    list->setContextMenuPolicy(Qt::CustomContextMenu);
+    CameraManagementForms::prepare_context_view(*list);
     left->addWidget(list, 1);
     columns->addWidget(rail, 265);
     form = new CameraManagementForms(&window);
@@ -372,6 +374,10 @@ void CameraManagementDialog::State::bind()
     };
     form->write_feature = [this](CameraFeatureSetting change) {
         if (auto* entry = current(); entry && entry->id) write(*entry, std::move(change));
+    };
+    form->favorite_revision = [this]() -> std::optional<quint64> {
+        if (!valid() || !editable || !window.isEnabled() || finishing) return {};
+        return scene.revision();
     };
     form->edit_favorites = [this](std::vector<CameraFavoriteGroup> groups) {
         auto* entry = current();
@@ -653,18 +659,26 @@ void CameraManagementDialog::State::focus(std::optional<ResourceId> id)
     report(tr("目标相机已移除，请重新选择。"));
 }
 
-void CameraManagementDialog::State::add_camera()
+void CameraManagementDialog::State::add_camera(const std::function<bool()>& still_current)
 {
-    QDialog prompt(&window);
-    prompt.setObjectName("cameraTypeDialog");
+    if (!valid() || !add->isEnabled() || (still_current && !still_current())) return;
+    const auto revision = scene.revision();
+    // Replacing the document can destroy the management window during exec().
+    QPointer<QDialog> prompt = new QDialog(&window);
+    prompt->setObjectName("cameraTypeDialog");
     auto* type = new QComboBox;
     type->setObjectName("cameraType");
     for (auto kind : {CameraKind::Hkr, CameraKind::Global, CameraKind::Dalsa, CameraKind::Matrox})
         type->addItem(camera_kind_name(kind), static_cast<int>(kind));
     type->setCurrentIndex(1);
-    setup_prompt(prompt, 392, tr("选择相机类型"), tr("相机类型"), type);
-    if (prompt.exec() != QDialog::Accepted || !valid()) return;
-    auto value = draft.add(static_cast<CameraKind>(type->currentData().toInt()), model.draft());
+    setup_prompt(*prompt, 392, tr("选择相机类型"), tr("相机类型"), type);
+    const auto accepted = prompt->exec() == QDialog::Accepted;
+    if (!prompt) return;
+    const auto kind = static_cast<CameraKind>(type->currentData().toInt());
+    delete prompt.data();
+    if (!accepted || !valid() || !add->isEnabled() || revision != scene.revision()
+        || (still_current && !still_current())) return;
+    auto value = draft.add(kind, model.draft());
     if (auto* d = std::get_if<Diagnostic>(&value)) { fail(*d); return; }
     const auto number = std::get<CameraId>(value);
     channels.try_emplace(number);
@@ -674,41 +688,78 @@ void CameraManagementDialog::State::add_camera()
 
 void CameraManagementDialog::State::context_menu(QPoint position)
 {
-    auto* row = list->itemAt(position);
-    if (!row || !valid() || finishing) return;
-    const auto number = row->data(Qt::UserRole + 1).toUInt();
-    const auto* target = draft.find(number);
-    if (!target) return;
-    QMenu menu(&window);
-    auto* rename = menu.addAction(tr("重命名"));
-    auto* remove = menu.addAction(tr("删除"));
-    rename->setEnabled(editable && !channels.at(number).busy);
-    remove->setEnabled(editable && !channels.at(number).busy);
-    const auto* action = menu.exec(list->viewport()->mapToGlobal(position));
-    if (!action || !valid()) return;
-    if (action == rename) {
-        QDialog prompt(&window);
-        prompt.setObjectName("cameraRenameDialog");
-        auto* input = new QLineEdit(target->name);
+    const QPersistentModelIndex index(list->indexAt(position));
+    if (!index.isValid() || !valid() || finishing) return;
+    const auto number = index.data(Qt::UserRole + 1).toUInt();
+    if (!draft.find(number)) return;
+    const QPointer<CameraManagementDialog> owner = &window;
+    const auto can_edit = [this, owner, index, number, revision = scene.revision(), selection = selected] {
+        if (!owner || !owner->isEnabled() || !owner->isVisible() || !valid() || finishing || !editable ||
+            revision != scene.revision() || selection != selected || !index.isValid() ||
+            index.data(Qt::UserRole + 1).toUInt() != number) return false;
+        const auto* entry = draft.find(number);
+        const auto channel = channels.find(number);
+        return entry && channel != channels.end() && !channel->second.busy && !channel->second.reborrow &&
+            (!entry->id || !tuning.busy(*entry->id));
+    };
+    const auto in_use = [this, number] {
+        const auto& original = draft.find(number)->original;
+        return original && manager->camera_capabilities(*original).value_or(CameraCapabilities{}).stream_use
+            == CameraStreamUse::Production;
+    };
+    const QPointer<QMenu> menu = new QMenu(&window);
+    menu->setObjectName("cameraDeviceMenu");
+    style_context_menu(*menu);
+    auto* rename = menu->addAction(tr("重命名"));
+    rename->setObjectName("renameCameraHere");
+    auto* remove = menu->addAction(tr("删除"));
+    remove->setObjectName("removeCameraHere");
+    const auto blocked = tr("请先停止使用该相机的流程，再删除相机。");
+    const bool occupied = in_use();
+    rename->setEnabled(can_edit());
+    remove->setEnabled(can_edit() && !occupied);
+    if (occupied) {
+        menu->setToolTipsVisible(true);
+        remove->setToolTip(blocked);
+    }
+    const auto* action = menu->exec(list->viewport()->mapToGlobal(position));
+    const bool renaming = menu && action == rename && rename->isEnabled();
+    const bool removing = menu && action == remove && remove->isEnabled();
+    delete menu.data();
+    if ((!renaming && !removing) || !can_edit()) return;
+    if (renaming) {
+        const QPointer<QDialog> prompt = new QDialog(&window);
+        prompt->setObjectName("cameraRenameDialog");
+        auto* input = new QLineEdit(draft.find(number)->name);
         input->setObjectName("cameraDeviceName");
         input->selectAll();
-        setup_prompt(prompt, 360, tr("重命名"), tr("相机名称"), input, [this, number, input] {
-            return draft.rename(number, input->text());
+        setup_prompt(*prompt, 360, tr("重命名"), tr("相机名称"), input, [this, number, input, can_edit] {
+            if (!can_edit()) return tr("相机或方案已变化，请重新选择。");
+            return draft.check_name(number, input->text());
         });
-        if (prompt.exec() == QDialog::Accepted) {
+        const bool accepted = prompt->exec() == QDialog::Accepted;
+        if (!prompt) return;
+        const auto name = input->text().trimmed();
+        delete prompt.data();
+        if (accepted && can_edit() && draft.rename(number, name).isEmpty()) {
             // A display name change must not reselect the device or refresh its settings.
-            const auto label = text(workflow::camera_display_name(number, target->name.toStdString()));
+            auto* row = list->item(index.row());
+            const auto label = text(workflow::camera_display_name(number, name.toStdString()));
             row->setText(label);
             row->setToolTip(label);
         }
-    } else if (action == remove) {
-        if (target->original && manager->camera_capabilities(*target->original).value_or(CameraCapabilities{}).stream_use
-                == CameraStreamUse::Production) {
-            report(tr("请先停止使用该相机的流程，再删除相机。"));
-            return;
-        }
-        const bool removing_current_card = target->card && selected == number;
-        if (!draft.erase(&window, number, model.draft())) return;
+    } else {
+        if (in_use()) { report(blocked); return; }
+        const bool removing_current_card = draft.find(number)->card && selected == number;
+        // A reference remap is staged until the confirmation and its target are both current.
+        auto proposed = draft;
+        confirming_removal = true;
+        const bool erased = proposed.erase(&window, number, model.draft());
+        if (!owner) return;
+        confirming_removal = false;
+        if (!erased || !can_edit()) return;
+        if (in_use()) { report(blocked); return; }
+        draft = std::move(proposed);
         if (selected == number) stop_preview();
         auto& c = channels.at(number);
         c.stop.request_stop();
@@ -1527,8 +1578,22 @@ CameraManagementDialog::CameraManagementDialog(QWidget* parent, ControlGraphMode
 
 CameraManagementDialog::~CameraManagementDialog()
 {
+    // The shared deletion and reference dialogs are stack objects. A document
+    // replacement can destroy this window while their nested event loop runs.
+    if (state_->confirming_removal) {
+        for (auto* prompt : findChildren<QDialog*>(Qt::FindDirectChildrenOnly)) {
+            if (!prompt->isModal()) continue;
+            prompt->reject();
+            prompt->setParent(nullptr);
+        }
+    }
     state_->cancel();
     for (auto* sender : findChildren<QObject*>()) QObject::disconnect(sender, nullptr, this, nullptr);
+}
+
+void CameraManagementDialog::add_camera(const std::function<bool()>& still_current)
+{
+    state_->add_camera(still_current);
 }
 
 void CameraManagementDialog::focus_resource(std::optional<ResourceId> selected, std::optional<CameraBindingTarget> origin)

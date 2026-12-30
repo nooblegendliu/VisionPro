@@ -265,6 +265,85 @@ void copy_solution()
         "copy never rewrites original immutable configuration values");
     check(std::get<ToolConfiguration>(copied_flow.nodes.front().configuration).type
         == std::get<ToolConfiguration>(flow.nodes.front().configuration).type, "tool and Schema token identities are not regenerated");
+
+    // Copying only the workflow keeps the catalog and services owned by this solution.
+    const auto send = id<SendDefinitionId>(8);
+    std::get<DeviceResource>(original.resources.back().location).adapter = key<SchemaId>("visionpro.tcp");
+    original.send_definitions.push_back({send, "Result", original.resources.back().id, "OK"});
+    flow.nodes.push_back({id<NodeId>(22), "Send", ToolConfiguration{key<ToolTypeId>("visionpro.communication.send_data"), 1, {}, send}});
+    std::get<ToolConfiguration>(flow.nodes[5].configuration).shared_targets = {original.queues.front().id};
+    const auto detached = take(clone_workflow(original, flow.id));
+    const auto& duplicate = detached.workflow;
+    const auto& settings = std::get<ConfigValue>(duplicate.nodes.front().bindings.front().sources.front());
+    const auto& region = *settings.field(key<FieldId>("roi"))->elements()->front().optional_value()->as_region2d();
+    check(region.id != roi.id && std::get<InheritedRegion>(region.source).workflow == duplicate.id
+        && std::get<InheritedRegion>(region.source).node == duplicate.nodes.front().id
+        && std::get<InheritedRegion>(region.source).transform->calibration == calibrated.calibration
+        && duplicate.nodes.front().resources.front().resource == resource(),
+        "A duplicate owns new regions and inherited outputs but still uses the host's pinned resources.");
+    check(std::get<GlobalReference>(duplicate.nodes[5].bindings.back().sources.front()).variable == original.variables.front().id
+        && std::get<QueueId>(std::get<ToolConfiguration>(duplicate.nodes[5].configuration).shared_targets.front()) == original.queues.front().id
+        && std::get<ToolConfiguration>(duplicate.nodes.back().configuration).send_definition == send,
+        "A workflow copy reuses the original global variable, queue and named send.");
+    auto broken = original;
+    broken.send_definitions.clear();
+    expect(clone_workflow(broken, flow.id), ErrorCode::InvalidResource);
+    broken = original;
+    broken.queues.clear();
+    expect(clone_workflow(broken, flow.id), ErrorCode::InvalidQueue);
+    broken = original;
+    broken.variables.clear();
+    expect(clone_workflow(broken, flow.id), ErrorCode::InvalidGlobalVariable);
+    broken = original;
+    std::get<ManagedResource>(broken.resources.front().location).revision = 4;
+    expect(clone_workflow(broken, flow.id), ErrorCode::ResourceVersionMismatch);
+}
+
+void copy_workflow()
+{
+    auto host = solution();
+    host.format_version = solution_graph_manifest_version;
+    const auto target = id<WorkflowId>(2);
+    host.workflows.insert(host.workflows.begin(), Workflow{target, "Downstream", ports("downstream")});
+    auto& flow = host.workflows.back();
+    flow.trigger = WorkflowTrigger{TriggerMode::Continuous, key<SchemaId>("timer"), input(), 100};
+    flow.admission.queue_capacity = 4;
+    flow.nodes[2].configuration = ToolConfiguration{key<ToolTypeId>("visionpro.logic.branch"), 1};
+    flow.nodes.back().display_styles.push_back({input(), ref(2), {}});
+    host.graph = SolutionGraph{{flow.id}, {{flow.id, target}}, {{flow.id, output(), target, input()}}};
+    host.layouts = {{target, {}}, {flow.id, {{flow.nodes[0].id, 50, 80}, {flow.nodes[1].id, 200, -5}}}};
+    host.layouts.back().nodes.back().display.upstream.push_back({{flow.id, flow.nodes[0].id, output(), {}}, key<SchemaId>("layer")});
+    const auto orchestration = host.graph;
+    auto copied = take(clone_workflow(host, flow.id));
+    auto& duplicate = copied.workflow;
+    check(duplicate.id != flow.id && duplicate.name == "Flow_副本" && !duplicate.enabled && !duplicate.trigger
+        && duplicate.admission == flow.admission && flow.enabled && flow.trigger && host.workflows.size() == 2,
+        "Duplicating the requested non-first workflow keeps admission settings but starts disabled and untriggered.");
+    const auto& nodes = duplicate.nodes;
+    const auto& edge = duplicate.control_links.back();
+    const auto& group = std::get<GroupConfiguration>(nodes[1].configuration);
+    check(duplicate.entries == std::vector{nodes[0].id} && duplicate.outputs.front().source.workflow == duplicate.id
+        && duplicate.outputs.front().source.node == nodes.back().id && duplicate.control_exports.front().source == nodes.back().id
+        && std::get<ScopedInputReference>(nodes[1].bindings.front().sources.front()).workflow == duplicate.id
+        && std::get<OutputReference>(nodes.back().bindings.front().sources.front()).node == nodes[1].id,
+        "Workflow entry, public ports and subscriptions all belong to the duplicate.");
+    check(edge.id != flow.control_links.back().id && edge.source == nodes[2].id && edge.target == nodes[3].id
+        && edge.output == flow.control_links.back().output && group.entries.front() == nodes[2].id
+        && duplicate.containment.front().parent == nodes[1].id && duplicate.containment.front().child == nodes[2].id,
+        "Branch control endpoints and the enclosing Group are remapped together.");
+    check(copied.layout && copied.layout->workflow == duplicate.id && copied.layout->nodes.back().node == nodes[1].id
+        && copied.layout->nodes.back().y == -5 && copied.layout->nodes.back().display.upstream.front().source.node == nodes[0].id
+        && copied.layout->nodes.back().display.upstream.front().source.workflow == duplicate.id
+        && nodes.back().display_styles.front().source.node == nodes[1].id,
+        "Only the requested layout is copied and both display reference forms follow the new nodes.");
+    duplicate.nodes.front().name = "Changed";
+    check(flow.nodes.front().name != duplicate.nodes.front().name, "Changes to duplicate nodes do not change the original.");
+    host.workflows.push_back(std::move(duplicate));
+    host.layouts.push_back(std::move(*copied.layout));
+    take(validate_model_shape(host));
+    take(validate_solution_graph(host));
+    check(host.graph == orchestration && take(clone_workflow(host, workflow_id())).workflow.name == "Flow_副本2",
+        "Appending a copy preserves solution entries, control and data mappings, and the next copy gets a unique name.");
 }
 
 void copy_result_variable_owners()
@@ -297,6 +376,16 @@ void copy_result_variable_owners()
     const auto single = take(clone_subgraph(flow,std::array{flow.nodes[2].id},ExternalReferencePolicy::Preserve));
     check(single.identities.variables.empty() && single.nodes.front().result_variables.front().variable == grouped,
         "A copied single node retains its enclosing Group's variable.");
+    const auto detached = take(clone_workflow(original, flow.id));
+    const auto& copied = detached.workflow;
+    const auto workflow_local = copied.local_variables.front().id;
+    const auto group_local = std::get<GroupConfiguration>(copied.nodes[1].configuration).local_variables.front().id;
+    check(!detached.layout && workflow_local != local && group_local != grouped
+        && copied.nodes[0].result_variables.front().variable == workflow_local
+        && copied.nodes[2].result_variables.front().variable == group_local
+        && std::get<GlobalReference>(copied.nodes[2].bindings.back().sources.front()).variable == group_local
+        && copied.nodes[3].result_variables.front().variable == global,
+        "Duplicating a workflow remaps both local scopes, retains global writes and does not invent a layout.");
 }
 
 void copy_boundaries()
@@ -321,6 +410,8 @@ void copy_boundaries()
     auto source = solution();
     const auto foreign = OutputReference{id<WorkflowId>(99), id<NodeId>(88), SystemField::ExecutionStatus, {}};
     source.workflows.front().nodes.front().bindings.push_back(binding(foreign));
+    expect(clone_workflow(source, workflow_id()), ErrorCode::ExternalReference);
+    expect(clone_workflow(source, id<WorkflowId>(99)), ErrorCode::UnknownTarget);
     expect(clone_solution(source, ExternalReferencePolicy::Reject), ErrorCode::ExternalReference);
     const auto preserved = take(clone_solution(source, ExternalReferencePolicy::Preserve));
     check(preserved.report.preserved_references.size() == 1
@@ -356,7 +447,7 @@ int main(int argc, char** argv)
     const std::string_view group = argv[1];
     try {
         if (group == "copy_subgraph") { copy_subgraph(); }
-        else if (group == "copy_solution") { copy_solution(); copy_result_variable_owners(); }
+        else if (group == "copy_solution") { copy_solution(); copy_workflow(); copy_result_variable_owners(); }
         else if (group == "copy_boundaries") { copy_boundaries(); }
         else { return 2; }
     } catch (const std::exception& error) {

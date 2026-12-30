@@ -21,8 +21,10 @@
 #include <QGraphicsSimpleTextItem>
 #include <QGraphicsScene>
 #include <QKeyEvent>
+#include <QMenu>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QPainterPathStroker>
 #include <QScrollBar>
 #include <QStyleOptionGraphicsItem>
 #include <QWheelEvent>
@@ -351,6 +353,8 @@ core::Result<std::monostate> ImageView::set_image(const core::ImageHandle& image
     const ViewGeometry geometry{image.width(), image.height(), image.origin_x(), image.origin_y(),
         image.coordinate_frame(), image.root_frame()};
     const bool same_view = same_source && geometry_ == geometry;
+    ++image_revision_;
+    dismiss_image_menu();
     geometry_ = geometry;
     editable_rectangle_.reset();
     rectangle_gesture_.reset();
@@ -620,6 +624,8 @@ void ImageView::clear_blob_layers()
 
 void ImageView::clear_image(bool retain_view)
 {
+    ++image_revision_;
+    dismiss_image_menu();
     for (auto* layer : image_layers_) { delete layer; }
     image_layers_.clear();
     editable_rectangle_.reset();
@@ -637,6 +643,27 @@ void ImageView::clear_image(bool retain_view)
     }
     update_readout({});
     emit pixel_changed({});
+}
+
+void ImageView::dismiss_image_menu()
+{
+    if (!image_menu_) { return; }
+    for (auto* action : image_menu_->actions()) { action->setEnabled(false); }
+    image_menu_->close();
+    image_menu_.clear();
+}
+
+QMenu* ImageView::make_image_menu()
+{
+    dismiss_image_menu();
+    auto* menu = new QMenu(this);
+    image_menu_ = menu;
+    menu->setObjectName("imageContextMenu");
+    menu->setAttribute(Qt::WA_DeleteOnClose);
+    style_context_menu(*menu);
+    menu->addAction(tr("自适应"), this, &ImageView::fit_image)->setObjectName("fitImageHere");
+    menu->addAction(tr("原始大小（1）"), this, &ImageView::actual_size)->setObjectName("actualSizeHere");
+    return menu;
 }
 
 void ImageView::fit_image()
@@ -759,6 +786,25 @@ std::optional<QPointF> ImageView::image_coordinates(const QPoint& viewport_posit
         return std::nullopt;
     }
     return position;
+}
+
+bool ImageView::hits_region(const RegionSource& source, const QPoint& viewport_position) const
+{
+    const auto point = image_coordinates(viewport_position);
+    const auto* primitive = std::get_if<RegionPrimitive>(&source);
+    if (!point || !primitive || !roi_visible_) { return false; }
+    const auto& shape = primitive->geometry;
+    if (std::holds_alternative<FullImageRegion>(shape) || std::holds_alternative<MaskConfig>(shape)
+        || std::holds_alternative<EmptyRegionShape>(shape)) { return false; }
+    if (auto* polygon = std::get_if<PolygonRegion>(&shape); polygon && polygon->vertices.size() < 3) { return false; }
+    auto outline_result = outline(source, *image_);
+    const auto* path = std::get_if<QPainterPath>(&outline_result);
+    if (!path) { return false; }
+    if (path->contains(*point)) { return true; }
+    // Match the displayed contour within three viewport pixels at any zoom.
+    QPainterPathStroker pen;
+    pen.setWidth(6);
+    return pen.createStroke(viewportTransform().map(*path)).contains(viewport_position);
 }
 
 std::optional<ImagePixel> ImageView::pixel_at(const QPoint& viewport_position) const
