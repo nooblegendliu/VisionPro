@@ -12,6 +12,7 @@
 #include <QApplication>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QContextMenuEvent>
 #include <QTabBar>
 #include <QCryptographicHash>
 #include <QDockWidget>
@@ -20,6 +21,7 @@
 #include <QInputDialog>
 #include <QLabel>
 #include <QListWidget>
+#include <QMenu>
 #include <QMessageBox>
 #include <QPointer>
 #include <QPlainTextEdit>
@@ -241,6 +243,19 @@ Solution solution_for(char suffix)
         solution_format_version, 1, {std::move(flow)}};
 }
 
+Solution timed_solution()
+{
+    auto draft = solution_for('1');
+    auto& flow = draft.workflows.front();
+    const auto input = key<InputId>("frame_no");
+    flow.interface.id = key<SchemaId>("test.ui.timed.flow");
+    flow.interface.inputs.push_back({input, "Frame", DataType::integer()});
+    flow.trigger = WorkflowTrigger{TriggerMode::Continuous, key<SchemaId>("ui.test.clock"), input, 20};
+    flow.admission = {2, 2, AdmissionOverflow::Busy};
+    flow.run_policy.interval_ms = WorkflowRunPolicy::max_ms;
+    return draft;
+}
+
 ExternalFileResource locked_resource(std::string name, char payload, std::uint64_t revision)
 {
     const auto digest = QCryptographicHash::hash(QByteArray(1, payload), QCryptographicHash::Sha256);
@@ -282,6 +297,9 @@ private slots:
     void invalid_output_diagnostic();
     void late_completion_after_window_destruction();
     void trigger_busy_diagnostic_and_cancel_wait_for_cleanup();
+    void continuous_trigger_policy_stop();
+    void continuous_trigger_rearm();
+    void continuous_trigger_publication();
     void retires_manually_connected_devices_without_a_run();
 };
 
@@ -517,6 +535,214 @@ void RunLifecycleTests::trigger_busy_diagnostic_and_cancel_wait_for_cleanup()
     QTRY_VERIFY(arm.isEnabled() && controller.can_start());
     QCOMPARE(controller.runs().size(), 1u);
     QCOMPARE(take(run.inspect()).status, ExecutionStatus::Cancelled);
+}
+
+void RunLifecycleTests::continuous_trigger_policy_stop()
+{
+    for (const bool timeout : {false, true}) {
+        auto draft = timed_solution();
+        auto& flow = draft.workflows.front();
+        flow.run_policy.stop_on_ng = true;
+        flow.run_policy.timeout_ms = timeout ? 200 : 0;
+        auto driver = std::make_shared<Driver>();
+        EditorWindow window(draft, registry_for(driver));
+        const DrainOnExit drain{*driver};
+        auto& controller = control<RunController>(window, "runController");
+        auto& arm = control<QAction>(window, "armWorkflowTrigger");
+        auto& status = control<QLabel>(window, "runStatus");
+        controller.set_limits(0, 1);
+        window.show();
+        control<QDockWidget>(window, "runDock").show();
+        QVERIFY(arm.isEnabled());
+        arm.trigger();
+        QTRY_VERIFY(controller.runs().size() == 1 && driver->call(0));
+        const auto run = controller.runs().front();
+        const auto call = *driver->call(0);
+        if (timeout) {
+            QTRY_VERIFY(status.text().contains(QStringLiteral("已到时，等待当前模块结束")));
+            const auto pending = take(run.inspect());
+            QVERIFY(pending.status == ExecutionStatus::Running && !pending.quiescent && pending.policy_stop);
+            QCOMPARE(pending.policy_stop->reason, WorkflowStopReason::WorkflowTimeout);
+        }
+        auto result = succeeded(call);
+        if (!timeout) result.judgement = ToolJudgement::NG;
+        take(call.completion.complete(result));
+        const auto terminal = await(run, RunWaitTarget::Completion);
+        QVERIFY(terminal.outcome == RunWaitOutcome::Satisfied && !terminal.progress.quiescent);
+        QVERIFY(terminal.progress.policy_stop && terminal.progress.end_continuous);
+        QCOMPARE(terminal.progress.policy_stop->reason,
+            timeout ? WorkflowStopReason::WorkflowTimeout : WorkflowStopReason::BusinessNG);
+        QTRY_VERIFY(status.text().contains(timeout ? QStringLiteral("流程超时") : QStringLiteral("因 NG 停止")));
+        QTRY_VERIFY(!controller.can_stop_trigger(flow.id));
+        QVERIFY(!arm.isEnabled() && !driver->call(1));
+        take(call.completion.mark_exited());
+        QTRY_VERIFY(arm.isEnabled() && controller.can_start() && controller.runs().empty());
+        const auto displayed = controller.displayed_workflow(flow.id);
+        QVERIFY(displayed && displayed->identity() == run.identity());
+        const auto retained = take(displayed->lookup(call.identity.invocation));
+        QVERIFY(retained && retained->data().status == ExecutionStatus::Succeeded);
+        QCOMPARE(retained->data().judgement, timeout ? Judgement::OK : Judgement::NG);
+        QCOMPARE(driver->cancellations.load(), 0u);
+        QVERIFY(!driver->call(1));
+    }
+}
+
+void RunLifecycleTests::continuous_trigger_rearm()
+{
+    auto draft = timed_solution();
+    auto& flow = draft.workflows.front();
+    flow.run_policy.interval_ms = 1000;
+    auto driver = std::make_shared<Driver>();
+    RunController controller(registry_for(driver));
+    const DrainOnExit drain{*driver};
+    controller.arm_trigger(draft, {}, flow.id);
+    QTRY_VERIFY(controller.runs().size() == 1 && driver->call(0));
+    const auto first = controller.runs().front();
+    const auto call = *driver->call(0);
+    take(call.completion.complete(succeeded(call)));
+    const auto done = await(first, RunWaitTarget::Completion);
+    QVERIFY(done.progress.started_at && !done.progress.quiescent);
+    // Keep the physical lease through the actual due time, while Qt processes
+    // the timer. Even with additional execution slots there must be no queue.
+    QTRY_VERIFY(std::chrono::steady_clock::now() >= *done.progress.started_at + 1000ms);
+    QVERIFY(!driver->call(1) && controller.runs().size() == 1);
+    take(call.completion.mark_exited());
+    QTRY_VERIFY_WITH_TIMEOUT(controller.runs().size() == 2 && driver->call(1), 750);
+    const auto next = controller.runs().back();
+    QCOMPARE(*next.request().input(flow.trigger->frame_input)->value.as_int64(), 2);
+    const auto second = *driver->call(1);
+    take(second.completion.complete(succeeded(second)));
+    take(second.completion.mark_exited());
+    QTRY_VERIFY(controller.can_start());
+    controller.stop_trigger(flow.id, TriggerStopMode::Drain);
+    QTRY_VERIFY(controller.can_arm_trigger(flow));
+    flow.run_policy.interval_ms = WorkflowRunPolicy::max_ms;
+    for (const bool replace : {false, true}) {
+        controller.arm_trigger(draft, {}, flow.id);
+        const unsigned index = replace ? 3u : 2u;
+        QTRY_VERIFY(driver->call(index) && controller.runs().size() == index + 1 &&
+            controller.displayed_workflow(flow.id));
+        const auto restarted = *controller.displayed_workflow(flow.id);
+        QCOMPARE(*restarted.request().input(flow.trigger->frame_input)->value.as_int64(), 1);
+        const auto pending = *driver->call(index);
+        take(pending.completion.complete(succeeded(pending)));
+        take(pending.completion.mark_exited());
+        QTRY_VERIFY(controller.can_start() && controller.can_stop_trigger(flow.id));
+        if (replace) controller.reset_document();
+        else controller.stop_trigger(flow.id, TriggerStopMode::Cancel);
+        QTRY_VERIFY(controller.can_arm_trigger(flow));
+    }
+    QVERIFY(!controller.displayed_workflow(flow.id));
+    controller.arm_trigger(draft, {}, flow.id);
+    QTRY_VERIFY(driver->call(4) && controller.displayed_workflow(flow.id));
+    const auto fresh = *controller.displayed_workflow(flow.id);
+    QVERIFY(fresh.identity().snapshot.session != first.identity().snapshot.session);
+    QCOMPARE(*fresh.request().input(flow.trigger->frame_input)->value.as_int64(), 1);
+    controller.stop_trigger(flow.id, TriggerStopMode::Cancel);
+    QTRY_COMPARE(driver->cancellations.load(), 1u);
+    release(*driver->call(4));
+    QTRY_VERIFY(controller.can_arm_trigger(flow));
+    QVERIFY(!driver->call(5));
+
+    auto closing_driver = std::make_shared<Driver>();
+    EditorWindow window(draft, registry_for(closing_driver));
+    const DrainOnExit close_drain{*closing_driver};
+    auto& closing = control<RunController>(window, "runController");
+    window.show();
+    control<QAction>(window, "armWorkflowTrigger").trigger();
+    QTRY_VERIFY(closing_driver->call(0) && closing.runs().size() == 1);
+    // Exercise the same right-click command during a real, held invocation.
+    auto& tabs = control<QTabBar>(window, "workflowSelector");
+    const auto point = tabs.tabRect(0).center();
+    QTest::mouseClick(&tabs, Qt::RightButton, {}, point);
+    QContextMenuEvent native(QContextMenuEvent::Mouse, point, tabs.mapToGlobal(point));
+    QApplication::sendEvent(&tabs, &native);
+    auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
+    QVERIFY(menu && menu->objectName() == "workflowContextMenu");
+    auto* stop = menu->findChild<QAction*>("stopWorkflowOnNgHere");
+    QVERIFY(stop && stop->isEnabled() && !stop->isChecked());
+    QTest::mouseClick(menu, Qt::LeftButton, {}, menu->actionGeometry(stop).center());
+    auto& history = dynamic_cast<ControlScene&>(*control<QGraphicsView>(window, "workflowCanvas").scene()).undoStack();
+    QVERIFY(window.draft().workflows.front().run_policy.stop_on_ng);
+    history.undo();
+    QVERIFY(!window.draft().workflows.front().run_policy.stop_on_ng);
+    history.redo();
+    QVERIFY(window.draft().workflows.front().run_policy.stop_on_ng);
+    QVERIFY(!closing.runs().front().request().snapshot().solution().workflows.front().run_policy.stop_on_ng);
+    const auto last = *closing_driver->call(0);
+    auto result = succeeded(last);
+    result.judgement = ToolJudgement::NG;
+    take(last.completion.complete(result));
+    take(last.completion.mark_exited());
+    QTRY_VERIFY(closing.can_start() && closing.can_stop_trigger(flow.id));
+    QVERIFY(!take(closing.runs().front().inspect()).policy_stop);
+    history.undo();
+    QVERIFY(history.isClean());
+    window.close();
+    QTRY_VERIFY(!window.isVisible() && !closing.has_session_work());
+    QVERIFY(!closing_driver->call(1));
+}
+
+void RunLifecycleTests::continuous_trigger_publication()
+{
+    auto draft = timed_solution();
+    auto other = solution_for('2').workflows.front();
+    other.name = "Independent publisher";
+    other.nodes.front().id = uuid<NodeId>('2');
+    other.entries = {other.nodes.front().id};
+    draft.workflows.push_back(other);
+    auto& flow = draft.workflows.front();
+    auto driver = std::make_shared<Driver>();
+    RunController controller(registry_for(driver));
+    const DrainOnExit drain{*driver};
+    QString restart;
+    std::optional<Diagnostic> failure;
+    connect(&controller, &RunController::operation_failed, &controller, [&](const Diagnostic& issue) { failure = issue; });
+    connect(&controller, &RunController::trigger_notice, &controller, [&](const QString& message) {
+        if (message.contains(QStringLiteral("重新启动"))) restart = message;
+    });
+    controller.arm_trigger(draft, {}, flow.id);
+    QTRY_VERIFY(failure || (driver->call(0) && controller.runs().size() == 1));
+    QVERIFY2(!failure, failure ? failure->message.c_str() : "");
+    const auto original = controller.runs().front();
+    flow.nodes.front().name = "Compatible rename";
+    const RunArguments manual{WorkflowTarget{other.id}, {}, {TriggerKind::Manual, key<SchemaId>("ui.test.publish")}};
+    controller.start(draft, {}, manual, {});
+    QTRY_VERIFY(failure || (driver->call(1) && controller.runs().size() == 2));
+    QVERIFY2(!failure, failure ? failure->message.c_str() : "");
+    const auto compatible = *driver->call(1);
+    take(compatible.completion.complete(succeeded(compatible)));
+    take(compatible.completion.mark_exited());
+    QTRY_VERIFY(controller.can_submit(other));
+    QVERIFY(controller.can_stop_trigger(flow.id) && restart.isEmpty());
+    flow.run_policy.stop_on_ng = true;
+    QVERIFY(controller.can_stop_trigger(flow.id));
+    controller.start(draft, {}, manual, {});
+    QTRY_VERIFY(failure || (driver->call(2) && controller.runs().size() == 3));
+    QVERIFY2(!failure, failure ? failure->message.c_str() : "");
+    QTRY_VERIFY(!controller.can_stop_trigger(flow.id) && !restart.isEmpty());
+    QVERIFY(!original.request().snapshot().solution().workflows.front().run_policy.stop_on_ng);
+    QVERIFY(controller.runs().back().request().snapshot().solution().workflows.front().run_policy.stop_on_ng);
+    QVERIFY(!controller.can_arm_trigger(flow) && !driver->call(3));
+    for (auto index : {0, 2}) {
+        const auto pending = *driver->call(index);
+        take(pending.completion.complete(succeeded(pending)));
+        take(pending.completion.mark_exited());
+    }
+    QTRY_VERIFY(controller.can_start() && controller.can_arm_trigger(flow));
+    QCOMPARE(driver->cancellations.load(), 0u);
+    controller.arm_trigger(draft, {}, flow.id);
+    QTRY_VERIFY(driver->call(3) && controller.runs().size() == 4 && controller.can_stop_trigger(flow.id));
+    const auto restarted = controller.runs().back();
+    QVERIFY(restarted.request().snapshot().solution().workflows.front().run_policy.stop_on_ng);
+    QCOMPARE(*restarted.request().input(flow.trigger->frame_input)->value.as_int64(), 1);
+    const auto call = *driver->call(3);
+    auto ng = succeeded(call);
+    ng.judgement = ToolJudgement::NG;
+    take(call.completion.complete(ng));
+    take(call.completion.mark_exited());
+    QTRY_VERIFY(controller.can_arm_trigger(flow));
+    QVERIFY(!driver->call(4));
 }
 
 void RunLifecycleTests::admits_multiple_runs_and_cancels_only_the_selected_identity()

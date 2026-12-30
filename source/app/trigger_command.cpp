@@ -139,7 +139,7 @@ core::Result<TriggerReplay> replay_triggers(const infrastructure::SolutionDocume
     std::shared_ptr<TriggerControl> control;
     std::shared_ptr<infrastructure::CameraTriggerStream> stream;
     if (!routed) {
-        auto started = local ? TriggerControl::start_local(session, snapshot.identity(), workflow, 100, now)
+        auto started = local ? TriggerControl::start_local(session, snapshot.identity(), workflow, TriggerControl::local_interval_ms, now)
                              : TriggerControl::start(session, workflow, now);
         if (const auto* failure = std::get_if<Diagnostic>(&started)) { return *failure; }
         control = std::get<std::shared_ptr<TriggerControl>>(std::move(started));
@@ -164,13 +164,17 @@ core::Result<TriggerReplay> replay_triggers(const infrastructure::SolutionDocume
         camera_stats = stream->statistics();
     }
     for (const auto frame : sequence.frames) { events.push_back(control->external(frame)); }
+    const auto mode = sequence.stop.value_or(TriggerStopMode::Drain);
     for (const auto advance : sequence.advances) {
         if (advance > std::chrono::duration_cast<std::chrono::milliseconds>(Clock::time_point::max() - now)) {
             return invalid(workflow, "Clock advances exceed the representable time range.");
         }
         now += advance;
         if (auto event = control->tick(now)) {
-            if (local) {
+            // Replay serial policy runs to physical exit before advancing the
+            // simulated clock. Default periodic FIFO and explicit cancellation
+            // must not be blocked by a wait for the current run to finish.
+            if (local || (mode == TriggerStopMode::Drain && control->serial_ticks() && flow->run_policy != WorkflowRunPolicy{})) {
                 if (const auto* handle = std::get_if<RunHandle>(&event->submission)) {
                     auto done = handle->wait(RunWaitTarget::Quiescence, Clock::time_point::max());
                     if (const auto* bad = std::get_if<Diagnostic>(&done)) { return *bad; }
@@ -179,7 +183,6 @@ core::Result<TriggerReplay> replay_triggers(const infrastructure::SolutionDocume
             events.push_back(std::move(*event));
         }
     }
-    const auto mode = sequence.stop.value_or(TriggerStopMode::Drain);
     auto stopped = routed ? stream->stop_candidates(mode, Clock::time_point::max()) : control->stop(mode, Clock::time_point::max());
     if (const auto* failure = std::get_if<Diagnostic>(&stopped)) { return *failure; }
     if (std::get<RunWaitOutcome>(stopped) != RunWaitOutcome::Satisfied) {

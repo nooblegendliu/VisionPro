@@ -55,6 +55,7 @@ std::string_view name(NodeSkipReason reason)
     case NodeSkipReason::RunCancelled: return "RunCancelled";
     case NodeSkipReason::RunTimedOut: return "RunTimedOut";
     case NodeSkipReason::NotSelected: return "NotSelected";
+    case NodeSkipReason::BusinessNG: return "BusinessNG";
     }
     return "Unknown";
 }
@@ -87,6 +88,7 @@ std::string_view name(ControlCloseReason reason)
     case ControlCloseReason::Failed: return "Failed";
     case ControlCloseReason::Cancelled: return "Cancelled";
     case ControlCloseReason::TimedOut: return "TimedOut";
+    case ControlCloseReason::BusinessNG: return "BusinessNG";
     }
     return "Unknown";
 }
@@ -644,6 +646,18 @@ json input_json(const FixedRunInput& input)
         {"value", data_json(input.value)}};
 }
 
+json stop_json(const WorkflowStop& stop)
+{
+    json result{{"workflow", id_text(stop.workflow)},
+        {"reason", stop.reason == WorkflowStopReason::BusinessNG ? "BusinessNG" : "WorkflowTimeout"}};
+    if (stop.timeout_ms) { result["timeout_ms"] = stop.timeout_ms; }
+    if (const auto& call = stop.invocation) {
+        result["call"] = {{"run", id_text(call->workflow_run)}, {"node", id_text(call->node)},
+            {"scope", id_text(call->scope)}, {"invocation", id_text(call->invocation)}};
+    }
+    return result;
+}
+
 json node_json(const RunNodeProgress& node, const std::optional<NodeResult>& result)
 {
     json trace{{"id", id_text(node.node)}, {"status", name(node.status)}, {"skip_reason", optional_name(node.skip_reason)},
@@ -749,6 +763,10 @@ core::Result<nlohmann::json> summarize_run(const workflow::RunHandle& handle,
         });
     }
     add_run_identity(summary, handle.identity());
+    if (progress.policy_stop) {
+        summary["policy_stop"] = stop_json(*progress.policy_stop);
+        if (progress.elapsed) { summary["elapsed_ns"] = std::to_string(progress.elapsed->count()); }
+    }
     const auto& request = handle.request();
     if (std::holds_alternative<WorkflowTarget>(request.target()) && progress.status != ExecutionStatus::Pending
         && progress.status != ExecutionStatus::Running) {
@@ -791,7 +809,7 @@ core::Result<nlohmann::json> summarize_solution(const workflow::SolutionRunRepor
         add_run_identity(target, binding.target);
         return json{{"source", std::move(source)}, {"target", std::move(target)}};
     });
-    return json{{"solution", id_text(solution.id)}, {"revision", std::to_string(solution.revision)},
+    json summary{{"solution", id_text(solution.id)}, {"revision", std::to_string(solution.revision)},
         {"sequence", std::to_string(run.sequence)}, {"session", id_text(run.snapshot.session)},
         {"snapshot", id_text(run.snapshot.snapshot)}, {"status", name(run.status)},
         {"load_diagnostics", diagnostics_json(load_diagnostics)}, {"diagnostics", diagnostics_json(run.diagnostics)},
@@ -800,6 +818,8 @@ core::Result<nlohmann::json> summarize_solution(const workflow::SolutionRunRepor
             return json{{"source", id_text(item.link.source)}, {"target", id_text(item.link.target)}, {"output", optional_id(item.link.output)},
                 {"status", name(item.status)}, {"close_reason", optional_name(item.close_reason)}};
         })}};
+    if (run.policy_stop) { summary["policy_stop"] = stop_json(*run.policy_stop); }
+    return summary;
 }
 
 } // namespace visionpro::app

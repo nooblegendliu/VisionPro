@@ -50,7 +50,8 @@ private:
         if (!gate_->changed.wait_for(lock,5s,[&] { return !gate_->blocked.contains(raw); })) {
             return Diagnostic{ErrorCode::SourceTimedOut,Severity::Error,{},"Fixture failed to release its selected frame."};
         }
-        return InvocationStart{ToolCompletion{call.identity,ToolCompletionStatus::Succeeded,ToolJudgement::NotEvaluated,
+        const auto judgement=raw==101 ? ToolJudgement::NG : ToolJudgement::NotEvaluated;
+        return InvocationStart{ToolCompletion{call.identity,ToolCompletionStatus::Succeeded,judgement,
             {{key<OutputId>("image"),data},{key<OutputId>("frame_number"),DataValue::integer(static_cast<std::int64_t>(frame->frame->sequence))}}, {}}};
     }
     std::shared_ptr<Gate> gate_;
@@ -100,6 +101,7 @@ void exercise() {
     auto b=take(clone_solution(s,ExternalReferencePolicy::Reject)).solution.workflows.back();
     b.name="B"; b.trigger->source=key<SchemaId>("camera.backup"); b.trigger->camera->device=resource.id;
     auto a=s.workflows.back(); a.name="A";
+    a.run_policy={WorkflowRunPolicy::max_ms,true,0};
     for(auto* flow:{&a,&b}){
         const auto source=flow->nodes.back().id;
         const auto observer=take(IdFactory::generate<NodeId>());
@@ -149,6 +151,9 @@ void exercise() {
     check(std::holds_alternative<RunBusy>(lost.submission) && lost.camera && lost.camera->device_frame_number==103 &&
         stream->statistics().all_busy==1,"A frame delivered while all candidates were busy was cached or hidden.");
     factory->gate->release(101); finished(arun);
+    const auto stopped=take(arun.inspect()).policy_stop;
+    check(stopped && stopped->reason==WorkflowStopReason::BusinessNG && session->workflow_enabled(a.id) &&
+        session->workflow_enabled(b.id),"An NG frame must leave both candidates armed for the next pulse.");
     const auto back=pulse(104); finished(received(back,a,resource.id,104));
     const auto duplicate=pulse(104);
     check(std::holds_alternative<RunRejected>(duplicate.submission) && stream->statistics().duplicates==1,
@@ -194,6 +199,7 @@ void exercise() {
     { std::lock_guard lock(factory->gate->mutex); auto actual=factory->gate->seen; std::ranges::sort(actual);
       check(actual==std::vector<std::uint64_t>{101,101,102,104,105,106},"Busy, duplicate or disconnected frames reached the consumer."); }
     // One camera, one slow workflow: one batch running, one waiting, overflow traced.
+    a.run_policy={};
     s.camera_trigger_routes.clear(); s.workflows={a};
     CameraBaseSettings base; base.setup.batch_size=5; base.setup.batch_wait=200ms;
     base.setup.profile.buffer_capacity=9; // Four pending active frames and five in the waiting batch.

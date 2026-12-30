@@ -683,6 +683,10 @@ Json encode_workflow(const Workflow& flow)
         result["admission"] = {{"max_in_flight", flow.admission.max_in_flight}, {"queue_capacity", flow.admission.queue_capacity},
             {"overflow", write_enum(flow.admission.overflow)}};
     }
+    if (const auto& policy = flow.run_policy; policy != WorkflowRunPolicy{}) {
+        result["run_policy"] = {{"interval_ms", policy.interval_ms}, {"stop_on_ng", policy.stop_on_ng},
+            {"timeout_ms", policy.timeout_ms}};
+    }
     if (!flow.local_variables.empty()) { result["local_variables"] = write_array(flow.local_variables, encode_variable); }
     if (flow.trigger) {
         const auto& trigger = *flow.trigger;
@@ -701,13 +705,28 @@ Json encode_workflow(const Workflow& flow)
 
 Workflow decode_workflow(const Reader& reader, LegacyToolNodes* legacy_conditions)
 {
-    reader.object({"id", "name", "interface", "nodes", "control_links", "containment", "entries", "outputs", "enabled", "control_exports", "admission", "trigger", "local_variables"});
+    reader.object({"id", "name", "interface", "nodes", "control_links", "containment", "entries", "outputs", "enabled",
+        "control_exports", "admission", "trigger", "local_variables", "run_policy"});
     WorkflowAdmission admission;
     if (reader.contains("admission")) {
         const auto policy = reader.field("admission");
         policy.object({"max_in_flight", "queue_capacity", "overflow"});
         admission = {policy.field("max_in_flight").u32(), policy.field("queue_capacity").u32(),
             read_enum<AdmissionOverflow>(policy.field("overflow"))};
+    }
+    WorkflowRunPolicy run_policy;
+    if (reader.contains("run_policy")) {
+        const auto policy = reader.field("run_policy");
+        policy.object({"interval_ms", "stop_on_ng", "timeout_ms"});
+        const auto milliseconds = [](const Reader& field) {
+            const auto value = field.u32();
+            if (value > WorkflowRunPolicy::max_ms) {
+                field.fail(ErrorCode::ConstraintViolation, "Workflow duration exceeds the supported millisecond range.");
+            }
+            return value;
+        };
+        run_policy = {milliseconds(policy.field("interval_ms")), policy.field("stop_on_ng").boolean(),
+            milliseconds(policy.field("timeout_ms"))};
     }
     std::optional<WorkflowTrigger> trigger;
     if (reader.contains("trigger")) {
@@ -741,7 +760,8 @@ Workflow decode_workflow(const Reader& reader, LegacyToolNodes* legacy_condition
         read_array<Node>(reader.field("nodes"), read_node), read_array<ControlLink>(reader.field("control_links"), decode_control_link),
         read_array<Containment>(reader.field("containment"), decode_containment), read_array<NodeId>(reader.field("entries"), read_id<NodeId>),
         read_array<OutputMapping>(reader.field("outputs"), decode_output_mapping), reader.field("enabled").boolean(),
-        read_array<ControlOutputMapping>(reader.field("control_exports"), decode_control_mapping), admission, trigger, read_locals(reader)};
+        read_array<ControlOutputMapping>(reader.field("control_exports"), decode_control_mapping), admission, trigger,
+        read_locals(reader), run_policy};
 }
 
 Json encode_variable(const GlobalVariableDefinition& variable)

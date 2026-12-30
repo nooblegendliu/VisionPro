@@ -16,8 +16,6 @@ struct TriggerSource {
     std::shared_ptr<ImageDirectoryTrigger> directory;
 };
 
-constexpr std::uint32_t local_interval_ms = 100;
-
 bool local_source(const Workflow& flow)
 {
     return std::ranges::any_of(flow.nodes, [](const Node& node) {
@@ -60,7 +58,7 @@ Result<TriggerSource> arm(std::shared_ptr<WorkflowSession> session, const Soluti
     if (!flow->trigger && source.directory) { source.control = source.directory->control(); }
     else {
         auto control = flow->trigger ? TriggerControl::start(session, id)
-            : TriggerControl::start_local(session, std::get<ConfigSnapshot>(published).identity(), id, local_interval_ms,
+            : TriggerControl::start_local(session, std::get<ConfigSnapshot>(published).identity(), id, TriggerControl::local_interval_ms,
                   TriggerControl::Clock::now(), std::move(picks));
         if (auto* failure = std::get_if<Diagnostic>(&control)) { return *failure; }
         source.control = std::get<std::shared_ptr<TriggerControl>>(std::move(control));
@@ -209,16 +207,19 @@ void RunController::arm_trigger(Solution draft, RunDocument document, WorkflowId
             auto opened = std::get<TriggerSource>(std::move(result));
             auto& source = triggers_[id];
             source.control = std::move(opened.control);
+            source.workflow_name = workflow_name;
             source.camera = std::move(opened.camera);
             if (source.camera && configuration && configuration->camera) {
                 source.camera_device=configuration->camera->device;
-                source.workflow_name=workflow_name;
             }
             source.directory = std::move(opened.directory);
             if (retiring_) { disarm_triggers(); close_session(); return; }
+            const auto generation = document_generation_;
+            const auto control = source.control;
             if (const auto snapshot = session_->inspect().active) {
                 emit snapshot_published(snapshot->identity(), edit_generation);
             }
+            if (generation != document_generation_ || !can_stop_trigger(id) || triggers_.at(id).control != control) return;
             if (source.directory) {
                 source.directory_timer = std::make_unique<QChronoTimer>(std::chrono::milliseconds{150});
                 source.directory_timer->setSingleShot(true);
@@ -226,22 +227,69 @@ void RunController::arm_trigger(Solution draft, RunDocument document, WorkflowId
                 source.directory_timer->start();
             }
             if (configuration ? configuration->mode == TriggerMode::Continuous : !source.directory) {
-                source.timer = std::make_unique<QChronoTimer>(std::chrono::milliseconds{configuration ? configuration->interval_ms : local_interval_ms});
+                source.timer = std::make_unique<QChronoTimer>();
                 source.timer->setTimerType(Qt::PreciseTimer);
                 source.timer->setSingleShot(true);
-                connect(source.timer.get(), &QChronoTimer::timeout, this, [this, id] { dispatch_trigger(id, {}); });
-                source.timer->start();
+                connect(source.timer.get(), &QChronoTimer::timeout, this, [this, generation, id, control] {
+                    if (generation == document_generation_) refresh_trigger_timer(id, control);
+                });
             }
             subscribe();
             emit trigger_notice(configuration ? tr("已启动触发源 %1").arg(QString::fromUtf8(configuration->source.text()))
                 : (source.directory ? tr("已启动订阅目录监听") : tr("已启动本地图像连续执行")));
-            if (source.camera) {
+            if (generation != document_generation_ || !can_stop_trigger(id) || triggers_.at(id).control != control) return;
+            if (source.timer) {
+                refresh_trigger_timer(id, control);
+            } else if (source.camera) {
                 camera_status_[id] = camera_summary(QStringLiteral("receiving"), *source.camera);
                 dispatch_trigger(id, {});
             }
         }
         emit changed();
     });
+}
+
+void RunController::refresh_trigger_timers()
+{
+    // A dispatch or stop can emit changed() and retire the document. Never
+    // retain map iterators across those callbacks or act on a replacement.
+    std::vector<std::pair<WorkflowId, std::shared_ptr<TriggerControl>>> timers;
+    for (const auto& [id, source] : triggers_) {
+        if (source.timer && !source.stopping) timers.emplace_back(id, source.control);
+    }
+    for (const auto& [id, control] : timers) refresh_trigger_timer(id, control);
+}
+
+void RunController::refresh_trigger_timer(WorkflowId id, const std::shared_ptr<TriggerControl>& control)
+{
+    auto it = triggers_.find(id);
+    if (retiring_ || it == triggers_.end() || it->second.control != control) return;
+    auto& source = it->second;
+    if (!source.timer || source.stopping || source.dispatching) return;
+    if (const auto issue = control->check_publication()) {
+        const auto notice = tr("流程“%1”　%2").arg(source.workflow_name, QString::fromStdString(issue->message));
+        source.stop_notice = notice;
+        stop_trigger(id, TriggerStopMode::Drain);
+        emit trigger_notice(notice);
+        return;
+    }
+    const auto now = Clock::now();
+    const auto due = control->next_wakeup(now);
+    if (!due) {
+        // A due serial source waits for the run's physical exit. Progress
+        // refresh wakes it without a zero-delay retry or a second full period.
+        source.timer->stop();
+        source.timer_due.reset();
+        if (!control->accepting()) stop_trigger(id, TriggerStopMode::Drain);
+    } else if (*due <= now) {
+        source.timer->stop();
+        source.timer_due.reset();
+        dispatch_trigger(id, {});
+    } else if (!source.timer->isActive() || source.timer_due != due) {
+        source.timer_due = due;
+        source.timer->setInterval(std::chrono::ceil<std::chrono::nanoseconds>(*due - now));
+        source.timer->start();
+    }
 }
 
 void RunController::send_frame(WorkflowId id, std::int64_t frame)
@@ -284,16 +332,15 @@ void RunController::dispatch_trigger(WorkflowId id, std::optional<std::int64_t> 
     const auto control = source.control;
     const auto camera = source.camera;
     const auto generation = document_generation_;
-    const auto now = Clock::now();
     if (!camera) { emit changed(); }
-    on_worker(this, [control, camera, frame, now]() -> Result<std::optional<TriggerReceipt>> {
+    on_worker(this, [control, camera, frame]() -> Result<std::optional<TriggerReceipt>> {
         if (camera) {
             auto receipt = camera->next();
             if (auto* failure = std::get_if<Diagnostic>(&receipt)) { return std::move(*failure); }
             return std::optional{std::get<TriggerReceipt>(std::move(receipt))};
         }
         if (frame) { return std::optional{control->external(*frame)}; }
-        return control->tick(now);
+        return control->tick();
     }, [this, generation, id, control](Result<std::optional<TriggerReceipt>> result) {
         if (generation != document_generation_) { return; }
         auto current = triggers_.find(id);
@@ -309,10 +356,6 @@ void RunController::dispatch_trigger(WorkflowId id, std::optional<std::int64_t> 
         }
         auto& armed = current->second;
         armed.dispatching = false;
-        if (armed.timer && !armed.stopping) {
-            if (control->accepting()) { armed.timer->start(); }
-            else { stop_trigger(id, TriggerStopMode::Drain); }
-        }
         if (const auto* failure = std::get_if<Diagnostic>(&result)) {
             if (armed.stopping) { return; }
             if (armed.camera) {
@@ -322,6 +365,11 @@ void RunController::dispatch_trigger(WorkflowId id, std::optional<std::int64_t> 
             emit operation_failed(*failure);
         } else if (const auto& receipt = std::get<std::optional<TriggerReceipt>>(result)) {
             const auto* handle = std::get_if<RunHandle>(&receipt->submission);
+            if (const auto* rejected = std::get_if<RunRejected>(&receipt->submission);
+                rejected && armed.timer && !armed.stopping && !control->accepting()) {
+                // A publication may have raced the worker's final admission check.
+                armed.stop_notice = QString::fromStdString(rejected->diagnostic.message);
+            }
             if (const auto& camera = receipt->camera) {
                 const auto number = [](auto value) { return value ? QString::number(*value) : QStringLiteral("unknown"); };
                 armed.camera_last_frame = QStringLiteral("\nFrame %1 · device frame %2 · host capture %3 µs · timestamp %4 · device ticks %5 at %6 Hz")
@@ -340,7 +388,9 @@ void RunController::dispatch_trigger(WorkflowId id, std::optional<std::int64_t> 
             }
         }
         current = triggers_.find(id);
-        if (current != triggers_.end() && current->second.control == control && current->second.camera && !current->second.stopping) {
+        if (current != triggers_.end() && current->second.control == control && current->second.timer) {
+            refresh_trigger_timer(id, control);
+        } else if (current != triggers_.end() && current->second.control == control && current->second.camera && !current->second.stopping) {
             camera_status_[id] = camera_summary(QStringLiteral("receiving"), *current->second.camera, current->second.camera_last_frame);
             dispatch_trigger(id, {});
         }
@@ -393,8 +443,10 @@ void RunController::stop_trigger(WorkflowId id, TriggerStopMode mode)
             }
             camera_status_[id] = camera_summary(state, *it->second.camera, it->second.camera_last_frame);
         }
+        const auto notice = it->second.stop_notice;
         triggers_.erase(it);
         if (const auto* failure = std::get_if<Diagnostic>(&result)) { emit operation_failed(*failure); }
+        else if (!notice.isEmpty()) { emit trigger_notice(notice); }
         else { emit trigger_notice(QStringLiteral("Trigger stopped. Accepted runs have finished cleanup.")); }
         emit changed();
     });

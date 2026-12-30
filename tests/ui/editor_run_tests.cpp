@@ -6,6 +6,7 @@
 #endif
 #include "../infrastructure/communication_loopback.hpp"
 #include "node_ui_tests.hpp"
+#include "context_menu_capture.hpp"
 #include "control_scene.hpp"
 #include "condition_detection.hpp"
 #include "editor_window.hpp"
@@ -20,6 +21,7 @@
 
 #include <visionpro/core/id_factory.hpp>
 #include <visionpro/core/schema_id_factory.hpp>
+#include <visionpro/infrastructure/solution_file.hpp>
 
 #include <QAction>
 #include <QDockWidget>
@@ -31,6 +33,11 @@
 #include <QGraphicsView>
 #include <QLabel>
 #include <QLineEdit>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QProcess>
+#include <QTemporaryDir>
 #include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QPushButton>
@@ -959,6 +966,106 @@ void NodeUiTests::replays_formatting_text_and_previews_current_rules()
     QTRY_VERIFY(shown->toPlainText().isEmpty() && !copy_raw->isEnabled() && !copy_visible->isEnabled());
     QCOMPARE(bytes->text(), QStringLiteral("UTF-8 字节数 —"));
     QVERIFY(details->toPlainText().isEmpty());
+}
+
+void NodeUiTests::workflow_policy_details() try
+{
+    const auto fid = id<WorkflowId>();
+    const auto loop = id<NodeId>(), check = id<NodeId>('2'), after = id<NodeId>('3');
+    const auto input = key<InputId>("part_count");
+    const std::array rows{tools::condition_detection::Row{input, "Int0", "数量", IntegerRange{3, 3}}};
+    const auto detector = [&](NodeId node, const char* name) {
+        return Node{node, name, ToolConfiguration{key<ToolTypeId>(tools::condition_detection::tool_id), 1},
+            {{key<ParameterId>("conditions"), {take(tools::condition_detection::encode_rows(rows))}},
+             {input, {ConfigValue::integer(2)}, BindingCardinality::SingleSource, ConversionKind::WrapOptional}}};
+    };
+    const auto port = [](std::string_view name, int value) {
+        return InputDescriptor{key<InputId>(name), std::string(name), DataType::integer(), false, ConfigValue::integer(value)};
+    };
+    GroupConfiguration body{{key<SchemaId>("policy.loop"), 1,
+        {port("start", 0), port("end", 2), port("index", 0)}}, {check}, {}, {}, LoopConfiguration{1, false, 3000}};
+    Workflow flow{fid, "工件检测", {key<SchemaId>("policy.workflow"), 1},
+        {{loop, "循环检测", body}, detector(check, "数量检测"), detector(after, "复核检测")},
+        {{id<ControlLinkId>(), loop, {}, after}}, {{loop, check}}, {loop}};
+    flow.run_policy.stop_on_ng = true;
+    Solution draft{id<SolutionId>(), "工件检测", infrastructure::solution_graph_format_version, 1, {flow}};
+    draft.graph = SolutionGraph{{fid}};
+    EditorWindow window(draft, take(app::make_production_tool_registry()));
+    window.show();
+    auto& controller = *window.findChild<RunController*>();
+    auto& canvas = scene(window);
+    auto& panel = *window.findChild<RunPanel*>();
+    auto& dock = *window.findChild<QDockWidget*>("runDock");
+    dock.show();
+    dock.setFloating(true);
+    dock.resize(1024, 510);
+    QVERIFY(dock.isVisible());
+    auto& status = *panel.findChild<QLabel*>("runStatus");
+    auto& details = *panel.findChild<QPlainTextEdit*>("runDetails");
+    panel.findChild<QPushButton*>("toggleRunDetails")->setChecked(true);
+    std::vector<RunHandle> history;
+    for (bool timeout : {false, true}) {
+        if (timeout) {
+            QVERIFY(canvas.edit_draft(QStringLiteral("启用流程超时"), [](Solution& model) -> Result<std::monostate> {
+                model.workflows.front().run_policy = {0, false, 200};
+                return std::monostate{};
+            }));
+        }
+        QVERIFY(action(window, "runWorkflow").isEnabled());
+        action(window, "runWorkflow").trigger();
+        QTRY_VERIFY_WITH_TIMEOUT(controller.can_start() && controller.runs().size() == history.size() + 1, 10000);
+        const auto current = controller.displayed_workflow(fid);
+        QVERIFY(current);
+        const auto run = *current;
+        history.push_back(run);
+        const auto progress = take(run.inspect());
+        QVERIFY2(progress.policy_stop, progress.diagnostics.empty() ? "" : progress.diagnostics.front().message.c_str());
+        QCOMPARE(progress.status, timeout ? ExecutionStatus::TimedOut : ExecutionStatus::Succeeded);
+        QCOMPARE(progress.policy_stop->reason, timeout ? WorkflowStopReason::WorkflowTimeout : WorkflowStopReason::BusinessNG);
+        QCOMPARE(progress.iterations.size(), 1u);
+        QCOMPARE(progress.call_order, (std::vector{loop, check}));
+        const auto measured = std::ranges::find(progress.nodes, check, &RunNodeProgress::node);
+        QVERIFY(measured != progress.nodes.end() && measured->invocation);
+        panel.inspect_call(run, measured->invocation);
+        const auto reason = timeout ? QStringLiteral("流程超时") : QStringLiteral("因 NG 停止");
+        QTRY_VERIFY(status.text().contains(reason));
+        QVERIFY(run_status_text(run.request(), progress).summary.startsWith(reason));
+        QVERIFY(details.toPlainText().contains(reason));
+        QVERIFY(panel.findChild<QLabel*>("runJudgement")->text().contains("NG"));
+        if (timeout) { QVERIFY(details.toPlainText().contains("200 ms")); }
+        capture_context_menu(dock, timeout ? "phase3-timeout-details" : "phase3-ng-details");
+
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        take(infrastructure::write_new_solution(std::filesystem::path(root.path().toStdWString()), window.draft()));
+        for (const auto& command : {QStringLiteral("run"), QStringLiteral("run-solution")}) {
+            QStringList args{command, "--solution", root.filePath("solution.json")};
+            if (command == "run") { args << "--workflow" << QString::fromStdString(fid.to_string()); }
+            QProcess process;
+            process.start(QStringLiteral(VISIONPRO_TEST_CLI), args);
+            QVERIFY(process.waitForFinished(10000));
+            const auto report = QJsonDocument::fromJson(process.readAllStandardOutput()).object();
+            const auto error = process.readAllStandardError();
+            QVERIFY2(process.exitStatus() == QProcess::NormalExit && process.exitCode() == (timeout ? 1 : 0), error.constData());
+            QCOMPARE(report["status"].toString(), timeout ? QStringLiteral("TimedOut") : QStringLiteral("Succeeded"));
+            const auto cause = report["policy_stop"].toObject();
+            QCOMPARE(cause["reason"].toString(), timeout ? QStringLiteral("WorkflowTimeout") : QStringLiteral("BusinessNG"));
+            const auto child = command == "run" ? report : report["runs"].toArray().at(0).toObject();
+            QCOMPARE(child["policy_stop"].toObject(), cause);
+            QCOMPARE(child["call_order"].toArray(), (QJsonArray{QString::fromStdString(loop.to_string()), QString::fromStdString(check.to_string())}));
+            QCOMPARE(child["nodes"].toArray().last().toObject()["judgement"].toString(), QStringLiteral("NG"));
+            if (timeout) {
+                QCOMPARE(cause["timeout_ms"].toInt(), 200);
+                QCOMPARE(child["diagnostics"].toArray().at(0).toObject()["code"].toString(), QStringLiteral("WorkflowTimedOut"));
+            }
+        }
+    }
+    panel.inspect_call(history.front(), {});
+    QTRY_VERIFY(status.text().contains("因 NG 停止"));
+    panel.inspect_call(history.back(), {});
+    QTRY_VERIFY(status.text().contains("流程超时"));
+} catch (const std::exception& issue) {
+    QFAIL(issue.what());
 }
 
 void NodeUiTests::selects_each_iteration_of_the_same_node()

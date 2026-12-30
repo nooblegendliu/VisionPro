@@ -188,6 +188,8 @@ private:
     enum class RunOrigin { Manual, Trigger, Solution };
     void record_submission(const workflow::RunSubmission& submission, RunOrigin origin, std::string description = {});
     void dispatch_trigger(core::WorkflowId workflow, std::optional<std::int64_t> frame);
+    void refresh_trigger_timers();
+    void refresh_trigger_timer(core::WorkflowId id, const std::shared_ptr<workflow::TriggerControl>& control);
     void poll_directory(core::WorkflowId workflow);
     void disarm_triggers();
     struct ArmedCameraRoute {
@@ -239,6 +241,8 @@ private:
         std::unique_ptr<QChronoTimer> directory_timer;
         QString directory_fault;
         std::unique_ptr<QChronoTimer> timer;
+        std::optional<workflow::TriggerControl::Clock::time_point> timer_due;
+        QString stop_notice;
         QString camera_fault;
         QString camera_last_frame;
         std::optional<core::ResourceId> camera_device;

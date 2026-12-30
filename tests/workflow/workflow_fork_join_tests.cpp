@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <iostream>
@@ -69,6 +70,8 @@ struct MeasurementCall {
 
 class Driver {
 public:
+    std::atomic<unsigned> cancellations{};
+
     void started(NodeId node)
     {
         const std::lock_guard lock(mutex_);
@@ -128,7 +131,10 @@ private:
 
 class MeasurementControl final : public InvocationControl {
 public:
-    void request_cancel() override {}
+    explicit MeasurementControl(const std::shared_ptr<Driver>& driver) : driver_(driver) {}
+    void request_cancel() override { if (auto driver = driver_.lock()) { ++driver->cancellations; } }
+private:
+    std::weak_ptr<Driver> driver_;
 };
 
 enum class ToolKind { Locate, Measure, Condition, Join, Send };
@@ -151,7 +157,7 @@ private:
         case ToolKind::Locate:
             return InvocationStart{completed(identity, {{key<OutputId>("image"), input(*context, "image")}})};
         case ToolKind::Measure: {
-            auto control = std::make_shared<MeasurementControl>();
+            auto control = std::make_shared<MeasurementControl>(driver_);
             if (auto registered = token.register_control(control); const auto* failure = std::get_if<Diagnostic>(&registered)) {
                 return *failure;
             }
@@ -467,6 +473,88 @@ void fork_join()
         "The original shared image is intact after independent output processing.");
 }
 
+void ng_stops_dispatch_and_drains_sibling()
+{
+    for (const auto expected : {ExecutionStatus::Succeeded, ExecutionStatus::Failed,
+                                ExecutionStatus::TimedOut, ExecutionStatus::Cancelled}) {
+        Fixture fixture;
+        // The consumer has a control permit from the locator but waits for A's data.
+        // Join and external send also need the actual control arrivals from A and B.
+        Binding aggregate{key<InputId>("values"), {output_of(2), output_of(3)}, BindingCardinality::MultipleSources};
+        auto flow = pipeline("NG while sibling is running",
+            {locator(), measurement(2), measurement(3), condition(4, output_of(2)),
+                fixture_node(5, "s34.join", {aggregate}),
+                fixture_node(6, "s34.send", {{key<InputId>("values"), {output_of(5, "values")}}})},
+            {edge(1, 1, 2), edge(2, 1, 3), edge(3, 1, 4), edge(4, 2, 5), edge(5, 3, 5), edge(6, 5, 6)},
+            {uuid<NodeId>()}, true);
+        flow.run_policy.stop_on_ng = true;
+        if (expected == ExecutionStatus::TimedOut) { flow.run_policy.timeout_ms = 300; }
+        const auto run = accepted(fixture.submit(std::move(flow), {{key<InputId>("image"), fixture_image()}}));
+        const auto a = fixture.driver->await_call(uuid<NodeId>(2));
+        const auto b = fixture.driver->await_call(uuid<NodeId>(3));
+        const auto events = take(fixture.engine->observe());
+        auto ng = measure(a, 0);
+        ng.judgement = ToolJudgement::NG;
+        take(a.token.complete(ng));
+        const auto published = events.wait(std::chrono::steady_clock::now() + 5s);
+        check(published.event && published.event->kind == RunObservationKind::ResultPublished
+            && published.event->result && published.event->result->invocation == a.identity.invocation,
+            "The NG result is published before the outstanding sibling finishes.");
+        const auto draining = take(run.inspect());
+        check(draining.status == ExecutionStatus::Running && draining.started_at && draining.policy_stop
+            && draining.policy_stop->reason == WorkflowStopReason::BusinessNG
+            && draining.policy_stop->invocation == a.identity.invocation
+            && node_progress(draining, 3).status == ExecutionStatus::Running && !b.context.expired()
+            && fixture.driver->starts(uuid<NodeId>(4)) == 0,
+            "A successful NG must close data-only dispatch before either physical exit.");
+        take(a.token.mark_exited());
+        if (expected == ExecutionStatus::TimedOut) {
+            const auto expired = take(run.wait(RunWaitTarget::Completion, *draining.started_at + 400ms));
+            check(expired.outcome == RunWaitOutcome::DeadlineExpired && !b.context.expired(),
+                "A deadline reached during NG drain still permits B to finish.");
+        }
+        if (expected == ExecutionStatus::Cancelled) {
+            check(take(run.cancel()) == RunCancelDisposition::Requested, "Explicit cancellation remains available while draining.");
+            const auto cancelled = take(run.wait(RunWaitTarget::Completion, std::chrono::steady_clock::now() + 5s));
+            check(cancelled.outcome == RunWaitOutcome::Satisfied && cancelled.progress.status == ExecutionStatus::Cancelled
+                && !cancelled.progress.quiescent, "Cancellation takes precedence but cannot release a live sibling.");
+        }
+        if (expected == ExecutionStatus::Failed) {
+            take(b.token.complete({b.identity, ToolCompletionStatus::Failed, ToolJudgement::NotEvaluated, {},
+                {{ErrorCode::InvalidValue, Severity::Error, {}, "Sibling failed while draining."}}}));
+        } else { take(b.token.complete(measure(b, 2))); }
+        take(b.token.mark_exited());
+        const auto finished = take(run.wait(RunWaitTarget::Quiescence, std::chrono::steady_clock::now() + 5s));
+        const auto& done = finished.progress;
+        check(finished.outcome == RunWaitOutcome::Satisfied && done.status == expected && done.quiescent
+            && (expected == ExecutionStatus::Cancelled || fixture.driver->cancellations == 0)
+            && a.context.expired() && b.context.expired(),
+            "Only explicit cancellation may interrupt a sibling. Failures and timeout must survive cleanup.");
+        const auto result = take(run.lookup(a.identity.invocation));
+        check(result && result->data().judgement == Judgement::NG && output(run, done, 2, "value") == DataValue::integer(20),
+            "The NG record stays successful and queryable after drain.");
+        if (expected == ExecutionStatus::Cancelled) {
+            check(node_progress(done, 3).status == ExecutionStatus::Cancelled, "A late B cannot override cancellation.");
+        } else if (expected == ExecutionStatus::Failed) {
+            check(node_progress(done, 3).status == ExecutionStatus::Failed
+                && std::ranges::find(done.diagnostics, ErrorCode::InvalidValue, &Diagnostic::code) != done.diagnostics.end(),
+                "A genuine unhandled sibling failure remains visible.");
+        } else {
+            check(output(run, done, 3, "value") == DataValue::integer(40) && done.policy_stop
+                && done.policy_stop->reason == (expected == ExecutionStatus::TimedOut
+                    ? WorkflowStopReason::WorkflowTimeout : WorkflowStopReason::BusinessNG),
+                "A late successful sibling remains available, with timeout taking priority over NG.");
+        }
+        for (unsigned id : {4u, 5u, 6u}) {
+            const auto& node = node_progress(done, id);
+            check(node.status == ExecutionStatus::Skipped && !node.invocation && node.attempts.empty()
+                && fixture.driver->starts(uuid<NodeId>(id)) == 0, "The consumer, join and external send must not run.");
+        }
+        check(std::ranges::none_of(done.control_links, [](const auto& link) { return link.status == ControlLinkStatus::Pending; }),
+            "No join or downstream edge remains pending.");
+    }
+}
+
 void sibling_dependencies()
 {
     constexpr unsigned consumer = 2;
@@ -537,7 +625,7 @@ int main(int argc, char** argv)
 {
     try {
         const std::string_view scenario = argc == 2 ? argv[1] : "";
-        if (scenario == "fork_join") { fork_join(); }
+        if (scenario == "fork_join") { fork_join(); ng_stops_dispatch_and_drains_sibling(); }
         else if (scenario == "sibling_dependencies") { sibling_dependencies(); reject_invalid_dependencies(); }
         else { throw std::runtime_error("Expected fork_join or sibling_dependencies."); }
         std::cout << checks << " checks passed\n";

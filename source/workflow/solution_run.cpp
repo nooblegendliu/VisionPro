@@ -1,5 +1,7 @@
 #include "solution_run.hpp"
 
+#include <visionpro/workflow/run_timing.hpp>
+
 #include <algorithm>
 #include <deque>
 #include <map>
@@ -8,11 +10,14 @@
 namespace visionpro::workflow::detail {
 namespace {
 using namespace core;
+using Clock = std::chrono::steady_clock;
 
 struct Participant {
     std::size_t waiting{};
     std::uint64_t generation{};
+    std::optional<Clock::time_point> earliest;
     bool activated{};
+    std::vector<std::size_t> incoming;
     std::vector<std::size_t> outgoing;
     std::vector<const WorkflowPortBinding*> bindings;
     std::optional<std::size_t> run;
@@ -21,8 +26,10 @@ struct Participant {
 
 class Round {
 public:
-    Round(const ConfigSnapshot& capture, std::uint64_t sequence, RunTrigger source, std::optional<CorrelationId> key)
-        : snapshot(capture), trigger(std::move(source)), correlation(std::move(key)), report{sequence, snapshot.identity()}
+    Round(const ConfigSnapshot& capture, std::uint64_t sequence, RunTrigger source, std::optional<CorrelationId> key,
+        SolutionSeriesTiming* series = nullptr)
+        : snapshot(capture), trigger(std::move(source)), correlation(std::move(key)), timing(series),
+          report{sequence, snapshot.identity()}
     {
         const auto& graph = *snapshot.solution().graph;
         for (auto id : graph.entries) {
@@ -31,7 +38,9 @@ public:
         }
         for (const auto& link : graph.links) {
             participants[link.source].outgoing.push_back(report.links.size());
-            ++participants[link.target].waiting;
+            auto& target = participants[link.target];
+            target.incoming.push_back(report.links.size());
+            ++target.waiting;
             report.links.push_back({link});
         }
         for (const auto& binding : graph.bindings) { participants.at(binding.target).bindings.push_back(&binding); }
@@ -46,6 +55,15 @@ public:
             const auto* flow = find_workflow(snapshot.solution(), id);
             if ((participant.generation & 1u) && flow->trigger && flow->trigger->camera) {
                 return error(ErrorCode::InvalidRunRequest, id, "整案包含等待相机帧的流程，不能作为普通请求执行。");
+            }
+            if (timing && (participant.generation & 1u) && flow->run_policy.interval_ms) {
+                const auto previous = timing->starts.find(id);
+                if (previous == timing->starts.end()) { continue; }
+                participant.earliest = next_workflow_start(previous->second, Clock::now(),
+                    std::chrono::milliseconds{flow->run_policy.interval_ms});
+                if (!participant.earliest) {
+                    return error(ErrorCode::SizeOverflow, id, "流程下次执行时刻超出可表示范围。");
+                }
             }
         }
         std::map<WorkflowId, const std::vector<RunInput>*> supplied;
@@ -80,30 +98,52 @@ public:
                 for (auto id : active) { static_cast<void>(report.runs[*participants.at(id).run].cancel()); }
             }
             collect_completed();
+            std::optional<Clock::time_point> deadline;
+            std::deque<WorkflowId> deferred;
             while (!ready.empty() && !(stop.stop_requested() && !cancellation_sent)) {
+                // The child sets its reason under its own lock before closing
+                // admission. Re-read that progress now, even during cleanup.
+                if (!stopped() && wake.dispatch_stopped()) {
+                    collect_completed();
+                    if (!stopped()) {
+                        fail(ExecutionStatus::Failed, error(ErrorCode::ExecutionBoundaryFailure, ready.front(),
+                            "整案已停止派发，但子流程未提供停止原因。"));
+                    }
+                }
                 const auto id = ready.front();
                 ready.pop_front();
                 auto& item = participants.at(id);
-                if (report.status != ExecutionStatus::Succeeded || !item.activated) {
+                if (stopped() || !item.activated) {
                     report.skipped.push_back(id);
                     settle(item, close_reason(report.status));
                 } else if (!(item.generation & 1u) || item.generation != snapshot.workflow_generation(id)) {
                     report.skipped.push_back(id);
                     settle(item, ControlCloseReason::Disabled);
+                } else if (item.earliest && Clock::now() < *item.earliest) {
+                    deferred.push_back(id);
+                    if (!deadline || *item.earliest < *deadline) { deadline = item.earliest; }
                 } else {
                     dispatch(id, item, submit, stop);
                 }
             }
-            if (settled < participants.size() && (cancellation_sent || !stop.stop_requested())) { wake.wait(); }
+            ready.insert(ready.end(), deferred.begin(), deferred.end());
+            if (deadline && stopped()) { continue; }
+            if (settled < participants.size() && (cancellation_sent || !stop.stop_requested())) { wake.wait(deadline); }
         }
         return std::move(report);
     }
 
 private:
-    static ControlCloseReason close_reason(ExecutionStatus status)
+    bool stopped() const { return report.status != ExecutionStatus::Succeeded || report.policy_stop.has_value(); }
+
+    ControlCloseReason close_reason(ExecutionStatus status) const
     {
         if (status == ExecutionStatus::Cancelled) { return ControlCloseReason::Cancelled; }
         if (status == ExecutionStatus::TimedOut) { return ControlCloseReason::TimedOut; }
+        if (status == ExecutionStatus::Succeeded && report.policy_stop) {
+            return report.policy_stop->reason == WorkflowStopReason::BusinessNG
+                ? ControlCloseReason::BusinessNG : ControlCloseReason::TimedOut;
+        }
         if (status == ExecutionStatus::Succeeded) { return ControlCloseReason::NotSelected; }
         return ControlCloseReason::Failed;
     }
@@ -125,6 +165,16 @@ private:
     void settle(Participant& item, std::optional<ControlCloseReason> reason)
     {
         ++settled;
+        // A producer may have arrived before the policy stop, while a join
+        // was still waiting for another producer or its own interval.
+        if (report.policy_stop && !item.run) {
+            for (auto index : item.incoming) {
+                auto& edge = report.links[index];
+                if (edge.status != ControlLinkStatus::Arrived) { continue; }
+                edge.status = ControlLinkStatus::Closed;
+                edge.close_reason = reason;
+            }
+        }
         for (auto index : item.outgoing) {
             auto& edge = report.links[index];
             auto closed = reason;
@@ -172,7 +222,11 @@ private:
             fail(ExecutionStatus::Failed, std::move(*issue));
         } else {
             auto submission = submit(std::get<RunRequest>(request));
-            if (auto* handle = std::get_if<RunHandle>(&submission)) {
+            if (!submission) {
+                ready.push_front(id);
+                return;
+            }
+            if (auto* handle = std::get_if<RunHandle>(&*submission)) {
                 item.run = report.runs.size();
                 report.runs.push_back(*handle);
                 active.insert(id);
@@ -182,7 +236,7 @@ private:
                 }
                 return;
             }
-            if (auto* rejected = std::get_if<RunRejected>(&submission)) {
+            if (auto* rejected = std::get_if<RunRejected>(&*submission)) {
                 fail(stop.stop_requested() ? ExecutionStatus::Cancelled : ExecutionStatus::Failed, std::move(rejected->diagnostic));
             } else {
                 fail(ExecutionStatus::Failed, error(ErrorCode::RunQueueFull, id, "Target workflow is busy."));
@@ -204,8 +258,17 @@ private:
             } else {
                 auto& child = std::get<RunProgress>(progress);
                 status = child.status;
+                if (child.policy_stop && (!report.policy_stop ||
+                    (report.policy_stop->reason == WorkflowStopReason::BusinessNG &&
+                        child.policy_stop->reason == WorkflowStopReason::WorkflowTimeout))) {
+                    report.policy_stop = child.policy_stop;
+                }
                 if (status == ExecutionStatus::Running || status == ExecutionStatus::Pending) { ++it; continue; }
-                if (status == ExecutionStatus::Succeeded) {
+                if (timing && child.started_at) { timing->starts.insert_or_assign(*it, *child.started_at); }
+                if (status != ExecutionStatus::Succeeded) {
+                    if (report.status == ExecutionStatus::Succeeded) { report.status = status; }
+                    report.diagnostics.insert(report.diagnostics.end(), child.diagnostics.begin(), child.diagnostics.end());
+                } else if (!report.policy_stop) {
                     auto result = handle.public_result();
                     if (auto* projection_error = std::get_if<Diagnostic>(&result)) {
                         status = ExecutionStatus::Failed;
@@ -213,12 +276,10 @@ private:
                     } else {
                         item.result = std::get<WorkflowPublicResult>(std::move(result));
                     }
-                } else {
-                    if (report.status == ExecutionStatus::Succeeded) { report.status = status; }
-                    report.diagnostics.insert(report.diagnostics.end(), child.diagnostics.begin(), child.diagnostics.end());
                 }
             }
-            settle(item, status == ExecutionStatus::Succeeded ? std::nullopt : std::optional{close_reason(status)});
+            settle(item, status == ExecutionStatus::Succeeded && !report.policy_stop
+                ? std::nullopt : std::optional{close_reason(status)});
             it = active.erase(it);
         }
     }
@@ -226,6 +287,7 @@ private:
     const ConfigSnapshot& snapshot;
     RunTrigger trigger;
     std::optional<CorrelationId> correlation;
+    SolutionSeriesTiming* timing;
     SolutionRunReport report;
     std::map<WorkflowId, Participant> participants;
     std::map<WorkflowId, RunRequest> entries;
@@ -237,9 +299,9 @@ private:
 
 core::Result<SolutionRunReport> coordinate_solution(const ConfigSnapshot& snapshot, std::uint64_t sequence,
     std::span<const WorkflowRunInputs> inputs, RunTrigger trigger, std::stop_token stop, SolutionWake& wake,
-    const SubmitChild& submit, std::optional<core::CorrelationId> correlation)
+    const SubmitChild& submit, std::optional<core::CorrelationId> correlation, SolutionSeriesTiming* timing)
 {
-    Round round(snapshot, sequence, std::move(trigger), std::move(correlation));
+    Round round(snapshot, sequence, std::move(trigger), std::move(correlation), timing);
     auto checked = round.prepare_entries(inputs);
     if (auto* failure = std::get_if<core::Diagnostic>(&checked)) { return std::move(*failure); }
     return round.run(stop, wake, submit);

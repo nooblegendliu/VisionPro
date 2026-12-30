@@ -269,7 +269,7 @@ struct WorkflowSession::Impl {
     }
 
     Result<SolutionRunReport> run_solution(const ConfigSnapshot& snapshot, std::span<const WorkflowRunInputs> inputs,
-        RunTrigger trigger, std::stop_token caller, std::optional<CorrelationId> correlation)
+        RunTrigger trigger, std::stop_token caller, std::optional<CorrelationId> correlation, SolutionSeriesTiming* timing)
     {
         const auto& solution = snapshot.solution();
         if (!solution.graph) { return error(ErrorCode::InvalidRunRequest, "No explicit solution graph is configured.", solution.id); }
@@ -301,34 +301,42 @@ struct WorkflowSession::Impl {
             provider = active_provider;
             sequence = ++last_round;
             shutdown = round_shutdown.get_token();
-            ++active_rounds;
+            active_rounds.insert(wake);
         }
         struct ReleaseRound {
             Impl& owner;
+            const std::shared_ptr<detail::SolutionWake>& wake;
             const Impl* previous;
             ~ReleaseRound() {
                 coordinating = previous;
                 const std::lock_guard lock(owner.mutex);
-                --owner.active_rounds;
+                owner.active_rounds.erase(wake);
                 owner.rounds_changed.notify_all();
             }
-        } release{*this, std::exchange(coordinating, this)};
+        } release{*this, wake, std::exchange(coordinating, this)};
         std::stop_source stopping;
         const auto cancel = [&] { stopping.request_stop(); };
         std::stop_callback user_cancel(caller, cancel);
         std::stop_callback session_cancel(shutdown, cancel);
-        const auto submit_child = [&](const RunRequest& request) -> RunSubmission {
+        const auto submit_child = [&](const RunRequest& request) -> std::optional<RunSubmission> {
+            if (wake->dispatch_stopped()) { return std::nullopt; }
             auto prepared = selected->prepare(request, provider, pinned);
+            const std::lock_guard lock(mutex);
+            if (wake->dispatch_stopped()) { return std::nullopt; }
             if (auto* failure = std::get_if<RunRejected>(&prepared)) { return std::move(*failure); }
             if (auto* busy = std::get_if<RunBusy>(&prepared)) { return *busy; }
-            const std::lock_guard lock(mutex);
             if (stopping.stop_requested() || progress.status != WorkflowSessionStatus::Active || engine != selected) {
                 return RunRejected{error(ErrorCode::SourceCancelled, "Solution run stopped before child admission.", solution.id)};
             }
-            return selected->admit(std::get<0>(std::move(prepared)));
+            auto admission = selected->admit(std::get<0>(std::move(prepared)));
+            if (const auto* refusal = std::get_if<RunRejected>(&admission);
+                refusal && refusal->diagnostic.code == ErrorCode::SourceCancelled && wake->dispatch_stopped()) {
+                return std::nullopt;
+            }
+            return admission;
         };
         return detail::coordinate_solution(snapshot, sequence, inputs, std::move(trigger), stopping.get_token(), *wake,
-            submit_child, std::move(correlation));
+            submit_child, std::move(correlation), timing);
     }
 
     Result<std::monostate> close()
@@ -379,6 +387,8 @@ struct WorkflowSession::Impl {
     WorkflowSessionProgress progress;
     std::shared_ptr<InvocationResourceProvider> active_provider;
     std::shared_ptr<WorkflowEngine> engine;
+    // A deferred workflow has no engine slot to wake when its switch changes.
+    std::set<std::shared_ptr<detail::SolutionWake>> active_rounds;
 
 private:
     detail::SessionDeviceReleases device_releases;
@@ -479,14 +489,13 @@ private:
             if (auto* failure = std::get_if<Diagnostic>(&drained)) { return std::move(*failure); }
         }
         std::unique_lock lock(mutex);
-        rounds_changed.wait(lock, [&] { return active_rounds == 0; });
+        rounds_changed.wait(lock, [&] { return active_rounds.empty(); });
         return std::monostate{};
     }
 
     std::uint64_t last_operation{0};
     inline static thread_local const Impl* coordinating{};
     std::uint64_t last_round{0};
-    std::size_t active_rounds{};
     std::condition_variable rounds_changed;
     std::stop_source round_shutdown;
     std::optional<ConfigSnapshotId> last_snapshot;
@@ -537,6 +546,7 @@ Result<std::monostate> WorkflowSession::set_workflow_enabled(const ConfigSnapsho
         if (auto* invalid = std::get_if<Diagnostic>(&result)) { return *invalid; }
     }
     impl_->engine->set_workflow_enabled(capture, workflow, enabled);
+    for (const auto& wake : impl_->active_rounds) { wake->signal(); }
     return std::monostate{};
 }
 
@@ -597,9 +607,10 @@ RunSubmission WorkflowSession::submit(const RunRequest& request)
 { return submit_guarded(request, nullptr); }
 
 core::Result<SolutionRunReport> WorkflowSession::run_solution(const ConfigSnapshot& snapshot,
-    std::span<const WorkflowRunInputs> inputs, RunTrigger trigger, std::stop_token stop, std::optional<CorrelationId> correlation)
+    std::span<const WorkflowRunInputs> inputs, RunTrigger trigger, std::stop_token stop, std::optional<CorrelationId> correlation,
+    SolutionSeriesTiming* timing)
 {
-    try { return impl_->run_solution(snapshot, inputs, std::move(trigger), stop, std::move(correlation)); }
+    try { return impl_->run_solution(snapshot, inputs, std::move(trigger), stop, std::move(correlation), timing); }
     catch (...) { return error(ErrorCode::ExecutionBoundaryFailure, "Solution execution failed unexpectedly.", snapshot.solution().id); }
 }
 

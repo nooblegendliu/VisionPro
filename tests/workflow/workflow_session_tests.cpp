@@ -178,7 +178,9 @@ public:
     Result<std::monostate> preflight(const ExecutionPlan& plan) const override
     {
         last_preflight = plan.request().snapshot().identity().snapshot.value();
-        if (preflight_gate_) { preflight_gate_->enter(); }
+        if (preflight_gate_ && (!gate_target || std::get<WorkflowTarget>(plan.request().target()).workflow == *gate_target)) {
+            preflight_gate_->enter();
+        }
         if (unavailable_) {
             return Diagnostic{ErrorCode::ResourceNotFound, Severity::Error, {}, "The test resource is unavailable."};
         }
@@ -195,6 +197,7 @@ public:
     }
 
     mutable std::atomic<std::uint64_t> last_preflight{0};
+    std::optional<WorkflowId> gate_target;
 private:
     const std::uint64_t revision_;
     const std::int64_t tag_;
@@ -341,6 +344,11 @@ struct DrainOnExit {
     ~DrainOnExit() { driver.drain(); }
 };
 
+struct CancelOnExit {
+    std::stop_source& stop;
+    ~CancelOnExit() { stop.request_stop(); }
+};
+
 struct ReleaseOnExit {
     ExitGate& gate;
     ~ReleaseOnExit() { gate.release(); }
@@ -397,6 +405,24 @@ void complete_successfully(const Call& call)
     take(call.token.complete(success(call)));
     call.exit->release();
     take(call.token.mark_exited());
+}
+
+void complete_ng(const Call& call)
+{
+    auto result = success(call);
+    result.judgement = ToolJudgement::NG;
+    take(call.token.complete(std::move(result)));
+    call.exit->release();
+    take(call.token.mark_exited());
+}
+
+ExecutionStatus await_completion(const RunObservation& events, WorkflowId workflow)
+{
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (const auto event = events.wait(deadline).event) {
+        if (event->kind == RunObservationKind::RunCompleted && event->run.workflow == workflow) { return event->status; }
+    }
+    throw std::runtime_error("The expected workflow did not publish its terminal status.");
 }
 
 void observation_closed(const RunObservation& observation)
@@ -1073,15 +1099,240 @@ Solution branching_solution()
     return candidate;
 }
 
+Solution independent_entries()
+{
+    auto candidate = solution(1, 11);
+    candidate.format_version = 2;
+    auto other = candidate.workflows.front();
+    other.id = id<WorkflowId>('2');
+    other.nodes.front().id = id<NodeId>('2');
+    other.entries = {other.nodes.front().id};
+    candidate.workflows.push_back(std::move(other));
+    candidate.graph = SolutionGraph{{id<WorkflowId>(), id<WorkflowId>('2')}, {}, {}};
+    return candidate;
+}
+
+void solution_series_tracks_actual_child_starts()
+{
+    Fixture fixture;
+    auto candidate = independent_entries();
+    candidate.workflows.front().run_policy.interval_ms = 300;
+    candidate.workflows.back().run_policy.interval_ms = 50;
+    const auto snapshot = take(fixture.session->activate(candidate));
+    const auto a = id<WorkflowId>(), b = id<WorkflowId>('2');
+    SolutionSeriesTiming series;
+    std::future<Result<SolutionRunReport>> running;
+    const DrainOnExit drain{*fixture.driver};
+    const auto start = [&] {
+        return std::async(std::launch::async, [&] {
+            return fixture.session->run_solution(snapshot, {}, arguments().trigger, {}, {}, &series);
+        });
+    };
+    running = start();
+    complete_successfully(fixture.driver->await_call(0));
+    complete_successfully(fixture.driver->await_call(1));
+    const auto first = take(running.get());
+    check(first.runs.size() == 2 && series.starts.size() == 2, "Both entries start on the first round.");
+    for (const auto& child : first.runs) {
+        wait_for(child, RunWaitTarget::Quiescence);
+        check(take(child.inspect()).started_at == series.starts.at(child.identity().workflow),
+            "The series uses the engine's actual start, not admission or completion time.");
+    }
+
+    const auto previous = series.starts;
+    running = start();
+    const auto next = fixture.driver->await_call(2);
+    complete_successfully(next);
+    const auto last = fixture.driver->await_call(3);
+    complete_successfully(last);
+    const auto second = take(running.get());
+    check(second.status == ExecutionStatus::Succeeded && second.runs.size() == 2
+        && second.runs.front().identity().workflow == b && next.identity.invocation.node == id<NodeId>('2')
+        && last.identity.invocation.node == id<NodeId>(), "The shorter period entry runs before the deferred first entry.");
+    check(series.starts.at(a) >= previous.at(a) + 300ms && series.starts.at(b) >= previous.at(b) + 50ms,
+        "Each participating workflow observes its own start-to-start interval.");
+    for (const auto& child : second.runs) { wait_for(child, RunWaitTarget::Quiescence); }
+}
+
+void solution_series_can_wake_deferred_entries()
+{
+    for (bool disable : {false, true}) {
+        Fixture fixture;
+        auto candidate = independent_entries();
+        candidate.workflows.front().run_policy.interval_ms = WorkflowRunPolicy::max_ms;
+        const auto snapshot = take(fixture.session->activate(candidate));
+        const auto a = id<WorkflowId>();
+        const auto previous = std::chrono::steady_clock::now();
+        SolutionSeriesTiming series;
+        series.starts.emplace(a, previous);
+        std::stop_source stop;
+        auto running = std::async(std::launch::async, [&] {
+            return fixture.session->run_solution(snapshot, {}, arguments().trigger, stop.get_token(), {}, &series);
+        });
+        const DrainOnExit drain{*fixture.driver};
+        const CancelOnExit cancel{stop};
+        const auto sibling = fixture.driver->await_call(0);
+        check(sibling.identity.invocation.node == id<NodeId>('2'), "A deferred entry leaves other entries runnable.");
+        const auto manual = accepted(fixture.session->submit(request(snapshot, a)));
+        complete_successfully(fixture.driver->await_call(1));
+        wait_for(manual, RunWaitTarget::Quiescence);
+        complete_successfully(sibling);
+        check(running.wait_for(20ms) == std::future_status::timeout, "The long interval holds the current round open.");
+        if (disable) { take(fixture.session->set_workflow_enabled(snapshot, a, false)); }
+        else { stop.request_stop(); }
+        check(running.wait_for(5s) == std::future_status::ready, "Cancellation or disabling wakes the waiting round.");
+        const auto report = take(running.get());
+        check(report.status == (disable ? ExecutionStatus::Succeeded : ExecutionStatus::Cancelled)
+            && report.skipped == std::vector<WorkflowId>{a} && report.runs.size() == 1 && series.starts.at(a) == previous,
+            "The waiting entry never reserved a slot or changed its last start.");
+        wait_for(report.runs.front(), RunWaitTarget::Quiescence);
+    }
+}
+
+Solution mapped_join()
+{
+    auto candidate = independent_entries();
+    auto& producer = candidate.workflows.front();
+    auto consumer = candidate.workflows.back();
+    consumer.id = id<WorkflowId>('3');
+    consumer.nodes.front().id = id<NodeId>('3');
+    consumer.entries = {consumer.nodes.front().id};
+    const auto value = key<OutputId>("value");
+    producer.interface.id = key<SchemaId>("test.producer");
+    producer.interface.outputs = {{value, "Value", DataType::integer()}};
+    producer.outputs = {{value, {producer.id, producer.nodes.front().id, value, {}}}};
+    const auto input = key<InputId>("mapped");
+    consumer.interface.id = key<SchemaId>("test.consumer");
+    consumer.interface.inputs = {{input, "Mapped value", DataType::integer(), false, ConfigValue::integer(9)}};
+    candidate.graph->links = {{producer.id, consumer.id}, {candidate.workflows.back().id, consumer.id}};
+    candidate.graph->bindings = {{producer.id, value, consumer.id, input}};
+    candidate.workflows.push_back(std::move(consumer));
+    return candidate;
+}
+
+void solution_policy_closes_mapped_join()
+{
+    for (bool timeout : {false, true}) {
+        Fixture fixture;
+        auto candidate = mapped_join();
+        const auto source = id<WorkflowId>(), join = id<WorkflowId>('3');
+        auto& policy = candidate.workflows.front().run_policy;
+        policy.stop_on_ng = true;
+        policy.timeout_ms = timeout ? 100 : 0;
+        const auto snapshot = take(fixture.session->activate(candidate));
+        const auto events = take(fixture.session->observe());
+        SolutionSeriesTiming series;
+        std::stop_source stop;
+        std::future<Result<SolutionRunReport>> running;
+        const DrainOnExit drain{*fixture.driver};
+        const CancelOnExit cancel{stop};
+        running = std::async(std::launch::async, [&] {
+            return fixture.session->run_solution(snapshot, {}, arguments().trigger, stop.get_token(), {},
+                timeout ? &series : nullptr);
+        });
+        auto first = fixture.driver->await_call(0);
+        auto peer = fixture.driver->await_call(1);
+        if (first.identity.invocation.node != id<NodeId>()) { std::swap(first, peer); }
+
+        // The new capture disables this policy, but cannot change an admitted round.
+        policy = {};
+        const auto published = take(fixture.session->publish(snapshot, candidate, {}));
+        if (timeout) {
+            check(first.cancellation.wait_for(100ms) == std::future_status::timeout && !first.token.cancellation_requested(),
+                "Crossing the workflow deadline does not cancel an issued call.");
+        }
+        complete_ng(first);
+        const auto expected = timeout ? ExecutionStatus::TimedOut : ExecutionStatus::Succeeded;
+        check(await_completion(events, source) == expected && !peer.token.cancellation_requested()
+            && running.wait_for(0ms) == std::future_status::timeout,
+            "The stopped child publishes its real status while the admitted peer continues.");
+        complete_successfully(peer);
+        check(running.wait_for(5s) == std::future_status::ready, "A late peer cannot reopen a stopped join.");
+        const auto report = take(running.get());
+        check(report.status == expected && report.policy_stop && report.policy_stop->workflow == source
+            && report.policy_stop->reason == (timeout ? WorkflowStopReason::WorkflowTimeout : WorkflowStopReason::BusinessNG)
+            && (timeout || report.policy_stop->invocation == first.identity.invocation),
+            "The round reports a structured policy stop from the original capture.");
+        check(report.runs.size() == 2 && report.skipped == std::vector<WorkflowId>{join} && report.deliveries.empty()
+            && report.links.size() == 2 && std::ranges::all_of(report.links, [&](const SolutionLinkProgress& link) {
+                return link.status == ControlLinkStatus::Closed && link.close_reason ==
+                    (timeout ? ControlCloseReason::TimedOut : ControlCloseReason::BusinessNG);
+            }), "Neither the stopping child nor its late peer can deliver to an unstarted target.");
+        check(timeout ? std::ranges::any_of(report.diagnostics, [&](const Diagnostic& issue) {
+                return issue.code == ErrorCode::WorkflowTimedOut && issue.location.workflow == source;
+            }) : report.diagnostics.empty(), "Only a timeout adds an error to the round.");
+        for (const auto& run : report.runs) {
+            const auto done = take(run.wait(RunWaitTarget::Quiescence, std::chrono::steady_clock::now() + 5s));
+            const bool producer = run.identity().workflow == source;
+            check(done.outcome == RunWaitOutcome::Satisfied
+                && done.progress.status == (producer ? expected : ExecutionStatus::Succeeded),
+                "Both accepted runs reach physical cleanup with their own status.");
+            const auto result = lookup(run, producer ? first : peer);
+            check(result.data().judgement == (producer ? Judgement::NG : Judgement::OK),
+                "The recorded tool judgements survive solution-level closure.");
+            value_is(result, 11);
+        }
+
+        // A fresh single run of the new capture has no inherited stop or old mapped value.
+        running = std::async(std::launch::async, [&, published] {
+            return fixture.session->run_solution(published, {}, arguments().trigger, stop.get_token());
+        });
+        for (std::size_t index : {2u, 3u}) { complete_ng(fixture.driver->await_call(index)); }
+        complete_successfully(fixture.driver->await_call(4));
+        const auto next = take(running.get());
+        check(next.status == ExecutionStatus::Succeeded && !next.policy_stop && next.runs.size() == 3
+            && next.skipped.empty() && next.deliveries.size() == 1 && next.deliveries.front().source.snapshot == published.identity(),
+            "The next capture uses the edited policy and delivers only this round's producer.");
+        for (const auto& run : next.runs) { wait_for(run, RunWaitTarget::Quiescence); }
+    }
+}
+
+void solution_policy_rechecks_after_preflight()
+{
+    Fixture fixture;
+    auto candidate = independent_entries();
+    candidate.workflows.front().run_policy.stop_on_ng = true;
+    const auto gate = std::make_shared<ExitGate>();
+    auto provider = std::make_shared<TaggedResourceProvider>(1, 0, gate);
+    provider->gate_target = candidate.workflows.back().id;
+    const auto snapshot = take(fixture.session->activate(candidate, provider));
+    const auto events = take(fixture.session->observe());
+    auto running = std::async(std::launch::async, [&] {
+        return fixture.session->run_solution(snapshot, {}, arguments().trigger);
+    });
+    const DrainOnExit drain{*fixture.driver};
+    const ReleaseOnExit release{*gate};
+    gate->wait_for_entry("The second child did not enter resource preparation.");
+    complete_ng(fixture.driver->await_call(0));
+    check(await_completion(events, id<WorkflowId>()) == ExecutionStatus::Succeeded,
+        "The NG source is technically successful before its peer finishes preflight.");
+    gate->release();
+    check(running.wait_for(5s) == std::future_status::ready, "The preparing child must not start after NG.");
+    const auto report = take(running.get());
+    check(report.status == ExecutionStatus::Succeeded && report.policy_stop && report.diagnostics.empty()
+        && report.runs.size() == 1 && report.skipped == std::vector<WorkflowId>{candidate.workflows.back().id}
+        && fixture.driver->created == 1, "A policy stop during preparation skips admission without a synthetic failure.");
+}
+
 void solution_round_branches_and_joins()
 {
     Fixture fixture;
-    const auto snapshot = take(fixture.session->activate(branching_solution()));
+    auto candidate = branching_solution();
+    candidate.workflows[1].run_policy.interval_ms = WorkflowRunPolicy::max_ms;
+    const auto snapshot = take(fixture.session->activate(candidate));
+    SolutionSeriesTiming series;
+    const auto previous = std::chrono::steady_clock::now();
+    series.starts.emplace(id<WorkflowId>('2'), previous);
+    std::stop_source stop;
     std::future<Result<SolutionRunReport>> running;
     const DrainOnExit drain{*fixture.driver};
+    const CancelOnExit cancel{stop};
     std::size_t next_call = 0;
     for (const int selected : {2, 1, 0}) {
-        running = std::async(std::launch::async, [&] { return fixture.session->run_solution(snapshot, {}, arguments().trigger); });
+        running = std::async(std::launch::async, [&, selected] {
+            return fixture.session->run_solution(snapshot, {}, arguments().trigger, stop.get_token(), {},
+                selected == 2 ? nullptr : &series);
+        });
         const auto a = fixture.driver->await_call(next_call++);
         auto result = success(a);
         if (selected == 2) { result.selected_control_outputs.push_back(key<ControlOutputId>("left")); }
@@ -1103,6 +1354,8 @@ void solution_round_branches_and_joins()
             check(join.identity.invocation.node == id<NodeId>('4'), "The join follows the active branches.");
             complete_successfully(join);
         }
+        check(running.wait_for(5s) == std::future_status::ready && series.starts.at(id<WorkflowId>('2')) == previous,
+            "An unselected branch does not wait for its interval or update its start. A manual round ignores the series.");
         const auto report = take(running.get());
         const auto expected_runs = selected == 2 ? 4u : selected == 1 ? 3u : 1u;
         check(report.status == ExecutionStatus::Succeeded && report.runs.size() == expected_runs
@@ -1203,6 +1456,10 @@ int main(int argc, char* argv[])
             retired_device_owners();
         } else if (test == "solution-graph") {
             solution_round_pins_later_children();
+            solution_series_tracks_actual_child_starts();
+            solution_series_can_wake_deferred_entries();
+            solution_policy_closes_mapped_join();
+            solution_policy_rechecks_after_preflight();
             solution_round_branches_and_joins();
             solution_join_requires_a_current_mapped_value();
             solution_round_cancels_active_children();

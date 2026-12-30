@@ -997,6 +997,89 @@ void trigger_roundtrip(const ToolRegistry& registry, const PackageDirectories& d
         "Unknown trigger modes protect the manifest against reinterpretation or overwrite.");
 }
 
+void run_policy_roundtrip(const ToolRegistry& registry, const PackageDirectories& directories)
+{
+    Solution draft{uuid<SolutionId>(), "运行策略", 1, 1,
+        {{uuid<WorkflowId>(), "手动", {key<SchemaId>("policy.manual"), 1}},
+         {uuid<WorkflowId>('2'), "定时", {key<SchemaId>("policy.clock"), 1, {integer_input("frame", 1)}}}}};
+    auto& manual = draft.workflows.front();
+    auto& periodic = draft.workflows.back();
+    manual.run_policy = {0, true, 0};
+    periodic.trigger = WorkflowTrigger{TriggerMode::Continuous, key<SchemaId>("policy.events"), key<InputId>("frame"), 25};
+    periodic.run_policy = {WorkflowRunPolicy::max_ms, false, 1};
+    const auto directory = directories.package(u8"流程运行策略");
+    take(write_new_solution(directory, draft));
+    const auto loaded = take(load_solution(directory, registry));
+    const auto& flows = loaded.solution().workflows;
+    check(loaded.can_save() && flows.front().run_policy == manual.run_policy && !flows.front().trigger
+        && flows.front().interface.inputs.empty() && flows.back().run_policy == periodic.run_policy
+        && flows.back().trigger == periodic.trigger, "Workflow policies are independent of public inputs and trigger periods.");
+    const auto cloned = take(clone_solution(loaded.solution(), ExternalReferencePolicy::Preserve));
+    check(cloned.solution.workflows.front().run_policy == manual.run_policy
+        && cloned.solution.workflows.back().run_policy == periodic.run_policy, "Independent copies preserve both policies.");
+    const auto wire = nlohmann::json::parse(read_manifest(directory));
+    check(wire.at("workflows").front().at("run_policy") == nlohmann::json{
+        {"interval_ms", 0}, {"stop_on_ng", true}, {"timeout_ms", 0}}, "A non-default policy writes all three fields.");
+
+    manual.run_policy = {};
+    periodic.run_policy = {1, true, WorkflowRunPolicy::max_ms};
+    take(save_solution(loaded, draft));
+    const auto reopened = take(load_solution(directory, registry));
+    const auto manifest = read_manifest(directory);
+    const auto saved = nlohmann::json::parse(manifest);
+    check(!saved.at("workflows").front().contains("run_policy") && reopened.solution().workflows.front().run_policy == WorkflowRunPolicy{}
+        && reopened.solution().workflows.back().run_policy == periodic.run_policy,
+        "Saving omits only default policies and preserves the maximum allowed timeout.");
+    auto invalid = reopened.solution();
+    invalid.workflows.front().run_policy.timeout_ms = WorkflowRunPolicy::max_ms + 1u;
+    const auto refused = save_solution(reopened, invalid);
+    const auto* issue = std::get_if<Diagnostic>(&refused);
+    check(issue && issue->code == ErrorCode::ConstraintViolation && read_manifest(directory) == manifest,
+        "Out-of-range workflow policies cannot replace a valid solution.");
+
+    const auto write_policy = [&](const nlohmann::json& policy) {
+        auto edited = saved;
+        edited.at("workflows").back()["run_policy"] = policy;
+        const auto bytes = edited.dump();
+        std::ofstream(directory / solution_manifest_name, std::ios::binary | std::ios::trunc) << bytes;
+        return bytes;
+    };
+    const auto rejected = [&](const nlohmann::json& policy, ErrorCode expected = ErrorCode::InvalidSolutionManifest) {
+        const auto bytes = write_policy(policy);
+        const auto result = load_solution(directory, registry);
+        const auto* failure = std::get_if<Diagnostic>(&result);
+        check(failure && failure->code == expected && failure->message.find("/workflows/1/run_policy") != std::string::npos
+            && read_manifest(directory) == bytes, "Malformed workflow policies require a diagnostic at the bad field.");
+    };
+    rejected(nullptr);
+    const auto policy = saved.at("workflows").back().at("run_policy");
+    for (const auto* key : {"interval_ms", "stop_on_ng", "timeout_ms"}) {
+        auto missing = policy;
+        missing.erase(key);
+        rejected(missing);
+    }
+    for (const auto* key : {"interval_ms", "timeout_ms"}) {
+        auto broken = policy;
+        broken[key] = -1;
+        rejected(broken);
+        broken[key] = 1.5;
+        rejected(broken);
+        broken[key] = "10";
+        rejected(broken);
+        broken[key] = WorkflowRunPolicy::max_ms + 1u;
+        rejected(broken, ErrorCode::ConstraintViolation);
+    }
+    auto edited = policy;
+    edited["stop_on_ng"] = 1;
+    rejected(edited);
+    edited = policy;
+    edited["future_stop"] = true;
+    const auto bytes = write_policy(edited);
+    const auto future = take(load_solution(directory, registry));
+    check(!future.can_save() && std::holds_alternative<Diagnostic>(save_solution(future, future.solution()))
+        && read_manifest(directory) == bytes, "Unknown workflow policy options prevent a lossy save.");
+}
+
 void solution_graph_roundtrip(const Solution& original, const ToolRegistry& registry, const PackageDirectories& directories)
 {
     auto draft = original;
@@ -1318,6 +1401,8 @@ void roundtrip()
         "A v1 workflow without admission settings retains one slot, no waiting and Busy on overflow.");
     check(!loaded.solution().workflows.front().trigger,
         "Loading a pre-trigger workflow leaves its entry manual.");
+    check(manifest.find("\"run_policy\"") == std::string::npos && loaded.solution().workflows.front().run_policy == WorkflowRunPolicy{},
+        "Older workflows retain the default cadence, NG handling and unlimited run duration.");
     check(!loaded.solution().graph && manifest.find("\"graph\"") == std::string::npos,
         "Older manifests retain their original format and do not acquire an implicit solution graph.");
     check(manifest.find("\"execution_policy\"") == std::string::npos
@@ -1335,6 +1420,7 @@ void roundtrip()
         "Both Int64 boundaries reopen exactly and configuration handling leaves the tool factory unused.");
     loop_roundtrip(original, registry, directories);
     trigger_roundtrip(registry, directories);
+    run_policy_roundtrip(registry, directories);
     camera_controls_roundtrip(registry, directories);
     frame_grabber_roundtrip(registry, directories);
     camera_route_roundtrip(registry, directories);

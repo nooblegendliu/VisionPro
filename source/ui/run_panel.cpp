@@ -1,4 +1,5 @@
 #include "run_panel.hpp"
+#include <visionpro/workflow/workflow_session.hpp>
 #include "preview_image.hpp"
 #include "runtime_layout.hpp"
 #include "binary_editor.hpp"
@@ -379,6 +380,39 @@ QString execution_status_text(workflow::ExecutionStatus status)
     return QStringLiteral("—");
 }
 
+QString execution_status_text(workflow::ExecutionStatus status, const std::optional<workflow::WorkflowStop>& cause)
+{
+    using workflow::ExecutionStatus;
+    if (!cause) { return execution_status_text(status); }
+    if (status == ExecutionStatus::Cancelled) { return QObject::tr("用户取消"); }
+    if (status == ExecutionStatus::Failed) { return QObject::tr("执行失败"); }
+    if (cause->reason == workflow::WorkflowStopReason::WorkflowTimeout) {
+        return status == ExecutionStatus::Running ? QObject::tr("已到时，等待当前模块结束") : QObject::tr("流程超时");
+    }
+    if (status == ExecutionStatus::TimedOut) { return QObject::tr("模块超时"); }
+    return status == ExecutionStatus::Running ? QObject::tr("因 NG 停止，等待在途模块结束") : QObject::tr("因 NG 停止");
+}
+
+QString workflow_status_text(const workflow::RunProgress& progress)
+{
+    if (!progress.policy_stop && progress.end_continuous && progress.status == workflow::ExecutionStatus::Succeeded) {
+        return QObject::tr("成功 · 末张停止");
+    }
+    return execution_status_text(progress.status, progress.policy_stop);
+}
+
+QString solution_status_text(const workflow::SolutionRunReport& report)
+{
+    if (report.policy_stop) { return execution_status_text(report.status, report.policy_stop); }
+    auto text = QObject::tr("执行%1").arg(execution_status_text(report.status));
+    if (report.status == workflow::ExecutionStatus::Succeeded && std::ranges::any_of(report.runs, [](const auto& run) {
+        const auto state = run.inspect();
+        const auto* current = std::get_if<workflow::RunProgress>(&state);
+        return current && current->end_continuous;
+    })) { text += QObject::tr(" · 末张停止"); }
+    return text;
+}
+
 QString run_kind_text(const workflow::RunRequest& request)
 {
     if (std::holds_alternative<workflow::WorkflowTarget>(request.target())) { return QObject::tr("流程"); }
@@ -388,12 +422,12 @@ QString run_kind_text(const workflow::RunRequest& request)
 RunStatusText run_status_text(const workflow::RunRequest& request, const workflow::RunProgress& progress)
 {
     using workflow::ExecutionStatus;
-    auto state = execution_status_text(progress.status);
+    auto state = workflow_status_text(progress);
     if (!progress.quiescent && progress.status != ExecutionStatus::Pending && progress.status != ExecutionStatus::Running) {
         state += QObject::tr("（清理中）");
     }
     const bool module = std::holds_alternative<workflow::NodeTarget>(request.target());
-    auto summary = (module ? run_kind_text(request) : QObject::tr("执行")) + state;
+    auto summary = progress.policy_stop ? state : (module ? run_kind_text(request) : QObject::tr("执行")) + state;
     if (progress.elapsed) {
         summary += QObject::tr(" · %1 %2 ms").arg(module ? QObject::tr("模块") : QObject::tr("流程"))
             .arg(std::chrono::duration<double, std::milli>(*progress.elapsed).count(), 0, 'g', 5);
@@ -412,6 +446,7 @@ QString node_execution_text(const workflow::RunNodeProgress& call)
         case NodeSkipReason::FailFast: return QObject::tr("已跳过（流程失败）");
         case NodeSkipReason::RunCancelled: return QObject::tr("已跳过（流程已取消）");
         case NodeSkipReason::RunTimedOut: return QObject::tr("已跳过（流程超时）");
+        case NodeSkipReason::BusinessNG: return QObject::tr("已跳过（因 NG 停止）");
         }
     }
     return execution_status_text(call.status);
@@ -496,6 +531,7 @@ QString run_diagnostic_hint(const core::Diagnostic& item, const workflow::Soluti
     case ErrorCode::InvalidPath: return QObject::tr("路径无效，请检查文件位置和资源根目录");
     case ErrorCode::InputUnavailable: return QObject::tr("输入不可用，请检查绑定和本轮上游输出");
     case ErrorCode::SourceTimedOut: return QObject::tr("来源超时，请检查上游运行状态和超时设置");
+    case ErrorCode::WorkflowTimedOut: return QObject::tr("流程超时，已停止派发后续模块。请在运行详情中查看时限和实际耗时。");
     case ErrorCode::SourceFailed: return QObject::tr("来源执行失败，请先定位本轮失败的上游模块");
     case ErrorCode::EmptyRegion: return QObject::tr("有效区域为空，请检查检测区和屏蔽区");
     default: return {};
@@ -850,7 +886,7 @@ void RunPanel::refresh_run()
     auto progress = std::get<RunProgress>(std::move(inspected));
     displayed_run_ = run->identity();
     const bool queued = run->admission() == RunAdmission::Queued && progress.status == ExecutionStatus::Pending;
-    set_text(*status_, tr("执行状态　%1").arg(queued ? tr("排队中") : execution_status_text(progress.status)));
+    set_text(*status_, tr("执行状态　%1").arg(queued ? tr("排队中") : workflow_status_text(progress)));
     const bool pending = progress.status == ExecutionStatus::Pending || progress.status == ExecutionStatus::Running;
     set_text(*completion_, pending ? tr("尚未结束") : tr("逻辑已结束"));
     set_text(*cleanup_, progress.quiescent ? tr("清理状态　已完成") : pending ? tr("清理状态　待开始") : tr("清理状态　进行中"));
@@ -931,6 +967,22 @@ void RunPanel::refresh_call()
 
         QStringList lines{QStringLiteral("已派发 %1 次").arg(progress_->call_order.size())};
         const auto& request = run->request();
+        if (const auto& stop = progress_->policy_stop) {
+            const auto* flow = find_workflow(request.snapshot().solution(), stop->workflow);
+            auto reason = workflow_status_text(*progress_);
+            if (stop->reason == WorkflowStopReason::WorkflowTimeout) {
+                reason += tr(" · 时限 %1 ms").arg(stop->timeout_ms);
+                if (progress_->elapsed) {
+                    reason += tr(" · 耗时 %1 ms").arg(std::chrono::duration<double, std::milli>(*progress_->elapsed).count(), 0, 'f', 2);
+                }
+            }
+            if (const auto& call = stop->invocation) {
+                const auto* source = flow ? find_node(*flow, call->node) : nullptr;
+                reason += tr(" · %1 · 作用域 %2 · 调用 %3")
+                    .arg(source ? text(source->name) : id_text(call->node), id_text(call->scope), id_text(call->invocation));
+            }
+            lines.prepend(reason);
+        }
         const auto kind = request.trigger().kind;
         if (kind != TriggerKind::Manual && kind != TriggerKind::Debug) {
             lines.append(QStringLiteral("触发方式 %1 · 来源 %2 · %3").arg(QString::fromUtf8(trigger_kind_name(kind)), id_text(request.trigger().source),
@@ -1018,7 +1070,7 @@ void RunPanel::refresh_call()
             }
             if (node->skip_reason) {
                 lines.append(QStringLiteral("跳过原因 · %1").arg(enum_text(*node->skip_reason,
-                    std::array{"已禁用", "上游已关闭", "失败后停止", "运行已取消", "运行超时", "未选中"})));
+                    std::array{"已禁用", "上游已关闭", "失败后停止", "运行已取消", "运行超时", "未选中", "因 NG 停止"})));
             }
             if (node->error_handled) { lines.append(QStringLiteral("已通过异常出口处理")); }
             for (const auto& attempt : node->attempts) {
@@ -1087,6 +1139,10 @@ void RunPanel::refresh_call()
                 });
                 finding = tr("执行成功 · 有效输出 %1 项").arg(produced);
             }
+        }
+        if (progress_->policy_stop && (!node || node->skip_reason ||
+            progress_->policy_stop->invocation == node->invocation)) {
+            finding = lines.front() + (finding.isEmpty() ? QString{} : QStringLiteral("\n") + finding.trimmed());
         }
         set_text(*finding_, finding);
         if (displayed_result_) {

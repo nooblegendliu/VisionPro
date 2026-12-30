@@ -131,6 +131,13 @@ struct WorkflowTrigger {
     std::optional<CameraTriggerBinding> camera{};
     bool operator==(const WorkflowTrigger&) const = default;
 };
+struct WorkflowRunPolicy {
+    static constexpr std::uint32_t max_ms = 2'147'483'647;
+    std::uint32_t interval_ms{}; // Zero retains the source's existing cadence.
+    bool stop_on_ng{};
+    std::uint32_t timeout_ms{}; // Whole workflow, excluding admission and cleanup.
+    bool operator==(const WorkflowRunPolicy&) const = default;
+};
 struct Workflow {
     core::WorkflowId id;
     std::string name;
@@ -145,6 +152,7 @@ struct Workflow {
     WorkflowAdmission admission{};
     std::optional<WorkflowTrigger> trigger{};
     std::vector<core::GlobalVariableDefinition> local_variables{};
+    WorkflowRunPolicy run_policy{};
 };
 struct DisplayColor {
     std::uint8_t red, green, blue;

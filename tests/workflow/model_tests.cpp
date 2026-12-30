@@ -323,6 +323,19 @@ void model_structure()
     invalid(validate_model_shape(changed), "a workflow must have capacity to start at least one accepted run");
     changed = original; changed.workflows[0].admission.overflow = static_cast<AdmissionOverflow>(99);
     invalid(validate_model_shape(changed), "a workflow rejects unknown overflow policies");
+    changed = original;
+    auto& policy = changed.workflows.front().run_policy;
+    check(policy == WorkflowRunPolicy{0, false, 0}, "Legacy workflows have no run policy constraints.");
+    policy = {WorkflowRunPolicy::max_ms, true, WorkflowRunPolicy::max_ms};
+    check(ok(validate_model_shape(changed)), "Both limits accept the maximum without configuring a trigger.");
+    for (auto* limit : {&policy.interval_ms, &policy.timeout_ms}) {
+        ++*limit;
+        const auto result = validate_model_shape(changed);
+        const auto* issue = std::get_if<Diagnostic>(&result);
+        check(issue && issue->code == ErrorCode::ConstraintViolation &&
+            issue->location.workflow == changed.workflows.front().id, "Invalid run policy identifies the workflow.");
+        --*limit;
+    }
     changed = original; changed.workflows[0].nodes[1].name = std::string(1, static_cast<char>(0xff));
     invalid(validate_model_shape(changed), "node names require valid UTF-8");
     changed = original; changed.workflows.push_back(changed.workflows.front());

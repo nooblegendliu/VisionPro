@@ -4,6 +4,7 @@
 #include "editor_inspector.hpp"
 #include "run_controller.hpp"
 #include "run_panel.hpp"
+#include "workspace_appearance.hpp"
 #include "workspace_toolbox.hpp"
 #include "workspace_icons.hpp"
 #include "workspace_results.hpp"
@@ -19,9 +20,13 @@
 #include <QAction>
 #include <QCheckBox>
 #include <QContextMenuEvent>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QGridLayout>
 #include <QGroupBox>
+#include <QHBoxLayout>
 #include <QLabel>
+#include <QLineEdit>
 #include <QMenu>
 #include <QMessageBox>
 #include <QMouseEvent>
@@ -32,6 +37,7 @@
 #include <QTabBar>
 #include <QToolBar>
 #include <QTreeWidget>
+#include <QVBoxLayout>
 #include <algorithm>
 #include <utility>
 
@@ -92,6 +98,85 @@ protected:
         open();
     }
 };
+
+std::optional<std::uint32_t> workflow_milliseconds(const QString& text)
+{
+    // Keep the entire entry visible so a rejected sign or decimal cannot turn into a valid number.
+    if (text.isEmpty() || !std::ranges::all_of(text, [](QChar c) { return c >= u'0' && c <= u'9'; })) { return {}; }
+    bool ok = false;
+    const auto value = text.toUInt(&ok);
+    if (!ok || value > WorkflowRunPolicy::max_ms) { return {}; }
+    return value;
+}
+
+void edit_workflow_time(ControlScene& scene, QWidget* owner, const QString& title, const QString& name,
+                        bool interval, std::uint32_t initial, std::uint32_t period,
+                        std::function<void(std::uint32_t)> apply)
+{
+    auto* dialog = new QDialog(owner);
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setObjectName(interval ? "workflowIntervalDialog" : "workflowTimeoutDialog");
+    dialog->setWindowTitle(title);
+    dialog->setPalette(configuration_palette());
+    dialog->setFont(workspace_font());
+    dialog->setMinimumWidth(360);
+    auto* layout = new QVBoxLayout(dialog);
+    layout->setContentsMargins(18, 16, 18, 14);
+    layout->setSpacing(12);
+    auto* target = new QLabel(dialog);
+    target->setObjectName("workflowTimeTarget");
+    target->setTextFormat(Qt::PlainText);
+    target->setText(QObject::tr("流程  %1").arg(name));
+    target->setWordWrap(true);
+    target->setFont(workspace_font(WorkspaceText::Heading));
+    layout->addWidget(target);
+    auto* row = new QHBoxLayout;
+    auto* label = new QLabel(interval ? QObject::tr("运行间隔") : QObject::tr("超时时间"), dialog);
+    auto* input = new QLineEdit(QString::number(initial), dialog);
+    input->setObjectName("workflowMilliseconds");
+    input->setAccessibleName(label->text() + QObject::tr("（毫秒）"));
+    input->setMinimumHeight(workspace_size::control_height);
+    input->setInputMethodHints(Qt::ImhDigitsOnly);
+    label->setBuddy(input);
+    row->addWidget(label);
+    row->addWidget(input, 1);
+    row->addWidget(new QLabel(QStringLiteral("ms"), dialog));
+    layout->addLayout(row);
+    auto* hint = new QLabel(dialog);
+    hint->setObjectName("workflowTimeHint");
+    hint->setWordWrap(true);
+    layout->addWidget(hint);
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, dialog);
+    auto* ok = buttons->button(QDialogButtonBox::Ok);
+    ok->setText(QObject::tr("确定"));
+    ok->setDefault(true);
+    buttons->button(QDialogButtonBox::Cancel)->setText(QObject::tr("取消"));
+    layout->addWidget(buttons);
+    const auto validate = [=] {
+        const auto value = workflow_milliseconds(input->text());
+        ok->setEnabled(value.has_value());
+        auto message = interval ? QObject::tr("0 表示沿用当前连续运行节拍。") : QObject::tr("0 表示不限制本轮流程的执行时间。");
+        if (!value) { message = QObject::tr("请输入 0 至 %1 之间的整数。").arg(WorkflowRunPolicy::max_ms); }
+        else if (interval && period > *value) {
+            message += QObject::tr("\n触发源周期为 %1 ms，实际间隔至少为 %1 ms。").arg(period);
+        }
+        auto palette = hint->palette();
+        palette.setColor(QPalette::WindowText, value ? configuration_colors().secondary : configuration_colors().error);
+        hint->setPalette(palette);
+        hint->setText(message);
+        input->setAccessibleDescription(message);
+    };
+    QObject::connect(input, &QLineEdit::textChanged, dialog, validate);
+    QObject::connect(buttons, &QDialogButtonBox::accepted, dialog, &QDialog::accept);
+    QObject::connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
+    QObject::connect(&scene, &QObject::destroyed, dialog, &QDialog::reject);
+    QObject::connect(dialog, &QDialog::accepted, owner, [input, apply = std::move(apply)] {
+        if (const auto value = workflow_milliseconds(input->text())) { apply(*value); }
+    });
+    validate();
+    input->selectAll();
+    dialog->open();
+}
 } // namespace
 
 void EditorWindow::bind_workflow_menu(QWidget* surface, std::optional<core::WorkflowId> card)
@@ -121,6 +206,8 @@ QString EditorWindow::workflow_removal_blocker(core::WorkflowId id) const
 
 void EditorWindow::show_workflow_menu(core::WorkflowId id, const QPoint& position)
 {
+    const auto* target = find_workflow(draft(), id);
+    if (!target) { return; }
     auto* menu = new QMenu(this);
     menu->setObjectName("workflowContextMenu");
     menu->setAttribute(Qt::WA_DeleteOnClose);
@@ -156,6 +243,38 @@ void EditorWindow::show_workflow_menu(core::WorkflowId id, const QPoint& positio
         });
     });
     menu->addSeparator();
+    const auto change = [this, valid, id](const QString& label, auto field, auto value) {
+        if (!valid() || find_workflow(draft(), id)->run_policy.*field == value) { return; }
+        scene_->edit_draft(label, [id, field, value](Solution& candidate) -> core::Result<std::monostate> {
+            const auto flow = std::ranges::find(candidate.workflows, id, &Workflow::id);
+            if (flow == candidate.workflows.end()) {
+                return core::Diagnostic{core::ErrorCode::UnknownTarget, core::Severity::Error, {}, "设置的流程已不存在。"};
+            }
+            flow->run_policy.*field = value;
+            return std::monostate{};
+        });
+    };
+    const auto time_action = [&](const QString& title, const char* command, std::uint32_t WorkflowRunPolicy::*field) {
+        return action(*menu, title, command, [this, id, title, field, valid, change] {
+            if (!valid()) { return; }
+            const auto& flow = *find_workflow(draft(), id);
+            const auto period = flow.trigger && flow.trigger->mode == TriggerMode::Continuous ? flow.trigger->interval_ms : 0u;
+            edit_workflow_time(*scene_, this, title, QString::fromStdString(flow.name), field == &WorkflowRunPolicy::interval_ms,
+                flow.run_policy.*field, period, [change, title, field](std::uint32_t value) { change(title, field, value); });
+        });
+    };
+    auto* interval = time_action(tr("设置运行间隔"), "setWorkflowIntervalHere", &WorkflowRunPolicy::interval_ms);
+    auto* stop = menu->addAction(tr("流程执行 NG 时停止"));
+    stop->setObjectName("stopWorkflowOnNgHere");
+    stop->setCheckable(true);
+    stop->setChecked(target->run_policy.stop_on_ng);
+    stop->setToolTip(tr("流程中有模块判为 NG 时停止后续执行，跳过尚未启动的存图、发送数据等操作。"));
+    menu->setToolTipsVisible(true);
+    connect(stop, &QAction::triggered, this, [change](bool checked) {
+        change(tr("流程执行 NG 时停止"), &WorkflowRunPolicy::stop_on_ng, checked);
+    });
+    auto* timeout = time_action(tr("设置流程超时时间"), "setWorkflowTimeoutHere", &WorkflowRunPolicy::timeout_ms);
+    menu->addSeparator();
     auto* rename = action(*menu, tr("重命名"), "renameWorkflowHere", [this, id, valid] {
         if (valid()) { inspector_->rename_workflow(this, id); }
     });
@@ -165,13 +284,11 @@ void EditorWindow::show_workflow_menu(core::WorkflowId id, const QPoint& positio
     const bool editable = valid();
     export_flow->setEnabled(editable && can_export_subgraph(id));
     copy->setEnabled(editable);
+    for (auto* item : {interval, stop, timeout}) { item->setEnabled(editable); }
     const auto reason = editable ? workflow_removal_blocker(id) : QString{};
     rename->setEnabled(editable);
     remove->setEnabled(editable && reason.isEmpty());
-    if (!reason.isEmpty()) {
-        menu->setToolTipsVisible(true);
-        remove->setToolTip(reason);
-    }
+    if (!reason.isEmpty()) { remove->setToolTip(reason); }
     menu->popup(position);
 }
 
@@ -356,12 +473,13 @@ void EditorWindow::rebuild_flow_cards()
                 auto progress = run->inspect();
                 const auto* state = std::get_if<RunProgress>(&progress);
                 latest = tr("流程第 %1 轮 · %2").arg(run->identity().run.value())
-                    .arg(state ? execution_status_text(state->status) : tr("不可用"));
+                    .arg(state ? workflow_status_text(*state) : tr("不可用"));
                 if (state && state->elapsed) {
                     latest += tr("\n%1 ms").arg(std::chrono::duration<double,std::milli>(*state->elapsed).count(), 0, 'f', 2);
                 }
             }
             stats->setText(latest);
+            stats->setToolTip(latest);
         };
         connect(run_controller_, &RunController::changed, card, update);
         update();
@@ -434,8 +552,8 @@ void EditorWindow::refresh_overview()
     const auto& report = run_controller_->solution_report();
     auto* round = new QTreeWidgetItem(overview_, {tr("方案运行报告")});
     if (report) {
-        round->setText(1, tr("方案第 %1 轮 · 执行%2 · 快照 %3").arg(report->sequence)
-            .arg(execution_status_text(report->status)).arg(report->snapshot.snapshot.value()));
+        round->setText(1, tr("方案第 %1 轮 · %2 · 快照 %3").arg(report->sequence)
+            .arg(solution_status_text(*report)).arg(report->snapshot.snapshot.value()));
         for (std::size_t i = 0; i < report->runs.size(); ++i) {
             const auto& child = report->runs[i];
             const auto& id = child.identity();
@@ -443,7 +561,7 @@ void EditorWindow::refresh_overview()
             const auto progress = child.inspect();
             const auto* state = std::get_if<RunProgress>(&progress);
             auto* row = new QTreeWidgetItem(round, {QString::fromStdString(flow ? flow->name : id.workflow.to_string()),
-                tr("流程第 %1 轮 · %2").arg(id.run.value()).arg(state ? execution_status_text(state->status) : tr("状态不可用"))});
+                tr("流程第 %1 轮 · %2").arg(id.run.value()).arg(state ? workflow_status_text(*state) : tr("状态不可用"))});
             row->setData(0, Qt::UserRole, QString::fromStdString(id.workflow.to_string()));
             row->setData(1, Qt::UserRole, static_cast<qulonglong>(i));
         }

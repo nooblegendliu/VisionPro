@@ -11,6 +11,8 @@ class QPlainTextEdit;
 class QPushButton;
 class QTreeWidget;
 
+namespace visionpro::workflow { struct SolutionRunReport; }
+
 namespace visionpro::ui {
 
 QString shared_value_text(const core::DataValue& value);
@@ -20,6 +22,9 @@ QString run_diagnostic_hint(const core::Diagnostic& item, const workflow::Soluti
 QString run_source_text(const workflow::SourceTrace& source);
 QString run_source_label(const workflow::SourceTrace& source, const workflow::Workflow* flow);
 QString execution_status_text(workflow::ExecutionStatus status);
+QString execution_status_text(workflow::ExecutionStatus status, const std::optional<workflow::WorkflowStop>& cause);
+QString workflow_status_text(const workflow::RunProgress& progress);
+QString solution_status_text(const workflow::SolutionRunReport& report);
 QString run_kind_text(const workflow::RunRequest& request);
 struct RunStatusText { QString state, summary; };
 RunStatusText run_status_text(const workflow::RunRequest& request, const workflow::RunProgress& progress);

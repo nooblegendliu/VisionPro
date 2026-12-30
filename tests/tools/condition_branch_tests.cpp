@@ -131,9 +131,12 @@ void routes()
 
     f.rows.back().on_ok = false;
     auto reordered = f.model();
+    reordered.workflows.front().run_policy.stop_on_ng = true;
     std::swap(reordered.workflows.front().nodes[1], reordered.workflows.front().nodes[2]);
     const auto ng = f.capture(reordered);
-    expect(f, f.run(ng, f.limit, above), {f.right, f.left}, "2,3");
+    const auto negative_route = f.run(ng, f.limit, above);
+    expect(f, negative_route, {f.right, f.left}, "2,3");
+    check(!take(negative_route.inspect()).policy_stop, "An NG route and integer zero do not constitute a judgement.");
     const auto failed = f.run(ng, f.limit, {});
     const auto missing = take(failed.inspect());
     check(missing.status == ExecutionStatus::Failed && std::ranges::any_of(missing.diagnostics, [&](const auto& issue) {

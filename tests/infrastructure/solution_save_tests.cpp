@@ -1,4 +1,5 @@
 #include "../../source/infrastructure/solution_save.hpp"
+#include "../../source/infrastructure/windows_path.hpp"
 #include "image_source.hpp"
 #include "integer_branch.hpp"
 
@@ -88,7 +89,8 @@ struct ScratchDirectory {
     ~ScratchDirectory()
     {
         std::error_code ignored;
-        fs::remove_all(path, ignored);
+        // The subgraph fixture deliberately creates managed assets beyond MAX_PATH.
+        fs::remove_all(save_detail::windows_access_path(path, true), ignored);
     }
     const fs::path path;
 };
@@ -892,6 +894,7 @@ void reusable_packages()
     auto& flow = draft.workflows.front();
     auto& reader = flow.nodes.front();
     flow.admission = {2, 3, AdmissionOverflow::Reject};
+    flow.run_policy = {50, true, 2000};
     const auto frame_input = key<InputId>("frame");
     flow.interface.inputs.push_back({frame_input, "Frame", DataType::integer()});
     flow.trigger = WorkflowTrigger{TriggerMode::External, key<SchemaId>("subgraph.frames"), frame_input};
@@ -933,6 +936,7 @@ void reusable_packages()
         {{id<WorkflowId>('8'), "Host workflow", {key<SchemaId>("subgraph.host"), 1, {}, {}, {}}}}};
     destination.variables = draft.variables;
     destination.coordinates = {draft.coordinates.front()};
+    destination.workflows.front().run_policy = {350, false, 0};
     const auto host_directory = fixture.scratch.path / ("host-" + std::string(64, 'h'));
     fs::create_directory(host_directory);
     take(write_new_solution(host_directory, destination));
@@ -943,6 +947,18 @@ void reusable_packages()
     const auto before = count_files();
     const SubgraphImportOptions as_group{SubgraphKind::Group, true};
     const SubgraphImportOptions as_flow{SubgraphKind::Workflow, true};
+    const auto group_manifest = directory / subgraph_manifest_name;
+    const auto original_group = read(group_manifest);
+    auto altered = nlohmann::json::parse(original_group);
+    auto& body = altered.at("model").at("workflows").front();
+    check(!body.contains("run_policy"), "A Group export must not capture its enclosing workflow's run policy.");
+    body["run_policy"] = {{"interval_ms", 0}, {"stop_on_ng", true}, {"timeout_ms", 0}};
+    write(group_manifest, altered.dump());
+    rejected(import_subgraph_package(directory, destination, target, {}, tools, &host, {}, as_group),
+        ErrorCode::InvalidModel, "An imported Group cannot declare its own workflow run policy.");
+    check(count_files() == before && read(host_directory / solution_manifest_name) == baseline,
+        "Rejecting a Group's non-default policy cannot publish resources or replace the host manifest.");
+    write(group_manifest, original_group);
     rejected(import_subgraph_package(directory, destination, target, {}, tools, &host, {}, as_flow),
         ErrorCode::InvalidModel, "A workflow-only command refuses Group packages.");
     rejected(import_subgraph_package(wf_package, destination, target, {}, tools, &host, {}, as_group),
@@ -994,6 +1010,8 @@ void reusable_packages()
     auto& imported_flow = final.workflows.front();
     check(imported_flow.admission == WorkflowAdmission{}, "Importing a Group preserves the host workflow's own admission settings.");
     check(!imported_flow.trigger, "Importing a Group does not copy the source workflow's entry trigger.");
+    check(imported_flow.run_policy == destination.workflows.front().run_policy,
+        "Repeated Group imports leave the host workflow's own run policy intact.");
     const auto& instance = std::get<GroupConfiguration>(find_node(imported_flow, *first.group)->configuration);
     const auto instance_child = instance.entries.at(0);
     check(instance.interface.id == ports.id && instance.interface.version == 3 && instance_child != child
@@ -1030,6 +1048,9 @@ void reusable_packages()
         "A complete workflow carries its in-flight limit, waiting capacity and overflow response across the package boundary.");
     check(find_workflow(as_workflow.solution, as_workflow.workflow)->trigger == flow.trigger,
         "An imported workflow keeps its trigger mapping to its own public frame input.");
+    check(find_workflow(as_workflow.solution, as_workflow.workflow)->run_policy == flow.run_policy
+        && find_workflow(as_workflow.solution, target)->run_policy == destination.workflows.front().run_policy,
+        "A workflow package restores the original run policy without changing the host workflow.");
     const auto after = count_files();
     const auto saved_manifest = read(host_directory / solution_manifest_name);
     fs::path bundled_asset;

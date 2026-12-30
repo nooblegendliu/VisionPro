@@ -132,7 +132,7 @@ QString module_status(const std::optional<RunHandle>& run, const std::optional<N
     } else {
         const auto inspected = run->inspect();
         const auto* progress = std::get_if<RunProgress>(&inspected);
-        if (progress) { status += QObject::tr(" · 本轮%1").arg(execution_status_text(progress->status)); }
+        if (progress) { status += QObject::tr(" · 本轮%1").arg(workflow_status_text(*progress)); }
         status += progress && !progress->quiescent ? QObject::tr(" · 等待本模块结果") : QObject::tr(" · 无对应调用结果");
     }
     if (previous) { status += QObject::tr(" · 结果来自此前配置"); }
@@ -364,7 +364,10 @@ void EditorWindow::create_run_dock()
             const auto* node = flow ? find_node(*flow, target->node) : nullptr;
             name += QStringLiteral(" / ") + QString::fromStdString(node ? node->name : target->node.to_string());
         }
-        record_event(tr("%1 · 第 %2 轮 · %3").arg(name).arg(id.run.value()).arg(execution_status_text(status)));
+        const auto inspected = run.inspect();
+        const auto* progress = std::get_if<RunProgress>(&inspected);
+        record_event(tr("%1 · 第 %2 轮 · %3").arg(name).arg(id.run.value())
+            .arg(progress ? workflow_status_text(*progress) : execution_status_text(status)));
     });
     connect(run_panel_, &RunPanel::image_requested, this, &EditorWindow::show_selected_run_image);
     connect(run_panel_, &RunPanel::review_call_requested, this, [this] {

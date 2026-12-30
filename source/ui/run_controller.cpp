@@ -43,6 +43,8 @@ using namespace core;
 using namespace workflow;
 using namespace infrastructure;
 
+constexpr std::chrono::milliseconds solution_period{100};
+
 Diagnostic issue(ErrorCode code, std::string message) { return {code, Severity::Error, {}, std::move(message)}; }
 
 Diagnostic request_issue(Diagnostic failure, const Solution& draft, const RunTarget& target)
@@ -258,7 +260,7 @@ bool compatible_series(const Solution& old, const Solution& updated, const ToolR
         })) { return false; }
     return std::ranges::equal(old.workflows, updated.workflows, [&](const Workflow& a, const Workflow& b) {
         return a.id == b.id && a.trigger == b.trigger && a.enabled == b.enabled && a.admission == b.admission
-            && same_series_scope(a, b)
+            && a.run_policy == b.run_policy && same_series_scope(a, b)
             && std::ranges::equal(a.control_links, b.control_links, [](const ControlLink& x, const ControlLink& y) {
                 return x.id == y.id && x.source == y.source && x.output == y.output && x.target == y.target;
             })
@@ -282,6 +284,7 @@ struct RunController::SolutionSeries {
     std::vector<LocalImagePick> fixed_images{};
     std::optional<ConfigSnapshot> capture{};
     std::chrono::steady_clock::time_point started{};
+    SolutionSeriesTiming timing{};
 
     Result<SolutionRunReport> execute(WorkflowSession& session, const ToolRegistry& registry, std::stop_token stop);
 };
@@ -308,7 +311,7 @@ Result<SolutionRunReport> RunController::SolutionSeries::execute(
     RunTrigger trigger{TriggerKind::Manual, std::get<SchemaId>(SchemaIdFactory::parse<SchemaId>(
         repeat ? "visionpro.editor.series" : "visionpro.editor.solution"))};
     trigger.local_images = fixed_images;
-    if (capture) { return session.run_solution(*capture, inputs, trigger, stop); }
+    if (capture) { return session.run_solution(*capture, inputs, trigger, stop, {}, repeat ? &timing : nullptr); }
     const auto base = session.inspect().active;
     const auto owner = base ? Result<SolutionSessionId>{base->identity().session} : IdFactory::generate<SolutionSessionId>();
     if (const auto* failure = std::get_if<Diagnostic>(&owner)) { return *failure; }
@@ -325,7 +328,7 @@ Result<SolutionRunReport> RunController::SolutionSeries::execute(
     auto published = base ? session.publish(*base, draft, resources) : session.activate(draft, resources);
     if (auto* failure = std::get_if<Diagnostic>(&published)) { return std::move(*failure); }
     capture = std::get<ConfigSnapshot>(std::move(published));
-    return session.run_solution(*capture, inputs, trigger, stop);
+    return session.run_solution(*capture, inputs, trigger, stop, {}, repeat ? &timing : nullptr);
 }
 
 RunController::RunController(ToolRegistry registry, QObject* parent)
@@ -337,6 +340,10 @@ RunController::RunController(ToolRegistry registry, QObject* parent)
     connect(&solution_timer_, &QTimer::timeout, this, [this] {
         auto series = continuous_;
         if (!series || retiring_) { return; }
+        if (std::chrono::steady_clock::now() < series->started + solution_period) {
+            schedule_solution_round();
+            return;
+        }
         if (preparing_ || !active_.empty() || !triggers_.empty()) {
             stop_continuous_solution();
             emit operation_failed(issue(ErrorCode::InvalidState, "运行状态已改变，停止连续方案。"));
@@ -344,6 +351,7 @@ RunController::RunController(ToolRegistry registry, QObject* parent)
         }
         if (current_solution_) {
             if (auto updated = current_solution_(series->document.edit_generation)) {
+                if (continuous_ != series || retiring_) { return; }
                 auto& [draft, document] = *updated;
                 if (auto projected = derive_camera_triggers(draft, registry_); auto* d = std::get_if<Diagnostic>(&projected)) {
                     stop_continuous_solution();
@@ -352,7 +360,7 @@ RunController::RunController(ToolRegistry registry, QObject* parent)
                 }
                 if (!compatible_series(series->draft, draft, registry_)) {
                     stop_continuous_solution();
-                    emit operation_failed(issue(ErrorCode::InvalidState, "方案结构、触发或设备资源已改变，请重新确认后运行。"));
+                    emit operation_failed(issue(ErrorCode::InvalidState, "方案结构、执行策略、触发或设备资源已改变，请重新确认后运行。"));
                     return;
                 }
                 series->fixed_images.clear();
@@ -364,11 +372,17 @@ RunController::RunController(ToolRegistry registry, QObject* parent)
                 series->capture.reset();
             }
         }
-        submit_solution_round(series);
+        if (continuous_ == series && !retiring_) { submit_solution_round(series); }
     });
     camera_refresh_.setInterval(100);
     connect(&camera_refresh_, &QTimer::timeout, this, &RunController::reconcile_camera_reception);
     connect(this, &RunController::snapshot_published, this, &RunController::update_reception_plan);
+    connect(this, &RunController::snapshot_published, this, [this] {
+        if (triggers_.empty()) { return; }
+        QTimer::singleShot(0, this, [this, generation = document_generation_] {
+            if (document_generation_ == generation) { refresh_trigger_timers(); }
+        });
+    });
     refresh_.setInterval(50);
     connect(&refresh_, &QTimer::timeout, this, &RunController::refresh_progress);
     connect(&communication_refresh_, &QTimer::timeout, this, [this] {
@@ -792,15 +806,29 @@ void RunController::submit_solution_round(const std::shared_ptr<SolutionSeries>&
             emit operation_failed(*failure);
         } else {
             solution_report_ = std::get<SolutionRunReport>(std::move(outcome->value()));
-            if (solution_report_->status != ExecutionStatus::Succeeded || solution_report_->runs.empty()) {
+            if (solution_report_->status != ExecutionStatus::Succeeded || solution_report_->policy_stop || solution_report_->runs.empty()) {
                 continuous_.reset();
             }
             for (const auto& child : solution_report_->runs) { record_submission(child, RunOrigin::Solution); }
-            emit snapshot_published(solution_report_->snapshot, edit_generation);
-            for (const auto& diagnostic : solution_report_->diagnostics) { emit operation_failed(diagnostic); }
-            if (solution_report_->diagnostics.empty()) {
+            // Direct signal handlers may retire this document or clear the report.
+            const auto snapshot = solution_report_->snapshot;
+            const auto sequence = solution_report_->sequence;
+            const auto current = [&] {
+                return solution_report_ && solution_report_->snapshot == snapshot && solution_report_->sequence == sequence;
+            };
+            emit snapshot_published(snapshot, edit_generation);
+            if (!current()) { return; }
+            const auto diagnostics = solution_report_->diagnostics;
+            for (const auto& diagnostic : diagnostics) {
+                emit operation_failed(diagnostic);
+                if (!current()) { return; }
+            }
+            if (solution_report_->status == ExecutionStatus::Succeeded && solution_report_->policy_stop) {
+                emit trigger_notice(tr("整方案第 %1 轮因 NG 停止。").arg(solution_report_->sequence));
+            } else if (solution_report_->diagnostics.empty()) {
                 emit trigger_notice(tr("已收到整方案第 %1 轮报告。").arg(solution_report_->sequence));
             }
+            if (!current()) { return; }
             subscribe();
             refresh_progress();
             return;
@@ -836,9 +864,13 @@ void RunController::stop_continuous_solution()
 void RunController::schedule_solution_round()
 {
     if (!continuous_ || solution_stop_ || retiring_ || !active_.empty() || solution_timer_.isActive()) { return; }
+    if (!solution_report_ || solution_report_->status != ExecutionStatus::Succeeded || solution_report_->policy_stop) {
+        continuous_.reset();
+        return;
+    }
     using namespace std::chrono;
-    const auto elapsed = duration_cast<milliseconds>(steady_clock::now() - continuous_->started);
-    solution_timer_.start(std::max(milliseconds{0}, milliseconds{100} - elapsed));
+    const auto remaining = continuous_->started + solution_period - steady_clock::now();
+    solution_timer_.start(std::max(milliseconds{0}, ceil<milliseconds>(remaining)));
 }
 
 std::optional<RunHandle> RunController::displayed_workflow(WorkflowId id) const
@@ -911,7 +943,7 @@ void RunController::record_submission(const RunSubmission& submission, RunOrigin
             std::erase_if(displayed_debug_, [flow](const auto& entry) { return entry.first.first == flow; });
             displayed_workflows_.insert_or_assign(flow, *handle);
         }
-        refresh_.start();
+        if (!refresh_.isActive()) { refresh_.start(); }
     } else if (const auto* rejected = std::get_if<RunRejected>(&submission)) {
         auto failure = rejected->diagnostic;
         failure.message = std::move(description) + failure.message;
@@ -1296,7 +1328,9 @@ void RunController::refresh_progress()
         if (const auto* progress = std::get_if<RunProgress>(&inspected)) {
             tracked.inspection_failed = false;
             tracked.status = progress->status;
-            if (tracked.origin == RunOrigin::Solution && progress->end_continuous) { continuous_.reset(); }
+            if (tracked.origin == RunOrigin::Solution && (progress->end_continuous || progress->policy_stop)) {
+                continuous_.reset();
+            }
             if (progress->quiescent) {
                 finished.emplace_back(tracked.handle, tracked.status);
                 it = active_.erase(it);
@@ -1324,6 +1358,7 @@ void RunController::refresh_progress()
     }
     for (const auto& [handle, status] : finished) { emit run_finished(handle, status); }
     for (const auto& failure : failures) { emit operation_failed(failure); }
+    refresh_trigger_timers();
     emit changed();
 }
 

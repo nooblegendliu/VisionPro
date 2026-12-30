@@ -713,6 +713,7 @@ void camera_inspection_result()
          {input, {OutputReference{f.fid, f.id, key<OutputId>("sn"), {}}},
             BindingCardinality::SingleSource, ConversionKind::WrapOptional}}});
     f.flow.control_links.push_back({fresh<ControlLinkId>(), f.id, {}, check_id});
+    f.flow.run_policy.stop_on_ng = true;
     auto session = f.activate(&registry);
     for (const auto verdict : {Judgement::OK, Judgement::NotEvaluated, Judgement::NG}) {
         if (verdict == Judgement::NotEvaluated) simulated_camera()->fail_next(1002);
@@ -727,13 +728,16 @@ void camera_inspection_result()
         check(source != progress.nodes.end() && source->invocation && inspection != progress.nodes.end(), "Missing camera flow calls");
         const auto result = take(run.lookup(*source->invocation));
         if (verdict == Judgement::NotEvaluated) {
-            check(progress.status == ExecutionStatus::TimedOut && result && result->software_trigger_timed_out() &&
+            check(progress.status == ExecutionStatus::TimedOut && !progress.policy_stop && result && result->software_trigger_timed_out() &&
                 !inspection->invocation && inspection->status == ExecutionStatus::Skipped,
                 "Frame timeout must not execute the detector with the last successful image");
         } else {
             check(progress.status == ExecutionStatus::Succeeded && result && output(*result, "image").as_image() &&
                 inspection->invocation && take(run.lookup(*inspection->invocation))->data().judgement == verdict,
                 "Only a fresh frame may reach inspection and a normal NG keeps its valid source image");
+            check(progress.policy_stop.has_value() == (verdict == Judgement::NG) &&
+                (!progress.policy_stop || (progress.policy_stop->reason == WorkflowStopReason::BusinessNG &&
+                 progress.policy_stop->invocation == inspection->invocation)), "Only the successful detector can stop this flow on NG.");
         }
     }
 }

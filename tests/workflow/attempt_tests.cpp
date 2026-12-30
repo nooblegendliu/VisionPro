@@ -393,6 +393,63 @@ void timeout_retry()
     check(publications == 1, "There must be one final publication per logical call.");
 }
 
+void workflow_timeout_during_retry()
+{
+    Fixture f(Backend::Async, 100, 2, true);
+    f.solution.workflows.front().run_policy = {0, true, 350};
+    const auto run = f.start();
+    const auto first = f.device->await(1);
+    f.device->await_cancel();
+    const auto pending = take(run.inspect());
+    check(pending.started_at && !pending.policy_stop && !take(run.lookup(first.identity.invocation)),
+        "A timed-out attempt still awaiting exit is eligible for retry until the workflow expires.");
+    attempts(node(pending, f.source), {ExecutionStatus::TimedOut});
+    // Hold the timed-out attempt's exclusive lease across the workflow deadline.
+    const auto waiting = take(run.wait(RunWaitTarget::Completion, *pending.started_at + 450ms));
+    check(f.device->count() == 1 && f.provider->counts->held == 1
+        && (waiting.outcome == RunWaitOutcome::DeadlineExpired || waiting.progress.status == ExecutionStatus::TimedOut),
+        "Workflow expiry must not release the first attempt or start another one.");
+    Device::exit_async(first);
+    const auto done = wait(run);
+    check(done.status == ExecutionStatus::TimedOut && done.policy_stop
+        && done.policy_stop->reason == WorkflowStopReason::WorkflowTimeout
+        && has_code(done.diagnostics, ErrorCode::WorkflowTimedOut) && done.call_order == std::vector{f.source}
+        && f.device->count() == 1 && f.provider->counts->held == 0 && f.provider->counts->acquired == 1,
+        "Expired workflow must suppress the pending retry and both outlets, then retire the original lease.");
+    attempts(node(done, f.source), {ExecutionStatus::TimedOut});
+}
+
+void blocked_begin_and_resource_wait()
+{
+    Fixture f(Backend::Blocking, 0, 0, false);
+    auto& flow = f.solution.workflows.front();
+    flow.run_policy.timeout_ms = 100;
+    auto sibling = flow.nodes.front();
+    sibling.id = fresh<NodeId>();
+    flow.nodes.push_back(sibling);
+    flow.entries.push_back(sibling.id);
+    const auto run = f.start();
+    const auto owner = f.device->await(1).identity.invocation.node;
+    const auto waiting = owner == f.source ? sibling.id : f.source;
+    const auto start = take(run.inspect()).started_at;
+    check(start.has_value(), "The time limit starts when the workflow enters Running.");
+    const auto due = take(run.wait(RunWaitTarget::Completion, *start + 250ms));
+    check(due.outcome == RunWaitOutcome::DeadlineExpired && due.progress.status == ExecutionStatus::Running
+        && due.progress.policy_stop && due.progress.policy_stop->reason == WorkflowStopReason::WorkflowTimeout
+        && f.provider->counts->held == 1 && f.device->count() == 1,
+        "A blocked synchronous begin must leave workflow expiry observable while holding its lease.");
+    f.device->close();
+    const auto done = wait(run);
+    check(done.status == ExecutionStatus::TimedOut && has_code(done.diagnostics, ErrorCode::WorkflowTimedOut)
+        && done.call_order == std::vector{owner} && f.provider->counts->held == 0 && f.provider->counts->acquired == 1,
+        "Release after the deadline cannot run a waiter or successor.");
+    attempts(node(done, owner), {ExecutionStatus::Succeeded});
+    check(record(run, node(done, owner)).data().status == ExecutionStatus::Succeeded
+        && node(done, waiting).skip_reason == NodeSkipReason::RunTimedOut && !node(done, waiting).invocation
+        && node(done, waiting).attempts.empty() && node(done, f.normal).status == ExecutionStatus::Skipped,
+        "Workflow timeout preserves actual success and creates no attempts for unstarted nodes.");
+}
+
 void logical_timeout_and_cancel()
 {
     Fixture blocking(Backend::Blocking, 150, 0, false);
@@ -507,6 +564,27 @@ void recovery_and_judgement()
     check(done.status == ExecutionStatus::Succeeded && f.device->count() == 1 && node(done, f.normal).status == ExecutionStatus::Succeeded
         && record(run, node(done, f.source)).data().judgement == Judgement::NG && node(done, f.handler).status == ExecutionStatus::Skipped,
         "Business NG is a successful call and must neither retry nor activate the error outlet.");
+    check(!done.policy_stop, "Default NG handling does not stop the workflow.");
+
+    Fixture stop(Backend::NegativeJudgement, 0, 2, true);
+    stop.solution.workflows.front().run_policy.stop_on_ng = true;
+    const auto stopped = stop.start();
+    const auto report = wait(stopped);
+    const auto& ng = node(report, stop.source);
+    const auto outcome = record(stopped, ng);
+    attempts(ng, {ExecutionStatus::Succeeded});
+    check(report.status == ExecutionStatus::Succeeded && report.policy_stop
+        && report.policy_stop->reason == WorkflowStopReason::BusinessNG && report.policy_stop->workflow == stop.flow_id
+        && report.policy_stop->invocation == ng.invocation && report.diagnostics.empty() && !ng.error_handled
+        && outcome.data().judgement == Judgement::NG && outcome.data().status == ExecutionStatus::Succeeded
+        && std::get<DataValue>(outcome.output(key<OutputId>("value"))->content) == DataValue::integer(73),
+        "An NG stop identifies the successful invocation and preserves its real output.");
+    check(stop.device->count() == 1 && report.call_order == std::vector{stop.source}
+        && node(report, stop.normal).skip_reason == NodeSkipReason::BusinessNG
+        && node(report, stop.handler).skip_reason == NodeSkipReason::BusinessNG
+        && std::ranges::all_of(report.control_links, [](const auto& edge) {
+            return edge.status == ControlLinkStatus::Closed && edge.close_reason == ControlCloseReason::BusinessNG;
+        }), "An NG stop skips the normal and recovery edges without retrying.");
 
     Fixture missing(Backend::Failure, 0, 2, true);
     missing.provider->unavailable = true;
@@ -526,6 +604,69 @@ void recovery_and_judgement()
     check(unhandled.status == ExecutionStatus::Failed && !node(unhandled, disabled.source).error_handled
         && node(unhandled, disabled.normal).status == ExecutionStatus::Skipped,
         "A disabled error handler cannot count as handling the failure.");
+}
+
+void recovery_across_ng_stop()
+{
+    enum class Order { NgFirst, FailureFirst, RecoveredFirst };
+    for (const auto order : {Order::NgFirst, Order::FailureFirst, Order::RecoveredFirst}) {
+        Fixture f(Backend::Async, 0, 0, true);
+        auto& flow = f.solution.workflows.front();
+        flow.run_policy.stop_on_ng = true;
+        auto sibling = flow.nodes.front();
+        sibling.id = fresh<NodeId>();
+        sibling.execution_policy.error_output.reset();
+        auto resource = f.solution.resources.front();
+        resource.id = fresh<ResourceId>();
+        sibling.resources.front().resource.id = resource.id;
+        f.solution.resources.push_back(resource);
+        flow.nodes.push_back(sibling);
+        flow.entries.push_back(sibling.id);
+
+        const auto run = f.start();
+        const auto first = f.device->await(1), second = f.device->await(2);
+        const auto& probe = first.identity.invocation.node == f.source ? first : second;
+        const auto& ng = first.identity.invocation.node == sibling.id ? first : second;
+        const auto events = take(f.session->observe(16));
+        const auto published = [&](NodeId id) {
+            const auto event = events.wait(Clock::now() + 5s).event;
+            check(event && event->kind == RunObservationKind::ResultPublished && event->result
+                && event->result->invocation.node == id, "Expected the controlled completion before the next step.");
+        };
+        const auto fail_probe = [&] {
+            take(probe.completion.complete(failed(probe, ErrorCode::InvalidValue, "Sibling computation failed.")));
+            published(f.source);
+        };
+        // The error outlet is released on physical exit, after the failure record is accepted.
+        if (order != Order::NgFirst) { fail_probe(); }
+        if (order == Order::RecoveredFirst) {
+            take(probe.completion.mark_exited());
+            published(f.handler);
+        }
+        take(ng.completion.complete(success(ng, ToolJudgement::NG)));
+        published(sibling.id);
+        take(ng.completion.mark_exited());
+        if (order == Order::NgFirst) { fail_probe(); }
+        if (order != Order::RecoveredFirst) { take(probe.completion.mark_exited()); }
+
+        const auto done = wait(run);
+        const auto& source = node(done, f.source);
+        const auto& handler = node(done, f.handler);
+        check(done.policy_stop && done.policy_stop->reason == WorkflowStopReason::BusinessNG
+            && done.policy_stop->invocation == ng.identity.invocation && has_code(done.diagnostics, ErrorCode::InvalidValue)
+            && record(run, source).data().status == ExecutionStatus::Failed && f.provider->counts->held == 0,
+            "NG and the real sibling failure must remain traceable after both leases retire.");
+        if (order == Order::RecoveredFirst) {
+            check(done.status == ExecutionStatus::Succeeded && source.error_handled
+                && handler.status == ExecutionStatus::Succeeded && std::ranges::count(done.call_order, f.handler) == 1,
+                "NG cannot undo a completed error recovery.");
+        } else {
+            check(done.status == ExecutionStatus::Failed && !source.error_handled
+                && handler.skip_reason == NodeSkipReason::BusinessNG && !handler.invocation
+                && std::ranges::count(done.call_order, f.handler) == 0,
+                "A wired error handler skipped by NG cannot hide an unhandled technical failure.");
+        }
+    }
 }
 
 void external_deduplication()
@@ -596,9 +737,9 @@ int main(int argc, char** argv)
 {
     try {
         const std::string_view group = argc == 2 ? argv[1] : "";
-        if (group == "timeout_retry") { timeout_retry(); }
-        else if (group == "logical_timeout_and_cancel") { logical_timeout_and_cancel(); }
-        else if (group == "recovery_and_judgement") { recovery_and_judgement(); }
+        if (group == "timeout_retry") { timeout_retry(); workflow_timeout_during_retry(); }
+        else if (group == "logical_timeout_and_cancel") { logical_timeout_and_cancel(); blocked_begin_and_resource_wait(); }
+        else if (group == "recovery_and_judgement") { recovery_and_judgement(); recovery_across_ng_stop(); }
         else if (group == "external_deduplication") { external_deduplication(); }
         else { throw std::runtime_error("Unknown attempt test group."); }
         return 0;

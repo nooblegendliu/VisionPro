@@ -2,6 +2,7 @@
 #include <visionpro/core/runtime_id_factory.hpp>
 #include <visionpro/core/schema_id_factory.hpp>
 #include <visionpro/infrastructure/file_resources.hpp>
+#include <visionpro/workflow/run_timing.hpp>
 #include <visionpro/workflow/trigger_control.hpp>
 
 #include <algorithm>
@@ -104,6 +105,7 @@ private:
         if (call.state) { value = *take(call.state->read()).as_int64() + delta; }
         ToolCompletion result{call.identity, ToolCompletionStatus::Succeeded, ToolJudgement::NotEvaluated,
             {{key<OutputId>("value"), DataValue::integer(value)}}, {}};
+        if (desc.id.text() == "s65.ng") { result.judgement = ToolJudgement::NG; }
         for (const auto& binding : call.resources) {
             if (const auto* file = dynamic_cast<const FileResourceLease*>(binding.lease.get())) {
                 check(!file->bytes().empty(), "The fixture file is empty.");
@@ -152,6 +154,7 @@ ToolRegistry catalog(const std::shared_ptr<Gates>& gates)
         registrations.push_back({desc, {desc.schema.id, 1, 1, {}}, factory});
     };
     add(descriptor("sync"));
+    add(descriptor("ng"));
     auto device = descriptor("exclusive");
     device.resources = {{key<SchemaId>("instrument"), ResourceKind::Binary, true, true}};
     device.execution.mode = ToolExecutionMode::Asynchronous;
@@ -547,8 +550,217 @@ void trigger_external_overflow()
     }
 }
 
+void continuous_policy_clock()
+{
+    using Clock = TriggerControl::Clock;
+    constexpr Clock::time_point zero{};
+    check(next_workflow_start(zero, zero + 30ms, 100ms) == zero + 100ms &&
+          next_workflow_start(zero, zero + 100ms, 100ms) == zero + 100ms &&
+          next_workflow_start(zero, zero + 130ms, 100ms) == zero + 130ms,
+        "Work consumes the start-to-start interval, including the exact deadline.");
+    check(next_workflow_start(zero, zero + 30ms, 100ms, 20ms) == zero + 100ms &&
+          next_workflow_start(zero, zero + 30ms, 100ms, 70ms) == zero + 100ms &&
+          next_workflow_start(zero, zero + 30ms, 100ms, 90ms) == zero + 120ms,
+        "Figure 6-8 uses the later of the remaining interval and the post-run delay.");
+    constexpr auto last = Clock::time_point::max();
+    check(next_workflow_start(last - 1ms, last, 1ms) == last &&
+          !next_workflow_start(last - 1ms, last, 2ms) && !next_workflow_start(last - 1ms, last, 1ms, 1ms) &&
+          !next_workflow_start(zero, zero, std::chrono::milliseconds::max()) &&
+          next_workflow_start(zero, zero, 2'147'483'647ms) == zero + 2'147'483'647ms,
+        "Clock arithmetic must not wrap a maximum interval or an overflowing deadline.");
+
+    for (auto interval : {0u, 50u}) {
+        Fixture f;
+        auto a = flow("sync");
+        a.run_policy.interval_ms = interval;
+        for (auto& input : a.interface.inputs) {
+            input.required = false;
+            input.default_value = ConfigValue::integer(2);
+        }
+        const auto snapshot = take(f.session->activate(solution({a})));
+        const auto local = take(TriggerControl::start_local(f.session, snapshot.identity(), a.id,
+            TriggerControl::local_interval_ms, zero));
+        check(!local->tick(zero + 99ms) && local->next_wakeup(zero) == zero + 100ms,
+            "A local source keeps its original first tick.");
+        auto first = local->tick(zero + 100ms).value();
+        check(first.frame == 1 && first.trigger.kind == TriggerKind::ImageSequence &&
+            number(output(accepted(first.submission))) == 4, "A local tick cannot invent a public frame input.");
+        const auto due = zero + 100ms + (interval ? 50ms : 100ms);
+        check(local->next_wakeup(zero + 100ms) == due && !local->tick(due - 1ns),
+            "A positive local interval replaces the default without rounding down.");
+        const auto second = local->tick(due).value();
+        check(second.frame == 2 && number(output(accepted(second.submission))) == 4 && !local->tick(due),
+            "A repeated simulated timestamp cannot consume a new frame.");
+        local->disarm();
+        check(!local->next_wakeup(due) && !local->tick(due + 1h), "An old timer cannot restart a stopped sequence.");
+        const auto directory = take(TriggerControl::start_local(f.session, snapshot.identity(), a.id, 0, zero));
+        check(!directory->next_wakeup(zero) && !directory->tick(zero + 1h) && directory->accepting(),
+            "A positive policy does not turn a directory subscription into periodic acquisition.");
+    }
+
+    for (auto interval : {50u, 350u}) {
+        Fixture f;
+        auto a = flow("sync");
+        configure_events(a, TriggerMode::Continuous);
+        a.trigger->interval_ms = 200;
+        a.run_policy.interval_ms = interval;
+        a.admission = {2, 2, AdmissionOverflow::Busy};
+        auto draft = solution({a});
+        const auto snapshot = take(f.session->activate(draft));
+        const auto clock = take(TriggerControl::start(f.session, a.id, zero));
+        check(clock->serial_ticks() && !clock->tick(zero + 199ms), "Configured timers retain the first source period.");
+        const auto first = trace_frame(clock->tick(zero + 200ms).value(), *a.trigger, 1, TriggerKind::Continuous);
+        const auto cadence = interval > 200 ? 350ms : 200ms;
+        const auto next = zero + 200ms + cadence;
+        check(number(output(first)) == 1 && clock->next_wakeup(zero + 200ms) == next && !clock->tick(next - 1ns),
+            "The active period must be max(T,I) without modifying the configured trigger.");
+        f.gates->hold(2);
+        const auto second = trace_frame(clock->tick(next).value(), *a.trigger, 2, TriggerKind::Continuous);
+        f.gates->await(2);
+        check(!clock->tick(next + cadence) && !clock->next_wakeup(zero + 5s) && !clock->tick(zero + 5s),
+            "A slow run cannot admit another frame or request an immediate timer retry.");
+        f.gates->release(2);
+        check(number(output(second)) == 2 && clock->next_wakeup(zero + 5s) == next + cadence,
+            "Physical exit unblocks an overdue source without another interval.");
+        const auto third = trace_frame(clock->tick(zero + 5s).value(), *a.trigger, 3, TriggerKind::Continuous);
+        check(number(output(third)) == 3 && !clock->tick(zero + 5s) &&
+            clock->next_wakeup(zero + 5s) == zero + 5s + cadence, "A late tick starts exactly once, without catch-up.");
+        draft.workflows.front().run_policy.stop_on_ng = true;
+        check(!clock->check_publication(), "Editing an unpublished draft cannot stop a running source.");
+        take(f.session->publish(snapshot, draft, {}));
+        const auto stale = clock->check_publication();
+        check(stale && stale->location.workflow == a.id && !clock->accepting() && !clock->tick(zero + 1h),
+            "Publication of a new policy disarms the old clock without changing its accepted runs.");
+        const auto live = take(TriggerControl::start(f.session, a.id, Clock::now() - 1s));
+        const auto run = trace_frame(live->tick().value(), *a.trigger, 1, TriggerKind::Continuous);
+        const auto done = wait(run);
+        check(done.started_at && live->next_wakeup() == *done.started_at + cadence,
+            "The live timer tracks actual start, while the simulated timer uses only its supplied clock.");
+    }
+
+    for (const auto policy : {WorkflowRunPolicy{}, WorkflowRunPolicy{0, true},
+                              WorkflowRunPolicy{0, false, WorkflowRunPolicy::max_ms}}) {
+        Fixture f;
+        auto a = flow("sync");
+        configure_events(a, TriggerMode::Continuous);
+        a.run_policy = policy;
+        a.admission = {1, 2, AdmissionOverflow::Busy};
+        take(f.session->activate(solution({a})));
+        const auto clock = take(TriggerControl::start(f.session, a.id, zero));
+        f.gates->hold(1);
+        const auto first = accepted(clock->tick(zero + 25ms).value().submission);
+        f.gates->await(1);
+        const auto queued = clock->tick(zero + 50ms);
+        if (policy == WorkflowRunPolicy{}) {
+            check(queued && accepted(queued->submission).admission() == RunAdmission::Queued,
+                "An unconfigured periodic source retains the workflow's original FIFO admission.");
+        } else {
+            check(!queued && !clock->next_wakeup(zero + 50ms),
+                "NG and timeout policies must each wait for the previous run even without a custom interval.");
+        }
+        f.gates->release(1);
+        check(number(output(first)) == 1, "The current trigger run was interrupted.");
+        const auto next = queued ? *queued : clock->tick(zero + 50ms).value();
+        check(next.frame == 2 && number(output(accepted(next.submission))) == 2,
+            "Waiting for the preceding result cannot skip a frame.");
+    }
+
+    Fixture f;
+    auto external = flow("sync");
+    configure_events(external);
+    external.admission = {1, 1, AdmissionOverflow::Busy};
+    external.run_policy = {350, true, WorkflowRunPolicy::max_ms};
+    take(f.session->activate(solution({external})));
+    const auto source = take(TriggerControl::start(f.session, external.id, zero));
+    f.gates->hold(1);
+    const auto first = accepted(source->external(1).submission);
+    f.gates->await(1);
+    const auto second = accepted(source->external(2).submission);
+    check(!source->serial_ticks() && !source->next_wakeup(zero) && second.admission() == RunAdmission::Queued,
+        "The workflow policy cannot throttle independent external events.");
+    f.gates->release(1);
+    check(number(output(first)) == 1 && number(output(second)) == 2, "External deliveries retained their inputs.");
+}
+
+void trigger_policy_stop(TriggerKind kind, WorkflowStopReason reason)
+{
+    constexpr TriggerControl::Clock::time_point zero{};
+    const bool autonomous = kind == TriggerKind::Continuous || kind == TriggerKind::ImageSequence;
+    const bool timeout = reason == WorkflowStopReason::WorkflowTimeout;
+    Fixture f;
+    auto a = flow(timeout ? "sync" : "ng");
+    a.run_policy = {WorkflowRunPolicy::max_ms, true, timeout ? 100u : 0u};
+    configure_events(a, kind == TriggerKind::Continuous ? TriggerMode::Continuous : TriggerMode::External);
+    if (kind != TriggerKind::Continuous && kind != TriggerKind::External) {
+        a.trigger.reset();
+        auto& ticket = a.interface.inputs.front();
+        ticket.required = false;
+        ticket.default_value = ConfigValue::integer(1);
+    }
+    const auto pixels = key<InputId>("pixels");
+    const auto frame = key<CoordinateSystemId>("s65.image");
+    auto draft = solution({a});
+    if (kind == TriggerKind::Sdk) {
+        draft.workflows.front().interface.inputs.push_back(
+            {pixels, "Pixels", DataType::image(), true, {}, {}, {}, {MeasurementUnit::Pixel, {}}});
+        draft.coordinates.push_back({frame, CoordinateKind::Image, MeasurementUnit::Pixel,
+            {0, 0}, {1, 0}, {0, -1}, Handedness::LeftHanded});
+    }
+    const auto snapshot = take(f.session->activate(draft));
+    const auto source = [&] {
+        if (a.trigger) return take(TriggerControl::start(f.session, a.id, zero));
+        if (kind == TriggerKind::Sdk) {
+            return take(TriggerControl::start_sdk(f.session, snapshot.identity(), a.id, pixels, key<SchemaId>("s65.sdk")));
+        }
+        return take(TriggerControl::start_local(f.session, snapshot.identity(), a.id,
+            autonomous ? TriggerControl::local_interval_ms : 0, zero));
+    }();
+    const auto deliver = [&](int sequence) {
+        if (autonomous) return source->tick(zero + 100ms).value();
+        if (kind == TriggerKind::ImageDirectory) {
+            return source->directory_changed(sequence, {{a.nodes.front().id, {"next.png"}}});
+        }
+        if (kind == TriggerKind::Sdk) {
+            return source->sdk_frame(sequence, {1, 1, 1, {PixelDepth::UInt8, ChannelOrder::Mono}},
+                std::array{std::byte{7}}, frame);
+        }
+        return source->external(sequence);
+    };
+    if (timeout) f.gates->hold(1);
+    const auto first = accepted(deliver(1).submission);
+    if (timeout) {
+        f.gates->await(1);
+        const auto started = take(first.inspect()).started_at.value();
+        const auto boundary = take(first.wait(RunWaitTarget::Completion, started + 100ms));
+        check(boundary.outcome == RunWaitOutcome::DeadlineExpired && !boundary.progress.quiescent,
+            "A workflow timeout cannot complete a blocked tool on its behalf.");
+        f.gates->release(1);
+    }
+    const auto done = wait(first);
+    check(first.request().trigger().kind == kind && done.policy_stop && done.policy_stop->reason == reason &&
+        done.policy_stop->workflow == a.id && done.end_continuous && f.session->workflow_enabled(a.id) &&
+        done.status == (timeout ? ExecutionStatus::TimedOut : ExecutionStatus::Succeeded),
+        "A policy stop belongs to the admitted run and must leave its workflow enabled.");
+    if (autonomous) {
+        check(!source->accepting() && !source->next_wakeup(zero) && !source->tick(zero + 1000h),
+            "An autonomous source must observe the stop before its next distant tick.");
+    } else {
+        check(source->accepting(), "A single event's policy stop must not disarm the subscription.");
+        const auto second = accepted(deliver(2).submission);
+        check(first.identity() != second.identity() && second.request().trigger().kind == kind &&
+            wait(second).status == ExecutionStatus::Succeeded && source->accepting(),
+            "A new independent event must still run without waiting for the workflow interval.");
+    }
+}
+
 void trigger_clock_and_reopen()
 {
+    continuous_policy_clock();
+    for (const auto kind : {TriggerKind::Continuous, TriggerKind::ImageSequence, TriggerKind::External,
+                            TriggerKind::ImageDirectory, TriggerKind::Sdk}) {
+        trigger_policy_stop(kind, WorkflowStopReason::BusinessNG);
+        trigger_policy_stop(kind, WorkflowStopReason::WorkflowTimeout);
+    }
     Fixture f;
     auto a = flow("sync");
     configure_events(a, TriggerMode::Continuous);

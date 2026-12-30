@@ -126,6 +126,32 @@ def exercise(cli, manifest):
     assert measurements["minimum"] == 63 and measurements["actual"] == 62
     assert ok_image != ng_image
 
+    # The same detector and archive run through all three production entry points.
+    flow["run_policy"] = {"interval_ms": 50, "stop_on_ng": True, "timeout_ms": 0}
+    original_version = model["format_version"]
+    model["format_version"] = 2
+    model["graph"] = {"entries": [flow["id"]], "links": [], "bindings": []}
+    files = {p: p.stat().st_mtime_ns for p in (manifest.parent / "results").rglob("*") if p.is_file()}
+    stopped = run()
+    assert stopped["status"] == "Succeeded" and stopped["diagnostics"] == [], stopped
+    assert stopped["call_order"] == [source["id"], blob["id"], node["id"]]
+    assert stopped["policy_stop"]["reason"] == "BusinessNG" and stopped["policy_stop"]["workflow"] == flow["id"]
+    assert stopped["policy_stop"]["call"]["node"] == node["id"] and outputs(stopped, node)["result_text"] == "NG"
+    skipped = next(r for r in stopped["nodes"] if r["id"] == archive["id"])
+    assert skipped["skip_reason"] == "BusinessNG" and skipped["invocation"] is None and skipped["outputs"] == []
+    assert any(edge["close_reason"] == "BusinessNG" for edge in stopped["control_links"])
+    whole = json.loads(subprocess.run([cli, "run-solution", "--solution", manifest],
+                                      capture_output=True, timeout=30, check=True).stdout)
+    assert whole["status"] == "Succeeded" and whole["policy_stop"] == whole["runs"][0]["policy_stop"]
+    assert whole["runs"][0]["call_order"] == stopped["call_order"] and not whole["deliveries"]
+    triggered = json.loads(subprocess.run([cli, "trigger", "--solution", manifest, "--workflow", flow["id"],
+                                           "--advance-ms", "100", "--advance-ms", "350"],
+                                          capture_output=True, timeout=30, check=True).stdout)
+    assert len(triggered["events"]) == 1 and triggered["events"][0]["result"]["policy_stop"]["reason"] == "BusinessNG"
+    assert files == {p: p.stat().st_mtime_ns for p in (manifest.parent / "results").rglob("*") if p.is_file()}
+    del model["graph"], flow["run_policy"]
+    model["format_version"] = original_version
+
     value(node, "judge_mode")["value"] = "Any"
     check("OK", ["OK", "NG"])
 

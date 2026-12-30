@@ -489,7 +489,7 @@ private:
             }
         }
         if (report) {
-            task += tr(" · 最近方案报告 #%1 · 执行%2").arg(report->sequence).arg(execution_status_text(report->status));
+            task += tr(" · 最近方案报告 #%1 · %2").arg(report->sequence).arg(solution_status_text(*report));
         }
         const QColor activity_ink = controller_.station_phase() == StationPhase::Faulted
             ? workspace_colors().error : workspace_colors().text;
@@ -518,7 +518,8 @@ private:
                     const auto state = it->second->inspect();
                     const auto* progress = std::get_if<RunProgress>(&state);
                     if (!progress || !progress->quiescent) {
-                        waiting.emplace(flow, progress ? tr("执行中") : tr("运行记录不可用"));
+                        waiting.emplace(flow, !progress ? tr("运行记录不可用")
+                            : progress->policy_stop ? workflow_status_text(*progress) : tr("执行中"));
                         it->second.reset();
                     }
                 }
@@ -533,7 +534,7 @@ private:
                     key.message = tr("—");
                 } else { key.message = controller_.can_start() ? tr("等待首次运行") : tr("等待本轮结果"); }
             } else if (item.source.kind == Kind::Product && (!belongs(run->identity()) || mixed
-                    || report->status != ExecutionStatus::Succeeded)) {
+                    || report->status != ExecutionStatus::Succeeded || report->policy_stop)) {
                 key.message = tr("无同轮整件判定");
                 run.reset();
             } else {

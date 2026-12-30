@@ -2,7 +2,9 @@
 
 #include <visionpro/workflow/workflow_engine.hpp>
 
+#include <chrono>
 #include <functional>
+#include <map>
 #include <stop_token>
 
 namespace visionpro::workflow {
@@ -45,6 +47,11 @@ struct SolutionLinkProgress {
     ControlLinkStatus status{ControlLinkStatus::Pending};
     std::optional<ControlCloseReason> close_reason{};
 };
+// Owned by one continuous series. Its coordinator passes this to successive
+// (never concurrent) rounds and discards it when the series ends.
+struct SolutionSeriesTiming {
+    std::map<core::WorkflowId, std::chrono::steady_clock::time_point> starts;
+};
 struct SolutionRunReport {
     std::uint64_t sequence;
     SnapshotIdentity snapshot;
@@ -54,6 +61,7 @@ struct SolutionRunReport {
     std::vector<core::WorkflowId> skipped{};
     std::vector<core::Diagnostic> diagnostics{};
     std::vector<SolutionLinkProgress> links{};
+    std::optional<WorkflowStop> policy_stop{};
 };
 
 // Side-effect-free preflight for a draft before replacing an active capture.
@@ -107,7 +115,7 @@ public:
     // its handle remains available for result lookup after physical cleanup.
     [[nodiscard]] core::Result<SolutionRunReport> run_solution(const ConfigSnapshot& snapshot,
         std::span<const WorkflowRunInputs> inputs, RunTrigger trigger, std::stop_token stop = {},
-        std::optional<core::CorrelationId> correlation = {});
+        std::optional<core::CorrelationId> correlation = {}, SolutionSeriesTiming* timing = nullptr);
     [[nodiscard]] core::Result<RunObservation> observe(std::size_t capacity = 32);
     [[nodiscard]] core::Result<std::optional<NodeResult>> lookup_result(
         const RunIdentity& run, const core::InvocationKey& invocation) const;

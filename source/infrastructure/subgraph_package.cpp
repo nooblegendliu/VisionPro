@@ -112,6 +112,7 @@ Solution extract(const Solution& draft, WorkflowId workflow, std::optional<NodeI
         flow.local_variables = config->local_variables;
         flow.enabled = root.enabled;
         flow.admission = {}; // A Group's calls run under the importing workflow's admission policy.
+        flow.run_policy = {};
         flow.trigger.reset(); // A Group runs when called by its enclosing workflow.
         rebase_inputs(flow, group, {});
     }
@@ -235,6 +236,9 @@ void validate_package(const Package& pack, const Solution& host, const ToolRegis
     }
     if (pack.group && candidate.workflows.front().admission != WorkflowAdmission{}) {
         fail(ErrorCode::InvalidModel, "A Group package cannot declare workflow admission settings.");
+    }
+    if (pack.group && candidate.workflows.front().run_policy != WorkflowRunPolicy{}) {
+        fail(ErrorCode::InvalidModel, "A Group package cannot declare a workflow run policy.");
     }
     if (pack.group && candidate.workflows.front().trigger) {
         fail(ErrorCode::InvalidModel, "A Group package cannot declare a workflow entry trigger.");

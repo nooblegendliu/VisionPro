@@ -27,6 +27,7 @@ QString close_reason_label(ControlCloseReason reason)
     case ControlCloseReason::Failed: return QObject::tr("上游失败");
     case ControlCloseReason::Cancelled: return QObject::tr("已取消");
     case ControlCloseReason::TimedOut: return QObject::tr("已超时");
+    case ControlCloseReason::BusinessNG: return QObject::tr("因 NG 停止");
     }
     return {};
 }
@@ -49,7 +50,7 @@ QString public_value(const OutputSlot& port)
 
 QStringList product_summary(const SolutionRunReport& report, const runtime::Layout* layout)
 {
-    if (report.status != ExecutionStatus::Succeeded || report.runs.empty()) {
+    if (report.policy_stop || report.status != ExecutionStatus::Succeeded || report.runs.empty()) {
         return {QObject::tr("整件判定 · 本轮无有效结果")};
     }
     if (!layout) { return {QObject::tr("整件判定 · 本机布局无法读取")}; }
@@ -84,13 +85,14 @@ void show_solution_report(QWidget* owner, const SolutionRunReport& report, const
         }
         return QString::fromStdString(id.to_string());
     };
-    QStringList lines{QObject::tr("方案第 %1 轮 · 执行%2").arg(report.sequence).arg(execution_status_text(report.status))};
+    QStringList lines{QObject::tr("方案第 %1 轮 · %2").arg(report.sequence).arg(solution_status_text(report))};
+    if (report.policy_stop) { lines.last() += QStringLiteral(" · ") + name(report.policy_stop->workflow); }
     lines.append(product_summary(report, captured));
     for (const auto& child : report.runs) {
         auto state = child.inspect();
-        const auto label = std::holds_alternative<RunProgress>(state) ? execution_status_text(std::get<RunProgress>(state).status)
+        const auto label = std::holds_alternative<RunProgress>(state) ? workflow_status_text(std::get<RunProgress>(state))
             : run_diagnostic_text(std::get<core::Diagnostic>(state));
-        lines << QObject::tr("%1　第 %2 轮　执行%3").arg(name(child.identity().workflow)).arg(child.identity().run.value()).arg(label);
+        lines << QObject::tr("%1　第 %2 轮　%3").arg(name(child.identity().workflow)).arg(child.identity().run.value()).arg(label);
         if (const auto* progress = std::get_if<RunProgress>(&state)) {
             const auto* flow = find_workflow(child.request().snapshot().solution(), child.identity().workflow);
             for (const auto& call : progress->nodes) {

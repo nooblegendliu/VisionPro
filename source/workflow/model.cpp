@@ -215,6 +215,13 @@ Check validate_workflow_interface_shape(const Workflow& workflow, const Parents&
 {
     if (!valid_name(workflow.name)) { return error(core::ErrorCode::InvalidModel, "Workflow names require nonempty UTF-8 without NUL."); }
     if (auto checked = validate_workflow_admission(workflow.admission); failed(checked)) { return checked; }
+    if (workflow.run_policy.interval_ms > WorkflowRunPolicy::max_ms ||
+        workflow.run_policy.timeout_ms > WorkflowRunPolicy::max_ms) {
+        auto issue = error(core::ErrorCode::ConstraintViolation,
+            "Workflow interval and timeout must be in the range 0 to 2147483647 ms.");
+        issue.location.workflow = workflow.id;
+        return issue;
+    }
     for (auto checked : {validate_public_interface(workflow.interface), validate_workflow_trigger(workflow), mappings(workflow.interface, workflow.outputs),
         entry_check(workflow, parents, std::nullopt, workflow.entries), control_mappings(workflow.interface, workflow.control_exports)}) {
         if (failed(checked)) { return checked; }

@@ -360,4 +360,34 @@ python -B tests/app/device_migration_loopback.py $cli $migrator tests/app/fixtur
 python -B tests/infrastructure/image_ftp_test.py "$buildDir/tests/infrastructure/visionpro_image_archive_tests.exe"
 ```
 
+## 第三阶段流程运行策略回归
+
+按 [开发环境](../docs/development.md) 初始化 MSVC 与 Qt。在仓库根目录执行下列命令。报告写入新的证据目录。Qt 测试抓取实际控件和弹出菜单，不覆盖前两阶段的截图。
+
+```powershell
+$build = 'out/build/desktop-release'
+$evidence = (New-Item -ItemType Directory -Path (Join-Path $build ('phase3-' + [guid]::NewGuid().ToString('N')))).FullName
+$env:VISIONPRO_CONTEXT_CAPTURE_DIR = $evidence
+cmake --build $build --parallel 4 --target visionpro_gui visionpro_cli
+if ($LASTEXITCODE) { throw 'Build failed' }
+foreach ($group in 'model','compatibility','runtime','ui','camera','communication','vision') {
+    $report = Join-Path $evidence "$group.json"
+    pwsh -NoProfile -File ./tests/run_regression.ps1 -BuildDir $build -Group $group -Parallel 4 -ReportPath $report
+    if ($LASTEXITCODE) { throw $group }
+    $result = Get-Content -Raw -LiteralPath $report | ConvertFrom-Json
+    if ($result.Status -ne 'Passed' -or !$result.ExecutedCalls) { throw $group }
+    $result | Select-Object Group,ExecutedCalls,Failed,Excluded,QtSkipped
+}
+```
+
+| 范围 | 定向复核入口 |
+| --- | --- |
+| 模型和目录包 | `model_structure`、`copy_solution`、`copy_boundaries`、方案往返、`subgraph`、`branch-subgraph` |
+| 无 GUI 调度 | `trigger_clock_and_reopen`、`solution-graph`、`publication`、`timeout_retry`、`logical_timeout_and_cancel`、`recovery_and_judgement`、`async_completion`、`fork_join`、`group_exports_and_debug` 和结构化循环 |
+| 页签、卡片及运行详情 | `visionpro_node_ui_tests workflow_context_targets workflow_removal_references workflow_policy_context workflow_policy_guards workflow_policy_details`。最后一项将同一方案交给 CLI，核对停止原因、输出和退出码。 |
+| 自主来源 | `visionpro_run_lifecycle_tests continuous_trigger_policy_stop continuous_trigger_rearm continuous_trigger_publication` |
+| 连续整方案 | `visionpro_runtime_view_tests solution_series_observes_independent_intervals solution_interval_wait_can_cancel_restart_and_retire continuous_stops_before_incompatible_publication product_requires_a_matching_solution_round inspection_station_import_and_continuous` |
+
+在不构建 GUI 的目录另跑 `model` 和 `runtime`，按报告区分缺少的可选能力。相机只用模拟器，通信使用本机回环，存图写入临时目录。[验收记录与操作步骤](../docs/acceptance/ui-workbench/phase3.md)
+
 早期阶段的 CTest、样例及验证记录使用[历史索引](../docs/history/README.md)中的冻结版本。

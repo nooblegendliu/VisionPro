@@ -506,6 +506,95 @@ void asynchronous_completion()
     check(fixture.driver->successor_calls == 2, "There is one actual successor call per accepted successful run.");
 }
 
+void workflow_deadline_keeps_inflight_output()
+{
+    for (const bool successor : {true, false}) {
+        Fixture fixture(successor);
+        auto& flow = fixture.solution.workflows.front();
+        flow.run_policy = {0, true, 100};
+        // A -> B [-> C]. Only the workflow has a deadline, both A and B are gated.
+        auto first = flow.nodes.front();
+        first.id = uuid<NodeId>('4');
+        flow.nodes.push_back(first);
+        flow.entries = {first.id};
+        flow.control_links.push_back({uuid<ControlLinkId>('2'), first.id, {}, uuid<NodeId>()});
+        const auto run = accepted(fixture.submit(47));
+        const auto a = fixture.driver->await_call(0);
+        const auto start = take(run.inspect()).started_at;
+        check(start && a.identity.invocation.node == first.id, "A starts the workflow's single clock.");
+        const auto before = take(run.wait(RunWaitTarget::Completion, *start + 60ms));
+        check(before.outcome == RunWaitOutcome::DeadlineExpired && before.progress.status == ExecutionStatus::Running
+            && !before.progress.policy_stop, "A client wait expiring before the workflow limit cannot time out A.");
+        take(a.completion.complete(successful(a.identity, 47)));
+        take(a.completion.mark_exited());
+        const auto b = fixture.driver->await_call(1);
+        check(b.identity.invocation.node == uuid<NodeId>(), "The second measurement starts after A exits.");
+        const auto after = take(run.wait(RunWaitTarget::Completion, *start + 130ms));
+        check(after.outcome == RunWaitOutcome::DeadlineExpired && after.progress.status == ExecutionStatus::Running
+            && !take(run.lookup(b.identity.invocation)) && fixture.driver->cancellation_count() == 0,
+            "At expiry B keeps running without a synthetic result or cancellation.");
+        live_inputs(b, 47);
+        const auto judgement = successor ? ToolJudgement::OK : ToolJudgement::NG;
+        take(b.completion.complete(successful(b.identity, 48, judgement)));
+        take(b.completion.mark_exited());
+        const auto done = wait_for(run, RunWaitTarget::Quiescence, ExecutionStatus::TimedOut);
+        check(done.policy_stop && done.policy_stop->reason == WorkflowStopReason::WorkflowTimeout
+            && done.policy_stop->workflow == flow.id && done.policy_stop->timeout_ms == 100
+            && done.elapsed && *done.elapsed >= 100ms && done.call_order == std::vector{first.id, uuid<NodeId>()},
+            "B cannot reset the deadline and a late final NG cannot override workflow timeout.");
+        const auto issue = std::ranges::find(done.diagnostics, ErrorCode::WorkflowTimedOut, &Diagnostic::code);
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(*done.elapsed).count();
+        check(issue != done.diagnostics.end() && issue->location.workflow == flow.id
+            && issue->location.invocation == b.identity.invocation && issue->message.find("100") != std::string::npos
+            && issue->message.find(std::to_string(elapsed)) != std::string::npos,
+            "Workflow timeout identifies B and reports the configured limit and actual elapsed time.");
+        measurement(result(run, a.identity.invocation), 47);
+        measurement(result(run, b.identity.invocation), 48, successor ? Judgement::OK : Judgement::NG);
+        check(fixture.driver->cancellation_count() == 0 && fixture.driver->successor_calls == 0
+            && b.context.expired() && b.lease.expired() && fixture.driver->live_instances == 0,
+            "The in-flight result survives and no successor starts after timeout.");
+        if (successor) {
+            const auto c = std::ranges::find(done.nodes, uuid<NodeId>('2'), &RunNodeProgress::node);
+            const auto link = std::ranges::find(done.control_links, uuid<ControlLinkId>(), &RunControlLinkProgress::link);
+            check(c != done.nodes.end() && c->status == ExecutionStatus::Skipped && !c->invocation
+                && c->skip_reason == NodeSkipReason::RunTimedOut && link != done.control_links.end()
+                && link->status == ControlLinkStatus::Closed && link->close_reason == ControlCloseReason::TimedOut,
+                "The timeout closes the exact B to C edge and leaves no fabricated C call.");
+        }
+    }
+}
+
+void workflow_deadline_excludes_queue_and_cleanup()
+{
+    Fixture fixture(false);
+    auto& flow = fixture.solution.workflows.front();
+    flow.admission.queue_capacity = 1;
+    flow.run_policy = {0, true, 200};
+    const auto first = accepted(fixture.submit(11));
+    const auto a = fixture.driver->await_call(0);
+    take(a.completion.complete(successful(a.identity, 11)));
+    const auto logical = wait_for(first, RunWaitTarget::Completion, ExecutionStatus::Succeeded);
+    const auto next = accepted(fixture.submit(12, 2));
+    check(next.admission() == RunAdmission::Queued && !logical.quiescent && logical.elapsed,
+        "The first workflow holds its admission slot through physical cleanup.");
+    const auto queued = take(next.wait(RunWaitTarget::Completion, std::chrono::steady_clock::now() + 250ms));
+    const auto cleanup = take(first.inspect());
+    check(queued.outcome == RunWaitOutcome::DeadlineExpired && queued.progress.status == ExecutionStatus::Pending
+        && !queued.progress.started_at && !queued.progress.policy_stop && cleanup.status == ExecutionStatus::Succeeded
+        && !cleanup.policy_stop && cleanup.elapsed == logical.elapsed && !cleanup.quiescent,
+        "Neither the queued request nor a completed but still live operation consumes workflow time.");
+    live_inputs(a, 11);
+    take(a.completion.mark_exited());
+    wait_for(first, RunWaitTarget::Quiescence, ExecutionStatus::Succeeded);
+    const auto b = fixture.driver->await_call(1);
+    take(b.completion.complete(successful(b.identity, 0, ToolJudgement::NotEvaluated)));
+    take(b.completion.mark_exited());
+    const auto done = wait_for(next, RunWaitTarget::Quiescence, ExecutionStatus::Succeeded);
+    check(done.started_at && !done.policy_stop && fixture.driver->cancellation_count() == 0,
+        "The promoted request gets a fresh clock and an unevaluated zero is not NG.");
+    measurement(result(next, b.identity.invocation), 0, Judgement::NotEvaluated);
+}
+
 void completion_before_registration()
 {
     Fixture fixture(true, false, true);
@@ -623,7 +712,12 @@ int main(int argc, char** argv)
 {
     const std::string_view group = argc == 2 ? argv[1] : "";
     try {
-        if (group == "async_completion") { asynchronous_completion(); completion_before_registration(); }
+        if (group == "async_completion") {
+            asynchronous_completion();
+            completion_before_registration();
+            workflow_deadline_keeps_inflight_output();
+            workflow_deadline_excludes_queue_and_cleanup();
+        }
         else if (group == "async_cancellation") { cancellation_before_submission(); cancellation_after_submission(); }
         else if (group == "async_lifetime") { detached_handle_and_cleanup(); }
         else { throw std::runtime_error("Expected async_completion, async_cancellation, or async_lifetime."); }

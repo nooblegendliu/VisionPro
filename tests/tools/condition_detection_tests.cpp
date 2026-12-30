@@ -114,6 +114,35 @@ void expect(const NodeResult& record, bool overall, bool first, bool second)
     check(record.data().selected_control_outputs.empty(), "Detection unexpectedly chose a route.");
 }
 
+void stop_on_real_detection()
+{
+    Fixture f;
+    auto draft = take(f.capture(true)).solution();
+    auto& flow = draft.workflows.front();
+    auto successor = flow.nodes.front();
+    successor.id = id<NodeId>();
+    successor.name = "Downstream";
+    flow.nodes.push_back(successor);
+    flow.control_links.push_back({id<ControlLinkId>(), f.node, {}, successor.id});
+    for (const bool stop : {false, true}) {
+        flow.run_policy.stop_on_ng = stop;
+        const auto snapshot = take(ConfigSnapshot::capture(draft, f.registry.descriptors(),
+            {f.engine->session(), take(RuntimeIdFactory::from_value<ConfigSnapshotId>(++f.revision))}));
+        const auto handle = f.run(snapshot, 0, f.endpoint);
+        const auto trace = take(handle.inspect());
+        expect(result(handle), false, false, true);
+        check(trace.quiescent && trace.policy_stop.has_value() == stop && trace.end_continuous == stop &&
+            trace.call_order.size() == (stop ? 1 : 2), "A real NG can stop new dispatch without losing valid results.");
+        if (stop) {
+            check(trace.policy_stop->invocation == trace.nodes.front().invocation &&
+                trace.policy_stop->workflow == f.workflow && !trace.nodes.back().invocation &&
+                trace.nodes.back().skip_reason == NodeSkipReason::BusinessNG &&
+                trace.control_links.front().close_reason == ControlCloseReason::BusinessNG,
+                "An unstarted successor cannot inherit a result from a previous run.");
+        }
+    }
+}
+
 void numeric_and_history(Fixture& f)
 {
     const auto all = take(f.capture(true));
@@ -273,6 +302,7 @@ int main()
     try {
         Fixture f;
         numeric_and_history(f);
+        stop_on_real_detection();
         invalid_configuration(f);
         dynamic_limits();
         std::cout << "Condition detection ranges, bindings, validation and history passed.\n";

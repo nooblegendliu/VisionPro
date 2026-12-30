@@ -4,6 +4,7 @@
 #include "image_source_fields.hpp"
 #include "control_scene.hpp"
 #include "editor_window.hpp"
+#include "run_controller.hpp"
 #include "workspace_toolbox.hpp"
 
 #include <visionpro/core/id_factory.hpp>
@@ -11,12 +12,14 @@
 #include <QAction>
 #include <QAbstractButton>
 #include <QApplication>
+#include <QCheckBox>
 #include <QContextMenuEvent>
 #include <QInputDialog>
 #include <QLineEdit>
 #include <QGroupBox>
 #include <QMessageBox>
 #include <QSettings>
+#include <QStatusBar>
 #include <QSlider>
 #include <QTabBar>
 #include <QTest>
@@ -935,8 +938,246 @@ static void verify_workflow_menu(QMenu* menu)
         labels << (choice->isSeparator() ? "|" : choice->text());
         commands << (choice->isSeparator() ? "|" : choice->objectName());
     }
-    QCOMPARE(labels, QStringList({"流程导出", "流程拷贝", "|", "重命名", "删除"}));
-    QCOMPARE(commands, QStringList({"exportWorkflowHere", "copyWorkflowHere", "|", "renameWorkflowHere", "removeWorkflowHere"}));
+    QCOMPARE(labels, QStringList({"流程导出", "流程拷贝", "|", "设置运行间隔", "流程执行 NG 时停止", "设置流程超时时间",
+        "|", "重命名", "删除"}));
+    QCOMPARE(commands, QStringList({"exportWorkflowHere", "copyWorkflowHere", "|", "setWorkflowIntervalHere",
+        "stopWorkflowOnNgHere", "setWorkflowTimeoutHere", "|", "renameWorkflowHere", "removeWorkflowHere"}));
+    QVERIFY(menu->findChild<QAction*>("stopWorkflowOnNgHere")->isCheckable());
+}
+
+static QMenu* open_workflow_menu(QWidget* target, QPoint point)
+{
+    QTest::mouseClick(target, Qt::RightButton, {}, point);
+    auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
+    QContextMenuEvent native(QContextMenuEvent::Mouse, point, target->mapToGlobal(point));
+    QApplication::sendEvent(target, &native);
+    if (!menu || QApplication::activePopupWidget() != menu) { throw std::runtime_error("Missing or duplicate workflow menu"); }
+    verify_workflow_menu(menu);
+    return menu;
+}
+
+static void choose_workflow_action(QMenu* menu, const char* command)
+{
+    auto* item = menu->findChild<QAction*>(command);
+    QVERIFY2(item && item->isEnabled(), command);
+    QTest::mouseClick(menu, Qt::LeftButton, {}, menu->actionGeometry(item).center());
+}
+
+static QLineEdit* open_workflow_time(QMenu* menu, bool interval)
+{
+    choose_workflow_action(menu, interval ? "setWorkflowIntervalHere" : "setWorkflowTimeoutHere");
+    auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+    if (!dialog || dialog->objectName() != (interval ? "workflowIntervalDialog" : "workflowTimeoutDialog")) {
+        throw std::runtime_error("Missing workflow time editor");
+    }
+    auto* field = dialog->findChild<QLineEdit*>("workflowMilliseconds");
+    if (!field || !field->isVisible()) { throw std::runtime_error("Missing millisecond input"); }
+    return field;
+}
+
+void NodeUiTests::workflow_policy_context()
+{
+    auto draft = canvas_fixture();
+    draft.workflows.push_back(take(make_empty_solution("备用")).workflows.front());
+    auto& other = draft.workflows.back();
+    other.name = draft.workflows.front().name = "轮廓检测";
+    const auto frame = source_key<InputId>("frame");
+    other.interface.inputs.push_back({frame, "帧号", DataType::integer()});
+    other.trigger = WorkflowTrigger{TriggerMode::Continuous, source_key<SchemaId>("policy.clock"), frame, 200};
+    other.run_policy = {50, true, 750};
+    const auto active = draft.workflows.front().id;
+    const auto selected = draft.workflows.front().nodes.front().id;
+    EditorWindow window(draft, canvas_registry());
+    window.resize(1440, 800);
+    window.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&window));
+    auto* tabs = window.findChild<QTabBar*>("workflowSelector");
+    auto* canvas = window.findChild<QtNodes::GraphicsView*>("workflowCanvas");
+    QVERIFY(tabs && canvas && tabs->tabText(0) == tabs->tabText(1));
+    auto& history = scene(window).undoStack();
+    auto& overview = action(window, "showSolutionOverview");
+    action(window, "lockWorkflowLayout").setChecked(true);
+    QVERIFY(scene(window).layout_locked() && scene(window).reveal_node(selected));
+    const auto center = canvas->mapToScene(canvas->viewport()->rect().center());
+    const auto tab = [&] { return open_workflow_menu(tabs, tabs->tabRect(1).center()); };
+    const auto policy = [&] { return find_workflow(window.draft(), other.id)->run_policy; };
+    const auto checked = [](QMenu* menu) { return menu->findChild<QAction*>("stopWorkflowOnNgHere")->isChecked(); };
+    auto* menu = tab();
+    auto* stop = menu->findChild<QAction*>("stopWorkflowOnNgHere");
+    QVERIFY(checked(menu) && stop->toolTip().contains("存图") && stop->toolTip().contains("发送"));
+    menu->setActiveAction(stop);
+    capture_context_menu(window, "phase3-tab");
+    QTest::keyClick(menu, Qt::Key_Escape);
+    QVERIFY(history.isClean() && !window.isWindowModified() && policy() == other.run_policy);
+
+    auto* field = open_workflow_time(tab(), true);
+    QCOMPARE(field->text(), QStringLiteral("50"));
+    auto* dialog = field->window();
+    auto* hint = dialog->findChild<QLabel*>("workflowTimeHint");
+    auto* buttons = dialog->findChild<QDialogButtonBox*>();
+    QVERIFY(hint && buttons && hint->text().contains("200 ms") && hint->text().contains("0"));
+    QVERIFY(dialog->findChild<QLabel*>("workflowTimeTarget")->text().contains("轮廓检测"));
+    capture_context_menu(*dialog, "phase3-interval");
+    for (const auto& bad : QStringList{"", " ", "-1", "1.5", "2147483648", "4294967296", "10x"}) {
+        field->clear();
+        QTest::keyClicks(field, bad);
+        QCOMPARE(field->text(), bad);
+        QVERIFY(!buttons->button(QDialogButtonBox::Ok)->isEnabled());
+        QTest::keyClick(field, Qt::Key_Return);
+        QVERIFY(dialog->isVisible() && history.isClean() && policy() == other.run_policy);
+    }
+    field->setText("350");
+    QVERIFY(buttons->button(QDialogButtonBox::Ok)->isEnabled() && !hint->text().contains("200 ms"));
+    QTest::keyClick(field, Qt::Key_Escape);
+    field = open_workflow_time(tab(), true);
+    QTest::keyClick(field, Qt::Key_Return);
+    QVERIFY(history.isClean() && history.count() == 0);
+    field = open_workflow_time(tab(), true);
+    field->setText("1");
+    QTest::keyClick(field, Qt::Key_Return);
+    QCOMPARE(history.index(), 1);
+    QVERIFY((policy() == WorkflowRunPolicy{1, true, 750}));
+    QVERIFY(model(window).workflow_id() == active && scene(window).selected_nodes() == std::vector{selected});
+    QCOMPARE(canvas->mapToScene(canvas->viewport()->rect().center()), center);
+    QVERIFY(find_workflow(window.draft(), other.id)->trigger == other.trigger);
+    history.undo();
+    QVERIFY(history.isClean() && policy() == other.run_policy);
+    history.redo();
+    QCOMPARE(policy().interval_ms, 1u);
+    choose_workflow_action(tab(), "stopWorkflowOnNgHere");
+    QVERIFY(!policy().stop_on_ng && history.index() == 2);
+    history.undo();
+    menu = tab();
+    QVERIFY(checked(menu));
+    menu->close();
+    history.redo();
+    overview.trigger();
+    const auto card_menu = [&](const char* child) -> QMenu* {
+        QApplication::processEvents();
+        for (auto* card : window.findChildren<QGroupBox*>("workflowCard")) {
+            if (!card->isVisible() || card->property("workflowId").toString() != QString::fromStdString(other.id.to_string())) { continue; }
+            auto* target = child ? card->findChild<QWidget*>(child) : card;
+            if (!target) { break; }
+            return open_workflow_menu(target, target->rect().center());
+        }
+        throw std::runtime_error("Missing workflow card or child");
+    };
+    menu = card_menu("flowCardEnabled");
+    QVERIFY(overview.isChecked() && !checked(menu));
+    choose_workflow_action(menu, "stopWorkflowOnNgHere");
+    QVERIFY(overview.isChecked() && policy().stop_on_ng && history.index() == 3);
+    QVERIFY(find_workflow(window.draft(), other.id)->enabled);
+    menu = card_menu(nullptr);
+    QVERIFY(checked(menu));
+    menu->setActiveAction(menu->findChild<QAction*>("setWorkflowTimeoutHere"));
+    capture_context_menu(window, "phase3-card");
+    menu->close();
+    field = open_workflow_time(card_menu("openFlowSettings"), false);
+    QCOMPARE(field->text(), QStringLiteral("750"));
+    dialog = field->window();
+    capture_context_menu(*dialog, "phase3-timeout");
+    field->setText("0");
+    QTest::mouseClick(dialog->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Cancel), Qt::LeftButton);
+    QVERIFY(policy().timeout_ms == 750 && history.index() == 3);
+    field = open_workflow_time(card_menu("flowCardTrigger"), false);
+    field->setText("2147483647");
+    QTest::mouseClick(field->window()->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Ok), Qt::LeftButton);
+    QVERIFY(policy().timeout_ms == WorkflowRunPolicy::max_ms && history.index() == 4 && overview.isChecked());
+    field = open_workflow_time(card_menu(nullptr), false);
+    QCOMPARE(field->text(), QString::number(WorkflowRunPolicy::max_ms));
+    field->setText("0");
+    QTest::keyClick(field, Qt::Key_Return);
+    QVERIFY((policy() == WorkflowRunPolicy{1, true, 0}));
+    QVERIFY(overview.isChecked() && history.index() == 5 && tabs->currentIndex() == 0);
+    QVERIFY(model(window).workflow_id() == active && scene(window).selected_nodes() == std::vector{selected});
+    QVERIFY(window.draft().workflows.front().run_policy == WorkflowRunPolicy{});
+    auto* controller = window.findChild<RunController*>();
+    QVERIFY(controller && controller->runs().empty() && !controller->can_stop_trigger(other.id));
+}
+
+void NodeUiTests::workflow_policy_guards()
+{
+    auto draft = canvas_fixture();
+    draft.workflows.push_back(take(make_empty_solution("备用")).workflows.front());
+    auto& other = draft.workflows.back();
+    other.enabled = false;
+    other.run_policy = {100, true, 500};
+    EditorWindow window(draft, canvas_registry());
+    window.resize(1440, 800);
+    window.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&window));
+    auto* tabs = window.findChild<QTabBar*>("workflowSelector");
+    QVERIFY(tabs);
+    const auto tab = [&] { return open_workflow_menu(tabs, tabs->tabRect(1).center()); };
+    const auto policy = [&] { return find_workflow(window.draft(), other.id)->run_policy; };
+    auto& history = scene(window).undoStack();
+    choose_workflow_action(tab(), "stopWorkflowOnNgHere");
+    QVERIFY(!policy().stop_on_ng && !find_workflow(window.draft(), other.id)->enabled);
+    auto* field = open_workflow_time(tab(), true);
+    field->setText("301");
+    history.undo();
+    history.redo();
+    QTest::keyClick(field, Qt::Key_Return);
+    QVERIFY(history.index() == 1 && policy().interval_ms == 100);
+    auto* menu = tab();
+    history.undo();
+    history.redo();
+    choose_workflow_action(menu, "stopWorkflowOnNgHere");
+    QVERIFY(history.index() == 1 && !policy().stop_on_ng);
+    history.undo();
+    QVERIFY(history.isClean() && policy() == other.run_policy);
+    field = open_workflow_time(tab(), false);
+    field->setText("600");
+    QVERIFY(scene(window).remove_workflow(other.id));
+    QTest::keyClick(field, Qt::Key_Return);
+    QVERIFY(history.index() == 1 && !find_workflow(window.draft(), other.id));
+    history.undo();
+    QVERIFY(history.isClean() && policy() == other.run_policy);
+    field = open_workflow_time(tab(), false);
+    field->setText("600");
+    field->window()->close();
+    QVERIFY(history.isClean() && policy() == other.run_policy);
+
+    QTemporaryDir local;
+    QVERIFY(local.isValid());
+    const fs::path directory(local.path().toStdWString());
+    take(write_new_solution(directory, draft));
+    const auto baseline = read_manifest(directory);
+    const auto verify_disabled = [](QMenu* popup) {
+        for (const auto* id : {"setWorkflowIntervalHere", "stopWorkflowOnNgHere", "setWorkflowTimeoutHere"}) {
+            QVERIFY(!popup->findChild<QAction*>(id)->isEnabled());
+        }
+        QVERIFY(popup->findChild<QAction*>("stopWorkflowOnNgHere")->isChecked());
+    };
+    field = open_workflow_time(tab(), true);
+    field->setText("301");
+    window.open_document(directory);
+    QVERIFY(window.file_busy());
+    QTest::keyClick(field, Qt::Key_Return);
+    QVERIFY(scene(window).undoStack().isClean() && policy() == other.run_policy);
+    menu = tab();
+    verify_disabled(menu);
+    menu->close();
+    QTRY_VERIFY(!window.file_busy());
+    QVERIFY(scene(window).undoStack().isClean() && policy() == other.run_policy);
+    field = open_workflow_time(tab(), false);
+    QPointer<QDialog> obsolete = qobject_cast<QDialog*>(field->window());
+    field->setText("601");
+    auto unknown = baseline;
+    unknown.insert(unknown.indexOf('{') + 1, "\"future_policy_setting\":true,");
+    write_manifest(directory, unknown);
+    window.open_document(directory);
+    QTRY_VERIFY(!window.file_busy());
+    QVERIFY(!obsolete || !obsolete->isVisible());
+    QVERIFY(!action(window, "saveSolutionAs").isEnabled());
+    menu = tab();
+    verify_disabled(menu);
+    // Keep the temporary package path out of the published screenshot.
+    window.statusBar()->hide();
+    capture_context_menu(window, "phase3-readonly");
+    QTest::keyClick(menu, Qt::Key_Escape);
+    QVERIFY(scene(window).undoStack().isClean() && policy() == other.run_policy && read_manifest(directory) == unknown);
+    QVERIFY(window.findChild<RunController*>()->runs().empty());
 }
 
 void NodeUiTests::workflow_context_targets()
@@ -1046,6 +1287,9 @@ void NodeUiTests::workflow_context_targets()
     QVERIFY(overview.isChecked() && !find_workflow(window.draft(), second));
     menu->findChild<QAction*>("renameWorkflowHere")->trigger();
     menu->findChild<QAction*>("copyWorkflowHere")->trigger();
+    menu->findChild<QAction*>("stopWorkflowOnNgHere")->trigger();
+    menu->findChild<QAction*>("setWorkflowIntervalHere")->trigger();
+    QVERIFY(!QApplication::activeModalWidget());
     menu->close();
     QCOMPARE(history.index(), 3);
     QVERIFY(model(window).workflow_id() == first);
@@ -1111,6 +1355,9 @@ void NodeUiTests::workflow_removal_references()
     QVERIFY(remove && !remove->isEnabled() && remove->toolTip().contains("运行界面"));
     QVERIFY(menu->findChild<QAction*>("copyWorkflowHere")->isEnabled());
     QVERIFY(menu->findChild<QAction*>("exportWorkflowHere")->isEnabled());
+    for (const auto* id : {"setWorkflowIntervalHere", "stopWorkflowOnNgHere", "setWorkflowTimeoutHere"}) {
+        QVERIFY(menu->findChild<QAction*>(id)->isEnabled());
+    }
     QTest::keyClick(menu, Qt::Key_Escape);
     QCOMPARE(scene(window).undoStack().count(), 0);
 }

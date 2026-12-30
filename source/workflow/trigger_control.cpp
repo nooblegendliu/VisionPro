@@ -1,4 +1,5 @@
 #include <visionpro/workflow/trigger_control.hpp>
+#include <visionpro/workflow/run_timing.hpp>
 #include <visionpro/workflow/validation.hpp>
 #include "runtime_values.hpp"
 
@@ -21,14 +22,6 @@ Diagnostic failure(ErrorCode code, WorkflowId workflow, std::string message)
     DiagnosticLocation location;
     location.workflow = workflow;
     return {code, Severity::Error, std::move(location), std::move(message)};
-}
-
-std::optional<TriggerControl::Clock::time_point> next_tick(TriggerControl::Clock::time_point now,
-    std::uint32_t interval_ms)
-{
-    const auto interval = std::chrono::milliseconds(interval_ms);
-    if (now > TriggerControl::Clock::time_point::max() - interval) { return {}; }
-    return now + interval;
 }
 
 // Entry filters can be decided before admission when both values are already available.
@@ -77,15 +70,28 @@ bool entry_filtered(const Node& node, const ToolDescriptor& descriptor, const Ru
 
 struct TriggerControl::Impl {
     Impl(const std::shared_ptr<WorkflowSession>& owner, SolutionSessionId identity, WorkflowId flow,
-        WorkflowTrigger entry, CorrelationDomainId domain, Clock::time_point now)
+        WorkflowTrigger entry, CorrelationDomainId domain, Clock::time_point now,
+        WorkflowRunPolicy policy, bool local = false)
         : session(owner), session_id(identity), workflow(flow), entry(std::move(entry)), domain(std::move(domain)),
-          due(next_tick(now, this->entry.interval_ms)) {}
+          policy(this->entry.mode == TriggerMode::Continuous ? policy : WorkflowRunPolicy{}),
+          interval(local && this->policy.interval_ms ? this->policy.interval_ms
+                   : std::max(this->entry.interval_ms, this->policy.interval_ms))
+    {
+        // The configured trigger is also an identity check. Preserve its original
+        // first wakeup and apply the effective cadence only between successive runs.
+        if (this->entry.mode == TriggerMode::Continuous) {
+            due = next_workflow_start(now, now, std::chrono::milliseconds(this->entry.interval_ms));
+            serial_ticks = local || this->policy != WorkflowRunPolicy{};
+        }
+    }
 
     std::weak_ptr<WorkflowSession> session;
     const SolutionSessionId session_id;
     const WorkflowId workflow;
     const WorkflowTrigger entry;
     const CorrelationDomainId domain;
+    const WorkflowRunPolicy policy;
+    const std::chrono::milliseconds interval;
     std::optional<DeviceResource> camera_device{};
     std::optional<SnapshotIdentity> pinned;
     std::optional<InputId> sdk_input;
@@ -93,6 +99,7 @@ struct TriggerControl::Impl {
     std::optional<std::int64_t> accepted_delivery;
     bool serial_ticks{};
     bool tick_in_progress{};
+    bool await_live_start{};
     std::mutex mutex;
     std::condition_variable idle;
     // SDK sender registration already owns the session lock. Its read must
@@ -106,6 +113,20 @@ struct TriggerControl::Impl {
     RunRejected stopped() const
     { return {failure(ErrorCode::InvalidState, workflow, "The trigger subscription has stopped.")}; }
 
+    std::optional<Diagnostic> publication_error(const WorkflowSessionProgress& current) const
+    {
+        if (entry.mode != TriggerMode::Continuous) return {};
+        if (!current.active || current.status != WorkflowSessionStatus::Active ||
+            current.active->identity().session != session_id) {
+            return failure(ErrorCode::ResultIdentityMismatch, workflow, "连续执行所属会话已结束，请重新启动。");
+        }
+        const auto* flow = find_workflow(current.active->solution(), workflow);
+        if (!flow || flow->run_policy != policy || (!pinned && flow->trigger != entry)) {
+            return failure(ErrorCode::InvalidRunRequest, workflow, "流程运行策略或触发源已变化，请重新启动连续执行。");
+        }
+        return {};
+    }
+
     bool same_device(const ResourceDefinition& resource) const
     {
         const auto* device = std::get_if<DeviceResource>(&resource.location);
@@ -118,7 +139,17 @@ struct TriggerControl::Impl {
         std::erase_if(accepted, [this](const RunHandle& run) {
             const auto inspected = run.inspect();
             const auto* progress = std::get_if<RunProgress>(&inspected);
-            if (progress && progress->end_continuous && entry.mode == TriggerMode::Continuous) { accepting = false; }
+            if (progress && await_live_start && progress->started_at) {
+                // A live request may have spent time in preflight or in a queue.
+                // Never compare this engine timestamp with a simulated tick.
+                if (due) due = next_workflow_start(*progress->started_at, *progress->started_at, interval);
+                await_live_start = false;
+            }
+            // A policy stop ends this autonomous source only. Independent
+            // directory, SDK, hardware and other external events stay armed.
+            if (entry.mode == TriggerMode::Continuous && progress && (progress->policy_stop || progress->end_continuous)) {
+                accepting = false;
+            }
             return progress && progress->quiescent;
         });
     }
@@ -132,6 +163,10 @@ struct TriggerControl::Impl {
             return RunRejected{failure(ErrorCode::ResultIdentityMismatch, workflow, "The trigger's solution session is no longer active.")};
         }
         const auto* flow = find_workflow(current.active->solution(), workflow);
+        if (auto error = publication_error(current)) {
+            accepting = false;
+            return RunRejected{std::move(*error)};
+        }
         if (!flow || !current.active->workflow_enabled(workflow) || (pinned ? current.active->identity() != *pinned : flow->trigger != entry)) {
             return RunRejected{failure(ErrorCode::InvalidRunRequest, workflow, "The workflow's configured trigger entry has changed.")};
         }
@@ -301,11 +336,13 @@ Result<std::shared_ptr<TriggerControl>> TriggerControl::start(std::shared_ptr<Wo
     auto domain = SchemaIdFactory::parse<CorrelationDomainId>(flow->trigger->source.text());
     if (auto* error = std::get_if<Diagnostic>(&domain)) { return std::move(*error); }
     auto impl = std::make_unique<Impl>(session, current.active->identity().session, workflow, *flow->trigger,
-        std::get<CorrelationDomainId>(domain), now);
-    impl->serial_ticks = std::ranges::any_of(flow->nodes, [&](const Node& node) {
-        const auto* descriptor = current.active->find_tool(node);
-        return node.enabled && descriptor && descriptor->may_end_continuous;
-    });
+        std::get<CorrelationDomainId>(domain), now, flow->run_policy);
+    if (flow->trigger->mode == TriggerMode::Continuous && !impl->serial_ticks) {
+        impl->serial_ticks = std::ranges::any_of(flow->nodes, [&](const Node& node) {
+            const auto* descriptor = current.active->find_tool(node);
+            return node.enabled && descriptor && descriptor->may_end_continuous;
+        });
+    }
     if (const auto& binding = flow->trigger->camera) {
         auto exclusive = validate_camera_trigger_ownership(current.active->solution(), *flow, current.active->tools());
         if (auto* bad = std::get_if<Diagnostic>(&exclusive)) { return *bad; }
@@ -346,10 +383,10 @@ Result<std::shared_ptr<TriggerControl>> TriggerControl::start_image_entry(std::s
     if (auto* error = std::get_if<Diagnostic>(&domain)) { return *error; }
     WorkflowTrigger entry{interval_ms ? TriggerMode::Continuous : TriggerMode::External, source,
         image_input.value_or(std::get<InputId>(SchemaIdFactory::parse<InputId>("delivery"))), interval_ms};
-    auto impl = std::make_unique<Impl>(session, target.session, workflow, std::move(entry), std::get<CorrelationDomainId>(domain), now);
+    auto impl = std::make_unique<Impl>(session, target.session, workflow, std::move(entry),
+        std::get<CorrelationDomainId>(domain), now, flow->run_policy, true);
     impl->pinned = target;
     impl->sdk_input = image_input;
-    impl->serial_ticks = interval_ms != 0;
     return std::shared_ptr<TriggerControl>(new TriggerControl(std::move(impl)));
 }
 
@@ -388,6 +425,12 @@ TriggerReceipt TriggerControl::sdk_frame(std::int64_t delivery, const ImageFrame
 
 bool TriggerControl::accepting() const
 {
+    // Observe a stop even when the next configured tick is hours away.
+    // External subscriptions must keep their lock-free registration check.
+    if (impl_->serial_ticks && impl_->accepting.load()) {
+        const std::lock_guard lock(impl_->mutex);
+        impl_->prune_quiescent();
+    }
     return impl_->accepting.load();
 }
 
@@ -527,21 +570,50 @@ try
     return Diagnostic{ErrorCode::ExecutionBoundaryFailure, Severity::Error, {}, "Could not dispatch the camera frame."};
 }
 
-std::optional<TriggerReceipt> TriggerControl::tick(Clock::time_point now)
+std::optional<Diagnostic> TriggerControl::check_publication()
+{
+    if (impl_->entry.mode != TriggerMode::Continuous || !impl_->accepting) return {};
+    // Never take the session lock while holding this subscription's admission lock.
+    const auto session = impl_->session.lock();
+    auto issue = session ? impl_->publication_error(session->inspect())
+                         : std::optional{impl_->stopped().diagnostic};
+    if (issue) disarm();
+    return issue;
+}
+
+bool TriggerControl::serial_ticks() const noexcept { return impl_->serial_ticks; }
+
+std::optional<TriggerControl::Clock::time_point> TriggerControl::next_wakeup(Clock::time_point now)
+{
+    const std::lock_guard lock(impl_->mutex);
+    if (!impl_->accepting || impl_->tick_in_progress || impl_->entry.mode != TriggerMode::Continuous) return {};
+    if (impl_->serial_ticks) {
+        impl_->prune_quiescent();
+        if (!impl_->accepting || (!impl_->accepted.empty() && impl_->due && now >= *impl_->due)) return {};
+    }
+    return impl_->due;
+}
+
+std::optional<TriggerReceipt> TriggerControl::tick() { return tick_at(Clock::now(), true); }
+
+std::optional<TriggerReceipt> TriggerControl::tick(Clock::time_point now) { return tick_at(now, false); }
+
+std::optional<TriggerReceipt> TriggerControl::tick_at(Clock::time_point now, bool live_clock)
 {
     std::int64_t frame;
     {
         const std::lock_guard lock(impl_->mutex);
-        if (!impl_->accepting || impl_->entry.mode != TriggerMode::Continuous || !impl_->due || now < *impl_->due) {
-            return {};
-        }
+        if (!impl_->accepting || impl_->entry.mode != TriggerMode::Continuous) return {};
         if (impl_->serial_ticks) {
             impl_->prune_quiescent();
             if (!impl_->accepting || impl_->tick_in_progress || !impl_->accepted.empty()) { return {}; }
         }
+        if (!impl_->due || now < *impl_->due) return {};
         impl_->tick_in_progress = true;
+        impl_->await_live_start = live_clock && impl_->policy != WorkflowRunPolicy{};
         frame = ++impl_->last_frame;
-        impl_->due = frame == std::numeric_limits<std::int64_t>::max() ? std::nullopt : next_tick(now, impl_->entry.interval_ms);
+        impl_->due = frame == std::numeric_limits<std::int64_t>::max() ? std::nullopt
+            : next_workflow_start(now, now, impl_->interval);
     }
     auto receipt = impl_->dispatch(TriggerKind::Continuous, frame, {});
     const std::lock_guard lock(impl_->mutex);

@@ -83,6 +83,7 @@ ErrorCategory error_category(ErrorCode code) noexcept
     case ErrorCode::ExecutionBoundaryFailure:
     case ErrorCode::RunQueueFull:
     case ErrorCode::ExternalEffectUnknown:
+    case ErrorCode::WorkflowTimedOut:
         return ErrorCategory::Runtime;
     case ErrorCode::InvalidUtf8:
     case ErrorCode::TypeMismatch:
@@ -201,6 +202,7 @@ std::string_view error_code_name(ErrorCode code) noexcept
     case ErrorCode::ExecutionBoundaryFailure: return "ExecutionBoundaryFailure";
     case ErrorCode::RunQueueFull: return "RunQueueFull";
     case ErrorCode::ExternalEffectUnknown: return "ExternalEffectUnknown";
+    case ErrorCode::WorkflowTimedOut: return "WorkflowTimedOut";
     case ErrorCode::IdGenerationFailed: return "IdGenerationFailed";
     case ErrorCode::SolutionIoFailure: return "SolutionIoFailure";
     case ErrorCode::InvalidSolutionManifest: return "InvalidSolutionManifest";

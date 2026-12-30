@@ -477,6 +477,32 @@ void group_exports_and_debug()
         progress_of(trace, '4', bit ? ExecutionStatus::Succeeded : ExecutionStatus::Skipped);
     }
 
+    flow.run_policy.stop_on_ng = true;
+    const auto guarded = capture();
+    const auto stopped = start(take(RunRequest::create(guarded, WorkflowTarget{flow.id}, {{mask, DataValue::integer(1)}}, manual)));
+    const auto interrupted = wait_for(stopped);
+    const auto& measured = progress_of(interrupted, '2', ExecutionStatus::Succeeded);
+    check(interrupted.status == ExecutionStatus::Succeeded && interrupted.policy_stop &&
+          interrupted.policy_stop->reason == WorkflowStopReason::BusinessNG &&
+          interrupted.policy_stop->invocation == measured.invocation && measured.scope &&
+          result(stopped, measured).data().judgement == Judgement::NG, "An inner NG identifies the actual scoped invocation.");
+    for (const char id : {'b', 'c'}) {
+        const auto& frame = progress_of(interrupted, id, ExecutionStatus::Skipped);
+        check(frame.invocation && !take(stopped.lookup(*frame.invocation)) && frame.skip_reason == NodeSkipReason::BusinessNG,
+            "An interrupted group retains its start without fabricating a completed output.");
+    }
+    progress_of(interrupted, '5', ExecutionStatus::Skipped);
+    edge(interrupted, '3', ControlLinkStatus::Closed, ControlCloseReason::BusinessNG);
+    const RunTrigger isolated{TriggerKind::Debug, key<SchemaId>("s62.isolated")};
+    const auto isolated_group = wait_for(start(take(RunRequest::create(guarded, NodeTarget{flow.id, inner},
+        {{mask, DataValue::integer(1)}}, isolated))));
+    check(!isolated_group.policy_stop && isolated_group.status == ExecutionStatus::Succeeded &&
+        isolated_group.groups.size() == 1, "Group debug is independent of the workflow policy.");
+    const auto isolated_node = wait_for(start(take(RunRequest::create(guarded, NodeTarget{flow.id, measure},
+        {{key<InputId>("value"), DataValue::integer(7)}}, isolated))));
+    check(!isolated_node.policy_stop && isolated_node.status == ExecutionStatus::Succeeded &&
+        isolated_node.call_order == std::vector{measure}, "Individual module debug executes just the requested node.");
+    flow.run_policy = {};
     auto& inner_group = std::get<GroupConfiguration>(flow.nodes[1].configuration);
     inner_group.entries = {choose};
     flow.control_links.push_back({uuid<ControlLinkId>('5'), choose, branch, measure});

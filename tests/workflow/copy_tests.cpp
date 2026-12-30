@@ -159,6 +159,7 @@ void copy_solution()
     original.queues.push_back({id<QueueId>(1), "Queue", message_type, 10, QueueOverflowPolicy::Reject,
         {EmptyQueuePolicy::ReturnEmpty, 2, QueueConsumerPolicy::SingleConsumer, QueueBatchPolicy::UpToLimit}});
     auto& flow = original.workflows.front();
+    flow.run_policy = {350, true, 1000};
     const auto image_reference = take(ConfigValue::resource_reference(resource()));
     flow.interface.inputs.push_back({key<InputId>("resource"), "Image resource", DataType::resource_reference(), false,
         image_reference, {{}, {}, {image_reference}, {}}});
@@ -209,6 +210,7 @@ void copy_solution()
     check(remap.size() == cards.size() && copy.solution.frame_grabber_cameras == cards,
         "Configuration copy remaps only card identities and retains row order, public camera IDs, values and file references.");
     const auto& copied_flow = copy.solution.workflows.front();
+    check(copied_flow.run_policy == flow.run_policy, "Solution copies retain individual run policies.");
     check(copied_flow.id == copy.identities.workflows.at(flow.id) && copied_flow.entries.front() == copy.identities.nodes.at(id<NodeId>(1)),
         "workflow and its explicit entry remap together");
     check(copied_flow.outputs.front().source.workflow == copied_flow.id
@@ -308,6 +310,7 @@ void copy_workflow()
     auto& flow = host.workflows.back();
     flow.trigger = WorkflowTrigger{TriggerMode::Continuous, key<SchemaId>("timer"), input(), 100};
     flow.admission.queue_capacity = 4;
+    flow.run_policy = {50, true, 700};
     flow.nodes[2].configuration = ToolConfiguration{key<ToolTypeId>("visionpro.logic.branch"), 1};
     flow.nodes.back().display_styles.push_back({input(), ref(2), {}});
     host.graph = SolutionGraph{{flow.id}, {{flow.id, target}}, {{flow.id, output(), target, input()}}};
@@ -315,6 +318,7 @@ void copy_workflow()
     host.layouts.back().nodes.back().display.upstream.push_back({{flow.id, flow.nodes[0].id, output(), {}}, key<SchemaId>("layer")});
     const auto orchestration = host.graph;
     auto copied = take(clone_workflow(host, flow.id));
+    check(copied.workflow.run_policy == flow.run_policy, "A detached workflow retains its independent run policy.");
     auto& duplicate = copied.workflow;
     check(duplicate.id != flow.id && duplicate.name == "Flow_副本" && !duplicate.enabled && !duplicate.trigger
         && duplicate.admission == flow.admission && flow.enabled && flow.trigger && host.workflows.size() == 2,

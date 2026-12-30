@@ -39,6 +39,7 @@ private slots:
     void replays_integer_branch_choices_by_run();
     void replays_formatting_text_and_previews_current_rules();
     void selects_each_iteration_of_the_same_node();
+    void workflow_policy_details();
     void canvas_zoom_controls_stay_visible_when_scrolling();
     void toolbox_search_add_and_compact_view();
     void toolbox_floating_grid();
@@ -95,6 +96,8 @@ private slots:
     void edits_image_result_variables();
     void restricts_image_result_variables_to_direct_group();
     void workflow_context_targets();
+    void workflow_policy_context();
+    void workflow_policy_guards();
     void overview_blank_menu();
     void context_packages_and_workflow_copy();
     void workflow_removal_references();

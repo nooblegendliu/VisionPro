@@ -92,6 +92,7 @@ enum class ErrorCode : std::uint32_t {
     ExecutionBoundaryFailure = 1902,
     RunQueueFull = 1903,
     ExternalEffectUnknown = 1904,
+    WorkflowTimedOut = 1905,
     IdGenerationFailed = 2001,
     SolutionIoFailure = 2101,
     InvalidSolutionManifest = 2102,

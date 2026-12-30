@@ -252,6 +252,22 @@ void failure_cases(Runner& runner)
     no_complete_export(invalid, trace);
 }
 
+void timeout_between_iterations(Runner& runner)
+{
+    auto draft = scenario(0, 3);
+    outer(draft).loop->interval_ms = 60000;
+    draft.workflows.front().run_policy.timeout_ms = 150;
+    const auto handle = runner.start(draft);
+    const auto trace = done(handle, ExecutionStatus::TimedOut);
+    check(trace.policy_stop && trace.policy_stop->reason == WorkflowStopReason::WorkflowTimeout &&
+        trace.elapsed >= 150ms && reports(trace, ErrorCode::WorkflowTimedOut) && trace.quiescent,
+        "The workflow deadline must wake an idle loop without waiting for its next iteration.");
+    check(trace.iterations.size() == 1 && first_call(trace, id<NodeId>()).skip_reason == NodeSkipReason::RunTimedOut &&
+        first_call(trace, id<NodeId>('2')).status == ExecutionStatus::Succeeded,
+        "An interrupted loop retains its real body result without entering another iteration.");
+    no_complete_export(handle, trace);
+}
+
 void cancel_between_iterations(Runner& runner)
 {
     auto draft = scenario(0, 3);
@@ -284,6 +300,7 @@ int main()
         nested_break(runner);
         failure_cases(runner);
         cancel_between_iterations(runner);
+        timeout_between_iterations(runner);
         return 0;
     } catch (const std::exception& exception) {
         std::cerr << exception.what() << '\n';

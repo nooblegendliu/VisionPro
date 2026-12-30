@@ -254,8 +254,58 @@ void observed_barcode()
     observe(fresh);
     check(host.automation->status().accepted==0,"Reconnected observer executed a workflow.");
 }
+void tcp_policy_stop()
+{
+    namespace condition = visionpro::tools::condition_detection;
+    Listener server, work;
+    const auto source = delimited(server), gate = work.resource("visionpro.tcp");
+    auto inspection = flow("inspection", DataType::binary());
+    auto waiting = flow("waiting", DataType::binary(), &gate);
+    const auto field = key<InputId>("condition_a");
+    const std::array rows{condition::Row{field, "Count", "", IntegerRange{1,1}}};
+    inspection.nodes.front().configuration = ToolConfiguration{key<ToolTypeId>(condition::tool_id), 1};
+    inspection.nodes.front().bindings = {
+        {key<ParameterId>("conditions"), {take(condition::encode_rows(rows))}},
+        {field, {ConfigValue::integer(0)}, BindingCardinality::SingleSource, ConversionKind::WrapOptional}};
+    inspection.run_policy = {WorkflowRunPolicy::max_ms, true, 0};
+    waiting.run_policy = {WorkflowRunPolicy::max_ms, false, 150};
+    Solution sol{id<SolutionId>(), "policy", 1, 1, {inspection, waiting}, {source, gate}};
+    sol.communication_events.push_back({id<CommunicationEventId>(), "ordered", true, source.id, TcpFrameEvent{},
+        {{inspection.id,input}, {waiting.id,input}}, TcpEventReply{{'!'}}});
+    Host host(sol);
+    auto tcp = server.accept_client();
+    send_bytes(tcp, {'1',13,10});
+    expect(tcp, {'!'});
+    auto peer = work.accept_client();
+    until([&] { return host.automation->status().accepted == 2; });
+    const auto first = host.automation->take_runs();
+    check(first.size() == 2 && first.front().identity().workflow == inspection.id &&
+        first.back().identity().workflow == waiting.id, "An NG event interrupted the next communication destination.");
+    const auto ng = take(first.front().wait(RunWaitTarget::Quiescence, Clock::now() + 4s));
+    check(ng.outcome == RunWaitOutcome::Satisfied && ng.progress.policy_stop &&
+        ng.progress.policy_stop->reason == WorkflowStopReason::BusinessNG &&
+        ng.progress.status == ExecutionStatus::Succeeded, "The inspection did not stop on a real business NG.");
+    until([&] { return take(first.back().inspect()).started_at.has_value(); });
+    const auto started = take(first.back().inspect()).started_at.value();
+    check(take(first.back().wait(RunWaitTarget::Completion, started + 150ms)).outcome == RunWaitOutcome::DeadlineExpired,
+        "The waiting communication module did not retain its outstanding request.");
+    send_bytes(peer, {'Y'});
+    const auto timed = take(first.back().wait(RunWaitTarget::Quiescence, Clock::now() + 4s));
+    check(timed.outcome == RunWaitOutcome::Satisfied && timed.progress.status == ExecutionStatus::TimedOut &&
+        timed.progress.policy_stop && timed.progress.policy_stop->reason == WorkflowStopReason::WorkflowTimeout,
+        "The first communication event lost its workflow timeout.");
+    send_bytes(tcp, {'2',13,10});
+    expect(tcp, {'!'});
+    send_bytes(peer, {'Y'});
+    const auto next = host.runs(4,2);
+    check(next.front().identity().workflow == inspection.id && next.back().identity().workflow == waiting.id &&
+        *next.back().request().input(input)->value.as_binary() == Bytes{'2'} && host.automation->status().replies == 2,
+        "Policy stops must preserve the next communication frame, connections and exactly one reply per event.");
+}
+
 void tcp_order()
 {
+    tcp_policy_stop();
     Listener server;
     auto source = delimited(server);
     auto a = flow("A", DataType::binary()), b = flow("B", DataType::binary());

@@ -17,6 +17,10 @@
 
 配置快照与当次显式输入在运行期固定。运行结果应带会话、运行、节点、作用域、调用及实际尝试。运行的配置身份与磁盘文件的修订号有不同生命周期。[方案模型](../include/visionpro/workflow/model.hpp) · [稳定 ID](../include/visionpro/core/id.hpp) · [运行期 ID](../include/visionpro/core/runtime_id.hpp) · [复制与重映射](../source/workflow/copy.cpp)
 
+**流程运行策略。** `Workflow.run_policy` 归流程所有，随快照固定。两个时间都是 0 到 2,147,483,647 的整数毫秒。`interval_ms=0` 沿用来源节拍，`stop_on_ng=false` 允许检测 NG 后继续执行，`timeout_ms=0` 不限制整次流程。三项与触发入口周期、准入、节点尝试时限、采集超时和循环间隔独立。
+
+旧方案缺少 `run_policy` 时采用上述默认值。全默认时省略此对象，否则三项必须齐全，布尔值和数字不能互换。未知扩展沿用只读保护。整方案复制、流程包及流程副本保留策略，副本仍禁用并解除原触发入口。Group 包导出时清除承载流程的策略，导入时拒绝非默认策略，不改宿主。[方案编解码](../source/infrastructure/solution_codec.cpp) · [原生包](../source/infrastructure/subgraph_package.cpp)
+
 <a id="values"></a>
 ## 类型、端口和输出
 

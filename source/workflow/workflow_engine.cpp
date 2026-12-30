@@ -267,6 +267,9 @@ public:
           remaining_(schedule_.nodes().size()), eligible_(remaining_), results_(identity().snapshot.session),
           local_initial_(std::move(locals)), shared_(shared), activity_(std::move(activity))
     {
+        if (const auto* target = std::get_if<WorkflowTarget>(&request.target())) {
+            policy_ = find_workflow(request.snapshot().solution(), target->workflow)->run_policy;
+        }
         progress_.nodes.reserve(remaining_);
         progress_.call_order.reserve(remaining_);
         for (const auto& node : schedule_.nodes()) { progress_.nodes.push_back({node}); }
@@ -368,9 +371,12 @@ public:
     void begin_step()
     {
         const std::lock_guard lock(mutex_);
-        observe_cancellation();
+        observe_stop();
         if (progress_.status == ExecutionStatus::Pending) {
-            started_at_ = Clock::now();
+            progress_.started_at = Clock::now();
+            if (policy_.timeout_ms) {
+                deadline_ = *progress_.started_at + std::chrono::milliseconds(policy_.timeout_ms);
+            }
             progress_.status = ExecutionStatus::Running;
         }
         finish_if_done();
@@ -379,8 +385,21 @@ public:
     bool can_continue()
     {
         const std::lock_guard lock(mutex_);
-        observe_cancellation();
-        return !stopping_ && !terminal(progress_.status);
+        observe_stop();
+        return !closed();
+    }
+
+    // Only a hard stop requests cancellation of calls that have already started.
+    bool dispatch_closed() const
+    {
+        const std::lock_guard lock(mutex_);
+        return closed();
+    }
+
+    std::optional<Clock::time_point> next_deadline() const
+    {
+        const std::lock_guard lock(mutex_);
+        return stopping_ || terminal(progress_.status) ? std::nullopt : deadline_;
     }
 
     bool stopping() const
@@ -398,14 +417,14 @@ public:
     bool has_ready() const
     {
         const std::lock_guard lock(mutex_);
-        return !stopping_ && !terminal(progress_.status) && schedule_.has_ready();
+        return !closed() && schedule_.has_ready();
     }
 
     std::optional<std::size_t> take_ready()
     {
         const std::lock_guard lock(mutex_);
-        observe_cancellation();
-        return stopping_ || terminal(progress_.status) ? std::nullopt : schedule_.take_ready();
+        observe_stop();
+        return closed() ? std::nullopt : schedule_.take_ready();
     }
 
     ResolutionContext context_for(std::size_t index, const InvocationKey& key) const
@@ -441,8 +460,8 @@ public:
         const auto& flow = *find_workflow(request().snapshot().solution(), body->workflow);
         detail::ControlSchedule control(*body, flow, group.entries);
         const std::lock_guard lock(mutex_);
-        observe_cancellation();
-        if (stopping_) { return {}; }
+        observe_stop();
+        if (closed()) { return {}; }
         const auto previous_size = progress_.nodes.size();
         const auto frame = schedule_.enter(std::move(control), {id, call.scope, call.node, std::move(inputs)}, schedule_.frame_of(slot));
         open_group_locals(call.node, id);
@@ -497,8 +516,8 @@ public:
     bool start_region(std::size_t slot, const InvocationKey& call, std::vector<RunBindingTrace> traces)
     {
         const std::lock_guard lock(mutex_);
-        observe_cancellation();
-        if (stopping_ || terminal(progress_.status)) { return false; }
+        observe_stop();
+        if (closed()) { return false; }
         auto& progress = progress_.nodes[slot];
         progress.bindings = std::move(traces);
         progress.invocation = call;
@@ -512,7 +531,7 @@ public:
         std::vector<ControlOutputId> outlets = {}, std::optional<GroupExports> exports = {})
     {
         const std::lock_guard lock(mutex_);
-        observe_cancellation();
+        observe_stop();
         if (!active_regions_.contains(slot)) { return; }
         if (auto* values = std::get_if<std::vector<OutputSlot>>(&outputs)) {
             auto failure = commit_region(slot, ExecutionStatus::Succeeded, std::move(*values), {}, outlets);
@@ -538,8 +557,8 @@ public:
     void wait_for_data(std::size_t index, std::vector<RunBindingTrace> bindings)
     {
         const std::lock_guard lock(mutex_);
-        observe_cancellation();
-        if (stopping_) { return; }
+        observe_stop();
+        if (closed()) { return; }
         progress_.nodes[index].bindings = std::move(bindings);
         schedule_.wait_for_data(index);
     }
@@ -553,8 +572,8 @@ public:
             resources.push_back({resource.slot, resource.lease->reference()});
         }
         const std::lock_guard lock(mutex_);
-        observe_cancellation();
-        if (stopping_ || terminal(progress_.status)) { return false; }
+        observe_stop();
+        if (closed()) { return false; }
         auto& node = progress_.nodes[index];
         if (node.attempts.empty()) {
             progress_.call_order.push_back(node.node);
@@ -564,6 +583,7 @@ public:
         node.resources = std::move(resources);
         node.invocation = invocation.invocation;
         node.status = ExecutionStatus::Running;
+        pending_retries_.erase(index);
         eligible_[index] = invocation;
         return true;
     }
@@ -572,8 +592,8 @@ public:
         std::optional<InvocationKey> invocation = {})
     {
         const std::lock_guard lock(mutex_);
-        observe_cancellation();
-        if (stopping_) { return; }
+        observe_stop();
+        if (closed()) { return; }
         progress_.nodes[index].bindings = std::move(bindings);
         // Binding or factory failure can also select a wired recovery branch.
         // No tool was started, so no attempt is added to the execution history.
@@ -615,9 +635,14 @@ public:
             if (node.invocation == call.invocation && terminal(node.status)) { return CallDecision::Stop; }
             return CallDecision::Waiting;
         }
-        observe_cancellation();
+        observe_stop();
         const bool stopped = stopping_.has_value();
         if (stopped) { projected = unsuccessful_record(identity(), context, ExecutionStatus::Cancelled); }
+        if (auto prior = pending_retries_.extract(index); !prior.empty() && !stopped && progress_.policy_stop) {
+            // A policy can close admission while a retry is waiting for cleanup or a lease.
+            projected = std::move(prior.mapped());
+            allow_retry = false;
+        }
         if (!projected) { return CallDecision::Waiting; }
         const auto& tool = context.configuration.data().tool.execution;
         if (auto* value = std::get_if<NodeResult>(&*projected)) {
@@ -650,7 +675,7 @@ public:
             attempt.status = status;
             attempt.diagnostics = diagnostics;
         }
-        if (allow_retry && first_decision && !result.software_trigger_timed_out() &&
+        if (allow_retry && !progress_.policy_stop && first_decision && !result.software_trigger_timed_out() &&
             (status == ExecutionStatus::Failed || status == ExecutionStatus::TimedOut)) {
             const auto& flow = *find_workflow(request().snapshot().solution(), identity().workflow);
             const auto& policy = find_node(flow, call.invocation.node)->execution_policy;
@@ -662,6 +687,7 @@ public:
                     && std::ranges::none_of(diagnostics, unknown_effect));
             if (mapped && safe && call.attempt.value() < policy.max_retries) {
                 if (state) { state->settle(false); }
+                pending_retries_.insert_or_assign(index, result);
                 return CallDecision::Retry;
             }
         }
@@ -681,9 +707,18 @@ public:
         progress.status = status;
         --remaining_;
         publish(RunObservationKind::ResultPublished, status, result.data().identity);
-        const bool advance = status == ExecutionStatus::Succeeded || recoverable(index, status);
+        // The result is now durable. Close dispatch before releasing even a data-only successor.
+        check_deadline();
+        if (policy_.stop_on_ng && !closed() && status == ExecutionStatus::Succeeded &&
+            result.data().judgement == Judgement::NG) {
+            close_dispatch({WorkflowStopReason::BusinessNG, identity().workflow, call.invocation});
+        }
+        const bool advance = !closed() && (status == ExecutionStatus::Succeeded || recoverable(index, status));
         if (advance) { schedule_.source_ready(index); }
-        else { stop(status); }
+        else if (!stopped && status != ExecutionStatus::Succeeded) {
+            if (progress_.policy_stop) { if (!drain_failure_) { drain_failure_ = status; } }
+            else { stop(status); }
+        }
         finish_if_done();
         if (stopped) { return CallDecision::Cancel; }
         return advance ? CallDecision::Advance : CallDecision::Stop;
@@ -692,8 +727,8 @@ public:
     void complete_control(std::size_t index, const ToolInvocationIdentity& call)
     {
         const std::lock_guard lock(mutex_);
-        observe_cancellation();
-        if (stopping_) { return; }
+        observe_stop();
+        if (stopping_ || progress_.policy_stop) { return; }
         const auto found = results_.lookup(identity(), call.invocation);
         const auto* record = std::get_if<std::optional<NodeResult>>(&found);
         if (!record || !*record || (*record)->data().identity.attempt != call.attempt) {
@@ -724,7 +759,7 @@ public:
     void unexpected_failure(const char* message = "The workflow worker raised an unexpected exception.")
     {
         const std::lock_guard lock(mutex_);
-        observe_cancellation();
+        observe_stop();
         if (terminal(progress_.status)) { return; }
         progress_.diagnostics.push_back(error(ErrorCode::ExecutionBoundaryFailure, message, request()));
         stop(ExecutionStatus::Failed);
@@ -734,7 +769,7 @@ public:
     void blocked()
     {
         const std::lock_guard lock(mutex_);
-        observe_cancellation();
+        observe_stop();
         if (terminal(progress_.status)) { return; }
         progress_.diagnostics.push_back(error(ErrorCode::InvalidResolutionContext,
             "The workflow still has unresolved nodes and no active or ready producers.", request()));
@@ -785,12 +820,61 @@ private:
         if (auto invalid = commit_region(slot, status, {}, std::move(diagnostics))) { throw std::logic_error(invalid->message); }
     }
 
-    void observe_cancellation()
+    bool closed() const { return stopping_ || progress_.policy_stop || terminal(progress_.status); }
+
+    bool recovery_started(std::size_t slot) const
     {
-        if (cancel_requested_) {
-            stop(ExecutionStatus::Cancelled);
-            finish_if_done();
+        const auto& flow = *find_workflow(request().snapshot().solution(), identity().workflow);
+        const auto node = progress_.nodes[slot].node;
+        const auto& outlet = find_node(flow, node)->execution_policy.error_output;
+        return outlet && std::ranges::any_of(flow.control_links, [&](const auto& edge) {
+            if (edge.source != node || edge.output != outlet) { return false; }
+            const auto target = schedule_.find(schedule_.frame_of(slot), edge.target);
+            return target && progress_.nodes[*target].invocation.has_value();
+        });
+    }
+
+    void close_dispatch(WorkflowStop cause)
+    {
+        const bool timeout = cause.reason == WorkflowStopReason::WorkflowTimeout;
+        progress_.policy_stop = std::move(cause);
+        progress_.end_continuous = true;
+        if (solution_wake_) { solution_wake_->stop_dispatch(); }
+        schedule_.stop(timeout ? ControlCloseReason::TimedOut : ControlCloseReason::BusinessNG);
+        // Interrupted containers have a real start and child traces, but no complete output.
+        // Leave all issued tool calls eligible until their actual completion.
+        for (std::size_t i = 0; i < progress_.nodes.size(); ++i) {
+            auto& node = progress_.nodes[i];
+            // A configured error outlet may itself be skipped. Only a recovery
+            // that actually started in this scope can account for the failure.
+            if (node.status == ExecutionStatus::Failed || node.status == ExecutionStatus::TimedOut) {
+                node.error_handled = node.error_handled && recovery_started(i);
+                if (!node.error_handled && !drain_failure_) { drain_failure_ = node.status; }
+            }
+            if (node.status != ExecutionStatus::Pending && !active_regions_.contains(i)) { continue; }
+            node.status = ExecutionStatus::Skipped;
+            node.skip_reason = timeout ? NodeSkipReason::RunTimedOut : NodeSkipReason::BusinessNG;
+            --remaining_;
         }
+        active_regions_.clear();
+    }
+
+    void check_deadline()
+    {
+        if (!deadline_ || stopping_ || terminal(progress_.status) || Clock::now() < *deadline_) { return; }
+        deadline_.reset(); // Never park on an expired timer while a tool drains.
+        WorkflowStop cause{WorkflowStopReason::WorkflowTimeout, identity().workflow, {}, policy_.timeout_ms};
+        for (const auto& call : eligible_) {
+            if (call) { cause.invocation = call->invocation; break; }
+        }
+        close_dispatch(std::move(cause));
+    }
+
+    void observe_stop()
+    {
+        if (cancel_requested_) { stop(ExecutionStatus::Cancelled); }
+        check_deadline();
+        if (stopping_ || progress_.policy_stop) { finish_if_done(); }
     }
 
     void fail_step(std::size_t index, Diagnostic diagnostic)
@@ -806,7 +890,7 @@ private:
 
     bool recoverable(std::size_t index, ExecutionStatus status) const
     {
-        return !stopping_ && (status == ExecutionStatus::Failed || status == ExecutionStatus::TimedOut)
+        return !closed() && (status == ExecutionStatus::Failed || status == ExecutionStatus::TimedOut)
             && schedule_.has_error_route(index);
     }
 
@@ -888,10 +972,21 @@ private:
     void finish_if_done()
     {
         if (remaining_ != 0 || terminal(progress_.status)) { return; }
-        auto status = stopping_.value_or(ExecutionStatus::Succeeded);
+        check_deadline();
+        auto status = stopping_.value_or(drain_failure_.value_or(ExecutionStatus::Succeeded));
+        const auto timed_out = [&] {
+            return !stopping_ && progress_.policy_stop &&
+                progress_.policy_stop->reason == WorkflowStopReason::WorkflowTimeout;
+        };
+        if (timed_out()) { status = ExecutionStatus::TimedOut; }
         if (std::holds_alternative<WorkflowTarget>(request().target())) {
             try {
                 public_result_ = export_workflow(status);
+                check_deadline();
+                if (timed_out() && status != ExecutionStatus::TimedOut) {
+                    status = ExecutionStatus::TimedOut;
+                    public_result_ = export_workflow(status);
+                }
             } catch (...) {
                 status = ExecutionStatus::Failed;
                 progress_.diagnostics.push_back(error(ErrorCode::ExecutionBoundaryFailure,
@@ -899,8 +994,20 @@ private:
             }
         }
         progress_.status = status;
-        if (started_at_) {
-            progress_.elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - *started_at_);
+        if (progress_.started_at) {
+            progress_.elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - *progress_.started_at);
+        }
+        if (timed_out()) {
+            const auto& cause = *progress_.policy_stop;
+            auto message = "Workflow " + cause.workflow.to_string() + " exceeded its " +
+                std::to_string(cause.timeout_ms) + " ms limit (elapsed " +
+                std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(*progress_.elapsed).count()) + " ms).";
+            auto issue = error(ErrorCode::WorkflowTimedOut, std::move(message), request());
+            if (cause.invocation) {
+                issue.location.node = cause.invocation->node;
+                issue.location.invocation = cause.invocation;
+            }
+            progress_.diagnostics.push_back(std::move(issue));
         }
         publish(RunObservationKind::RunCompleted, progress_.status);
         if (solution_wake_) { solution_wake_->signal(); }
@@ -985,7 +1092,10 @@ private:
     std::vector<std::size_t> frame_trace_indices_;
     RunProgress progress_;
     std::optional<WorkflowPublicResult> public_result_;
-    std::optional<Clock::time_point> started_at_;
+    WorkflowRunPolicy policy_{};
+    std::optional<Clock::time_point> deadline_;
+    std::optional<ExecutionStatus> drain_failure_;
+    std::map<std::size_t, NodeResult> pending_retries_;
     bool cancel_requested_{false};
     std::optional<ExecutionStatus> stopping_;
     std::size_t remaining_;
@@ -1158,9 +1268,10 @@ struct Work {
         : resources(std::move(provider)), services(std::move(shared)), plan(std::move(configured)), run(std::move(backend)),
           issued(run->nodes().size()) {
         const auto& flow = *find_workflow(plan.request().snapshot().solution(), run->identity().workflow);
-        timed = std::ranges::any_of(flow.nodes, [&](const Node& node) {
-            return node.execution_policy.timeout_ms != 0 && plan.tool(node.id);
-        });
+        timed = (flow.run_policy.timeout_ms && std::holds_alternative<WorkflowTarget>(plan.request().target())) ||
+            std::ranges::any_of(flow.nodes, [&](const Node& node) {
+                return node.execution_policy.timeout_ms != 0 && plan.tool(node.id);
+            });
     }
 
     const std::shared_ptr<InvocationResourceProvider> resources;
@@ -1188,9 +1299,9 @@ bool settle_call(Work& work, std::size_t index, ActiveCall& call)
     auto& run = *work.run;
     const auto& context = call.invocation.context.data();
     bool timed_out = false;
-    if (call.decision == CallDecision::Waiting || (call.decision == CallDecision::Retry && run.stopping())) {
+    if (call.decision == CallDecision::Waiting || (call.decision == CallDecision::Retry && run.dispatch_closed())) {
         std::optional<Result<NodeResult>> projected;
-        if (call.operation && !run.stopping()) {
+        if (call.operation && !run.stopping() && call.decision != CallDecision::Retry) {
             const auto now = Clock::now();
             const auto progress = call.operation->poll();
             timed_out = call.deadline && (progress.completed_at
@@ -1244,8 +1355,9 @@ void settle_notified(Work& work)
         const auto identity = call.invocation.context.data().identity;
         const bool notified = wakeup->consume(identity);
         const bool due = call.decision == CallDecision::Waiting && call.deadline && Clock::now() >= *call.deadline;
-        const bool cancelled = run.stopping() && (call.decision == CallDecision::Waiting || call.decision == CallDecision::Retry);
-        if (call.operation && !notified && !due && !cancelled) { continue; }
+        const bool interrupted = (call.decision == CallDecision::Waiting && run.stopping()) ||
+            (call.decision == CallDecision::Retry && run.dispatch_closed());
+        if (call.operation && !notified && !due && !interrupted) { continue; }
         if (!settle_call(work, index, call)) { continue; }
         const auto source = index;
         const bool advance = call.decision == CallDecision::Advance;
@@ -1266,12 +1378,12 @@ void settle_notified(Work& work)
     }
 }
 
-Result<InvocationOperation> launch_call(ActiveCall& call, std::shared_ptr<ToolInstance> instance,
+Result<std::monostate> prepare_call(ActiveCall& call, ToolInstance& instance,
     detail::NodeStateService& states, Work& work)
 {
     auto& invocation = call.invocation;
     const auto& configuration = invocation.context.data().configuration.data();
-    auto acquired = states.acquire(invocation.context, *instance, work.state_bindings, work.run_states);
+    auto acquired = states.acquire(invocation.context, instance, work.state_bindings, work.run_states);
     if (auto* failure = std::get_if<Diagnostic>(&acquired)) { return std::move(*failure); }
     call.state = std::get<std::shared_ptr<detail::InvocationStateLease>>(std::move(acquired));
     const auto& changes = work.plan.request().trigger().directories;
@@ -1298,8 +1410,14 @@ Result<InvocationOperation> launch_call(ActiveCall& call, std::shared_ptr<ToolIn
         if (auto* failure = std::get_if<Diagnostic>(&fixed)) { return std::move(*failure); }
         invocation.context = std::get<InvocationContext>(std::move(fixed));
     }
+    return std::monostate{};
+}
+
+Result<InvocationOperation> launch_call(ActiveCall& call, std::shared_ptr<ToolInstance> instance, Work& work)
+{
+    auto& invocation = call.invocation;
     const auto& flow = *find_workflow(work.plan.request().snapshot().solution(), work.run->identity().workflow);
-    const auto timeout = find_node(flow, configuration.node)->execution_policy.timeout_ms;
+    const auto timeout = find_node(flow, invocation.context.data().identity.invocation.node)->execution_policy.timeout_ms;
     if (timeout) { call.deadline = Clock::now() + std::chrono::milliseconds(timeout); }
     // A blocking begin (including a sibling on this run) must leave the scheduler
     // free to observe the deadline and publish a logical timeout before physical exit.
@@ -1549,6 +1667,7 @@ void start_node(Work& work, std::size_t index, detail::NodeStateService& states,
         return std::get<PreparedInvocation>(std::move(prepared));
     };
     auto prepared = prepare();
+    if (!run.can_continue()) { return; }
     if (std::holds_alternative<WaitingForAccess>(prepared)) {
         work.waiting_access.emplace(index, std::move(access));
         return;
@@ -1576,15 +1695,20 @@ void start_node(Work& work, std::size_t index, detail::NodeStateService& states,
     if (!inserted) { throw std::logic_error("The node already owns an active invocation."); }
     auto& call = entry->second;
     const auto identity = call.invocation.context.data().identity;
+    auto instance = std::get<std::shared_ptr<ToolInstance>>(std::move(created));
+    auto setup = prepare_call(call, *instance, states, work);
     const auto& wakeup = run.wakeup();
     wakeup->expect(identity);
     if (!run.start_call(index, call.invocation.context, std::move(trace))) {
+        if (call.state) { call.state->settle(false); }
         wakeup->forget(identity);
         work.active_calls.erase(entry);
         return;
     }
     if (retry != work.retries.end()) { work.retries.erase(retry); }
-    auto started = launch_call(call, std::get<std::shared_ptr<ToolInstance>>(std::move(created)), states, work);
+    auto started = std::holds_alternative<Diagnostic>(setup)
+        ? Result<InvocationOperation>{std::get<Diagnostic>(std::move(setup))}
+        : launch_call(call, std::move(instance), work);
     if (auto* failure = std::get_if<Diagnostic>(&started)) {
         auto result = failed_call(request, call.invocation, std::move(*failure));
         call.decision = run.accept_completion(index, call.invocation.context.data(), call.state.get(), std::move(result), false);
@@ -1624,7 +1748,8 @@ WorkStep execute_step(Work& work, detail::NodeStateService& states, CallArbiter&
         ready = retry != work.waiting_access.end() ? std::optional{retry->first} : run.take_ready();
         if (ready) { start_node(work, *ready, states, arbitration, state_turn); }
     }
-    if (run.stopping()) {
+    if (run.dispatch_closed()) {
+        work.timer.reset();
         work.waiting_access.clear();
         while (!work.retries.empty()) { finish_pending_retry(work, work.retries.begin()->first); }
     }
@@ -1634,11 +1759,21 @@ WorkStep execute_step(Work& work, detail::NodeStateService& states, CallArbiter&
         }
     }
     if (std::ranges::any_of(work.waiting_access, granted)
-        || ((!work.loops.empty() || !work.groups.empty()) && !run.stopping() && (ready || loop_progress || group_progress)) || run.has_ready() || (run.stopping() && std::ranges::any_of(work.active_calls,
-        [](const auto& entry) { return entry.second.decision == CallDecision::Waiting || entry.second.decision == CallDecision::Retry; }))) {
+        || ((!work.loops.empty() || !work.groups.empty()) && !run.dispatch_closed() && (ready || loop_progress || group_progress))
+        || run.has_ready() || (run.dispatch_closed() && std::ranges::any_of(work.active_calls, [&](const auto& entry) {
+            return entry.second.decision == CallDecision::Retry ||
+                (entry.second.decision == CallDecision::Waiting && run.stopping());
+        }))) {
         return WorkStep::Ready;
     }
-    if (!work.active_calls.empty() || !work.waiting_access.empty() || (!run.stopping() && work.timer)) { return WorkStep::Parked; }
+    if (!work.active_calls.empty() || !work.waiting_access.empty() || (!run.stopping() && work.timer)) {
+        // Only merge the workflow deadline when there is real work to await.
+        // An unresolved graph must still fail immediately through blocked().
+        if (const auto deadline = run.next_deadline(); deadline && (!work.timer || *deadline < *work.timer)) {
+            work.timer = deadline;
+        }
+        return WorkStep::Parked;
+    }
     if (!run.finished()) { run.blocked(); }
     return WorkStep::Finished;
 }
@@ -1880,6 +2015,9 @@ struct WorkflowEngine::Impl {
                 return RunRejected{error(ErrorCode::InvalidRunRequest, "The prepared run has already been consumed.", request)};
             }
             // Planning does not reserve a slot. Another submit may have won it.
+            if (prepared.pinned && prepared.pinned->wake->dispatch_stopped()) {
+                return RunRejected{error(ErrorCode::SourceCancelled, "The solution round has stopped dispatching.", request)};
+            }
             if (auto refusal = check_slot<RunSubmission>(request, workflow, static_cast<bool>(prepared.pinned))) { return std::move(*refusal); }
             if (!prepared.pinned && services != prepared.previous_services && services != prepared.candidate_services) {
                 // Another workflow was admitted during preflight. Reuse its

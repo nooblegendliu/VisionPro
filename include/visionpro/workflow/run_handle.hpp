@@ -12,7 +12,7 @@ enum class RunWaitOutcome { Satisfied, DeadlineExpired };
 enum class RunCancelDisposition { Requested, AlreadyRequested, AlreadyCompleted };
 enum class RunAdmission { Immediate, Queued };
 
-enum class NodeSkipReason { Disabled, UpstreamClosed, FailFast, RunCancelled, RunTimedOut, NotSelected };
+enum class NodeSkipReason { Disabled, UpstreamClosed, FailFast, RunCancelled, RunTimedOut, NotSelected, BusinessNG };
 struct RunBindingTrace {
     BindingTarget target;
     std::vector<SourceTrace> sources;
@@ -44,7 +44,7 @@ struct RunNodeProgress {
 };
 
 enum class ControlLinkStatus { Pending, Arrived, Closed };
-enum class ControlCloseReason { NotSelected, Disabled, Failed, Cancelled, TimedOut };
+enum class ControlCloseReason { NotSelected, Disabled, Failed, Cancelled, TimedOut, BusinessNG };
 // Each body call tracks the state of its own control links.
 struct RunControlLinkProgress {
     core::ControlLinkId link;
@@ -84,6 +84,13 @@ struct GroupLocalVariables {
     core::NodeId group;
     std::vector<core::GlobalVariableEntry> variables;
 };
+enum class WorkflowStopReason { BusinessNG, WorkflowTimeout };
+struct WorkflowStop {
+    WorkflowStopReason reason;
+    core::WorkflowId workflow;
+    std::optional<core::InvocationKey> invocation{};
+    std::uint32_t timeout_ms{};
+};
 struct RunProgress {
     ExecutionStatus status{ExecutionStatus::Pending};
     bool quiescent{false};
@@ -98,6 +105,8 @@ struct RunProgress {
     bool end_continuous{};
     std::vector<core::GlobalVariableEntry> local_variables{};
     std::vector<GroupLocalVariables> group_local_variables{};
+    std::optional<std::chrono::steady_clock::time_point> started_at{};
+    std::optional<WorkflowStop> policy_stop{};
 };
 struct RunWaitResult { RunWaitOutcome outcome; RunProgress progress; };
 

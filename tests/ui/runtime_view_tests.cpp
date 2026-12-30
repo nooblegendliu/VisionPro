@@ -52,6 +52,7 @@
 #include <filesystem>
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <stdexcept>
 
@@ -630,7 +631,7 @@ private slots:
         QVERIFY(flow_button != channels.end());
         const runtime::Layout layout{1, {
             {Kind::Product, {}, 1, {0, 0, 4, 2}, *result},
-            {Kind::Control, {}, 1, {0, 2, 2, 1}, channels.front(), 1},
+            {Kind::Control, {}, 1, {0, 2, 2, 1}, channels.front(), 0},
             {Kind::Control, {}, 1, {2, 2, 2, 1}, *flow_button, 1}}};
         const auto key = QStringLiteral("runtime/layout/") + QString::fromStdString(editor.draft().id.to_string());
         settings.setValue(key, layout.encode());
@@ -687,7 +688,32 @@ private slots:
         const auto ng = report_text();
         QVERIFY2(ng.contains(QStringLiteral("整件判定 · NG")) && ng.contains("product = NG")
             && !ng.contains(QStringLiteral("未配置")), qPrintable(ng));
+        QVERIFY(scene->edit_draft("判定 NG 时停止", [](Solution& draft) -> Result<std::monostate> {
+            draft.workflows.front().run_policy.stop_on_ng = true;
+            return std::monostate{};
+        }));
+        invoke(editor, "runtimeMode");
+        view = child<QDialog>(editor, "runtimeWindow");
+        child<QPushButton>(*view, "runtimeContinuous")->click();
+        QTRY_VERIFY(controller->can_start() && controller->solution_report() && controller->solution_report()->policy_stop);
+        const auto& stopped = *controller->solution_report();
+        QCOMPARE(stopped.status, ExecutionStatus::Succeeded);
+        QCOMPARE(stopped.policy_stop->reason, WorkflowStopReason::BusinessNG);
+        QVERIFY(!controller->solution_continuous() && controller->runs().empty() && controller->displayed_workflow(id));
+        const auto retained = *controller->displayed_workflow(id);
+        QCOMPARE(retained.identity(), stopped.runs.front().identity());
+        const auto progress = take(retained.inspect());
+        QVERIFY(progress.nodes.at(1).invocation);
+        QCOMPARE(take(retained.lookup(*progress.nodes.at(1).invocation)).value().data().judgement, Judgement::NG);
+        QVERIFY(progress.nodes.at(2).skip_reason == NodeSkipReason::BusinessNG);
+        QTRY_VERIFY(child<QLabel>(*view, "runtimeActivity")->text().contains(QStringLiteral("因 NG 停止")));
+        QTRY_COMPARE(child<QLabel>(*view, "runtimeDisplay")->text(), QStringLiteral("无同轮整件判定"));
+        view->reject();
+        const auto early = report_text();
+        QVERIFY2(early.contains(QStringLiteral("因 NG 停止")) && !early.contains(QStringLiteral("整件判定 · OK"))
+            && !early.contains(QStringLiteral("整件判定 · NG")), qPrintable(early));
         QVERIFY(scene->edit_draft("关闭判定和依赖判定的存图", [](Solution& draft) -> Result<std::monostate> {
+            draft.workflows.front().run_policy.stop_on_ng = false;
             auto& nodes = draft.workflows.front().nodes;
             set_source_value(nodes.at(1), "judge_count_enabled", ConfigValue::boolean(false));
             set_source_value(nodes.at(2), "save_enabled", ConfigValue::boolean(false));
@@ -791,6 +817,78 @@ private slots:
         QVERIFY(controller.runs().empty() && controller.displayed_runs().empty() && !controller.solution_report());
     }
 
+    void solution_series_observes_independent_intervals()
+    {
+        using namespace std::chrono;
+        QTemporaryDir scratch;
+        QVERIFY(scratch.isValid());
+        const auto tools = take(app::make_production_tool_registry());
+        const auto document = take(infrastructure::load_solution(fixture(scratch), tools));
+        auto draft = document.solution();
+        draft.format_version = solution_graph_manifest_version;
+        const auto a = draft.workflows.front().id;
+        const auto b = take(IdFactory::generate<WorkflowId>());
+        auto source = draft.workflows.front().nodes.front();
+        source.id = take(IdFactory::generate<NodeId>());
+        draft.workflows.push_back(Workflow{b, "第二入口", {source_key<SchemaId>("second.source"), 1},
+            {source}, {}, {}, {source.id}});
+        draft.graph = SolutionGraph{{a, b}, {}, {}};
+        set_source_value(draft.workflows.front().nodes.at(2), "save_enabled", ConfigValue::boolean(false));
+        draft.workflows.front().run_policy.interval_ms = 300;
+        draft.workflows.back().run_policy.interval_ms = 50;
+        std::vector<SolutionRunReport> rounds;
+        RunController controller(tools);
+        connect(&controller, &RunController::snapshot_published, &controller, [&] {
+            rounds.push_back(*controller.solution_report());
+            if (rounds.size() == 2) { controller.stop_continuous_solution(); }
+        });
+        const auto start = steady_clock::now();
+        controller.start_solution(draft, RunDocument{document}, {}, true);
+        QTRY_VERIFY(controller.can_start());
+        QCOMPARE(rounds.size(), 2u);
+        for (const auto& round : rounds) {
+            QCOMPARE(round.status, ExecutionStatus::Succeeded);
+            QCOMPARE(round.runs.size(), 2u);
+        }
+        QCOMPARE(rounds.back().runs.front().identity().workflow, b);
+        const auto began = [](const RunHandle& run) { return take(run.inspect()).started_at.value(); };
+        QVERIFY(began(rounds.back().runs.front()) >= start + 100ms);
+        QVERIFY(began(rounds.back().runs.front()) >= began(rounds.front().runs.back()) + 50ms);
+        QVERIFY(began(rounds.back().runs.back()) >= began(rounds.front().runs.front()) + 300ms);
+    }
+
+    void solution_interval_wait_can_cancel_restart_and_retire()
+    {
+        QTemporaryDir scratch;
+        QVERIFY(scratch.isValid());
+        const auto tools = take(app::make_production_tool_registry());
+        const auto document = take(infrastructure::load_solution(fixture(scratch), tools));
+        auto draft = document.solution();
+        draft.format_version = solution_graph_manifest_version;
+        auto& flow = draft.workflows.front();
+        draft.graph = SolutionGraph{{flow.id}, {}, {}};
+        flow.run_policy.interval_ms = WorkflowRunPolicy::max_ms;
+        set_source_value(flow.nodes.at(2), "save_enabled", ConfigValue::boolean(false));
+        RunController controller(tools);
+        controller.start_solution(draft, RunDocument{document}, {}, true);
+        QTRY_VERIFY(controller.solution_report() && controller.can_cancel_solution());
+        QCOMPARE(controller.solution_report()->runs.size(), 1u);
+        controller.cancel_solution();
+        QTRY_VERIFY(controller.can_start());
+        QVERIFY(controller.solution_report());
+        QCOMPARE(controller.solution_report()->status, ExecutionStatus::Cancelled);
+        QCOMPARE(controller.solution_report()->skipped, std::vector<WorkflowId>{flow.id});
+        QVERIFY(!controller.displayed_workflow(flow.id) && !controller.solution_continuous());
+
+        controller.start_solution(draft, RunDocument{document}, {}, true);
+        QTRY_VERIFY(controller.solution_report() && controller.can_cancel_solution());
+        QCOMPARE(controller.solution_report()->status, ExecutionStatus::Succeeded);
+        QCOMPARE(controller.solution_report()->runs.size(), 1u);
+        controller.reset_document();
+        QTRY_VERIFY(controller.can_start() && !controller.has_session_work());
+        QVERIFY(!controller.solution_report() && controller.runs().empty() && !controller.solution_continuous());
+    }
+
     void continuous_republishes_only_at_round_boundary()
     {
         QTemporaryDir scratch;
@@ -849,7 +947,8 @@ private slots:
     void continuous_stops_before_incompatible_publication_data()
     {
         QTest::addColumn<QString>("change");
-        for (const auto* name : {"tool", "version", "public-input", "device", "send", "signal", "result-variable", "save"}) {
+        for (const auto* name : {"tool", "version", "public-input", "device", "send", "signal", "result-variable", "save",
+                "interval", "stop-on-ng", "workflow-timeout"}) {
             QTest::newRow(name) << QString::fromLatin1(name);
         }
     }
@@ -890,6 +989,9 @@ private slots:
         auto& tool = std::get<ToolConfiguration>(blob.configuration);
         if (change == "tool") { tool.type = take(SchemaIdFactory::parse<ToolTypeId>("visionpro.logic.format")); }
         else if (change == "version") { ++tool.config_version; }
+        else if (change == "interval") { flow.run_policy.interval_ms = 50; }
+        else if (change == "stop-on-ng") { flow.run_policy.stop_on_ng = true; }
+        else if (change == "workflow-timeout") { flow.run_policy.timeout_ms = 1500; }
         else if (change == "public-input") {
             flow.interface.inputs.push_back({take(SchemaIdFactory::parse<InputId>("batch")), "Batch",
                 DataType::integer(), false, ConfigValue::integer(1)});

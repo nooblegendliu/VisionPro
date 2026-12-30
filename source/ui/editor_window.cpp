@@ -1799,7 +1799,7 @@ void EditorWindow::refresh_actions()
     }
     else if (activity == SolutionActivity::CancelRequested) { solution_state = tr("方案已请求取消"); }
     else if (const auto& report = run_controller_->solution_report()) {
-        solution_state = tr("方案第 %1 轮 · 执行%2").arg(report->sequence).arg(execution_status_text(report->status));
+        solution_state = tr("方案第 %1 轮 · %2").arg(report->sequence).arg(solution_status_text(*report));
         if (activity == SolutionActivity::CleaningUp) { solution_state += tr(" · 正在清理"); }
     }
     solution_run_status_->setText(solution_state);
